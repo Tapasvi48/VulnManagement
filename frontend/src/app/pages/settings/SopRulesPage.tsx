@@ -14,7 +14,7 @@ const valueLabel = (c: SopCondition) => fieldMeta(c.field).kind === "bool" ? (c.
 
 export function ActionChip({ a }: { a: SopAction }) {
   if (a.type === "set_priority") return <span className="st-act">set priority <SeverityBadge severity={a.priority ?? "High"} /></span>;
-  if (a.type === "add_score") return <span className="st-act">{(a.score ?? 0) >= 0 ? "add" : "subtract"} {Math.abs(a.score ?? 0).toFixed(2)} risk</span>;
+  if (a.type === "add_score") return <span className="st-act">{(a.score ?? 0) >= 0 ? "add" : "subtract"} {Math.round(Math.abs(a.score ?? 0) * 100)} risk points</span>;
   return <span className="st-act">SLA {a.slaDays} days</span>;
 }
 function Sentence({ r }: { r: SopRule }) {
@@ -62,7 +62,7 @@ export function SopRulesPage() {
     <SettingsFrame id="sop-rules" title="SOP rules" sub={`House policy: when a vulnerability matches, change its priority, risk or SLA. Rules run in order and the first match wins. ${rules.filter((r) => r.enabled).length} active.`}
       actions={<button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} /> New rule</button>}>
       <div className="row"><SearchInput value={q} onChange={setQ} placeholder="Search rules" /><span className="spacer" /><Link className="link small" to="/configure/risk">How scoring works</Link></div>
-      <div className="card flat" style={{ overflow: "hidden" }}>
+      <div className="card flat st-list">
         {shown.map((r, i) => (
           <div key={r.id} className={`st-rule${r.enabled ? "" : " off"}`}>
             <span className="st-order">{i + 1}</span>
@@ -146,9 +146,9 @@ function RuleModal({ rule, nextOrder, onClose, onSave }: { rule?: SopRule; nextO
       <Field label="Then">
         <div className="row wrap" style={{ gap: 8 }}>
           <Select style={{ width: 200 }} value={d.action.type} onChange={(v) => setD({ ...d, action: v === "set_priority" ? { type: v, priority: "High" } : v === "add_score" ? { type: v, score: 0.1 } : { type: v, slaDays: 15 } })}
-            options={[{ value: "set_priority", label: "Set priority to" }, { value: "add_score", label: "Adjust risk score by" }, { value: "set_sla", label: "Set SLA to (days)" }]} />
+            options={[{ value: "set_priority", label: "Set priority to" }, { value: "add_score", label: "Adjust risk score by (points)" }, { value: "set_sla", label: "Set SLA to (days)" }]} />
           {d.action.type === "set_priority" && <Select style={{ width: 160 }} value={d.action.priority ?? "High"} onChange={(v) => setD({ ...d, action: { ...d.action, priority: v as Severity } })} options={["Critical", "High", "Medium", "Low"]} />}
-          {d.action.type === "add_score" && <input className="input mono" style={{ width: 120 }} type="number" step={0.05} min={-0.5} max={0.5} value={d.action.score ?? 0} onChange={(e) => setD({ ...d, action: { ...d.action, score: Math.max(-0.5, Math.min(0.5, Number(e.target.value))) } })} />}
+          {d.action.type === "add_score" && <span className="row" style={{ gap: 6 }}><input className="input mono" style={{ width: 100 }} type="number" step={1} min={-50} max={50} aria-label="Risk points (−50 to +50)" value={Math.round((d.action.score ?? 0) * 100)} onChange={(e) => setD({ ...d, action: { ...d.action, score: Math.max(-50, Math.min(50, Math.round(Number(e.target.value) || 0))) / 100 } })} /><span className="muted small">points out of 100</span></span>}
           {d.action.type === "set_sla" && <input className="input mono" style={{ width: 120 }} type="number" min={1} max={365} value={d.action.slaDays ?? 15} onChange={(e) => setD({ ...d, action: { ...d.action, slaDays: Math.max(1, Number(e.target.value) || 1) } })} />}
         </div>
       </Field>

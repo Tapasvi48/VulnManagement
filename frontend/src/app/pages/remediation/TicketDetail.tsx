@@ -4,12 +4,13 @@ import {
   casesSlice, ticketsSlice, usersSlice, workflowsSlice, useAssetMap, useScoredVulns, personName, fmtDate, ago, STATUS_LABEL,
   type Ticket, type TicketStatus,
 } from "../../data/core";
-import { addTicketComment, externalKey, moveTicket, partnerProgressSlice, PARTNER_ORGS, TICKET_STATUSES, updateTicketField, patchTicket } from "../../data/remediation";
-import { Avatar, Badge, Card, CvssPill, EmptyState, Menu, PageHeader, Progress, SeverityBadge, Tag, copyText, cx, toHref, useToast } from "../../ui/kit";
+import { addTicketComment, externalKey, moveTicket, partnerProgressSlice, vendorUpdatesSlice, latestVendor, attachmentsSlice, caseRiskReduction, PARTNER_ORGS, TICKET_STATUSES, updateTicketField, patchTicket } from "../../data/remediation";
+import { Avatar, Badge, Card, CvssPill, EmptyState, Menu, PageHeader, SeverityBadge, Tag, copyText, cx, toHref, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
-import { CaseStatusBadge, Priority, ResolveDialog, Section, TICKET_DOT, TicketStatusBadge, Timeline } from "./shared";
+import { CaseStatusBadge, Priority, ProgressMini, ResolveDialog, RiskScore, Section, TICKET_DOT, TicketStatusBadge, Timeline } from "./shared";
+import { Attachments, VendorBadge, VendorUpdatesPanel } from "./vendor";
 import { RichTextEditor, RichTextView } from "./RichText";
 
 export function TicketDetail() {
@@ -20,6 +21,8 @@ export function TicketDetail() {
   const users = usersSlice.use();
   const workflows = workflowsSlice.use();
   const progress = partnerProgressSlice.use();
+  const vendorUpdates = vendorUpdatesSlice.use();
+  const attachments = attachmentsSlice.use();
   const scored = useScoredVulns();
   const assetMap = useAssetMap();
   const t = tickets.find((x) => x.id === ticketId);
@@ -46,6 +49,9 @@ export function TicketDetail() {
   const people = users.filter((u) => u.active && u.role !== "oem" && u.role !== "msp");
   const assets = t.assetIds.map((id) => assetMap.get(id)).filter(Boolean);
   const pp = progress[t.id];
+  const latest = latestVendor(vendorUpdates, t.id);
+  const hasVendor = !!t.organization || latest.size > 0 || !!pp;
+  const nFiles = attachments.filter((a) => a.ticketId === t.id).length;
   const move = (s: TicketStatus) => {
     if (s === t.status) return;
     if (s === "Done") { setResolving(true); return; }
@@ -63,7 +69,7 @@ export function TicketDetail() {
   const set = <K extends keyof Ticket>(k: K, v: Ticket[K], text: string, msg = "Ticket updated") => { updateTicketField(t.id, k, v, text); toast(msg); };
 
   return (
-    <div className="page">
+    <div className="page rm-page">
       <PageHeader title={t.id} crumbs={[{ label: "Remediation", to: "/remediation" }, { label: "Tickets", to: "/remediation/tickets" }]}
         actions={<>
           <span className="btn sm pill" title={`Issue key in ${wf?.system ?? "the tracker"}`} style={{ cursor: "default" }}><Icon name="external" size={14} /> Open in {wf?.system ?? "Jira"}: <span className="mono">{externalKey(t)}</span></span>
@@ -116,22 +122,32 @@ export function TicketDetail() {
 
           <Section title={<>Vulnerabilities <span className="chip-count">{vulns.length}</span></>}>
             {vulns.length === 0 ? <div className="muted small">No vulnerabilities linked.</div> : (
+              <div className="rm-tblscroll">
               <table className="tbl">
-                <thead><tr><th>CVE</th><th>Title</th><th>Severity</th><th>CVSS</th><th>Status</th></tr></thead>
+                <thead><tr><th>CVE</th><th>Title</th><th>Severity</th><th>CVSS</th><th>Risk</th><th>Status</th>{hasVendor && <th>Vendor status</th>}</tr></thead>
                 <tbody>
                   {vulns.map((v) => (
                     <tr key={v.id} className="clickable" onClick={() => setVulnId(v.id)}>
                       <td className="mono small strong">{v.cve}</td>
-                      <td style={{ maxWidth: 300 }}><span className="ellipsis" style={{ display: "block" }}>{v.title}</span></td>
+                      <td style={{ maxWidth: 280 }}><span className="ellipsis" style={{ display: "block" }} title={v.title}>{v.title}</span></td>
                       <td><SeverityBadge severity={v.severity} /></td>
                       <td><CvssPill score={v.cvss} /></td>
+                      <td><RiskScore value={v.score.risk} width={44} /></td>
                       <td><Badge tone={v.status === "resolved" ? "low" : v.status === "in_progress" ? "info" : "neutral"}>{STATUS_LABEL[v.status]}</Badge></td>
+                      {hasVendor && <td><VendorBadge status={latest.get(v.id)?.status} /></td>}
                     </tr>
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </Section>
+
+          {hasVendor && (
+            <Section title={<>Vendor updates {t.organization && <Tag tone={t.organization.includes("MSP") ? "high" : "violet"}>{t.organization}</Tag>}</>} actions={t.organization && <Link className="btn sm ghost" to="/remediation/portal">Partner portal <Icon name="arrowRight" size={13} /></Link>}>
+              <VendorUpdatesPanel ticket={t} />
+            </Section>
+          )}
 
           <Section title={<>Comments <span className="chip-count">{t.comments.length}</span></>}>
             <div className="col" style={{ gap: 12 }}>
@@ -140,7 +156,7 @@ export function TicketDetail() {
                   <Avatar name={cm.author.includes("@") ? personName(cm.author) : cm.author} size="sm" />
                   <div className="bubble">
                     <div className="who"><b>{cm.author.includes("@") ? personName(cm.author) : cm.author}</b> <span className="faint">· {ago(cm.at)}</span>{!cm.author.includes("@") && <Tag tone="violet" style={{ marginLeft: 6, height: 18 }}>Partner</Tag>}</div>
-                    <div style={{ whiteSpace: "pre-wrap", marginTop: 2 }}>{cm.body}</div>
+                    <div style={{ whiteSpace: "pre-wrap", marginTop: 2, overflowWrap: "anywhere" }}>{cm.body}</div>
                   </div>
                 </div>
               ))}
@@ -153,6 +169,10 @@ export function TicketDetail() {
                 </div>
               </div>
             </div>
+          </Section>
+
+          <Section title={<>Attachments <span className="chip-count">{nFiles}</span></>}>
+            <Attachments ticketId={t.id} by="tapasvi@telecomsec.io" />
           </Section>
 
           <Section title="Activity">
@@ -189,8 +209,8 @@ export function TicketDetail() {
 
           {t.organization && (
             <Section title="Partner progress" actions={<Link className="btn sm ghost" to="/remediation/portal">Portal</Link>}>
-              <div className="row small"><span className="grow">{t.organization}</span><span className="mono strong">{pp?.progress ?? 0}%</span></div>
-              <Progress value={pp?.progress ?? 0} style={{ marginTop: 6 }} />
+              <div className="row small" style={{ marginBottom: 6 }}><span className="grow ellipsis" title={t.organization}>{t.organization}</span><VendorBadge status={latest.get("")?.status} /></div>
+              <ProgressMini value={t.status === "Done" ? 100 : pp?.progress ?? 0} width="100%" />
               <div className="faint xs" style={{ marginTop: 6 }}>{pp ? `Updated ${ago(pp.updatedAt)}${pp.eta ? ` · ETA ${fmtDate(pp.eta)}` : ""}` : "No update from the partner yet"}</div>
             </Section>
           )}
@@ -200,7 +220,7 @@ export function TicketDetail() {
               <Link to={`/remediation/cases/${c.id}`} className="card flat hover" style={{ padding: 12, display: "block" }}>
                 <div className="row"><span className="mono small strong">{c.id}</span><span className="spacer" /><CaseStatusBadge status={c.status} /></div>
                 <div className="small" style={{ marginTop: 6 }}>{c.title}</div>
-                <div className="faint xs" style={{ marginTop: 4 }}>{c.vulnIds.length} vulns · {c.assetIds.length} assets · risk reduction {c.riskReduction.toFixed(1)}</div>
+                <div className="faint xs" style={{ marginTop: 4 }}>{c.vulnIds.length} vulns · {c.assetIds.length} assets · risk reduction {caseRiskReduction(c.riskReduction)}/100</div>
               </Link>
             ) : <div className="muted small">Not linked to a case.</div>}
           </Section>

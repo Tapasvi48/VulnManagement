@@ -21,6 +21,11 @@ class JiraSettingsOut(BaseModel):
     channel: str
     token: ApiKeyStatus
     linked_issues: int
+    # {Jira status name: ticket status option key}; empty = match by option label/key and
+    # the built-in fallback for standard Jira names.
+    status_map: dict[str, str] = {}
+    # Outcome of the last sync (manual or scheduled), or None.
+    last_sync: dict | None = None
 
 
 class JiraSettingsUpdate(BaseModel):
@@ -30,6 +35,7 @@ class JiraSettingsUpdate(BaseModel):
     issue_type: str | None = None
     sync_interval_seconds: int | None = None
     channel: str | None = None
+    status_map: dict[str, str] | None = None
     # Write-only: blank/omitted leaves the stored token unchanged.
     api_token: str | None = None
     clear_api_token: bool = False

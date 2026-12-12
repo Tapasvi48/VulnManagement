@@ -15,13 +15,14 @@ from app.remediation.request_digest import send_request
 from app.remediation.status import UnknownStatusOption, apply_status
 from app.remediation.tickets import scoped_ranked_vulns, sync_tickets
 from app.schemas.remediation import ContactTicketOut, MailIngestOut, ReviewApplyIn, SendRequestIn
+from app.settings_store import get_remediation_channel
 
 router = APIRouter(prefix="/api/remediation", tags=["remediation"])
 
 
 @router.post("/send")
 def send_requests(payload: SendRequestIn, db: Session = Depends(get_db)) -> dict:
-    if settings.remediation_channel != "email":
+    if get_remediation_channel(db) != "email":
         raise HTTPException(status_code=400, detail="Email channel is not active")
     if not settings.smtp_host:
         raise HTTPException(status_code=400, detail="SMTP is not configured")
@@ -42,7 +43,7 @@ def send_requests(payload: SendRequestIn, db: Session = Depends(get_db)) -> dict
 
 @router.post("/ingest/run")
 def ingest_run(db: Session = Depends(get_db)) -> dict:
-    if settings.remediation_channel != "email":
+    if get_remediation_channel(db) != "email":
         raise HTTPException(status_code=400, detail="Email channel is not active")
     rows = run_ingest(db, get_mailbox_reader())
     return {"processed": len(rows), "outcomes": [r.outcome for r in rows]}

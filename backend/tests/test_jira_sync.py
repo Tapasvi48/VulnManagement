@@ -234,3 +234,42 @@ def test_get_jira_client_from_db_config(db, monkeypatch):
     monkeypatch.setattr("app.remediation.jira_client.httpx.request", fake_request)
     key, url = client.create_issue(summary="s", description="d", priority_name="High")
     assert key == "VULN-42" and url == "https://acme.atlassian.net/browse/VULN-42"
+
+
+def test_configured_status_map_wins_and_inactive_keys_are_ignored(db):
+    from app.settings_store import set_jira_status_map
+
+    _seed_options(db)
+    set_jira_status_map(db, {"Ready for QA": "in_progress", "Won't Fix": "no_such_option"})
+    assert jira_status_to_option_key(db, "ready for qa") == "in_progress"
+    # A mapping to an unknown option is ignored instead of failing the whole sync.
+    assert jira_status_to_option_key(db, "Won't Fix") is None
+    assert jira_status_to_option_key(db, "Done") == "resolved"
+
+
+def test_labels_never_contain_spaces(db):
+    assert js.jira_label("Core Network") == "Core_Network"
+    assert js.jira_label("") == "vuln-platform"
+    _seed_options(db)
+    v = _vuln(db)
+    v.lob = "Core Network"
+    t = _ticket(db, v)
+    client = FakeJira()
+    ensure_issue(db, client, t, v)
+    assert all(" " not in label for label in client.created[0]["labels"])
+
+
+def test_jira_unchanged_local_change_is_pushed_on_a_later_sync(db):
+    _seed_options(db)
+    v = _vuln(db)
+    t = _ticket(db, v)
+    client = FakeJira(default_status="To Do",
+                      transitions=[{"id": "21", "name": "Start", "to": {"name": "In Progress"}}])
+    t.current_status_key = "acknowledged"
+    sync_one_ticket(db, client, t, v)
+    assert t.jira_last_status == "To Do" and client.transition_calls == []
+    # The owner reports progress locally; Jira has not moved since -> pushed.
+    t.current_status_key = "in_progress"
+    result = sync_one_ticket(db, client, t, v)
+    assert result["pushed"] is True and client.transition_calls == [("VULN-1", "21")]
+    assert t.jira_last_status == "In Progress"

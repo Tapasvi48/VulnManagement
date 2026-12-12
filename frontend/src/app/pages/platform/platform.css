@@ -96,3 +96,77 @@
   .pf-req { grid-template-columns: 80px minmax(0, 1fr) 120px 20px; }
   .pf-req > :nth-child(3) { display: none; }
 }
+
+/* ---- shared polish (round 2) ---- */
+/* Native option lists: always readable in light and dark mode (some platforms paint them black). */
+select.select, .pf-page select { background-color: var(--surface); color: var(--ink); }
+select.select option, select.select optgroup, .pf-page select option { background-color: var(--surface); color: var(--ink); }
+select.select:disabled { color: var(--ink-4); background-color: var(--surface-2); }
+.pf-page .card { min-width: 0; }
+.pf-page .card-body { min-width: 0; }
+.pf-page .card-head { flex-wrap: wrap; row-gap: 8px; }
+.pf-page .tbl-wrap { max-width: 100%; }
+.pf-float { z-index: 160; overflow: auto; }
+.pf-anchor { scroll-margin-top: calc(var(--top-h) + 12px); min-width: 0; }
+.pf-grid-top { align-items: start; }
+.pf-grid-top > * { min-width: 0; }
+.pf-split > * { min-width: 0; }
+
+.pf-risk { display: inline-flex; align-items: baseline; gap: 1px; height: 22px; padding: 0 8px; border-radius: 999px; font-size: 12px; line-height: 22px; white-space: nowrap; font-family: var(--mono); }
+.pf-risk b { font-weight: 700; font-size: 12.5px; }
+.pf-risk span { color: inherit; opacity: .7; font-size: 10.5px; }
+.pf-risk.crit { background: var(--crit-soft); color: var(--crit); }
+.pf-risk.high { background: var(--high-soft); color: var(--high); }
+.pf-risk.med { background: var(--med-soft); color: #a16207; }
+.pf-risk.low { background: var(--low-soft); color: var(--low); }
+:root[data-mode="dark"] .pf-risk.med { color: var(--med); }
+.pf-scorebar { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; }
+.pf-scorebar .bar { width: 56px; height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; display: inline-block; }
+.pf-scorebar .bar i { display: block; height: 100%; border-radius: 999px; }
+
+.pf-barrow { display: grid; grid-template-columns: minmax(90px, 34%) minmax(60px, 1fr) auto; align-items: center; gap: 4px 12px; padding: 7px 8px; border-radius: 8px; font-size: 13px; }
+.pf-barrow .sub { grid-column: 1 / -1; margin-top: -4px; }
+.pf-barrow.click { cursor: pointer; }
+.pf-barrow.click:hover { background: var(--surface-2); }
+.pf-barrow .lbl { min-width: 0; font-weight: 500; }
+.pf-barrow .track { height: 10px; border-radius: 999px; background: var(--surface-3); overflow: hidden; display: block; min-width: 0; }
+.pf-barrow .track > i { display: block; height: 100%; border-radius: 999px; }
+.pf-barrow .track .progress { margin: 0; }
+.pf-barrow .val { text-align: right; min-width: 32px; font-weight: 600; }
+
+/* integration configuration */
+.pf-cfg { display: grid; grid-template-columns: minmax(0, 1fr) 320px; gap: 16px; align-items: start; }
+@media (max-width: 1150px) { .pf-cfg { grid-template-columns: minmax(0, 1fr); } }
+.pf-cfg-side { position: sticky; top: calc(var(--top-h) + 16px); display: flex; flex-direction: column; gap: 16px; min-width: 0; }
+@media (max-width: 1150px) { .pf-cfg-side { position: static; } }
+.pf-mtable { border: 1px solid var(--line); border-radius: 12px; overflow-x: auto; }
+.pf-mtable table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.pf-mtable th { text-align: left; font-weight: 500; color: var(--ink-3); background: var(--surface-2); padding: 9px 12px; border-bottom: 1px solid var(--line); white-space: nowrap; }
+.pf-mtable td { padding: 8px 12px; border-bottom: 1px solid var(--line); vertical-align: middle; }
+.pf-mtable tr:last-child td { border-bottom: 0; }
+.pf-mtable td .select, .pf-mtable td .input { min-width: 140px; }
+.pf-secret { display: flex; align-items: center; gap: 8px; min-height: 36px; padding: 0 6px 0 12px; border: 1px dashed var(--line-2); border-radius: 10px; background: var(--surface-2); min-width: 0; }
+.pf-secret .mono { color: var(--ink-2); }
+.pf-result { display: flex; gap: 10px; align-items: flex-start; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); background: var(--surface-2); font-size: 13px; min-width: 0; }
+.pf-result .txt { min-width: 0; overflow-wrap: anywhere; }
+.pf-result.ok { border-color: color-mix(in srgb, var(--low) 35%, var(--line)); }
+.pf-result.fail { border-color: color-mix(in srgb, var(--crit) 35%, var(--line)); }
+.pf-mode { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
+.pf-mode.demo { background: var(--med-soft); color: #a16207; }
+:root[data-mode="dark"] .pf-mode.demo { color: var(--med); }
+.pf-mode.live { background: var(--low-soft); color: var(--low); }
+.pf-choice { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border: 1.5px solid var(--line); border-radius: 12px; cursor: pointer; background: var(--surface); text-align: left; color: var(--ink); min-width: 0; }
+.pf-choice:hover { background: var(--surface-2); }
+.pf-choice.on { border-color: var(--ink); }
+.pf-choice .dot { width: 16px; height: 16px; border-radius: 50%; border: 2px solid var(--line-2); flex: none; margin-top: 2px; }
+.pf-choice.on .dot { border: 5px solid var(--ink); }
+.pf-tcard { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); overflow: hidden; box-shadow: var(--shadow-sm); }
+.pf-tcard .bar { height: 4px; }
+.pf-tcard .bd { padding: 14px 16px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.pf-tcard .facts { display: grid; grid-template-columns: 110px minmax(0, 1fr); gap: 4px 12px; font-size: 12.5px; }
+.pf-tcard .facts dt { color: var(--ink-3); }
+.pf-tcard .facts dd { margin: 0; min-width: 0; overflow-wrap: anywhere; }
+.pf-tcard .acts { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 4px; }
+.pf-tcard .acts span { border: 1px solid var(--line-2); border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
+.pf-eventrow { display: flex; gap: 14px; align-items: flex-start; padding: 12px 0; border-bottom: 1px solid var(--line); }
+.pf-eventrow:last-child { border-bottom: 0; }

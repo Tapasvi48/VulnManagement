@@ -31,6 +31,11 @@ class RemediationTicket(Base):
     first_sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     reminder_count: Mapped[int] = mapped_column(Integer, default=0)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    # Jira channel linkage (migration 0025). jira_last_status is the Jira status name seen at
+    # the last sync - the memory that tells "Jira moved" apart from "we moved".
+    jira_issue_key: Mapped[str | None] = mapped_column(String(32), nullable=True, index=True)
+    jira_issue_url: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    jira_last_status: Mapped[str | None] = mapped_column(String(128), nullable=True)
 
 
 class TicketStatusOption(Base):

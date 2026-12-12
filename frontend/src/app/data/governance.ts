@@ -140,15 +140,14 @@ export const CRIT_FIELDS: { value: CritField; label: string }[] = [
   { value: "kind", label: "Asset kind" }, { value: "environment", label: "Environment" }, { value: "region", label: "Region" },
 ];
 export interface NodeCriticalityRule { id: string; field: CritField; value: string; weight: number; note: string; enabled: boolean; updatedAt: string }
-export const nodeCriticalitySlice = createSlice<NodeCriticalityRule[]>("nodeCriticality", () => [
-  { id: "nc-1", field: "nodeType", value: "HSS", weight: 1.5, note: "Subscriber data and authentication vectors", enabled: true, updatedAt: iso(10) },
-  { id: "nc-2", field: "nodeType", value: "MME", weight: 1.4, note: "Mobility management; outage drops attach", enabled: true, updatedAt: iso(10) },
-  { id: "nc-3", field: "nodeType", value: "DRA", weight: 1.3, note: "Diameter routing at the interconnect edge", enabled: true, updatedAt: iso(18) },
-  { id: "nc-4", field: "oem", value: "Ericsson", weight: 1.2, note: "Largest share of the packet core", enabled: true, updatedAt: iso(25) },
-  { id: "nc-5", field: "oem", value: "Huawei", weight: 1.25, note: "Restricted-vendor monitoring programme", enabled: true, updatedAt: iso(25) },
-  { id: "nc-6", field: "environment", value: "dev", weight: 0.7, note: "Lab and development systems", enabled: true, updatedAt: iso(60) },
-  { id: "nc-7", field: "lob", value: "Capital Markets", weight: 1.3, note: "Trading hours; regulatory exposure", enabled: true, updatedAt: iso(32) },
-  { id: "nc-8", field: "nodeType", value: "SON", weight: 0.9, note: "Self-organising network optimiser", enabled: false, updatedAt: iso(5) },
+// Advanced weight rules refine the node type's business weight for one inventory value. Levels and
+// per-node-type weights live in the node type registry below; these seeds only cover cross-cutting values.
+export const nodeCriticalitySlice = createSlice<NodeCriticalityRule[]>("nodeCriticality.v3", () => [
+  { id: "nc-1", field: "oem", value: "Huawei", weight: 1.15, note: "Restricted-vendor monitoring programme", enabled: true, updatedAt: iso(25) },
+  { id: "nc-2", field: "oem", value: "Ericsson", weight: 1.05, note: "Largest share of the packet core: one advisory hits many nodes", enabled: true, updatedAt: iso(25) },
+  { id: "nc-3", field: "region", value: "dc-frankfurt", weight: 1.05, note: "EU subscriber data residency (GDPR)", enabled: true, updatedAt: iso(32) },
+  { id: "nc-4", field: "kind", value: "container-host", weight: 0.9, note: "Immutable nodes, replaced on every deploy", enabled: true, updatedAt: iso(18) },
+  { id: "nc-5", field: "nodeType", value: "SON", weight: 0.9, note: "Draft: now covered by the SON node type (level 2, ×0.90)", enabled: false, updatedAt: iso(5) },
 ]);
 /** Combined criticality weight for an asset (product of enabled matching rules). */
 export function nodeWeight(a: Asset, rules: NodeCriticalityRule[]): number {
@@ -183,7 +182,7 @@ export const MERGE_FIELDS: { key: string; label: string; sample: string }[] = [
   { key: "cve", label: "CVE", sample: "CVE-2024-3400" },
   { key: "title", label: "Vulnerability title", sample: "PAN-OS GlobalProtect command injection" },
   { key: "severity", label: "Severity", sample: "Critical" },
-  { key: "risk_score", label: "Risk score", sample: "0.94" },
+  { key: "risk_score", label: "Risk score (out of 100)", sample: "94" },
   { key: "asset", label: "Asset", sample: "pgw-07" },
   { key: "asset_count", label: "Affected assets", sample: "14" },
   { key: "lob", label: "Line of business", sample: "Core Network" },
@@ -209,7 +208,7 @@ export interface EmailTemplate {
 export const emailTemplatesSlice = createSlice<EmailTemplate[]>("emailTemplates", () => [
   { id: "et-1", name: "Case assigned to owner", event: "case_created", enabled: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(9), lastSentAt: iso(0.4),
     subject: "[{{severity}}] {{case_id}}: {{title}} on {{asset_count}} assets",
-    body: "Hi {{owner}},\n\nA remediation case has been assigned to your team.\n\nVulnerability: {{cve}} — {{title}}\nRisk score: {{risk_score}}\nAffected assets: {{asset_count}} (e.g. {{asset}})\nLine of business: {{lob}}\nDue date: {{due_date}}\n\nRecommended fix: {{fix}}\n\nOpen the case: {{link}}\n\n— TelecomSec vulnerability management" },
+    body: "Hi {{owner}},\n\nA remediation case has been assigned to your team.\n\nVulnerability: {{cve}} — {{title}}\nRisk score: {{risk_score}}/100\nAffected assets: {{asset_count}} (e.g. {{asset}})\nLine of business: {{lob}}\nDue date: {{due_date}}\n\nRecommended fix: {{fix}}\n\nOpen the case: {{link}}\n\n— TelecomSec vulnerability management" },
   { id: "et-2", name: "SLA reminder", event: "sla_reminder", enabled: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(30), lastSentAt: iso(1),
     subject: "Reminder: {{cve}} is due on {{due_date}}",
     body: "Hi {{owner}},\n\n{{cve}} ({{title}}) on {{asset}} is due on {{due_date}}.\nIf the fix needs a maintenance window, raise the change now so it lands before the deadline.\n\n{{link}}" },
@@ -221,7 +220,7 @@ export const emailTemplatesSlice = createSlice<EmailTemplate[]>("emailTemplates"
     body: "Dear PSIRT team,\n\nOur scanners report {{cve}} ({{title}}) on {{asset_count}} of your network elements, e.g. {{asset}}.\nPlease confirm whether a fixed software release or a mitigation is available, and the planned date.\n\nKind regards,\nTelecomSec vulnerability management" },
   { id: "et-5", name: "Weekly digest", event: "weekly_digest", enabled: false, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(70),
     subject: "Your weekly vulnerability digest — {{lob}}",
-    body: "Hi {{owner}},\n\nHere is this week's summary for {{lob}}. The highest-risk open item is {{cve}} ({{risk_score}}).\n\n{{link}}" },
+    body: "Hi {{owner}},\n\nHere is this week's summary for {{lob}}. The highest-risk open item is {{cve}} (risk {{risk_score}}/100).\n\n{{link}}" },
 ]);
 export function renderMerge(text: string, values: Record<string, string> = Object.fromEntries(MERGE_FIELDS.map((f) => [f.key, f.sample]))) {
   return text.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (m, k: string) => values[k] ?? m);
@@ -234,3 +233,132 @@ export const slaOverridesSlice = createSlice<SlaOverride[]>("slaOverrides", () =
   { id: "so-1", lob: "Capital Markets", critical: 7, high: 15, medium: 45, low: 90, note: "Regulator-facing trading systems" },
   { id: "so-2", lob: "Radio Access", critical: 30, high: 60, medium: 90, low: 180, note: "Vendor release cadence; field rollout needed" },
 ]);
+
+/* ======================================================================================
+ * Node type registry (settings area): how a node type's criticality is marked.
+ *
+ * Effective asset criticality (read by risk scoring) is resolved in this order:
+ *   1. the asset's own criticality, when it was explicitly set — pinned on the Node types page,
+ *      or changed on the asset itself (asset drawer, bulk edit, inventory import);
+ *   2. the node type's per-OEM override for the asset's OEM;
+ *   3. the node type's level in the registry;
+ *   4. for a node type the registry has never seen ("New — not classified"): the default level of
+ *      the asset's line of business, else the fallback level (3);
+ *   5. identities and assets without a node type keep their own criticality.
+ * The node type's business-impact weight (×1.00 for an unclassified type) is multiplied by any
+ * enabled advanced weight rules (nodeCriticalitySlice) to give the asset's business weight.
+ * ====================================================================================== */
+export type CritLevel = 1 | 2 | 3 | 4 | 5;
+export const CRIT_LEVELS: { value: CritLevel; label: string; hint: string }[] = [
+  { value: 1, label: "Minimal", hint: "Lab, spare or decommissioning — outage has no customer impact" },
+  { value: 2, label: "Low", hint: "Internal convenience systems; easy to rebuild" },
+  { value: 3, label: "Moderate", hint: "Business service with redundancy or a manual workaround" },
+  { value: 4, label: "High", hint: "Customer-facing or revenue service; outage is reportable internally" },
+  { value: 5, label: "Crown jewel", hint: "Subscriber data, signalling or regulated trading; outage is reportable externally" },
+];
+export const critLabel = (l: number) => CRIT_LEVELS.find((x) => x.value === l)?.label ?? String(l);
+
+export interface OemOverride { oem: string; criticality: CritLevel; note?: string }
+export interface NodeTypeDef {
+  id: string;
+  name: string;               // matched case-insensitively against Asset.nodeType
+  lob: string;                // LOB name the type belongs to (grouping)
+  criticality: CritLevel;
+  impactWeight: number;       // business-impact weight ×0.50 – ×1.50
+  description: string;
+  oemOverrides: OemOverride[];
+  origin: "catalog" | "manual" | "classified";
+  updatedAt: string;
+  updatedBy: string;
+}
+export interface NodeTypePolicy {
+  lobDefaults: Record<string, CritLevel>; // LOB name -> level for unclassified node types
+  fallback: CritLevel;                     // when the LOB has no default
+}
+export const nodeTypeKey = (name?: string) => (name ?? "").trim().toLowerCase();
+
+const NT_SEED: [lob: string, name: string, level: CritLevel, weight: number, desc: string, overrides?: OemOverride[]][] = [
+  ["Core Network", "HSS", 5, 1.3, "Home subscriber server: subscriber profiles, keys and authentication vectors"],
+  ["Core Network", "MME", 5, 1.25, "Mobility management; an outage drops attach for the whole tracking area"],
+  ["Core Network", "PGW", 5, 1.2, "Packet gateway to the internet and enterprise APNs"],
+  ["Core Network", "DRA", 5, 1.2, "Diameter routing agent at the roaming interconnect edge"],
+  ["Core Network", "SGW", 4, 1.1, "Serving gateway for user-plane traffic"],
+  ["Core Network", "PCRF", 4, 1.05, "Policy and charging rules", [{ oem: "Huawei", criticality: 5, note: "Restricted-vendor monitoring programme" }]],
+  ["Core Network", "IMS", 4, 1.15, "VoLTE and emergency calling; regulator-reportable outages"],
+  ["Radio Access", "gNodeB CU", 4, 1.1, "5G central unit controlling many radio sites"],
+  ["Radio Access", "OSS", 4, 1.05, "Radio operations support; holds credentials to every site"],
+  ["Radio Access", "eNodeB", 3, 1.0, "LTE base station controller", [{ oem: "Samsung", criticality: 2, note: "Pilot cluster only, no live subscribers" }]],
+  ["Radio Access", "BBU", 3, 1.0, "Baseband unit manager"],
+  ["Radio Access", "SON", 2, 0.9, "Self-organising network optimiser; read-mostly"],
+  ["Enterprise IT", "Domain controller", 5, 1.3, "Active Directory; compromise means every Windows host"],
+  ["Enterprise IT", "Mail server", 4, 1.1, "Exchange and mail relays"],
+  ["Enterprise IT", "File server", 3, 1.0, "Departmental shares"],
+  ["Enterprise IT", "Workstation", 2, 0.9, "Staff desktops"],
+  ["Enterprise IT", "Laptop", 2, 0.9, "Staff laptops"],
+  ["Cloud Platform", "Ingress", 4, 1.15, "Public load balancers and Kubernetes ingress"],
+  ["Cloud Platform", "K8s node", 3, 1.0, "EKS worker nodes"],
+  ["Cloud Platform", "Cloud VM", 3, 1.0, "General-purpose EC2 workloads"],
+  ["Billing & BSS", "Charging", 5, 1.25, "Online charging; an outage stops prepaid service"],
+  ["Billing & BSS", "Billing", 4, 1.15, "Invoice runs and rating"],
+  ["Billing & BSS", "CRM", 3, 1.0, "Customer care; personal data"],
+  ["Capital Markets", "Trading", 5, 1.3, "Order entry and blotter; trading-hours SLA"],
+  ["Capital Markets", "Settlement", 5, 1.2, "Settlement and wire validation"],
+  ["Capital Markets", "Market data", 4, 1.1, "Real-time market data feeds"],
+  ["Capital Markets", "Risk engine", 4, 1.1, "Intraday risk calculation"],
+];
+// AMF, SMF, UPF (new 5G standalone core), CI runner and Mediation are deliberately not in the seed:
+// they show up as "New — not classified" until someone classifies them.
+export const nodeTypesSlice = createSlice<NodeTypeDef[]>("nodeTypes", () => NT_SEED.map(([lob, name, criticality, impactWeight, description, oemOverrides], i) => ({
+  id: `nt-${i + 1}`, name, lob, criticality, impactWeight, description, oemOverrides: oemOverrides ?? [], origin: "catalog",
+  updatedAt: iso(40 + (i % 9) * 6), updatedBy: i % 3 === 0 ? "priya.nair@telecomsec.io" : "tapasvi@telecomsec.io",
+})));
+export const DEFAULT_NODE_POLICY: NodeTypePolicy = {
+  lobDefaults: { "Core Network": 4, "Radio Access": 3, "Enterprise IT": 2, "Cloud Platform": 3, "Billing & BSS": 3, "Capital Markets": 4 },
+  fallback: 3,
+};
+export const nodeTypePolicySlice = createSlice<NodeTypePolicy>("nodeTypePolicy", () => ({ ...DEFAULT_NODE_POLICY, lobDefaults: { ...DEFAULT_NODE_POLICY.lobDefaults } }));
+
+/** Criticality pinned on a single asset from the Node types page (wins over the node type). */
+export interface AssetCritPin { assetId: string; criticality: CritLevel; note: string; at: string; by: string }
+export const assetCritPinsSlice = createSlice<AssetCritPin[]>("assetCritPins", () => []);
+
+/** First-seen criticality of every asset (the imported value). An asset whose criticality later
+ *  differs from it was set explicitly by someone in the console. Assets are not persisted, so the
+ *  baseline is the imported inventory on every load. */
+const critBaseline = new Map<string, number>();
+export function noteCritBaseline(assets: Asset[]) {
+  for (const a of assets) if (!critBaseline.has(a.id)) critBaseline.set(a.id, a.criticality);
+}
+export function critBaselineOf(assetId: string): number | undefined { return critBaseline.get(assetId); }
+
+export type CritSource = "pinned" | "asset" | "oem-override" | "node-type" | "lob-default" | "fallback" | "own";
+export const CRIT_SOURCE_LABEL: Record<CritSource, string> = {
+  pinned: "Pinned on the asset", asset: "Set on the asset", "oem-override": "OEM override", "node-type": "Node type",
+  "lob-default": "LOB default (new node type)", fallback: "Fallback (new node type)", own: "Asset's own value",
+};
+export interface CritResolution { level: CritLevel; source: CritSource; nodeType?: string; classified: boolean; typeWeight: number; def?: NodeTypeDef }
+export interface CritIndex { byName: Map<string, NodeTypeDef>; policy: NodeTypePolicy; pins: Map<string, CritLevel> }
+export function buildCritIndex(types: NodeTypeDef[], policy: NodeTypePolicy, pins: AssetCritPin[]): CritIndex {
+  return { byName: new Map(types.map((t) => [nodeTypeKey(t.name), t])), policy, pins: new Map(pins.map((p) => [p.assetId, p.criticality])) };
+}
+const clampLevel = (n: number) => Math.max(1, Math.min(5, Math.round(n))) as CritLevel;
+/** Effective criticality of one asset (see the precedence above). */
+export function resolveCriticality(a: Asset, idx: CritIndex): CritResolution {
+  const nt = a.nodeType?.trim();
+  const def = nt ? idx.byName.get(nodeTypeKey(nt)) : undefined;
+  const typeWeight = def ? def.impactWeight : 1;
+  const base = { nodeType: nt || undefined, classified: !!def, typeWeight, def };
+  const pin = idx.pins.get(a.id);
+  if (pin) return { ...base, level: pin, source: "pinned" };
+  if (!nt) return { ...base, level: clampLevel(a.criticality), source: "own" };
+  const b = critBaseline.get(a.id);
+  if (b !== undefined && b !== a.criticality) return { ...base, level: clampLevel(a.criticality), source: "asset" };
+  if (def) {
+    const o = a.oem ? def.oemOverrides.find((x) => x.oem.toLowerCase() === a.oem!.toLowerCase()) : undefined;
+    if (o) return { ...base, level: o.criticality, source: "oem-override" };
+    return { ...base, level: def.criticality, source: "node-type" };
+  }
+  const ld = idx.policy.lobDefaults[a.lob];
+  if (ld) return { ...base, level: ld, source: "lob-default" };
+  return { ...base, level: idx.policy.fallback, source: "fallback" };
+}

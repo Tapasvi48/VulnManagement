@@ -1,7 +1,8 @@
-/** Node criticality (/configure/node-criticality): weight inventory values to raise or lower asset importance. */
+/** Advanced weight rules (/configure/node-criticality): weight inventory values to refine a node type's business weight. */
 import { useMemo, useState } from "react";
-import { assetsSlice, logActivity, type Asset } from "../../data/core";
-import { CRIT_FIELDS, nodeCriticalitySlice, nodeWeight, type CritField, type NodeCriticalityRule } from "../../data/governance";
+import { Link } from "react-router-dom";
+import { assetCriticality, assetsSlice, logActivity, riskSlice, type Asset } from "../../data/core";
+import { CRIT_FIELDS, nodeCriticalitySlice, nodeTypesSlice, nodeWeight, type CritField, type NodeCriticalityRule } from "../../data/governance";
 import { patch, remove, uid, upsert } from "../../data/store";
 import { Icon } from "../../ui/icons";
 import { ConfirmDialog, DataTable, Field, Modal, SearchInput, Select, Slider, Tabs, Toggle, navigateTo, useToast, type Column } from "../../ui/kit";
@@ -13,6 +14,8 @@ const valOf = (a: Asset, f: CritField) => (a as unknown as Record<string, unknow
 export function NodeCriticalityPage() {
   const rules = nodeCriticalitySlice.use();
   const assets = assetsSlice.use();
+  const cfg = riskSlice.use();
+  nodeTypesSlice.use();
   const toast = useToast();
   const [tab, setTab] = useState<"all" | CritField>("all");
   const [q, setQ] = useState("");
@@ -35,16 +38,32 @@ export function NodeCriticalityPage() {
       </span>
     ) },
     { key: "assets", header: "Assets", sort: matchCount, align: "right", render: (r) => <span className="mono">{matchCount(r)}</span> },
-    { key: "note", header: "Why", render: (r) => <span className="muted ellipsis" style={{ maxWidth: 260, display: "inline-block" }}>{r.note || "—"}</span> },
+    { key: "note", header: "Why", render: (r) => <span className="muted ellipsis" title={r.note} style={{ maxWidth: 260, display: "inline-block", verticalAlign: "middle" }}>{r.note || "—"}</span> },
     { key: "on", header: "Enabled", width: 80, render: (r) => <span onClick={(e) => e.stopPropagation()}><Toggle label={`Enable ${r.value}`} on={r.enabled} onChange={(v) => { patch(nodeCriticalitySlice, r.id, { enabled: v }); toast(`${v ? "Enabled" : "Disabled"} ${fieldLabel(r.field)} = ${r.value}`); }} /></span> },
     { key: "del", header: "", width: 44, render: (r) => <button className="icon-btn sm" aria-label={`Delete ${r.value}`} onClick={(e) => { e.stopPropagation(); setDel(r); }}><Icon name="trash" size={14} /></button> },
   ];
 
   return (
-    <SettingsFrame id="node-criticality" title="Node criticality" sub="Weight inventory values — node type, OEM, environment and more — to raise or lower how much an asset matters. Matching weights multiply; ×1.00 has no effect. The result feeds the asset context layer of risk."
+    <SettingsFrame id="node-criticality" title="Advanced weight rules" sub="Fine-tune how much an asset matters by OEM, region, asset kind or any other inventory value. Matching weights multiply; ×1.00 has no effect."
       actions={<button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} /> Add weight</button>}>
+      <div className="callout info">
+        <Icon name="info" size={18} style={{ marginTop: 2 }} />
+        <div className="grow">
+          <div className="strong">How these combine with node types</div>
+          <div className="muted">
+            The <b>level</b> (1–5) of every device comes from its <Link className="link" to="/configure/node-types">node type</Link> (or an OEM or asset override) — these rules never change it.
+            They refine the <b>business weight</b>: <span className="mono">business weight = node type weight × every enabled matching rule</span>. Scoring then uses
+            {" "}<span className="mono">criticality multiplier(level) × business weight</span> in the asset-context layer. Set per-node-type weights on Node types; use rules here for cross-cutting values (a vendor, a region, a kind of host).
+          </div>
+        </div>
+      </div>
+      {!cfg.advancedWeightRules && (
+        <div className="callout warn"><Icon name="alert" size={18} style={{ marginTop: 2 }} />
+          <div className="grow"><div className="strong">Advanced weight rules are switched off in Risk configuration</div><div className="muted">Rules are kept but do not affect scores. <Link className="link" to="/configure/risk">Open Risk configuration</Link></div></div>
+        </div>
+      )}
       <div className="grid g3">
-        <div className="card pad"><div className="muted small">Weights</div><div className="st-big" style={{ marginTop: 6 }}>{rules.filter((r) => r.enabled).length}<span className="muted" style={{ fontSize: 14 }}> / {rules.length} enabled</span></div></div>
+        <div className="card pad"><div className="muted small">Rules</div><div className="st-big" style={{ marginTop: 6 }}>{rules.filter((r) => r.enabled).length}<span className="muted" style={{ fontSize: 14 }}> / {rules.length} enabled</span></div></div>
         <div className="card pad"><div className="muted small">Assets weighted up</div><div className="st-big" style={{ marginTop: 6, color: "var(--crit)" }}>{raised}</div></div>
         <div className="card pad"><div className="muted small">Assets weighted down</div><div className="st-big" style={{ marginTop: 6, color: "var(--low)" }}>{lowered}</div></div>
       </div>
@@ -54,20 +73,30 @@ export function NodeCriticalityPage() {
         empty={<div className="empty"><div className="strong">No weights here yet</div><button className="btn sm primary" onClick={() => setEdit("new")}>Add weight</button></div>} />
 
       {top.length > 0 && (
-        <Section title="Most affected assets" sub="Combined weight from every matching enabled rule">
+        <Section title="Most affected assets" sub="Business weight = node type weight × matching enabled rules">
           <div className="card flat" style={{ overflow: "hidden" }}>
-            <table className="tbl"><thead><tr><th>Asset</th><th>Node type</th><th>OEM</th><th>LOB</th><th style={{ textAlign: "right" }}>Weight</th></tr></thead>
-              <tbody>{top.map(({ a, w }) => (
-                <tr key={a.id} className="clickable" onClick={() => navigateTo(`/assets?id=${a.id}`)}>
-                  <td className="strong">{a.displayName}</td><td>{a.nodeType ?? "—"}</td><td>{a.oem ?? "—"}</td><td className="muted">{a.lob}</td><td style={{ textAlign: "right" }}><WeightPill w={w} /></td>
-                </tr>))}</tbody></table>
+            <div className="tbl-wrap">
+              <table className="tbl"><thead><tr><th>Asset</th><th>Node type</th><th>OEM</th><th>LOB</th><th style={{ textAlign: "right" }}>Level</th><th style={{ textAlign: "right" }}>Node type</th><th style={{ textAlign: "right" }}>Rules</th><th style={{ textAlign: "right" }}>Business weight</th></tr></thead>
+                <tbody>{top.map(({ a, w }) => {
+                  const ac = assetCriticality(a, { ...cfg, advancedWeightRules: true });
+                  return (
+                    <tr key={a.id} className="clickable" onClick={() => navigateTo(`/assets?id=${a.id}`)}>
+                      <td className="strong" style={{ maxWidth: 220 }}><span className="ellipsis" style={{ display: "block" }} title={a.displayName}>{a.displayName}</span></td><td>{a.nodeType ?? "—"}</td><td>{a.oem ?? "—"}</td><td className="muted">{a.lob}</td>
+                      <td className="mono" style={{ textAlign: "right" }} title={ac.sourceLabel}>{ac.level}</td>
+                      <td style={{ textAlign: "right" }}><WeightPill w={ac.typeWeight} /></td>
+                      <td style={{ textAlign: "right" }}><WeightPill w={w} /></td>
+                      <td style={{ textAlign: "right" }}><WeightPill w={ac.businessWeight} /></td>
+                    </tr>
+                  );
+                })}</tbody></table>
+            </div>
           </div>
         </Section>
       )}
 
       {edit && <WeightModal rule={edit === "new" ? undefined : edit} defaultField={tab === "all" ? "nodeType" : tab} rules={rules} devices={devices} onClose={() => setEdit(null)}
         onSave={(r, isNew) => { upsert(nodeCriticalitySlice, r); logActivity(`${isNew ? "added" : "updated"} node criticality ${fieldLabel(r.field)} = ${r.value} ×${r.weight.toFixed(2)}`); toast(isNew ? "Weight added" : "Weight saved"); setEdit(null); }} />}
-      <ConfirmDialog open={!!del} onClose={() => setDel(null)} danger confirmLabel="Delete" title={`Delete ${del ? fieldLabel(del.field) : ""} = ${del?.value}?`} body="Matching assets go back to ×1.00 for this value."
+      <ConfirmDialog open={!!del} onClose={() => setDel(null)} danger confirmLabel="Delete" title={`Delete ${del ? fieldLabel(del.field) : ""} = ${del?.value}?`} body="Matching assets lose this weight; their node type weight still applies."
         onConfirm={() => { if (del) { remove(nodeCriticalitySlice, del.id); toast("Weight deleted", "trash"); } }} />
     </SettingsFrame>
   );
@@ -86,7 +115,7 @@ function WeightModal({ rule, defaultField, rules, devices, onClose, onSave }: { 
     <Modal open onClose={onClose} title={rule ? "Edit weight" : "Add weight"}
       footer={<><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!d.value.trim() || dup} onClick={() => onSave({ ...d, value: d.value.trim(), updatedAt: new Date().toISOString() }, !rule)}>{rule ? "Save" : "Add weight"}</button></>}>
       <div className="grid g2">
-        <Field label="Field"><Select value={d.field} onChange={(v) => setD({ ...d, field: v, value: "" })} options={CRIT_FIELDS} /></Field>
+        <Field label="Field" hint={d.field === "nodeType" ? "Tip: set a node type's weight on Node types instead." : undefined}><Select value={d.field} onChange={(v) => setD({ ...d, field: v, value: "" })} options={CRIT_FIELDS} /></Field>
         <Field label="Value" hint={dup ? "This value already has a weight." : d.value ? `${count} asset${count === 1 ? "" : "s"} match` : `${values.length} values in the inventory`}>
           <input className="input" list="nc-values" value={d.value} onChange={(e) => setD({ ...d, value: e.target.value })} placeholder={values[0]?.[0] ?? "Value"} />
           <datalist id="nc-values">{values.map(([v, n]) => <option key={v} value={v}>{`${n} assets`}</option>)}</datalist>

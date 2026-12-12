@@ -4,6 +4,11 @@
  */
 import { createSlice, uid } from "./store";
 import { mulberry32, pick, int, chance, sample, daysAgo, daysFromNow, DAY, NOW } from "./rng";
+import { useSyncExternalStore } from "react";
+import {
+  assetCritPinsSlice, buildCritIndex, noteCritBaseline, nodeCriticalitySlice, nodeTypePolicySlice, nodeTypesSlice, nodeWeight,
+  resolveCriticality, slaOverridesSlice, slaSlice, CRIT_SOURCE_LABEL, type CritResolution,
+} from "./governance";
 
 /* ============================== types ============================== */
 export type Severity = "Critical" | "High" | "Medium" | "Low";
@@ -172,11 +177,30 @@ export interface RiskConfig {
   kevFloor: number;              // 0-1
   exposedMultiplier: number;     // 1.0-1.5
   criticalityMultipliers: Record<string, number>; // "1".."5"
-  controlDiscount: number;       // 0-0.5 per passing control (single)
+  controlDiscount: number;       // 0-0.5 discount when EDR runs on every affected device
   contextCap: number;            // 1.5
-  threshold: number;             // 0-1 prioritization threshold
+  threshold: number;             // 0-1 prioritization threshold (shown as 0-100)
   planThresholds: { critical: number; high: number; medium: number }; // SD
   ownershipNamespace: OrgUnit["type"];
+  /** Threat boost by exploit maturity: threat × (1 + boost). */
+  maturityBoost: { Weaponized: number; PoC: number; Unproven: number };
+  /** Criticality comes from the node type registry (true) or only from the asset's own value (false). */
+  useNodeTypes: boolean;
+  /** Multiply the business weight by the enabled advanced weight rules (node criticality rules). */
+  advancedWeightRules: boolean;
+  /** More affected assets → more risk: 1 + max × min(1, ln(n) / ln(cap)). */
+  blastRadius: { enabled: boolean; max: number; cap: number };
+  /** Environment weight of the most production-like affected asset. */
+  envWeights: { prod: number; uat: number; dev: number };
+  /** Optional per-LOB multiplier, keyed by LOB name (missing = ×1.00). */
+  lobWeights: Record<string, number>;
+  /** Discount while an approved, unexpired risk exception covers the vulnerability. */
+  exceptionDiscount: number;
+  /** Boost when an open vulnerability is older than its severity's SLA. */
+  slaEnabled: boolean;
+  slaBoost: number;
+  /** Compress scores above 80 so they approach 100 instead of capping (keeps the worst ranked). */
+  softCeiling: boolean;
 }
 
 export type Role = "admin" | "analyst" | "viewer" | "oem" | "msp";
@@ -587,12 +611,37 @@ export const workflowsSlice = createSlice<TicketWorkflow[]>("workflows", () => [
 ]);
 
 export const DEFAULT_RISK: RiskConfig = {
-  impactWeight: 0.4, kevEnabled: true, kevFloor: 0.9, exposedMultiplier: 1.2,
-  criticalityMultipliers: { "1": 0.8, "2": 0.9, "3": 1.0, "4": 1.1, "5": 1.25 },
-  controlDiscount: 0.1, contextCap: 1.5, threshold: 0.4,
+  impactWeight: 0.4, kevEnabled: true, kevFloor: 0.75, exposedMultiplier: 1.2,
+  criticalityMultipliers: { "1": 0.6, "2": 0.75, "3": 0.9, "4": 1.0, "5": 1.1 },
+  controlDiscount: 0.15, contextCap: 1.5, threshold: 0.6,
   planThresholds: { critical: 1.5, high: 0.5, medium: -0.5 }, ownershipNamespace: "Team",
+  maturityBoost: { Weaponized: 0.15, PoC: 0.05, Unproven: -0.1 },
+  useNodeTypes: true, advancedWeightRules: true,
+  blastRadius: { enabled: true, max: 0.15, cap: 40 },
+  envWeights: { prod: 1, uat: 0.8, dev: 0.6 },
+  lobWeights: {},
+  exceptionDiscount: 0.2,
+  slaEnabled: true, slaBoost: 0.08, softCeiling: true,
 };
-export const riskSlice = createSlice<RiskConfig>("risk", () => DEFAULT_RISK);
+/** Saved config merged over the defaults, so configs saved before a field existed keep working. */
+export function withRiskDefaults(saved?: Partial<RiskConfig> | null): RiskConfig {
+  const s = saved ?? {};
+  return {
+    ...DEFAULT_RISK, ...s,
+    criticalityMultipliers: { ...DEFAULT_RISK.criticalityMultipliers, ...(s.criticalityMultipliers ?? {}) },
+    planThresholds: { ...DEFAULT_RISK.planThresholds, ...(s.planThresholds ?? {}) },
+    maturityBoost: { ...DEFAULT_RISK.maturityBoost, ...(s.maturityBoost ?? {}) },
+    blastRadius: { ...DEFAULT_RISK.blastRadius, ...(s.blastRadius ?? {}) },
+    envWeights: { ...DEFAULT_RISK.envWeights, ...(s.envWeights ?? {}) },
+    lobWeights: { ...(s.lobWeights ?? {}) },
+  };
+}
+// v3 key: seeded from a config saved under the old key (merged over the new defaults).
+export const riskSlice = createSlice<RiskConfig>("risk.v3", () => {
+  let old: Partial<RiskConfig> | undefined;
+  try { const raw = window.localStorage.getItem("tsuvm.v2.risk"); old = raw ? JSON.parse(raw) : undefined; } catch { /* no storage */ }
+  return withRiskDefaults(old);
+});
 
 export const usersSlice = createSlice<User[]>("users", () => [
   ...PEOPLE.map(([name, email], i) => ({ id: `u-${i + 1}`, name, email, role: (i === 0 ? "admin" : i < 4 ? "analyst" : i < 9 ? "analyst" : "viewer") as Role, lobScope: i > 3 && i < 9 ? [LOBS_SEED[(i - 3) % 6].name] : [], authSource: (i % 3 === 0 ? "sso" : i % 3 === 1 ? "ldap" : "local") as User["authSource"], active: i !== 11, lastLogin: daysAgo(i * 0.7) })),
@@ -623,43 +672,236 @@ export function logActivity(text: string, actor = "tapasvi@telecomsec.io", link?
 export const sessionSlice = createSlice<{ userEmail: string; viewAs: Role; organization?: string }>("session", () => ({ userEmail: "tapasvi@telecomsec.io", viewAs: "admin" }));
 
 /* ============================== risk ============================== */
+/**
+ * One line of a score explanation. `effect` is how many points (0–100 scale) the factor added (+) or
+ * removed (−), applying the factors in the order listed; the effects add up to the final score.
+ */
+export interface RiskFactor { key: string; label: string; value: string; effect: number; layer: "threat" | "context" | "controls" | "time" }
 export interface RiskBreakdown {
   threat: number; context: number; controls: number; risk: number; prioritized: boolean;
   criticality: number; exposed: boolean; kevFloorApplied: boolean; passingControls: number;
+  /** Impact/likelihood blend before exploit maturity and the KEV floor. */
+  threatBase: number;
+  maturity: Vulnerability["exploitMaturity"];
+  maturityBoost: number;
+  /** Where the dominant asset's criticality came from (node type, OEM override, asset override…). */
+  criticalitySource: string;
+  nodeType?: string;
+  /** The affected asset with the highest context (criticality × weight × exposure × environment). */
+  dominantAssetId?: string;
+  /** Node type business-impact weight × advanced weight rules, for the dominant asset. */
+  businessWeight: number;
+  affectedAssets: number;
+  blastFactor: number;
+  environment: "prod" | "uat" | "dev" | "none";
+  envFactor: number;
+  lobWeight: number;
+  contextCapped: boolean;
+  edrAll: boolean;
+  exception: boolean;
+  /** Time layer multiplier (SLA breach boost). */
+  time: number;
+  ageDays: number;
+  slaDays: number;
+  slaBreached: boolean;
+  factors: RiskFactor[];
 }
-/** Three-layer risk: threat (impact vs likelihood, KEV floor) × asset context × compensating controls. */
-export function scoreVuln(v: Vulnerability, assetsById: Map<string, Asset>, cfg: RiskConfig): RiskBreakdown {
+
+/* ---- inputs that live outside the risk config: node types, weight rules, SLA, exceptions ---- */
+export interface ExceptionLike { vulnIds: string[]; status: string; expiresAt: string }
+interface ExceptionSource { get: () => ExceptionLike[]; subscribe: (fn: () => void) => () => void }
+let excSource: ExceptionSource | undefined;
+const EMPTY_EXC: ExceptionLike[] = [];
+/** The remediation exceptions slice is registered at startup (by the settings area) so that core
+ *  does not import the remediation module. Approved, unexpired exceptions discount the score. */
+export function registerExceptionSource(src: ExceptionSource) { excSource = src; ctxCache = undefined; scoredCache = undefined; }
+const excSnapshot = () => excSource?.get() ?? EMPTY_EXC;
+const excSubscribe = (fn: () => void) => excSource?.subscribe(fn) ?? (() => {});
+
+export interface ScoreContext {
+  crit: ReturnType<typeof buildCritIndex>;
+  rules: ReturnType<typeof nodeCriticalitySlice.get>;
+  sla: ReturnType<typeof slaSlice.get>;
+  slaByLob: Map<string, ReturnType<typeof slaOverridesSlice.get>[number]>;
+  exceptions: Set<string>;
+  assetInfo: WeakMap<Asset, { res: CritResolution; adv: number }>;
+}
+let ctxCache: { deps: unknown[]; ctx: ScoreContext } | undefined;
+/** Shared scoring inputs, rebuilt only when one of the underlying slices changes. */
+export function getScoreContext(): ScoreContext {
+  noteCritBaseline(assetsSlice.get());
+  const deps: unknown[] = [nodeTypesSlice.get(), nodeTypePolicySlice.get(), assetCritPinsSlice.get(), nodeCriticalitySlice.get(), slaSlice.get(), slaOverridesSlice.get(), excSnapshot()];
+  if (ctxCache && ctxCache.deps.every((d, i) => d === deps[i])) return ctxCache.ctx;
+  const now = Date.now();
+  const exceptions = new Set<string>();
+  for (const e of excSnapshot()) if (e.status === "approved" && new Date(e.expiresAt).getTime() > now) e.vulnIds.forEach((id) => exceptions.add(id));
+  const ctx: ScoreContext = {
+    crit: buildCritIndex(nodeTypesSlice.get(), nodeTypePolicySlice.get(), assetCritPinsSlice.get()),
+    rules: nodeCriticalitySlice.get(), sla: slaSlice.get(),
+    slaByLob: new Map(slaOverridesSlice.get().map((o) => [o.lob, o])),
+    exceptions, assetInfo: new WeakMap(),
+  };
+  ctxCache = { deps, ctx };
+  return ctx;
+}
+function infoOf(a: Asset, ctx: ScoreContext) {
+  let i = ctx.assetInfo.get(a);
+  if (!i) { i = { res: resolveCriticality(a, ctx.crit), adv: nodeWeight(a, ctx.rules) }; ctx.assetInfo.set(a, i); }
+  return i;
+}
+/** Effective criticality and business weight of an asset under a risk configuration. */
+export function assetCriticality(a: Asset, cfg: RiskConfig = riskSlice.get(), ctx: ScoreContext = getScoreContext()) {
+  const { res, adv } = infoOf(a, ctx);
+  const useNt = cfg.useNodeTypes !== false;
+  const level = useNt ? res.level : a.criticality;
+  const typeWeight = useNt ? res.typeWeight : 1;
+  const advWeight = cfg.advancedWeightRules !== false ? adv : 1;
+  return {
+    level, typeWeight, advWeight, businessWeight: Math.round(typeWeight * advWeight * 100) / 100,
+    source: useNt ? res.source : "own", sourceLabel: useNt ? CRIT_SOURCE_LABEL[res.source] : "Asset's own value",
+    nodeType: res.nodeType, classified: res.classified,
+  };
+}
+export function slaDaysFor(v: Vulnerability, ctx: ScoreContext = getScoreContext()): number {
+  const o = ctx.slaByLob.get(v.lob) ?? ctx.sla;
+  return v.severity === "Critical" ? o.critical : v.severity === "High" ? o.high : v.severity === "Medium" ? o.medium : o.low;
+}
+
+/** Above the knee, scores approach 100 smoothly instead of piling up at 100, so the worst stay ranked. */
+export const SOFT_KNEE = 0.8;
+const SOFT_SCALE = 0.6;
+export function softCeil(raw: number): number {
+  if (raw <= SOFT_KNEE) return Math.max(0, raw);
+  return SOFT_KNEE + (1 - SOFT_KNEE) * (1 - Math.exp(-(raw - SOFT_KNEE) / SOFT_SCALE));
+}
+const ENV_LABEL = { prod: "Production", uat: "UAT", dev: "Development", none: "No assets" } as const;
+const pctStr = (x: number) => `${Math.round(x * 100)}%`;
+const mult = (x: number) => `×${x.toFixed(2)}`;
+const signedPct = (x: number) => (x === 0 ? "no boost" : `${x > 0 ? "+" : "−"}${Math.round(Math.abs(x) * 100)}%`);
+
+/**
+ * Four-layer risk, kept 0–1 internally (screens show it out of 100):
+ *   threat   = impact/likelihood blend × (1 + exploit-maturity boost), raised to the KEV floor
+ *   context  = criticality × business weight × exposure × blast radius × environment × LOB, capped
+ *   controls = (1 − EDR discount) × (1 − exception discount)
+ *   time     = 1 + SLA-breach boost
+ *   risk     = threat × context × controls × time, softly compressed above 80 (or capped at 100)
+ */
+export function scoreVuln(v: Vulnerability, assetsById: Map<string, Asset>, cfgIn: RiskConfig, ctx: ScoreContext = getScoreContext()): RiskBreakdown {
+  const cfg = cfgIn.maturityBoost && cfgIn.envWeights && cfgIn.blastRadius ? cfgIn : withRiskDefaults(cfgIn);
+  const factors: RiskFactor[] = [];
+  let shown = 0; // running score in points, as already attributed
+  const step = (key: string, label: string, value: string, layer: RiskFactor["layer"], running: number) => {
+    const pts = Math.round(running * 100);
+    factors.push({ key, label, value, effect: pts - shown, layer });
+    shown = pts;
+  };
+
+  /* threat */
   const impactNorm = Math.min(1, v.impact / 6);
-  let threat = cfg.impactWeight * impactNorm + (1 - cfg.impactWeight) * v.epss;
+  const threatBase = cfg.impactWeight * impactNorm + (1 - cfg.impactWeight) * v.epss;
+  step("threat", "Impact and likelihood", `impact ${v.impact.toFixed(1)}/6 · EPSS ${pctStr(v.epss)} (${pctStr(cfg.impactWeight)} / ${pctStr(1 - cfg.impactWeight)})`, "threat", threatBase);
+  const maturityBoost = cfg.maturityBoost[v.exploitMaturity] ?? 0;
+  let threat = Math.max(0, Math.min(1, threatBase * (1 + maturityBoost)));
+  step("maturity", "Exploit maturity", `${v.exploitMaturity} · ${signedPct(maturityBoost)}`, "threat", threat);
   let kevFloorApplied = false;
   if (cfg.kevEnabled && v.kev && threat < cfg.kevFloor) { threat = cfg.kevFloor; kevFloorApplied = true; }
-  let maxCrit = 1; let exposed = false; let protectedAll = true;
+  step("kev", "CISA KEV", !v.kev ? "Not listed" : !cfg.kevEnabled ? "Listed · floor off" : kevFloorApplied ? `Listed · raised to the floor of ${Math.round(cfg.kevFloor * 100)}` : "Listed · already above the floor", "threat", threat);
+
+  /* context: each affected asset gets criticality × business weight × exposure × environment; the
+     asset with the highest product drives the score (it is the one an attacker would go for). */
+  let n = 0, devices = 0, edrDevices = 0, exposedCount = 0;
+  let best: { ac: ReturnType<typeof assetCriticality>; a: Asset; crit: number; exp: number; env: number; total: number } | undefined;
   for (const id of v.assetIds) {
     const a = assetsById.get(id); if (!a) continue;
-    if (a.criticality > maxCrit) maxCrit = a.criticality;
-    if (a.public) exposed = true;
-    if (a.protected !== "Protected") protectedAll = false;
+    n++;
+    if (a.public) exposedCount++;
+    if (a.class === "UnifiedDevice") { devices++; if (a.edrInstalled ?? a.protected === "Protected") edrDevices++; }
+    const ac = assetCriticality(a, cfg, ctx);
+    const crit = cfg.criticalityMultipliers[String(ac.level)] ?? 1;
+    const exp = a.public ? cfg.exposedMultiplier : 1;
+    const env = cfg.envWeights[a.environment] ?? 1;
+    const total = crit * ac.businessWeight * exp * env;
+    if (!best || total > best.total || (total === best.total && ac.level > best.ac.level)) best = { ac, a, crit, exp, env, total };
   }
-  const critMult = cfg.criticalityMultipliers[String(maxCrit)] ?? 1;
-  const context = Math.min(cfg.contextCap, critMult * (exposed ? cfg.exposedMultiplier : 1));
-  const passingControls = protectedAll && v.assetIds.length ? 1 : 0;
-  const controls = 1 - cfg.controlDiscount * passingControls;
-  const risk = Math.min(1, threat * context * controls);
-  return { threat, context, controls, risk, prioritized: risk >= cfg.threshold, criticality: maxCrit, exposed, kevFloorApplied, passingControls };
+  const exposed = exposedCount > 0;
+  const criticality = best?.ac.level ?? 1;
+  const critMult = best?.crit ?? 1;
+  const businessWeight = best?.ac.businessWeight ?? 1;
+  const expMult = best?.exp ?? 1;
+  const envFactor = best?.env ?? 1;
+  const env: RiskBreakdown["environment"] = best?.a.environment ?? "none";
+  const blastFactor = cfg.blastRadius.enabled && n > 1 ? 1 + cfg.blastRadius.max * Math.min(1, Math.log(n) / Math.log(Math.max(2, cfg.blastRadius.cap))) : 1;
+  const lobWeight = cfg.lobWeights[v.lob] ?? 1;
+  const who = best ? ` on ${best.a.displayName}` : "";
+  let run = threat;
+  run *= critMult;
+  step("criticality", "Asset criticality", best ? `Level ${criticality}${who} · ${best.ac.sourceLabel}${best.ac.nodeType ? ` (${best.ac.nodeType})` : ""} · ${mult(critMult)}` : "No affected assets found", "context", run);
+  run *= businessWeight;
+  step("weight", "Business-impact weight", best ? `${mult(businessWeight)}${best.ac.advWeight !== 1 ? ` (node type ${mult(best.ac.typeWeight)} · weight rules ${mult(best.ac.advWeight)})` : best.ac.classified || !best.ac.nodeType ? "" : " (unclassified node type)"}` : "—", "context", run);
+  run *= expMult;
+  const otherExposed = exposedCount - (best?.a.public ? 1 : 0);
+  step("exposure", "Internet exposure", best?.a.public ? `Exposed · ${mult(expMult)}` : `Not exposed${otherExposed > 0 ? ` (${otherExposed} other affected asset${otherExposed === 1 ? " is" : "s are"})` : ""}`, "context", run);
+  run *= envFactor;
+  step("environment", "Environment", `${ENV_LABEL[env]}${envFactor !== 1 ? ` · ${mult(envFactor)}` : ""}`, "context", run);
+  run *= blastFactor;
+  step("blast", "Blast radius", `${n} affected asset${n === 1 ? "" : "s"}${blastFactor !== 1 ? ` · ${mult(blastFactor)}` : ""}`, "context", run);
+  run *= lobWeight;
+  step("lob", "Line of business", `${v.lob}${lobWeight !== 1 ? ` · ${mult(lobWeight)}` : ""}`, "context", run);
+  const contextRaw = critMult * businessWeight * expMult * envFactor * blastFactor * lobWeight;
+  const contextCapped = contextRaw > cfg.contextCap;
+  const context = Math.min(cfg.contextCap, contextRaw);
+  if (contextCapped) { run = threat * context; step("cap", "Context cap", `Capped at ${mult(cfg.contextCap)} (was ${mult(contextRaw)})`, "context", run); }
+
+  /* controls */
+  const edrAll = devices > 0 && edrDevices === devices;
+  const edrMult = edrAll ? 1 - cfg.controlDiscount : 1;
+  run *= edrMult;
+  step("edr", "EDR coverage", devices === 0 ? "No devices affected" : edrAll ? `EDR on all ${devices} device${devices === 1 ? "" : "s"} · −${pctStr(cfg.controlDiscount)}` : `EDR missing on ${devices - edrDevices} of ${devices}`, "controls", run);
+  const exception = ctx.exceptions.has(v.id);
+  const excMult = exception ? 1 - cfg.exceptionDiscount : 1;
+  run *= excMult;
+  step("exception", "Risk exception", exception ? `Approved exception active · −${pctStr(cfg.exceptionDiscount)}` : "None", "controls", run);
+  const controls = edrMult * excMult;
+  const passingControls = (edrAll ? 1 : 0) + (exception ? 1 : 0);
+
+  /* time */
+  const ageDays = Math.max(0, Math.floor((NOW - new Date(v.firstSeen).getTime()) / DAY));
+  const slaDays = slaDaysFor(v, ctx);
+  const slaBreached = v.status !== "resolved" && ageDays > slaDays;
+  const time = cfg.slaEnabled && slaBreached ? 1 + cfg.slaBoost : 1;
+  run *= time;
+  step("sla", "Age vs SLA", `${ageDays} days open · ${v.severity} SLA ${slaDays} days${slaBreached ? (cfg.slaEnabled ? ` · breached, +${pctStr(cfg.slaBoost)}` : " · breached (boost off)") : ""}`, "time", run);
+
+  const raw = threat * context * controls * time;
+  const risk = cfg.softCeiling ? softCeil(raw) : Math.min(1, raw);
+  if (risk !== raw) step("ceiling", cfg.softCeiling ? "Soft ceiling" : "Score ceiling", cfg.softCeiling ? `${Math.round(raw * 100)} compressed to ${Math.round(risk * 100)} (scores above ${SOFT_KNEE * 100} approach 100)` : `${Math.round(raw * 100)} capped at 100`, "time", risk);
+
+  return {
+    threat, context, controls, risk, prioritized: risk >= cfg.threshold, criticality, exposed, kevFloorApplied, passingControls,
+    threatBase, maturity: v.exploitMaturity, maturityBoost, criticalitySource: best?.ac.sourceLabel ?? "—", nodeType: best?.ac.nodeType, businessWeight, dominantAssetId: best?.a.id,
+    affectedAssets: n, blastFactor, environment: env, envFactor, lobWeight, contextCapped, edrAll, exception,
+    time, ageDays, slaDays, slaBreached, factors,
+  };
 }
 
 export type ScoredVuln = Vulnerability & { score: RiskBreakdown };
-let scoredCache: { v: unknown; a: unknown; c: unknown; out: ScoredVuln[] } | undefined;
+let scoredCache: { v: unknown; a: unknown; c: unknown; x: unknown; out: ScoredVuln[] } | undefined;
 export function scoreAll(vulns: Vulnerability[], assets: Asset[], cfg: RiskConfig): ScoredVuln[] {
-  if (scoredCache && scoredCache.v === vulns && scoredCache.a === assets && scoredCache.c === cfg) return scoredCache.out;
-  const byId = new Map(assets.map((a) => [a.id, a]));
-  const out = vulns.map((v) => ({ ...v, score: scoreVuln(v, byId, cfg) }));
-  scoredCache = { v: vulns, a: assets, c: cfg, out };
+  noteCritBaseline(assets);
+  const ctx = getScoreContext();
+  if (scoredCache && scoredCache.v === vulns && scoredCache.a === assets && scoredCache.c === cfg && scoredCache.x === ctx) return scoredCache.out;
+  const byId = assetMapFor(assets);
+  const out = vulns.map((v) => ({ ...v, score: scoreVuln(v, byId, cfg, ctx) }));
+  scoredCache = { v: vulns, a: assets, c: cfg, x: ctx, out };
   return out;
 }
-/** Hook: every vulnerability with its live risk score under the current configuration. */
+/** Hook: every vulnerability with its live risk score under the current configuration. Re-renders when
+ *  the risk config, node types, weight rules, SLA policy or exceptions change. */
 export function useScoredVulns(): ScoredVuln[] {
   const v = vulnsSlice.use(); const a = assetsSlice.use(); const c = riskSlice.use();
+  nodeTypesSlice.use(); nodeTypePolicySlice.use(); assetCritPinsSlice.use(); nodeCriticalitySlice.use(); slaSlice.use(); slaOverridesSlice.use();
+  useSyncExternalStore(excSubscribe, excSnapshot, excSnapshot);
   return scoreAll(v, a, c);
 }
 export function useAssetMap(): Map<string, Asset> {
@@ -676,6 +918,8 @@ export function portfolioRisk(scored: ScoredVuln[]) {
   const top = open.slice(0, Math.max(5, Math.ceil(open.length * 0.1)));
   return Math.round((top.reduce((s, x) => s + x, 0) / top.length) * 100) / 10;
 }
+/** The same portfolio risk on the 0–100 scale every screen uses. */
+export function portfolioRisk100(scored: ScoredVuln[]) { return Math.round(portfolioRisk(scored) * 10); }
 
 /* ============================== formatting ============================== */
 export function ago(iso?: string) {

@@ -64,7 +64,7 @@ export function CreateExceptionModal({ open, onClose, vulnIds, onCreated }: Crea
         {fixedScope ? (
           <div className="card flat" style={{ padding: "10px 14px", background: "var(--surface-2)" }}>
             <div className="row small"><Icon name="bug" size={15} /><b>{chosen.length}</b> vulnerabilit{chosen.length === 1 ? "y" : "ies"} · <Icon name="server" size={15} /><b>{assetIds.length}</b> asset{assetIds.length === 1 ? "" : "s"}</div>
-            <div className="col" style={{ gap: 4, marginTop: 8, maxHeight: 120, overflow: "auto" }}>
+            <div className="col rm-scope" style={{ gap: 4, marginTop: 8, maxHeight: 120, overflow: "auto" }}>
               {chosen.map((v) => <div key={v.id} className="row small"><SeverityBadge severity={v.severity} /><span className="mono">{v.cve}</span><span className="ellipsis muted">{v.title}</span></div>)}
             </div>
           </div>
@@ -105,7 +105,7 @@ export function CreateExceptionModal({ open, onClose, vulnIds, onCreated }: Crea
         </div>
         <div className="field">
           <label htmlFor="ex-appr">Approver</label>
-          <select id="ex-appr" className="select" value={approver} onChange={(e) => setApprover(e.target.value)}>
+          <select id="ex-appr" className="select rm-sel" value={approver} onChange={(e) => setApprover(e.target.value)}>
             <option value="">Select approver…</option>
             {approvers.map((u) => <option key={u.id} value={u.email}>{u.name}</option>)}
           </select>

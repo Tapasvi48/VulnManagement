@@ -5,7 +5,7 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Ticket } from "../data/core";
 import { assetsSlice, casesSlice, ousSlice, usersSlice, vulnsSlice, workflowsSlice } from "../data/core";
-import { createTicket } from "../data/remediation";
+import { createTicket, PARTNER_ORGS } from "../data/remediation";
 import { Modal, useToast } from "../ui/kit";
 import { RichTextEditor } from "../pages/remediation/RichText";
 
@@ -56,21 +56,22 @@ export function CreateTicketModal(p: CreateTicketProps) {
   const [title, setTitle] = useState("");
   const [html, setHtml] = useState("");
   const [assignee, setAssignee] = useState("");
+  const [org, setOrg] = useState("");
   const [seedKey, setSeedKey] = useState(0);
   const prefill = useMemo(() => (open ? buildPrefill(p) : null), // eslint-disable-next-line react-hooks/exhaustive-deps
     [open, p.caseId, (p.vulnIds ?? []).join(","), (p.assetIds ?? []).join(","), p.defaultTitle]);
 
   useEffect(() => {
     if (!open || !prefill) return;
-    setWorkflowId(prefill.workflowId); setTitle(prefill.title); setHtml(prefill.html); setAssignee(""); setSeedKey((k) => k + 1);
+    setWorkflowId(prefill.workflowId); setTitle(prefill.title); setHtml(prefill.html); setAssignee(""); setOrg(""); setSeedKey((k) => k + 1);
   }, [open, prefill]);
 
   if (!open || !prefill) return null;
   const people = users.filter((u) => u.active && u.role !== "oem" && u.role !== "msp");
   const submit = () => {
     if (!title.trim()) return;
-    const t = createTicket({ workflowId, title, descriptionHtml: html, assignee: assignee || undefined, caseId: prefill.caseId, vulnIds: prefill.vulnIds, assetIds: prefill.assetIds });
-    toast(`${t.id} created in ${workflows.find((w) => w.id === workflowId)?.name ?? "the workflow"}`, "ticket");
+    const t = createTicket({ workflowId, title, descriptionHtml: html, assignee: assignee || undefined, organization: org || undefined, caseId: prefill.caseId, vulnIds: prefill.vulnIds, assetIds: prefill.assetIds });
+    toast(`${t.id} created in ${workflows.find((w) => w.id === workflowId)?.name ?? "the workflow"}${org ? ` and shared with ${org}` : ""}`, "ticket");
     onCreated?.(t);
     onClose();
   };
@@ -79,7 +80,7 @@ export function CreateTicketModal(p: CreateTicketProps) {
       footer={<><button className="btn lg" onClick={onClose}>Cancel</button><div className="spacer" /><button className="btn primary lg" disabled={!title.trim() || !workflowId} onClick={submit}>Create ticket</button></>}>
       <div className="field">
         <label htmlFor="ct-wf">Workflow</label>
-        <select id="ct-wf" className="select lg" value={workflowId} onChange={(e) => setWorkflowId(e.target.value)}>
+        <select id="ct-wf" className="select lg rm-sel" value={workflowId} onChange={(e) => setWorkflowId(e.target.value)}>
           {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
         </select>
       </div>
@@ -89,15 +90,25 @@ export function CreateTicketModal(p: CreateTicketProps) {
       </div>
       <div className="field">
         <label>Description (optional)</label>
-        <RichTextEditor key={seedKey} value={html} onChange={setHtml} maxHeight={380} />
+        <RichTextEditor key={seedKey} value={html} onChange={setHtml} maxHeight={300} />
       </div>
-      <div className="field">
-        <label htmlFor="ct-assignee">Assignee (optional)</label>
-        <select id="ct-assignee" className="select lg" value={assignee} onChange={(e) => setAssignee(e.target.value)} style={{ color: assignee ? undefined : "var(--ink-3)" }}>
-          <option value="">Select assignee...</option>
-          {people.map((u) => <option key={u.id} value={u.email}>{u.name}</option>)}
-        </select>
+      <div className="grid g2" style={{ gap: 12 }}>
+        <div className="field" style={{ minWidth: 0 }}>
+          <label htmlFor="ct-assignee">Assignee (optional)</label>
+          <select id="ct-assignee" className={`select lg rm-sel${assignee ? "" : " rm-placeholder"}`} value={assignee} onChange={(e) => setAssignee(e.target.value)}>
+            <option value="">Select assignee...</option>
+            {people.map((u) => <option key={u.id} value={u.email}>{u.name}</option>)}
+          </select>
+        </div>
+        <div className="field" style={{ minWidth: 0 }}>
+          <label htmlFor="ct-org">Share with partner (optional)</label>
+          <select id="ct-org" className={`select lg rm-sel${org ? "" : " rm-placeholder"}`} value={org} onChange={(e) => setOrg(e.target.value)}>
+            <option value="">Internal only</option>
+            {PARTNER_ORGS.map((o) => <option key={o} value={o}>{o}</option>)}
+          </select>
+        </div>
       </div>
+      {org && <div className="faint xs" style={{ marginTop: -8 }}>{org} will see this ticket, its vulnerabilities and affected assets in the partner portal, and can report progress and vendor status.</div>}
     </Modal>
   );
 }

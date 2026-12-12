@@ -163,8 +163,8 @@ export function SearchPage() {
               </div>
               {mode === "table" && (
                 <div className="as-flush">
-                  <DataTable rows={res.rows} columns={cols} rowKey={(r) => r.id} onRowClick={open} pageSize={25} maxHeight="calc(100vh - 430px)"
-                    empty={<EmptyState title="No entities match" body="Loosen a condition, or check the property names in the query reference." />} />
+                  <div className="as-tblcard"><DataTable rows={res.rows} columns={cols} rowKey={(r) => r.id} onRowClick={open} pageSize={25} maxHeight="calc(100vh - 430px)"
+                    empty={<EmptyState title="No entities match" body="Loosen a condition, or check the property names in the query reference." />} /></div>
                 </div>
               )}
               {mode === "graph" && <RelationshipGraph nodes={graph.nodes} edges={graph.edges} height={520} onNodeClick={(n) => { if (n.cls === "LineOfBusiness") nav(`/lobs/${n.id}`); else if (n.cls === "UnifiedVulnerability") setVulnId(n.id); else setAssetId(n.id); }} />}

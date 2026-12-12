@@ -106,6 +106,35 @@ class CrowdStrikeError(Exception):
     """A failure with a message that is safe to show an admin."""
 
 
+# Falcon cloud -> API base URL. The API client only works against its own cloud.
+CLOUD_BASE_URLS = {
+    "us-1": "https://api.crowdstrike.com",
+    "us-2": "https://api.us-2.crowdstrike.com",
+    "eu-1": "https://api.eu-1.crowdstrike.com",
+    "us-gov-1": "https://api.laggar.gcw.crowdstrike.com",
+}
+CLOUD_LABELS = {"us-1": "US-1", "us-2": "US-2", "eu-1": "EU-1", "us-gov-1": "US-GOV-1 (GovCloud)"}
+# The client secret is sent to this host, so it must be CrowdStrike's.
+API_HOST_SUFFIXES = ("crowdstrike.com",)
+
+
+def cloud_for(api_base: str) -> str | None:
+    """The cloud id of a base URL, or None for a URL that is not one of the four."""
+    base = (api_base or "").strip().rstrip("/").lower()
+    return next((cloud for cloud, url in CLOUD_BASE_URLS.items() if url == base), None)
+
+
+def validate_api_base(api_base: str) -> str:
+    """https, on a crowdstrike.com host, no credentials in the URL. Raises CrowdStrikeError."""
+    from app.net_guard import UnsafeUrlError, validate_outbound_url
+
+    try:
+        return validate_outbound_url(api_base, label="CrowdStrike API base URL",
+                                     allowed_suffixes=API_HOST_SUFFIXES)
+    except UnsafeUrlError as exc:
+        raise CrowdStrikeError(str(exc)) from exc
+
+
 # ---------------------------------------------------------------------------
 # Parsing - pure functions, no network, covered by tests/test_crowdstrike.py
 # ---------------------------------------------------------------------------
@@ -525,8 +554,7 @@ def _credentials(db: Session) -> tuple[str, str, str]:
     client_secret = get_secret(db, "crowdstrike_client_secret")
     if not client_id or not client_secret:
         raise CrowdStrikeError("CrowdStrike API client ID and secret are not configured.")
-    if not api_base.lower().startswith("https://"):
-        raise CrowdStrikeError("CrowdStrike API base URL must start with https://")
+    api_base = validate_api_base(api_base)
     return api_base, client_id, client_secret
 
 
@@ -839,6 +867,9 @@ def sync(db: Session, *, full: bool = False, include_estate: bool | None = None)
         logger.warning("CrowdStrike sync failed: %s", _safe_error(exc))
         state = {**base, "status": "failed", "finished_at": datetime.now(timezone.utc).isoformat(),
                  "error": _safe_error(exc), "to_look_up": len(todo), "notes": notes, **stats}
+        from app.notifications import teams
+
+        teams.notify_sync_failure(db, "CrowdStrike intelligence", state["error"])
     _set_state(db, **state)
     return state
 

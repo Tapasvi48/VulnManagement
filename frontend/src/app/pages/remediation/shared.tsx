@@ -1,9 +1,10 @@
 /** Small building blocks shared by the remediation pages. */
-import { useEffect, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
+import { createPortal } from "react-dom";
 import { Link } from "react-router-dom";
 import { Badge, Modal, cx } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { CASE_STATUS_LABEL, ago, fmtDate, personName, type CaseStatus, type Ticket, type TicketEvent, type TicketStatus } from "../../data/core";
+import { CASE_STATUS_LABEL, ago, fmtDate, personName, riskPct, type CaseStatus, type Ticket, type TicketEvent, type TicketStatus } from "../../data/core";
 import { JIRA_RESOLUTIONS, mappingFor } from "../../data/settings";
 import { daysLeft } from "../../data/remediation";
 import { STATUS_LABEL, RESOLUTION_LABEL } from "../../data/core";
@@ -76,7 +77,7 @@ export function ResolveDialog({ ticket, open, onClose, onConfirm }: { ticket: Ti
       <div className="muted">{ticket.title}</div>
       <div className="field">
         <label>Jira resolution</label>
-        <select className="select" value={res} onChange={(e) => setRes(e.target.value)}>
+        <select className="select rm-sel" value={res} onChange={(e) => setRes(e.target.value)}>
           {JIRA_RESOLUTIONS.map((r) => <option key={r} value={r}>{r}</option>)}
         </select>
       </div>
@@ -102,5 +103,87 @@ export function Section({ title, actions, children }: { title: ReactNode; action
       <div className="card-head"><div className="grow rm-section-title">{title}</div>{actions}</div>
       <div className="card-body">{children}</div>
     </section>
+  );
+}
+
+/**
+ * Menu rendered in a portal with fixed positioning, so it is never clipped by a scrolling
+ * board column, a table wrapper or a card with overflow hidden. Flips above the trigger when
+ * there is no room below and closes on outside click, Escape, scroll and resize.
+ */
+export function FloatingMenu({ trigger, children, width = 220, label = "More actions" }: { trigger?: ReactNode; children: (close: () => void) => ReactNode; width?: number; label?: string }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
+  const btn = useRef<HTMLButtonElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), []);
+  const place = useCallback(() => {
+    const r = btn.current?.getBoundingClientRect();
+    if (!r) return;
+    const vw = window.innerWidth, vh = window.innerHeight;
+    const h = pop.current?.offsetHeight ?? 240;
+    const below = vh - r.bottom - 8, above = r.top - 8;
+    const up = below < Math.min(h, 260) && above > below;
+    const maxHeight = Math.max(140, Math.min(380, (up ? above : below) - 6));
+    const left = Math.max(8, Math.min(vw - width - 8, r.right - width));
+    const top = up ? Math.max(8, r.top - 6 - Math.min(h, maxHeight)) : r.bottom + 6;
+    setPos({ top, left, maxHeight });
+  }, [width]);
+  useLayoutEffect(() => { if (open) place(); }, [open, place]);
+  useEffect(() => {
+    if (!open) return;
+    const down = (e: MouseEvent) => { const t = e.target as Node; if (!pop.current?.contains(t) && !btn.current?.contains(t)) setOpen(false); };
+    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    const away = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener("mousedown", down); window.addEventListener("keydown", key);
+    window.addEventListener("scroll", away, true); window.addEventListener("resize", close);
+    return () => { document.removeEventListener("mousedown", down); window.removeEventListener("keydown", key); window.removeEventListener("scroll", away, true); window.removeEventListener("resize", close); };
+  }, [open, close]);
+  return (
+    <>
+      <button ref={btn} type="button" className="icon-btn sm" aria-label={label} aria-haspopup="menu" aria-expanded={open}
+        onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }} onKeyDown={(e) => e.stopPropagation()}>
+        {trigger ?? <Icon name="moreH" size={15} />}
+      </button>
+      {open && createPortal(
+        <div ref={pop} className="popover rm-float" role="menu" style={{ position: "fixed", top: pos?.top ?? -9999, left: pos?.left ?? -9999, width, maxHeight: pos?.maxHeight ?? 360 }}
+          onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}>
+          {children(close)}
+        </div>,
+        document.body,
+      )}
+    </>
+  );
+}
+
+/** Risk shown out of 100 with a small bar (risk is 0–1 internally). */
+export function RiskScore({ value, width = 56, showMax }: { value: number; width?: number; showMax?: boolean }) {
+  const p = riskPct(value);
+  const c = p >= 80 ? "var(--crit)" : p >= 60 ? "var(--high)" : p >= 40 ? "var(--med)" : "var(--low)";
+  return (
+    <span className="row" style={{ gap: 8 }} title={`Risk ${p} out of 100`}>
+      <span className="progress" style={{ width, flex: "none" }}><div style={{ width: `${p}%`, background: c }} /></span>
+      <span className="mono small num strong" style={{ minWidth: 22 }}>{p}{showMax && <span className="faint" style={{ fontWeight: 400 }}>/100</span>}</span>
+    </span>
+  );
+}
+/** Points out of 100 with a bar (for case risk reduction). */
+export function ScoreBar({ value, width = 56, title }: { value: number; width?: number; title?: string }) {
+  const c = value >= 80 ? "var(--crit)" : value >= 60 ? "var(--high)" : value >= 40 ? "var(--med)" : "var(--low)";
+  return (
+    <span className="row" style={{ gap: 8, justifyContent: "flex-end" }} title={title ?? `${value} out of 100`}>
+      <span className="progress" style={{ width, flex: "none" }}><div style={{ width: `${value}%`, background: c }} /></span>
+      <span className="mono small num strong" style={{ minWidth: 22, textAlign: "right" }}>{value}</span>
+    </span>
+  );
+}
+/** Compact progress bar with a percentage, for lists and board cards. */
+export function ProgressMini({ value, width }: { value: number; width?: number | string }) {
+  const v = Math.max(0, Math.min(100, Math.round(value)));
+  return (
+    <span className="rm-pmini" style={{ width }} title={`${v}% complete`}>
+      <span className="progress grow"><div style={{ width: `${v}%`, background: v >= 100 ? "var(--low)" : undefined }} /></span>
+      <span className="mono xs strong">{v}%</span>
+    </span>
   );
 }

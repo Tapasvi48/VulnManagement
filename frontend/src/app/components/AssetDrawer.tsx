@@ -1,50 +1,76 @@
-/** OWNER: assets area. Asset detail drawer: properties, editable ownership, vulnerabilities with live risk, findings, relationships. */
-import { Fragment, useMemo, useState, type ReactNode } from "react";
+/** OWNER: assets area. Asset detail drawer: vulnerabilities first, then properties (EDR & controls), relationships
+ *  (KVM host / VMs, same-IP assets with why they are not merged) and raw findings. */
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate } from "react-router-dom";
-import { assetsSlice, findingsSlice, lobsSlice, logActivity, ousSlice, ago, fmtDate, personName, type Asset } from "../data/core";
+import { assetsSlice, findingsSlice, lobsSlice, logActivity, ousSlice, riskSlice, ago, fmtDate, personName, riskPct, STATUS_LABEL, type Asset, type Severity } from "../data/core";
 import { openInSearch } from "../data/assets";
 import { Icon } from "../ui/icons";
-import { copyText, Drawer, EmptyState, Menu, RiskBar, Seg, Select, SeverityBadge, Tabs, CvssPill, useToast } from "../ui/kit";
+import { copyText, cx, Drawer, EmptyState, Menu, Seg, Select, SeverityBadge, Tabs, CvssPill, toCsv, useToast } from "../ui/kit";
 import { VulnDrawer } from "./VulnDrawer";
-import { relationshipGraph, useEntities, type Rec } from "../pages/assets/model";
-import { ClassIcon } from "../pages/assets/cells";
+import { relationshipGraph, sharedIpReason, useEntities, type Rec } from "../pages/assets/model";
+import { ClassIcon, EdrPill, HostType, RiskScore } from "../pages/assets/cells";
 import { RelationshipGraph } from "../pages/assets/Graph";
 
 export interface AssetDrawerProps { assetId: string | null; onClose: () => void }
 
 export function AssetDrawer({ assetId, onClose }: AssetDrawerProps) {
   const assets = assetsSlice.use();
-  const asset = assetId ? assets.find((a) => a.id === assetId) : undefined;
+  // related assets opened from inside the drawer (KVM host, VMs, same-IP assets) stack here
+  const [trail, setTrail] = useState<string[]>([]);
+  useEffect(() => { setTrail([]); }, [assetId]);
   if (!assetId) return null;
+  const curId = trail.length ? trail[trail.length - 1] : assetId;
+  const asset = assets.find((a) => a.id === curId);
+  const prevId = trail.length > 1 ? trail[trail.length - 2] : trail.length === 1 ? assetId : undefined;
+  const prev = prevId ? assets.find((a) => a.id === prevId) : undefined;
   if (!asset) {
     return (
       <Drawer open onClose={onClose} title="Asset not found">
-        <EmptyState icon="server" title="This asset is no longer in the inventory" body="It may have been decommissioned or merged into another entity." />
+        <EmptyState icon="server" title="This asset is no longer in the inventory" body="It may have been decommissioned or removed by its source integration." />
       </Drawer>
     );
   }
-  return <AssetDrawerBody asset={asset} onClose={onClose} />;
+  return (
+    <AssetDrawerBody key={asset.id} asset={asset} onClose={onClose}
+      onOpenAsset={(id) => { if (id !== asset.id) setTrail((t) => [...t, id]); }}
+      back={prev ? { label: prev.displayName, onBack: () => setTrail((t) => t.slice(0, -1)) } : undefined} />
+  );
 }
 
-type Tab = "overview" | "vulns" | "findings" | "graph";
+type Tab = "vulns" | "props" | "rel" | "findings" | "owned";
+const SEVS: Severity[] = ["Critical", "High", "Medium", "Low"];
 
-function AssetDrawerBody({ asset: a, onClose }: { asset: Asset; onClose: () => void }) {
+function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asset; onClose: () => void; onOpenAsset: (id: string) => void; back?: { label: string; onBack: () => void } }) {
   const g = useEntities();
   const rec = g.byId.get(a.id) as Rec | undefined;
   const ous = ousSlice.use();
   const lobs = lobsSlice.use();
+  const risk = riskSlice.use();
   const allFindings = findingsSlice.use();
   const toast = useToast();
   const nav = useNavigate();
-  const [tab, setTab] = useState<Tab>("overview");
+  const isDev = a.class === "UnifiedDevice";
+  const [tab, setTab] = useState<Tab>(isDev ? "vulns" : "props");
   const [vulnId, setVulnId] = useState<string | null>(null);
   const [tagDraft, setTagDraft] = useState("");
+  const [sevF, setSevF] = useState<Severity[]>([]);
+  const [statusF, setStatusF] = useState<"open" | "resolved" | "all">("open");
+
   const vulns = useMemo(() => (g.vulnsByAsset.get(a.id) ?? []).slice().sort((x, y) => (x.status === "resolved" ? 1 : 0) - (y.status === "resolved" ? 1 : 0) || y.score.risk - x.score.risk), [g, a.id]);
   const open = vulns.filter((v) => v.status !== "resolved");
+  const bySev = useMemo(() => { const m: Record<Severity, number> = { Critical: 0, High: 0, Medium: 0, Low: 0 }; for (const v of open) m[v.severity]++; return m; }, [open]);
+  const shownVulns = vulns.filter((v) => (statusF === "all" || (statusF === "open" ? v.status !== "resolved" : v.status === "resolved")) && (!sevF.length || sevF.includes(v.severity)));
   const findings = useMemo(() => allFindings.filter((f) => f.assetId === a.id), [allFindings, a.id]);
   const owned = useMemo(() => (a.class === "UnifiedIdentity" && a.email && !a.nhi ? g.records.filter((r) => r._class === "UnifiedDevice" && r.owner === a.email) : []), [g, a]);
   const lob = lobs.find((l) => l.name === a.lob);
-  const graph = useMemo(() => (tab === "graph" || tab === "overview") && rec ? relationshipGraph([rec, ...owned.slice(0, 6)], g, 24) : { nodes: [], edges: [] }, [tab, rec, owned, g]);
+  const lobColor = (name: unknown) => lobs.find((l) => l.name === name)?.color ?? "var(--ink-4)";
+
+  // relationships: hypervisor, VMs, same-IP assets (never merged)
+  const host = a.hypervisorId ? g.byId.get(a.hypervisorId) : undefined;
+  const vms = useMemo(() => (isDev && a.hostType === "KVM host" ? g.records.filter((r) => r.hypervisorId === a.id) : []), [g, a, isDev]);
+  const sameIp = useMemo(() => (isDev && a.ip && rec ? g.records.filter((r) => r._class === "UnifiedDevice" && r.id !== a.id && r.ip === a.ip) : []), [g, a, rec, isDev]);
+  const nameOf = (id: string) => g.byId.get(id)?.displayName ?? id;
+  const graph = useMemo(() => (tab === "rel" && rec ? relationshipGraph([rec, ...owned.slice(0, 6)], g, 28) : { nodes: [], edges: [] }), [tab, rec, owned, g]);
 
   const patchAsset = (changes: Partial<Asset>, msg: string) => {
     assetsSlice.set((l) => l.map((x) => (x.id === a.id ? { ...x, ...changes } : x)));
@@ -61,10 +87,11 @@ function AssetDrawerBody({ asset: a, onClose }: { asset: Asset; onClose: () => v
   const bySource = new Map<string, typeof findings>();
   for (const f of findings) bySource.set(f.source, [...(bySource.get(f.source) ?? []), f]);
 
-  const props: [string, ReactNode][] = a.class === "UnifiedDevice" ? [
+  const props: [string, ReactNode][] = isDev ? [
     ["hostname", a.hostname], ["ipAddress", <span className="mono">{a.ip}</span>], ["macAddress", <span className="mono">{a.mac}</span>], ["deviceId", <span className="mono small">{a.deviceId}</span>],
-    ["os", a.os], ["osVersion", a.osVersion], ["kind", a.kind], ["nodeType", a.nodeType], ["oem", a.oem], ["environment", a.environment], ["region", a.region],
-    ["public", a.public ? <span className="badge tone-high">Public</span> : "Not Public"], ["protected", a.protected], ["encrypted", a.encrypted], ["managed", a.managed],
+    ["identityKey", <span className="mono small">{a.identityKey}</span>], ["nodeType", a.nodeType], ["oem", a.oem], ["hostType", a.hostType], ["hypervisor", host?.displayName],
+    ["os", a.os], ["osVersion", a.osVersion], ["kind", a.kind], ["environment", a.environment], ["region", a.region],
+    ["public", a.public ? <span className="badge tone-high">Public</span> : "Not Public"], ["edrProduct", a.edrProduct ?? "None"], ["protected", a.protected], ["encrypted", a.encrypted], ["managed", a.managed],
     ["sources", (a.sources as string[]).join(", ")], ["owner", personName(a.owner)], ["lastSeen", `${ago(a.lastSeen)} · ${fmtDate(a.lastSeen)}`],
   ] : [
     ["email", a.email], ["kind", a.kind], ["nhi", a.nhi ? "Non-human identity" : "Human"], ["nhiType", a.nhiType], ["aiPlatform", a.aiPlatform],
@@ -72,38 +99,110 @@ function AssetDrawerBody({ asset: a, onClose }: { asset: Asset; onClose: () => v
     ["public", a.public ? "Public" : "Not Public"], ["managed", a.managed], ["protected", a.protected], ["sources", (a.sources as string[]).join(", ")], ["lastSeen", `${ago(a.lastSeen)} · ${fmtDate(a.lastSeen)}`],
   ];
 
-  const tabs: { value: Tab; label: string; count?: number }[] = [
-    { value: "overview", label: "Overview" },
-    ...(a.class === "UnifiedDevice" ? [{ value: "vulns" as Tab, label: "Vulnerabilities", count: open.length }, { value: "findings" as Tab, label: "Findings", count: findings.length }] : owned.length ? [{ value: "vulns" as Tab, label: "Owned devices", count: owned.length }] : []),
-    { value: "graph", label: "Relationships" },
+  const relCount = (host ? 1 : 0) + vms.length + sameIp.length;
+  const tabs: { value: Tab; label: string; count?: number }[] = isDev ? [
+    { value: "vulns", label: "Vulnerabilities", count: open.length },
+    { value: "props", label: "Properties" },
+    { value: "rel", label: "Relationships", count: relCount || undefined },
+    { value: "findings", label: "Findings", count: findings.length },
+  ] : [
+    { value: "props", label: "Properties" },
+    ...(owned.length ? [{ value: "owned" as Tab, label: "Owned devices", count: owned.length }] : []),
+    { value: "rel", label: "Relationships" },
   ];
+  const maxRisk = open.length ? Math.max(...open.map((v) => v.score.risk)) : 0;
 
   return (
     <>
       <Drawer open onClose={onClose} wide
-        title={<span className="row" style={{ gap: 10 }}><ClassIcon cls={a.class} size={24} /><span className="ellipsis">{a.displayName}</span></span>}
+        title={<span className="row" style={{ gap: 10, minWidth: 0 }}><ClassIcon cls={a.class} size={24} /><span className="ellipsis" title={a.displayName}>{a.displayName}</span></span>}
         sub={<span className="row wrap" style={{ gap: 6 }}>
-          <span className="tag class">{a.class}</span><span className="badge outline">{a.type}</span>
+          <span className="tag class">{a.class}</span>
           {lob ? <Link to={`/lobs/${lob.id}`} className="tag" onClick={onClose}><span className="status-dot" style={{ background: lob.color }} />{lob.name}</Link> : <span className="tag">{a.lob}</span>}
+          {isDev && a.nodeType && <span className="tag">{a.nodeType}</span>}
+          {isDev && a.oem && <span className="tag">{a.oem}</span>}
+          {isDev && <EdrPill installed={!!a.edrInstalled} product={a.edrProduct} />}
+          {isDev && a.hostType && <span className="tag"><HostType value={a.hostType} /></span>}
           {a.tags.includes("crown-jewel") && <span className="badge tone-crit"><Icon name="star" size={12} />Crown jewel</span>}
+          {sameIp.length > 0 && <button className="badge outline as-badge-btn" onClick={() => setTab("rel")} title="Other assets report this IP. They are kept separate."><Icon name="link" size={12} />Shared IP, not merged</button>}
         </span>}
         actions={<Menu items={[
           { label: "Copy asset ID", icon: "copy", onClick: async () => toast((await copyText(a.id)) ? "Asset ID copied" : "Clipboard is blocked here") },
           { label: "Copy properties as JSON", icon: "code", onClick: async () => toast((await copyText(JSON.stringify(a, null, 2))) ? "Properties copied as JSON" : "Clipboard is blocked here") },
-          { label: "Find similar in query console", icon: "terminal", onClick: () => { onClose(); openInSearch(a.class === "UnifiedDevice" ? `FIND UnifiedDevice WITH osVersion = '${a.osVersion}' AND lob = '${a.lob}'` : `FIND UnifiedIdentity WITH kind = '${a.kind}' AND lob = '${a.lob}'`, nav); } },
+          { label: "Find similar in query console", icon: "terminal", onClick: () => { onClose(); openInSearch(isDev ? `FIND UnifiedDevice WITH nodeType = '${a.nodeType ?? ""}' AND lob = '${a.lob}'` : `FIND UnifiedIdentity WITH kind = '${a.kind}' AND lob = '${a.lob}'`, nav); } },
+          ...(sameIp.length ? [{ label: "All shared IPs in the explorer", icon: "link", onClick: () => { onClose(); nav("/assets/devices?view=shared-ips"); } }] : []),
           ...(lob ? [{ label: `Open ${lob.name} workspace`, icon: "building", onClick: () => { onClose(); nav(`/lobs/${lob.id}`); } }] : []),
         ]} />}>
-        {a.class === "UnifiedDevice" && (
-          <div className="grid g4" style={{ gap: 10 }}>
-            <Mini label="Open vulnerabilities" value={open.length} />
-            <Mini label="Critical" value={open.filter((v) => v.severity === "Critical").length} tone={open.some((v) => v.severity === "Critical") ? "var(--crit)" : undefined} />
+        {back && <button className="link small as-back" onClick={back.onBack}><Icon name="arrowLeft" size={13} /> Back to {back.label}</button>}
+        {isDev && (
+          <div className="as-minis">
+            <Mini label="Open vulnerabilities" value={open.length} onClick={() => { setTab("vulns"); setSevF([]); setStatusF("open"); }} />
+            <Mini label="Critical" value={bySev.Critical} tone={bySev.Critical ? "var(--crit)" : undefined} onClick={() => { setTab("vulns"); setSevF(["Critical"]); setStatusF("open"); }} />
+            <Mini label="High" value={bySev.High} tone={bySev.High ? "var(--high)" : undefined} onClick={() => { setTab("vulns"); setSevF(["High"]); setStatusF("open"); }} />
             <Mini label="KEV listed" value={open.filter((v) => v.kev).length} tone={open.some((v) => v.kev) ? "var(--crit)" : undefined} />
-            <Mini label="Max risk" value={open.length ? Math.max(...open.map((v) => v.score.risk)).toFixed(2) : "0.00"} mono />
+            <Mini label="Max risk" value={<>{riskPct(maxRisk)}<span className="faint" style={{ fontSize: 13, fontWeight: 500 }}>/100</span></>} mono />
           </div>
         )}
         <Tabs value={tab} onChange={setTab} tabs={tabs} />
 
-        {tab === "overview" && (
+        {tab === "vulns" && isDev && (
+          <div className="col" style={{ gap: 12 }}>
+            <div className="row wrap" style={{ gap: 8 }}>
+              {SEVS.map((s) => {
+                const on = sevF.includes(s);
+                return (
+                  <button key={s} className={cx("as-sevchip", `as-sevchip-${s.toLowerCase()}`, on && "on")} onClick={() => setSevF(on ? sevF.filter((x) => x !== s) : [...sevF, s])} title={`Show ${s.toLowerCase()} only`}>
+                    <span className="num">{bySev[s]}</span><span>{s}</span>
+                  </button>
+                );
+              })}
+              <span className="spacer" />
+              <Seg size="sm" value={statusF} onChange={setStatusF} options={[
+                { value: "open", label: `Open ${open.length}` }, { value: "resolved", label: `Resolved ${vulns.length - open.length}` }, { value: "all", label: "All" },
+              ]} />
+              <button className="icon-btn sm" title="Copy these vulnerabilities as CSV" aria-label="Copy as CSV" onClick={async () => {
+                const ok = await copyText(toCsv(shownVulns.map((v) => ({ cve: v.cve, title: v.title, severity: v.severity, cvss: v.cvss, risk: riskPct(v.score.risk), status: STATUS_LABEL[v.status], first_seen: v.firstSeen.slice(0, 10), fix: v.fix, case: v.caseId ?? "", tickets: v.ticketIds.join(" ") }))));
+                toast(ok ? `Copied ${shownVulns.length} vulnerabilities as CSV` : "Clipboard is blocked here", ok ? "copy" : "alert");
+              }}><Icon name="copy" size={15} /></button>
+            </div>
+            {shownVulns.length ? (
+              <div className="card flat" style={{ overflow: "hidden" }}>
+                <div className="tbl-wrap" style={{ maxHeight: "calc(100vh - 340px)" }}>
+                  <table className="tbl as-vtbl">
+                    <thead><tr><th>Vulnerability</th><th>Severity</th><th>CVSS</th><th>Risk /100</th><th>Status</th><th>First seen</th><th>Fix</th><th>Case / ticket</th></tr></thead>
+                    <tbody>
+                      {shownVulns.map((v) => (
+                        <tr key={v.id} className="clickable" onClick={() => setVulnId(v.id)} style={{ opacity: v.status === "resolved" ? 0.6 : 1 }}>
+                          <td>
+                            <div className="row" style={{ gap: 6 }}><span className="mono small strong">{v.cve}</span>{v.kev && <span className="badge tone-crit">KEV</span>}</div>
+                            <div className="muted small ellipsis" style={{ maxWidth: 240 }} title={v.title}>{v.title}</div>
+                          </td>
+                          <td><SeverityBadge severity={v.severity} /></td>
+                          <td><CvssPill score={v.cvss} /></td>
+                          <td><RiskScore value={v.score.risk} fraction width={32} /></td>
+                          <td><span className={`badge tone-${v.status === "resolved" ? "low" : v.status === "in_progress" ? "info" : "neutral"}`}>{STATUS_LABEL[v.status]}</span></td>
+                          <td><span className="small" title={fmtDate(v.firstSeen)}>{ago(v.firstSeen)}</span></td>
+                          <td><span className="ellipsis small muted" style={{ display: "inline-block", maxWidth: 170, verticalAlign: "middle" }} title={v.fix}>{v.fix}</span></td>
+                          <td onClick={(e) => e.stopPropagation()}>
+                            <span className="col" style={{ gap: 2, alignItems: "flex-start" }}>
+                              {v.caseId ? <Link className="mono small" to={`/remediation/cases/${v.caseId}`}>{v.caseId}</Link> : null}
+                              {v.ticketIds[0] ? <Link className="mono small" to={`/remediation/tickets/${v.ticketIds[0]}`}>{v.ticketIds[0]}{v.ticketIds.length > 1 ? ` +${v.ticketIds.length - 1}` : ""}</Link> : null}
+                              {!v.caseId && !v.ticketIds.length && <span className="faint small">None</span>}
+                            </span>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            ) : vulns.length ? (
+              <EmptyState icon="filter" title="Nothing matches these filters" body="Clear the severity filter or switch the status to All." action={<button className="btn sm" onClick={() => { setSevF([]); setStatusF("all"); }}>Show all</button>} />
+            ) : <EmptyState icon="checkCircle" title="No vulnerabilities on this asset" body="Every scanner that reports this host is clean." />}
+          </div>
+        )}
+
+        {tab === "props" && (
           <>
             <div className="as-edit-grid">
               <div className="field">
@@ -114,13 +213,13 @@ function AssetDrawerBody({ asset: a, onClose }: { asset: Asset; onClose: () => v
               </div>
               <div className="field">
                 <label>Owner org unit</label>
-                <Select value={a.ou} onChange={(v) => { const o = ous.find((x) => x.id === v); patchAsset({ ou: v, owner: o?.ownerEmail ?? a.owner }, `set owner org unit to ${o?.name ?? v}`); }}
+                <Select className="as-select" value={a.ou} onChange={(v) => { const o = ous.find((x) => x.id === v); patchAsset({ ou: v, owner: o?.ownerEmail ?? a.owner }, `set owner org unit to ${o?.name ?? v}`); }}
                   options={ous.map((o) => ({ value: o.id, label: `${o.name} (${o.type})` }))} size="sm" />
                 <div className="hint">Owner: {personName(ous.find((o) => o.id === a.ou)?.ownerEmail ?? a.owner)}</div>
               </div>
               <div className="field">
                 <label>Line of business</label>
-                <Select value={a.lob} onChange={(v) => patchAsset({ lob: v }, `moved to ${v}`)} options={[...lobs.map((l) => l.name), ...(lobs.some((l) => l.name === a.lob) ? [] : [a.lob])]} size="sm" />
+                <Select className="as-select" value={a.lob} onChange={(v) => patchAsset({ lob: v }, `moved to ${v}`)} options={[...lobs.map((l) => l.name), ...(lobs.some((l) => l.name === a.lob) ? [] : [a.lob])]} size="sm" />
               </div>
             </div>
             <div className="field">
@@ -135,56 +234,122 @@ function AssetDrawerBody({ asset: a, onClose }: { asset: Asset; onClose: () => v
                 </form>
               </div>
             </div>
+
+            {isDev ? (
+              <section className="as-sect">
+                <div className="as-sect-head"><Icon name="shieldCheck" size={16} /><span className="strong grow">EDR & controls</span><EdrPill installed={!!a.edrInstalled} product={a.edrProduct} /></div>
+                <div className="as-ctrl-grid">
+                  <Control label="EDR agent" ok={!!a.edrInstalled} value={a.edrInstalled ? a.edrProduct ?? "Installed" : "Not installed"} hint={a.edrInstalled ? `Last check-in ${ago(a.lastSeen)}` : "No endpoint detection and response agent"} />
+                  <Control label="Protected" ok={a.protected === "Protected"} value={a.protected} />
+                  <Control label="Managed" ok={a.managed === "Managed"} value={a.managed} hint={a.managed === "Managed" ? "Configuration management reporting" : "No management agent"} />
+                  <Control label="Disk encryption" ok={a.encrypted === "Encrypted"} warn={a.encrypted === "Unknown"} value={a.encrypted} />
+                  <Control label="Internet exposure" ok={!a.public} value={a.public ? "Internet-facing" : "Internal only"} hint={a.public ? `Raises risk ×${risk.exposedMultiplier.toFixed(2)}` : undefined} />
+                  <Control label="Criticality" ok={a.criticality < 4} warn={a.criticality === 4} value={`${a.criticality} of 5`} hint={`Context ×${(risk.criticalityMultipliers[String(a.criticality)] ?? 1).toFixed(2)}`} />
+                </div>
+                <div className="muted small">
+                  {a.edrInstalled
+                    ? <>A vulnerability whose affected assets all run EDR gets a {Math.round(risk.controlDiscount * 100)}% control discount in its risk score.</>
+                    : <>Without EDR this device gives no control discount, so every vulnerability on it keeps its full risk. Deploy an agent to lower it by {Math.round(risk.controlDiscount * 100)}%.</>}
+                </div>
+              </section>
+            ) : (
+              <section className="as-sect">
+                <div className="as-sect-head"><Icon name="key" size={16} /><span className="strong grow">Access controls</span></div>
+                <div className="as-ctrl-grid">
+                  <Control label="MFA" ok={!!a.mfa || !!a.nhi} value={a.nhi ? "Not applicable" : a.mfa ? "Enabled" : "Disabled"} />
+                  <Control label="Privileged" ok={!a.privileged} warn={!!a.privileged && !!a.mfa} value={a.privileged ? "Privileged" : "Standard"} />
+                  <Control label="Managed" ok={a.managed === "Managed"} value={a.managed} />
+                </div>
+              </section>
+            )}
+
             <div>
               <div className="section-label" style={{ marginBottom: 8 }}>Properties</div>
               <dl className="kv">
                 {props.filter(([, v]) => v !== undefined && v !== "" && v !== null).map(([k, v]) => (<Fragment key={k}><dt className="mono small">{k}</dt><dd>{v}</dd></Fragment>))}
               </dl>
             </div>
-            {graph.nodes.length > 1 && (
-              <div>
-                <div className="row" style={{ marginBottom: 8 }}><span className="section-label grow">Relationships</span><button className="link small" onClick={() => setTab("graph")}>Expand</button></div>
-                <div className="card flat" style={{ overflow: "hidden" }}>
-                  <RelationshipGraph nodes={graph.nodes} edges={graph.edges} height={260} compact focusId={a.id}
-                    onNodeClick={(n) => { if (n.cls === "UnifiedVulnerability") setVulnId(n.id); else if (n.cls === "LineOfBusiness") { onClose(); nav(`/lobs/${n.id}`); } }} />
-                </div>
-              </div>
-            )}
           </>
         )}
 
-        {tab === "vulns" && a.class === "UnifiedDevice" && (
-          vulns.length ? (
-            <div className="card flat" style={{ overflow: "hidden" }}>
-              <div className="tbl-wrap">
-                <table className="tbl">
-                  <thead><tr><th>Vulnerability</th><th>Severity</th><th>CVSS</th><th>Risk</th><th>Status</th></tr></thead>
-                  <tbody>
-                    {vulns.map((v) => (
-                      <tr key={v.id} className="clickable" onClick={() => setVulnId(v.id)} style={{ opacity: v.status === "resolved" ? 0.55 : 1 }}>
-                        <td><div className="row" style={{ gap: 6 }}><span className="mono small strong">{v.cve}</span>{v.kev && <span className="badge tone-crit">KEV</span>}{v.score.prioritized && v.status !== "resolved" && <span className="badge tone-high">Prioritized</span>}</div>
-                          <div className="muted small ellipsis" style={{ maxWidth: 300 }}>{v.title}</div></td>
-                        <td><SeverityBadge severity={v.severity} /></td>
-                        <td><CvssPill score={v.cvss} /></td>
-                        <td><RiskBar value={v.score.risk} width={60} /></td>
-                        <td><span className={`badge tone-${v.status === "resolved" ? "low" : v.status === "in_progress" ? "info" : "neutral"}`}>{v.status === "in_progress" ? "In progress" : v.status === "resolved" ? "Resolved" : "Open"}</span></td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            </div>
-          ) : <EmptyState icon="checkCircle" title="No vulnerabilities on this asset" body="Every scanner that reports this host is clean." />
-        )}
-        {tab === "vulns" && a.class === "UnifiedIdentity" && (
+        {tab === "owned" && (
           <div className="col" style={{ gap: 0 }}>
             {owned.map((d) => (
-              <div key={d.id} className="list-row" onClick={() => nav(`/assets?id=${d.id}`)}>
-                <ClassIcon cls="UnifiedDevice" /><span className="grow strong" style={{ fontWeight: 500 }}>{d.displayName}</span>
-                <span className="muted small">{String(d.osVersion ?? "")}</span><span className="mono small">{String(d.openVulnCount)} open</span>
+              <div key={d.id} className="list-row" onClick={() => onOpenAsset(d.id)}>
+                <ClassIcon cls="UnifiedDevice" /><span className="grow strong ellipsis" style={{ fontWeight: 500 }}>{d.displayName}</span>
+                <span className="muted small">{String(d.nodeType ?? d.osVersion ?? "")}</span><span className="mono small">{String(d.openVulnCount ?? 0)} open</span>
               </div>
             ))}
           </div>
+        )}
+
+        {tab === "rel" && (
+          <>
+            {isDev && (
+              <section className="as-sect">
+                <div className="as-sect-head"><Icon name="key" size={16} /><span className="strong grow">Identity & duplicates</span>
+                  <button className="icon-btn sm" title="Copy identity key" aria-label="Copy identity key" onClick={async () => toast((await copyText(a.identityKey ?? a.id)) ? "Identity key copied" : "Clipboard is blocked here")}><Icon name="copy" size={14} /></button>
+                </div>
+                <div className="as-idkey">
+                  <div className="faint xs">Identity key (line of business + device ID)</div>
+                  <div className="mono small strong as-wrap">{a.identityKey ?? `${a.lob}:${a.deviceId ?? a.id}`}</div>
+                </div>
+                <div className="muted small">
+                  Assets are unified only when the line of business and a stable device ID (agent ID, serial or cloud instance ID) match. The IP address is never used, because lines of business reuse private ranges and VMs can answer on their KVM host's management IP.
+                </div>
+                {sameIp.length ? (
+                  <div className="col" style={{ gap: 6 }}>
+                    <div className="small"><b>{sameIp.length}</b> other asset{sameIp.length === 1 ? "" : "s"} report <span className="mono">{a.ip}</span>:</div>
+                    {sameIp.map((o) => {
+                      const why = sharedIpReason(rec!, o, nameOf);
+                      return (
+                        <div key={o.id} className="as-relrow" onClick={() => onOpenAsset(o.id)}>
+                          <ClassIcon cls={o._class} />
+                          <div className="grow" style={{ minWidth: 0 }}>
+                            <div className="row" style={{ gap: 6, minWidth: 0 }}><span className="strong ellipsis" title={o.displayName}>{o.displayName}</span><span className="badge outline as-nowrap">Shared IP, not merged</span></div>
+                            <div className="muted small as-wrap"><b style={{ fontWeight: 600 }}>{why.label}.</b> {why.detail}.</div>
+                          </div>
+                          <span className="row small as-nowrap" style={{ gap: 6 }}><span className="status-dot" style={{ background: lobColor(o.lob) }} /><span className="ellipsis" style={{ maxWidth: 120 }}>{String(o.lob)}</span></span>
+                          <span className="as-nowrap small"><HostType value={o.hostType as string | undefined} /></span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : <div className="small faint">{a.ip ? <>No other asset reports <span className="mono">{a.ip}</span>.</> : "This device reports no IP address."}</div>}
+              </section>
+            )}
+
+            {isDev && (
+              <section className="as-sect">
+                <div className="as-sect-head"><Icon name="server" size={16} /><span className="strong grow">Hypervisor</span><HostType value={a.hostType} /></div>
+                {host ? (
+                  <>
+                    <div className="small muted">This virtual machine runs on a KVM host{host.ip === a.ip ? " and shares its management IP" : ""}.</div>
+                    <RelRow r={host} sub={`KVM host · ${String(host.ip ?? "no IP")}`} onOpen={onOpenAsset} />
+                  </>
+                ) : a.hostType === "KVM host" ? (
+                  vms.length ? (
+                    <>
+                      <div className="small muted">{vms.length} virtual machine{vms.length === 1 ? " runs" : "s run"} on this host{vms.some((v) => v.ip === a.ip) ? `; ${vms.filter((v) => v.ip === a.ip).length} answer on its management IP` : ""}.</div>
+                      <div className="col" style={{ gap: 6 }}>{vms.map((v) => <RelRow key={v.id} r={v} sub={`VM · ${String(v.ip ?? "")}${v.ip === a.ip ? " (host IP)" : ""}`} onOpen={onOpenAsset} />)}</div>
+                    </>
+                  ) : <div className="small faint">No virtual machines are reported on this KVM host.</div>
+                ) : a.hostType === "Virtual machine" ? (
+                  <div className="small faint">The hypervisor for this VM is not in the inventory.</div>
+                ) : <div className="small faint">{a.hostType ? `${a.hostType}: not part of a KVM host.` : "Host type not reported."}</div>}
+              </section>
+            )}
+
+            {graph.nodes.length > 1 ? (
+              <div>
+                <div className="section-label" style={{ marginBottom: 8 }}>Graph</div>
+                <div className="card flat" style={{ overflow: "hidden" }}>
+                  <RelationshipGraph nodes={graph.nodes} edges={graph.edges} height={380} focusId={a.id}
+                    onNodeClick={(n) => { if (n.cls === "UnifiedVulnerability") setVulnId(n.id); else if (n.cls === "LineOfBusiness") { onClose(); nav(`/lobs/${n.id}`); } else if (n.id !== a.id) onOpenAsset(n.id); }} />
+                </div>
+              </div>
+            ) : !isDev && <EmptyState icon="graph" title="No relationships yet" body="This identity owns no devices and has no other recorded relationships." />}
+          </>
         )}
 
         {tab === "findings" && (
@@ -196,10 +361,10 @@ function AssetDrawerBody({ asset: a, onClose }: { asset: Asset; onClose: () => v
                   const v = g.scored.find((x) => x.id === f.vulnId);
                   return (
                     <div key={f.id} className="list-row" onClick={() => setVulnId(f.vulnId)}>
-                      <span className="mono small" style={{ width: 70 }}>#{f.pluginId}</span>
-                      <span className="grow ellipsis">{v?.cve} · {v?.title}</span>
+                      <span className="mono small" style={{ width: 70, flex: "none" }}>#{f.pluginId}</span>
+                      <span className="grow ellipsis" title={`${v?.cve} · ${v?.title}`}>{v?.cve} · {v?.title}</span>
                       {f.port && <span className="tag mono">:{f.port}</span>}
-                      <span className="muted small">{ago(f.detectedAt)}</span>
+                      <span className="muted small as-nowrap">{ago(f.detectedAt)}</span>
                     </div>
                   );
                 })}
@@ -207,24 +372,44 @@ function AssetDrawerBody({ asset: a, onClose }: { asset: Asset; onClose: () => v
             </div>
           )) : <EmptyState icon="search" title="No raw findings" body="No scanner has reported a finding on this asset yet." />
         )}
-
-        {tab === "graph" && (
-          <div className="card flat" style={{ overflow: "hidden" }}>
-            <RelationshipGraph nodes={graph.nodes} edges={graph.edges} height={460} focusId={a.id}
-              onNodeClick={(n) => { if (n.cls === "UnifiedVulnerability") setVulnId(n.id); else if (n.cls === "LineOfBusiness") { onClose(); nav(`/lobs/${n.id}`); } else if (n.id !== a.id) nav(`/assets?id=${n.id}`); }} />
-          </div>
-        )}
       </Drawer>
       <VulnDrawer vulnId={vulnId} onClose={() => setVulnId(null)} />
     </>
   );
 }
 
-function Mini({ label, value, tone, mono }: { label: string; value: ReactNode; tone?: string; mono?: boolean }) {
+function RelRow({ r, sub, onOpen }: { r: Rec; sub: string; onOpen: (id: string) => void }) {
   return (
-    <div className="as-mini">
+    <div className="as-relrow" onClick={() => onOpen(r.id)}>
+      <ClassIcon cls={r._class} />
+      <div className="grow" style={{ minWidth: 0 }}><div className="strong ellipsis" title={r.displayName}>{r.displayName}</div><div className="muted small mono ellipsis">{sub}</div></div>
+      <span className="small as-nowrap">{String(r.nodeType ?? "")}</span>
+      <span className="as-nowrap"><EdrPill installed={r.edrInstalled as boolean | undefined} product={r.edrProduct as string | undefined} /></span>
+      <span className="mono small as-nowrap">{String(r.openVulnCount ?? 0)} open</span>
+      <Icon name="chevronRight" size={14} />
+    </div>
+  );
+}
+
+function Control({ label, value, ok, warn, hint }: { label: string; value: ReactNode; ok: boolean; warn?: boolean; hint?: string }) {
+  const tone = ok ? "var(--low)" : warn ? "var(--high)" : "var(--crit)";
+  return (
+    <div className="as-ctrl">
+      <span className="as-ctrl-ico" style={{ color: tone }}><Icon name={ok ? "checkCircle" : "alert"} size={15} /></span>
+      <div style={{ minWidth: 0 }}>
+        <div className="faint xs">{label}</div>
+        <div className="small strong ellipsis" title={typeof value === "string" ? value : undefined}>{value}</div>
+        {hint && <div className="faint xs">{hint}</div>}
+      </div>
+    </div>
+  );
+}
+
+function Mini({ label, value, tone, mono, onClick }: { label: string; value: ReactNode; tone?: string; mono?: boolean; onClick?: () => void }) {
+  return (
+    <div className={cx("as-mini", onClick && "as-mini-btn")} onClick={onClick} role={onClick ? "button" : undefined}>
       <div className={mono ? "mono" : "num"} style={{ fontSize: 20, fontWeight: 650, color: tone }}>{value}</div>
-      <div className="muted small">{label}</div>
+      <div className="muted small ellipsis">{label}</div>
     </div>
   );
 }

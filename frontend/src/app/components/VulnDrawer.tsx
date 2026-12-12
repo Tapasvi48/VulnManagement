@@ -1,6 +1,6 @@
 /** OWNER: vulnerabilities area. Vulnerability detail drawer (why prioritized, assets, fix). */
 import { useMemo, useState } from "react";
-import { casesSlice, findingsSlice, useAssetMap, useScoredVulns, ago, CASE_STATUS_LABEL } from "../data/core";
+import { casesSlice, findingsSlice, useAssetMap, useScoredVulns, ago, riskPct, CASE_STATUS_LABEL } from "../data/core";
 import { Icon } from "../ui/icons";
 import { Drawer, CvssPill, SeverityBadge, Badge, Tag, navigateTo, cx } from "../ui/kit";
 import { AssetDrawer } from "./AssetDrawer";
@@ -36,7 +36,7 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
   return (
     <>
       <Drawer open onClose={onClose} wide
-        title={<span className="row" style={{ gap: 8, alignItems: "flex-start" }}><VulnIcon v={v} /><span>{v.title}</span></span>}
+        title={<span className="row" style={{ gap: 8, alignItems: "flex-start", minWidth: 0 }}><VulnIcon v={v} /><span style={{ overflowWrap: "anywhere" }}>{v.title}</span></span>}
         sub={<span className="row wrap" style={{ gap: 6 }}>
           <span className="mono">{v.cve}</span>
           <SeverityBadge severity={v.severity} />
@@ -51,7 +51,7 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
         </div>
 
         <div className="vx-dsum">
-          <div><div className="faint xs">Risk</div><div className={cx("mono vx-risk-mid", v.score.prioritized && "hot")}>{v.score.risk.toFixed(2)}</div></div>
+          <div><div className="faint xs">Risk score</div><div className={cx("mono vx-risk-mid", v.score.prioritized && "hot")} title={v.score.prioritized ? "Prioritized" : "Below the prioritization threshold"}>{riskPct(v.score.risk)}<span className="of">/100</span></div></div>
           <div><div className="faint xs">Assets</div><div className="vx-risk-mid">{v.assetIds.length}</div></div>
           <div><div className="faint xs">Findings</div><div className="vx-risk-mid">{v.findingsCount}</div></div>
           <div><div className="faint xs">First seen</div><div className="strong" style={{ marginTop: 6 }}>{ago(v.firstSeen)}</div></div>
@@ -81,8 +81,8 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
               <button key={a!.id} className="list-row" style={{ width: "100%", border: 0, borderBottom: "1px solid var(--line)", background: "none", textAlign: "left" }} onClick={() => setAssetId(a!.id)}>
                 <Icon name="server" size={15} style={{ color: "var(--ink-4)" }} />
                 <span className="grow" style={{ minWidth: 0 }}>
-                  <span className="ellipsis strong-ish" style={{ display: "block" }}>{a!.displayName}</span>
-                  <span className="faint xs">{a!.lob} · {a!.environment} · criticality {a!.criticality}</span>
+                  <span className="ellipsis strong-ish" style={{ display: "block" }} title={a!.displayName}>{a!.displayName}</span>
+                  <span className="faint xs ellipsis" style={{ display: "block" }} title={`${a!.lob} · ${a!.nodeType ?? a!.kind} · ${a!.oem ?? ""}`}>{a!.lob} · {a!.nodeType ?? a!.kind}{a!.oem ? ` · ${a!.oem}` : ""} · {a!.environment} · criticality {a!.criticality}</span>
                 </span>
                 {a!.public && <Badge tone="high">Internet</Badge>}
                 <span className="row" style={{ gap: 4 }}>{sources.slice(0, 2).map((s) => <SourceTag key={s} source={s} />)}</span>

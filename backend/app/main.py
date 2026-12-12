@@ -23,13 +23,16 @@ from app.api.routes import (
     grouping_settings,
     hosts,
     inventory,
+    jira_settings,
     lobs,
     remediation,
     risk_context,
     scans,
     scoring_weights,
+    servicenow,
     sop_rules,
     system,
+    teams,
     templates,
     tenable_sc,
     ticket_status_options,
@@ -76,7 +79,7 @@ def _fail_interrupted_jobs() -> None:
             set_setting(db, REPRIORITIZE_PROGRESS_KEY, reprio)
             logger.warning("Marked interrupted reprioritize-all run as failed")
 
-        for key in ("tenable_sc_sync_state", "servicenow_sync_state"):
+        for key in ("tenable_sc_sync_state", "servicenow_sync_state", "crowdstrike_ingest_state"):
             row = db.get(AppSetting, key)
             if row is not None and row.value and row.value.get("status") == "running":
                 row.value = {**row.value, "status": "failed", "finished_at": now,
@@ -210,7 +213,6 @@ def _backfill_scan_history() -> None:
         db.close()
 
 
-@asynccontextmanager
 def _load_public_ssl_setting() -> None:
     db = SessionLocal()
     try:
@@ -227,6 +229,7 @@ def _load_public_ssl_setting() -> None:
         db.close()
 
 
+@asynccontextmanager
 async def lifespan(_: FastAPI):
     _fail_interrupted_jobs()
     _load_public_ssl_setting()
@@ -340,6 +343,10 @@ app.include_router(exceptions.router)
 app.include_router(tenable_sc.router)
 app.include_router(analytics.router)
 app.include_router(cves.router)
+# Integrations: Jira remediation channel, ServiceNow ticketing, Microsoft Teams notifications.
+app.include_router(jira_settings.router)
+app.include_router(servicenow.router)
+app.include_router(teams.router)
 
 
 @app.get("/api/health")

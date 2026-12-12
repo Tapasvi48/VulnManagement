@@ -1,15 +1,15 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  casesSlice, ousSlice, vulnsSlice, lobsSlice, CASE_STATUS_LABEL, personName, compact,
+  casesSlice, ousSlice, vulnsSlice, lobsSlice, CASE_STATUS_LABEL, personName, useScoredVulns,
   type RemediationCase, type CaseStatus,
 } from "../../data/core";
-import { daysLeft, updateCase } from "../../data/remediation";
+import { caseRiskReduction, daysLeft, updateCase } from "../../data/remediation";
 import {
   Avatar, DataTable, FilterChip, Kpi, Modal, PageHeader, SearchInput, copyText, toCsv, useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { CaseStatusBadge, Due, Priority, PRIO_RANK, TicketLink } from "./shared";
+import { CaseStatusBadge, Due, Priority, PRIO_RANK, RiskScore, ScoreBar, TicketLink } from "./shared";
 
 export function useCaseLob() {
   const vulns = vulnsSlice.use();
@@ -27,6 +27,16 @@ export function CasesPage() {
   const ous = ousSlice.use();
   const lobs = lobsSlice.use();
   const lobOf = useCaseLob();
+  const scored = useScoredVulns();
+  const riskOf = useMemo(() => {
+    const m = new Map(scored.map((v) => [v.id, v]));
+    const cache = new Map<string, number>();
+    return (c: RemediationCase) => {
+      let r = cache.get(c.id);
+      if (r === undefined) { r = c.vulnIds.reduce((mx, id) => { const v = m.get(id); return v && v.status !== "resolved" ? Math.max(mx, v.score.risk) : mx; }, 0); cache.set(c.id, r); }
+      return r;
+    };
+  }, [scored]);
   const [q, setQ] = useState("");
   const [status, setStatus] = useState<string[]>(params.get("status") ? [params.get("status")!] : ["open", "awaiting_verification"]);
   const [prio, setPrio] = useState<string[]>([]);
@@ -44,7 +54,8 @@ export function CasesPage() {
     open: cases.filter((c) => c.status === "open").length,
     awaiting: cases.filter((c) => c.status === "awaiting_verification").length,
     overdue: overdue.length,
-    rr: active.reduce((s, c) => s + c.riskReduction, 0),
+    rr: active.length ? Math.round(active.reduce((s, c) => s + caseRiskReduction(c.riskReduction), 0) / active.length) : 0,
+    highRisk: active.filter((c) => riskOf(c) >= 0.6).length,
   };
 
   const rows = useMemo(() => {
@@ -58,27 +69,28 @@ export function CasesPage() {
   const count = (pred: (c: RemediationCase) => boolean) => cases.filter(pred).length;
   const cols: Column<RemediationCase>[] = [
     { key: "id", header: "Case", width: 100, render: (c) => <span className="mono small">{c.id}</span>, sort: (c) => c.id },
-    { key: "title", header: "Title", render: (c) => <div className="col" style={{ gap: 0, maxWidth: 380 }}><span className="strong ellipsis">{c.title}</span><span className="faint xs ellipsis">{c.product} · {lobOf(c)}</span></div>, sort: (c) => c.title },
+    { key: "title", header: "Title", render: (c) => <div className="col" style={{ gap: 0, maxWidth: 360 }}><span className="strong ellipsis" title={c.title}>{c.title}</span><span className="faint xs ellipsis">{c.product} · {lobOf(c)}</span></div>, sort: (c) => c.title },
     { key: "priority", header: "Priority", render: (c) => <Priority value={c.priority} />, sort: (c) => PRIO_RANK[c.priority] },
     { key: "vulns", header: "Vulns", align: "right", render: (c) => <span className="num">{c.vulnIds.length}</span>, sort: (c) => c.vulnIds.length },
     { key: "assets", header: "Assets", align: "right", render: (c) => <span className="num">{c.assetIds.length}</span>, sort: (c) => c.assetIds.length },
-    { key: "rr", header: "Risk reduction", align: "right", render: (c) => <span className="mono num strong">{c.riskReduction.toFixed(1)}</span>, sort: (c) => c.riskReduction },
+    { key: "risk", header: "Risk", render: (c) => (c.status === "resolved" ? <span className="faint small">—</span> : <RiskScore value={riskOf(c)} width={44} />), sort: (c) => (c.status === "resolved" ? -1 : riskOf(c)) },
+    { key: "rr", header: "Risk reduction", align: "right", render: (c) => <ScoreBar value={caseRiskReduction(c.riskReduction)} width={44} title={`Closing this case removes ${caseRiskReduction(c.riskReduction)} of 100 risk points`} />, sort: (c) => c.riskReduction },
     { key: "owner", header: "Owner", render: (c) => <span className="row" style={{ gap: 8 }}>{c.owner ? <Avatar name={personName(c.owner)} size="sm" /> : <span className="avatar sm" style={{ background: "var(--surface-3)", color: "var(--ink-4)" }}>?</span>}<span className="col" style={{ gap: 0 }}><span className="small">{ouName(c.ou)}</span><span className="faint xs">{c.owner ? personName(c.owner) : "No owner"}</span></span></span>, sort: (c) => ouName(c.ou) },
     { key: "due", header: "Due date", render: (c) => <Due iso={c.dueDate} done={c.status === "resolved"} />, sort: (c) => c.dueDate },
     { key: "status", header: "Status", render: (c) => <CaseStatusBadge status={c.status} />, sort: (c) => c.status },
     { key: "ticket", header: "Ticket", render: (c) => <TicketLink id={c.ticketId} />, sort: (c) => c.ticketId ?? "" },
   ];
 
-  const csv = () => copyText(toCsv(rows.map((c) => ({ id: c.id, title: c.title, priority: c.priority, vulns: c.vulnIds.length, assets: c.assetIds.length, riskReduction: c.riskReduction, ownerOU: ouName(c.ou), owner: c.owner ?? "", due: c.dueDate.slice(0, 10), status: CASE_STATUS_LABEL[c.status], ticket: c.ticketId ?? "" })))).then((ok) => toast(ok ? `Copied ${rows.length} cases as CSV` : "Clipboard is blocked in this frame", ok ? "copy" : "alert"));
+  const csv = () => copyText(toCsv(rows.map((c) => ({ id: c.id, title: c.title, priority: c.priority, vulns: c.vulnIds.length, assets: c.assetIds.length, risk: Math.round(riskOf(c) * 100), riskReduction: caseRiskReduction(c.riskReduction), ownerOU: ouName(c.ou), owner: c.owner ?? "", due: c.dueDate.slice(0, 10), status: CASE_STATUS_LABEL[c.status], ticket: c.ticketId ?? "" })))).then((ok) => toast(ok ? `Copied ${rows.length} cases as CSV` : "Clipboard is blocked in this frame", ok ? "copy" : "alert"));
 
   return (
-    <div className="page">
+    <div className="page rm-page">
       <PageHeader title="Cases" crumbs={[{ label: "Remediation" }]} actions={<button className="btn sm" onClick={csv}><Icon name="copy" size={14} /> Copy as CSV</button>} />
       <div className="grid g4">
         <Kpi value={kpis.open} label="Open cases" icon="folderOpen" tone="info" onClick={() => { setStatus(["open"]); setOverdueOnly(false); }} meta="Fix plans grouped by product" />
         <Kpi value={kpis.awaiting} label="Awaiting verification" icon="refresh" tone="violet" onClick={() => { setStatus(["awaiting_verification"]); setOverdueOnly(false); }} meta="Fix deployed, waiting for rescan" />
         <Kpi value={kpis.overdue} label="Overdue" icon="clock" tone="crit" onClick={() => { setStatus([]); setOverdueOnly(true); }} meta="Past their due date" />
-        <Kpi value={compact(Math.round(kpis.rr))} label="Total risk reduction available" icon="trending" tone="low" meta={`Across ${active.length} unresolved cases`} />
+        <Kpi value={<>{kpis.rr}<span className="faint" style={{ fontSize: 15, fontWeight: 500 }}>/100</span></>} label="Avg. risk reduction per case" icon="trending" tone="low" meta={`${kpis.highRisk} of ${active.length} unresolved cases carry risk ≥ 60`} />
       </div>
       <DataTable
         rows={rows} columns={cols} rowKey={(c) => c.id} onRowClick={(c) => nav(`/remediation/cases/${c.id}`)}
@@ -112,7 +124,7 @@ export function CasesPage() {
         }}>Reassign</button></>}>
         <div className="field">
           <label>Owner org unit</label>
-          <select className="select" value={targetOu} onChange={(e) => setTargetOu(e.target.value)}>
+          <select className="select rm-sel" value={targetOu} onChange={(e) => setTargetOu(e.target.value)}>
             <option value="">Select an org unit…</option>
             {ous.map((o) => <option key={o.id} value={o.id}>{o.name} · {o.type}{o.ownerEmail ? ` · ${personName(o.ownerEmail)}` : " · no owner"}</option>)}
           </select>

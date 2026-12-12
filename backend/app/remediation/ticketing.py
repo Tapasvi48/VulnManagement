@@ -79,6 +79,15 @@ def set_status(db: Session, ticket: Ticket, status: str, comment: str | None = N
         ticket.verified_at = None
     detail = f"{TICKET_STATUS_LABELS[previous]} → {TICKET_STATUS_LABELS[status]}"
     event(db, ticket, "status", detail + (f" — {comment.strip()}" if comment and comment.strip() else ""), actor)
+    # Teams card (no-op unless Teams is enabled with the ticket_status event; never raises).
+    from app.notifications import teams
+
+    who = actor
+    if who == "user":
+        from app.auth import actor_name
+
+        who = actor_name()
+    teams.notify_ticket_status(db, ticket, previous, status, who, comment)
     # Keep the vulnerabilities' own status in step with the work.
     if status == "waiting_vendor":
         for g in linked_groups(db, ticket):

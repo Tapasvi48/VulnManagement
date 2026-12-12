@@ -12,6 +12,7 @@ from app.api.deps import get_db
 from app.models.solution_status import RESOLVED
 from app.models.ticket import TICKET_STATUS_LABELS, TICKET_STATUSES, Ticket, TicketEvent, TicketVulnerability
 from app.models.vulnerability_group import VulnerabilityGroup
+from app.remediation import external_tickets as ext
 from app.remediation import ticketing as svc
 
 router = APIRouter(prefix="/api/tickets", tags=["tickets"])
@@ -24,6 +25,12 @@ class TicketCreate(BaseModel):
     due_date: date | None = None
     notes: str | None = None
     external_ref: str | None = None
+    # Also raise it in an external tracker right away: "servicenow" or "jira".
+    external_system: str | None = None
+
+
+class ExternalLinkIn(BaseModel):
+    system: str  # "servicenow" | "jira"
 
 
 class TicketUpdate(BaseModel):
@@ -43,6 +50,9 @@ def _summary(db: Session, t: Ticket, counts: dict | None = None) -> dict:
         "status_label": TICKET_STATUS_LABELS.get(t.status, t.status), "priority": t.priority,
         "assignee": t.assignee, "due_date": t.due_date.isoformat() if t.due_date else None, "overdue": overdue,
         "lob": t.lob, "external_ref": t.external_ref, "notes": t.notes,
+        "external_system": t.external_system, "external_url": t.external_url,
+        "external_status": t.external_status,
+        "external_synced_at": t.external_synced_at.isoformat() if t.external_synced_at else None,
         "vulnerabilities": total, "vulnerabilities_open": open_, "hosts_open": hosts,
         "created_at": t.created_at.isoformat() if t.created_at else None,
         "updated_at": t.updated_at.isoformat() if t.updated_at else None,
@@ -101,12 +111,25 @@ def list_tickets(status: str = "", assignee: str = "", search: str = "", lob: st
 
 @router.post("", status_code=201)
 def create_ticket(payload: TicketCreate, db: Session = Depends(get_db)) -> dict:
+    if payload.external_system and payload.external_system not in ext.SYSTEMS:
+        raise HTTPException(status_code=400, detail=f"Unknown external system: {payload.external_system}")
     try:
         ticket = svc.create(db, payload.vulnerability_ids, payload.title, payload.assignee,
                             payload.due_date, payload.notes, payload.external_ref)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
-    return _summary(db, ticket, _counts(db, [ticket.id]))
+    external_error = None
+    if payload.external_system:
+        # The ticket exists either way; a tracker failure is reported, not fatal.
+        try:
+            ext.push_ticket(db, ticket, payload.external_system)
+        except ext.ExternalTicketError as exc:
+            db.rollback()
+            external_error = str(exc)
+    out = _summary(db, ticket, _counts(db, [ticket.id]))
+    if external_error:
+        out["external_error"] = external_error
+    return out
 
 
 def _get(db: Session, ticket_id: uuid.UUID) -> Ticket:
@@ -180,3 +203,44 @@ def add_vulnerabilities(ticket_id: uuid.UUID, payload: dict, db: Session = Depen
         ticket.priority = svc.worst_priority(svc.linked_groups(db, ticket)) or ticket.priority
     db.commit()
     return {"added": added}
+
+
+@router.post("/{ticket_id}/external")
+def link_external(ticket_id: uuid.UUID, payload: ExternalLinkIn, db: Session = Depends(get_db)) -> dict:
+    """Raises the ticket in ServiceNow or Jira and links it (idempotent for the same system)."""
+    ticket = _get(db, ticket_id)
+    if payload.system not in ext.SYSTEMS:
+        raise HTTPException(status_code=400, detail=f"Unknown external system: {payload.system}")
+    if ticket.external_id and ticket.external_system != payload.system:
+        raise HTTPException(status_code=409, detail=f"{ticket.ref} is already linked to "
+                            f"{ext.label(ticket.external_system or '')} {ticket.external_ref or ''}".strip())
+    try:
+        ext.push_ticket(db, ticket, payload.system)
+    except ext.ExternalTicketError as exc:
+        db.rollback()
+        code = 400 if isinstance(exc, ext.ExternalTicketConfigError) else 502
+        raise HTTPException(status_code=code, detail=str(exc)) from exc
+    return get_ticket(ticket.id, db)
+
+
+@router.post("/{ticket_id}/external/sync")
+def sync_external(ticket_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
+    """Two-way status sync of one linked ticket with its tracker, now."""
+    ticket = _get(db, ticket_id)
+    if not ticket.external_id or ticket.external_system not in ext.SYSTEMS:
+        raise HTTPException(status_code=400, detail="This ticket is not linked to ServiceNow or Jira")
+    try:
+        tracker = ext.open_tracker(db, ticket.external_system)
+    except ext.ExternalTicketError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    try:
+        outcome = ext.sync_ticket(db, ticket, tracker)
+        db.commit()
+    except ext.ExternalTicketError as exc:
+        db.rollback()
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+    finally:
+        tracker.close()
+    out = get_ticket(ticket.id, db)
+    out["sync_outcome"] = outcome
+    return out

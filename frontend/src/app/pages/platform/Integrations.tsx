@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
 import {
-  PageHeader, Card, Kpi, Seg, SearchInput, FilterChip, Modal, Field, Select, Toggle, Tabs, Badge, Tag, EmptyState, ConfirmDialog, Menu, Progress, DataTable, StatusDot,
+  PageHeader, Card, Kpi, Seg, SearchInput, FilterChip, Modal, Field, Select, Toggle, Tabs, Badge, Tag, EmptyState, ConfirmDialog, Progress, DataTable, StatusDot,
   useToast, copyText, toCsv, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
@@ -9,10 +9,12 @@ import { ago, fmtDate, personName, assetsSlice, compact } from "../../data/core"
 import { uid } from "../../data/store";
 import {
   integrationsSlice, patchIntegration, entityCounts, INTEGRATIONS, INTEGRATION_CATEGORIES,
+  isFocus, backendBase, BACKEND_ROUTES, DEMO_NOTE, focusConfigSlice,
   type IntegrationDef, type IntegrationState, type SyncJob, type Instance, type Schedule,
 } from "../../data/platform";
 import { completeStep } from "../../shell/onboarding";
-import { Monogram } from "./common";
+import { Monogram, RowMenu } from "./common";
+import { BackendCard, ModeBadge, FocusConfigPanel, testConnection, backendSync, applyWizard, type ActionResult } from "./IntegrationConfig";
 
 const ME = "tapasvi@telecomsec.io";
 const defOf = (id: string) => INTEGRATIONS.find((d) => d.id === id);
@@ -47,7 +49,7 @@ export function IntegrationsPage() {
   const lastSync = connected.map((s) => s.lastSync).filter(Boolean).sort().pop();
 
   return (
-    <div className="page">
+    <div className="page pf-page">
       <PageHeader title="Integrations" actions={
         <button className="btn" onClick={async () => {
           const ok = await copyText(toCsv(INTEGRATIONS.map((d) => ({ integration: d.name, category: d.category, connected: st(d.id).connected ? "yes" : "no", instances: st(d.id).instances.length, lastSync: st(d.id).lastSync ?? "", entities: st(d.id).connected ? total(counts[d.id] ?? {}) : 0 }))));
@@ -60,6 +62,8 @@ export function IntegrationsPage() {
         <Kpi value={lastSync ? ago(lastSync) : "—"} label="Last sync" icon="refresh" tone="low" />
         <Kpi value={failed24} label="Failed jobs, last 24 hours" icon="triangle" tone={failed24 ? "crit" : "neutral"} />
       </div>
+
+      <BackendCard />
 
       <div className="row wrap" style={{ gap: 10 }}>
         <Seg value={show} onChange={setShow} options={[{ value: "all", label: "All" }, { value: "connected", label: `Connected (${connected.length})` }, { value: "available", label: "Not connected" }]} />
@@ -149,6 +153,7 @@ export function ConnectWizard({ def, onClose, onDone, addInstance }: { def: Inte
     const job: SyncJob = { id: uid("job"), instanceId: inst.id, startedAt: now, durationSec: 34 + Math.round(Math.random() * 90), created: preview, updated: 0, deleted: 0, status: "success" };
     patchIntegration(def.id, (s) => ({ ...s, connected: true, instances: [...s.instances, inst], jobs: [job, ...s.jobs], lastSync: now }));
     completeStep("connect");
+    if (isFocus(def.id) && !addInstance) void applyWizard(def.id, values, region, schedule);
     toast(addInstance ? `Instance “${inst.name}” added` : `${def.name} connected · first sync finished`, "plug");
     onClose(); onDone?.();
   };
@@ -200,6 +205,7 @@ export function ConnectWizard({ def, onClose, onDone, addInstance }: { def: Inte
           {test === "idle" && <button className="btn primary" style={{ alignSelf: "flex-start" }} onClick={runTest}><Icon name="zap" size={16} /> Test connection</button>}
           {test === "running" && <div className="row small muted"><span className="pf-spin" /> Testing the connection…</div>}
           {test === "ok" && <div className="callout ok"><Icon name="checkCircle" size={18} /><div className="small"><b>Connection works.</b> The first sync starts when you continue.</div></div>}
+          {isFocus(def.id) && <div className="xs muted">This check is simulated ({DEMO_NOTE.toLowerCase()}). After connecting, the Configuration tab tests the real {def.name} {backendBase() ? "through your backend" : "once a backend is connected"}.</div>}
         </>
       )}
     </Modal>
@@ -227,7 +233,18 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
   const toast = useToast();
   const nav = useNavigate();
   const counts = useEntityCounts()[def.id] ?? {};
-  const [tab, setTab] = useState<"overview" | "instances" | "jobs" | "settings">("overview");
+  const focus = isFocus(def.id) ? def.id : null;
+  const [tab, setTab] = useState<"config" | "overview" | "instances" | "jobs" | "settings">(focus ? "config" : "overview");
+  const [testing, setTesting] = useState(false);
+  const [testRes, setTestRes] = useState<ActionResult | null>(null);
+  const runHeaderTest = async () => {
+    if (!focus) return;
+    setTesting(true);
+    const r = await testConnection(focus);
+    setTesting(false); setTestRes(r);
+    if (focus === "teams" && r.ok) focusConfigSlice.set((c) => ({ ...c, teams: { ...c.teams, sent: [{ id: uid("tm"), at: r.at, event: "test" as const, title: "Test: TelecomSec connection check", mode: r.demo ? "demo" as const : "backend" as const, ok: true, detail: r.detail }, ...c.teams.sent].slice(0, 50) } }));
+    toast(r.ok ? `${def.name}: ${focus === "teams" ? "test message sent" : "connection works"}${r.demo ? " (simulated)" : ""}` : `${def.name}: ${r.detail}`, r.ok ? "checkCircle" : "info");
+  };
   const [wizard, setWizard] = useState<"connect" | "instance" | null>(null);
   const [disconnect, setDisconnect] = useState(false);
   const [removeInst, setRemoveInst] = useState<Instance | null>(null);
@@ -237,9 +254,16 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
   useEffect(() => () => { clearInterval(iv.current); clearTimeout(iv.current); }, []);
   useEffect(() => setSettings(s.settings), [s.settings]);
 
-  const startSync = (instanceId?: string) => {
+  const startSync = async (instanceId?: string) => {
     const inst = instanceId ?? s.instances.find((i) => i.enabled)?.id ?? s.instances[0]?.id;
     if (!inst || sync) return;
+    if (focus && backendBase() && BACKEND_ROUTES[focus].sync) {
+      setSync({ p: 35, inst });
+      const r = await backendSync(focus, inst);
+      setSync(null);
+      if (r) toast(r.error ? `${def.name} sync failed: ${r.error}` : `${def.name} sync finished through the backend · ${r.job.created} created, ${r.job.updated} updated`, r.error ? "info" : "refresh");
+      return;
+    }
     const started = Date.now();
     let p = 0;
     setSync({ p: 0, inst });
@@ -250,9 +274,9 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
       if (p < 100) return;
       clearInterval(iv.current);
       const ent = total(counts) || 100;
-      const job: SyncJob = { id: uid("job"), instanceId: inst, startedAt: new Date(started).toISOString(), durationSec: Math.max(3, Math.round((Date.now() - started) / 1000)), created: Math.round(Math.random() * 12), updated: Math.round(ent * (0.3 + Math.random() * 0.4)), deleted: Math.round(Math.random() * 4), status: "success" };
+      const job: SyncJob = { id: uid("job"), instanceId: inst, startedAt: new Date(started).toISOString(), durationSec: Math.max(3, Math.round((Date.now() - started) / 1000)), created: Math.round(Math.random() * 12), updated: Math.round(ent * (0.3 + Math.random() * 0.4)), deleted: Math.round(Math.random() * 4), status: "success", message: focus ? DEMO_NOTE : undefined };
       patchIntegration(def.id, (x) => ({ ...x, jobs: [job, ...x.jobs], lastSync: new Date().toISOString() }));
-      iv.current = window.setTimeout(() => { setSync(null); toast(`${def.name} sync finished · ${job.updated.toLocaleString()} entities updated`, "refresh"); }, 400);
+      iv.current = window.setTimeout(() => { setSync(null); toast(`${def.name} sync finished · ${job.updated.toLocaleString()} entities updated${focus ? " (demo mode)" : ""}`, "refresh"); }, 400);
     }, 260);
   };
 
@@ -277,12 +301,14 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
   ];
 
   return (
-    <div className="page">
+    <div className="page pf-page">
       <PageHeader title={def.name} crumbs={[{ label: "Integrations", to: "/integrations" }]} actions={s.connected ? <>
-        <button className="btn" onClick={() => setWizard("instance")}><Icon name="plus" size={16} /> Add instance</button>
-        <button className="btn primary" disabled={!!sync} onClick={() => startSync()}>{sync ? <span className="pf-spin" style={{ borderTopColor: "var(--primary-ink)" }} /> : <Icon name="refresh" size={16} />} Sync now</button>
-        <Menu items={[
+        {!focus && <button className="btn" onClick={() => setWizard("instance")}><Icon name="plus" size={16} /> Add instance</button>}
+        {focus && <button className="btn" disabled={testing} onClick={runHeaderTest}>{testing ? <span className="pf-spin" /> : <Icon name={focus === "teams" ? "send" : "zap"} size={16} />} {focus === "teams" ? "Send test message" : "Test connection"}</button>}
+        {focus !== "teams" && <button className="btn primary" disabled={!!sync} onClick={() => void startSync()}>{sync ? <span className="pf-spin" style={{ borderTopColor: "var(--primary-ink)" }} /> : <Icon name="refresh" size={16} />} Sync now</button>}
+        <RowMenu items={[
           { label: "Copy job history as CSV", icon: "copy", onClick: async () => { const ok = await copyText(toCsv(jobs.map((j) => ({ started: j.startedAt, instance: instName(j.instanceId), durationSec: j.durationSec, created: j.created, updated: j.updated, deleted: j.deleted, status: j.status, message: j.message ?? "" })))); toast(ok ? "Copied job history" : "Clipboard is not available here", ok ? "copy" : "info"); } },
+          ...(focus ? [{ label: "Add instance", icon: "plus" as const, onClick: () => setWizard("instance") }] : []),
           { sep: true, label: "" },
           { label: "Disconnect", icon: "x", danger: true, onClick: () => setDisconnect(true) },
         ]} />
@@ -292,12 +318,12 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
         <div className="row" style={{ gap: 16, alignItems: "flex-start", flexWrap: "wrap" }}>
           <Monogram name={def.name} color={def.color} size="lg" />
           <div className="grow" style={{ minWidth: 240 }}>
-            <div className="row" style={{ gap: 10 }}><h2 style={{ fontSize: 20 }}>{def.name}</h2>{s.connected ? <Badge tone="low"><StatusDot color="var(--low)" /> Connected</Badge> : <Badge outline>Not connected</Badge>}</div>
+            <div className="row wrap" style={{ gap: 10 }}><h2 style={{ fontSize: 20 }}>{def.name}</h2>{s.connected ? <Badge tone="low"><StatusDot color="var(--low)" /> Connected</Badge> : <Badge outline>Not connected</Badge>}{focus && <ModeBadge />}</div>
             <p className="muted" style={{ marginTop: 4 }}>{def.description}</p>
             <div className="row wrap" style={{ gap: 6, marginTop: 10 }}><Tag>{def.category}</Tag><Tag>{def.vendor}</Tag>{def.classes.map((c) => <Tag key={c} className="class">{c}</Tag>)}</div>
           </div>
           {s.connected && (
-            <div className="grid g4" style={{ gap: 10, minWidth: 420 }}>
+            <div className="grid g4" style={{ gap: 10, minWidth: 0, flex: "1 1 420px" }}>
               {[["Entities", compact(total(counts))], ["Instances", s.instances.length], ["Last sync", s.lastSync ? ago(s.lastSync) : "Never"], ["Success rate", `${okRate}%`]].map(([l, v]) => (
                 <div key={String(l)} className="card flat" style={{ padding: "10px 12px" }}><div className="strong num" style={{ fontSize: 18 }}>{v}</div><div className="xs muted">{l}</div></div>
               ))}
@@ -310,13 +336,21 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
             <Progress value={sync.p} color="var(--ink)" />
           </div>
         )}
+        {testRes && (
+          <div className={`pf-result ${testRes.ok ? "ok" : "fail"}`} style={{ marginTop: 14 }} role="status">
+            <Icon name={testRes.ok ? "checkCircle" : "triangle"} size={18} style={{ color: testRes.ok ? "var(--low)" : "var(--crit)", flex: "none", marginTop: 1 }} />
+            <div className="txt grow"><div className="strong">{testRes.ok ? (focus === "teams" ? "Test message posted" : "Connection works") : "Connection failed"}{testRes.demo && <span className="pf-mode demo" style={{ marginLeft: 8, height: 20 }}>Simulated</span>}</div><div className="muted">{testRes.detail}</div></div>
+            <button className="icon-btn sm" aria-label="Dismiss" onClick={() => setTestRes(null)}><Icon name="x" size={14} /></button>
+          </div>
+        )}
       </Card>
 
       {!s.connected ? (
         <Card pad><EmptyState icon="plug" title={`${def.name} is not connected`} body={`Connect it to import ${def.classes.join(", ")} entities on a schedule.`} action={<button className="btn primary" onClick={() => setWizard("connect")}>Connect {def.name}</button>} /></Card>
       ) : (
         <>
-          <Tabs value={tab} onChange={setTab} tabs={[{ value: "overview", label: "Overview" }, { value: "instances", label: "Instances", count: s.instances.length }, { value: "jobs", label: "Sync jobs", count: jobs.length }, { value: "settings", label: "Settings" }]} />
+          <Tabs value={tab} onChange={setTab} tabs={[...(focus ? [{ value: "config" as const, label: "Configuration" }] : []), { value: "overview", label: "Overview" }, { value: "instances", label: "Instances", count: s.instances.length }, { value: "jobs", label: "Sync jobs", count: jobs.length }, { value: "settings", label: "Settings" }]} />
+          {tab === "config" && focus && <FocusConfigPanel id={focus} />}
           {tab === "overview" && (
             <div className="grid g2">
               <Card title="Entities by class" sub="What this integration contributes to the unified graph">
@@ -344,15 +378,15 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
             </div>
           )}
           {tab === "instances" && (
-            <div className="card flat" style={{ overflow: "hidden" }}>
-              <table className="tbl">
+            <div className="card flat" style={{ overflowX: "auto" }}>
+              <table className="tbl" style={{ minWidth: 820 }}>
                 <thead><tr><th>Instance</th><th>Region</th><th>Schedule</th><th>Created</th><th>Last job</th><th>Enabled</th><th /></tr></thead>
                 <tbody>
                   {s.instances.map((i) => {
                     const last = jobs.find((j) => j.instanceId === i.id);
                     return (
                       <tr key={i.id}>
-                        <td><div className="strong">{i.name}</div><div className="xs muted mono">{Object.values(i.config).filter(Boolean)[0] ?? i.id}</div></td>
+                        <td style={{ maxWidth: 280 }}><div className="strong ellipsis" title={i.name}>{i.name}</div><div className="xs muted mono ellipsis" title={Object.values(i.config).filter(Boolean)[0] ?? i.id}>{Object.values(i.config).filter(Boolean)[0] ?? i.id}</div></td>
                         <td>{i.region ?? <span className="faint">—</span>}</td>
                         <td><Select size="sm" style={{ width: 120 }} value={i.schedule} onChange={(v) => { patchIntegration(def.id, (x) => ({ ...x, instances: x.instances.map((y) => y.id === i.id ? { ...y, schedule: v as Instance["schedule"] } : y) })); toast(`Schedule set to ${v}`); }} options={[{ value: "hourly", label: "Hourly" }, { value: "daily", label: "Daily" }, { value: "weekly", label: "Weekly" }, { value: "manual", label: "Manual" }]} /></td>
                         <td className="muted">{fmtDate(i.createdAt)} · {personName(i.createdBy)}</td>

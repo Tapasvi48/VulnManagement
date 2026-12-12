@@ -4,7 +4,7 @@ import { alertsSlice, alertRulesSlice, frameworksSlice, frameworkStats, useQuery
 import { AlertsPage } from "./Alerts";
 import { AlertRulesPage } from "./AlertRules";
 import { CompliancePage, FrameworkPage } from "./Compliance";
-import { AiAsmPage } from "./AiAsm";
+import { AttackSurfacePage } from "./AttackSurface";
 import { IntegrationsPage, IntegrationDetailPage } from "./Integrations";
 import { OnboardingPage } from "./Onboarding";
 import "./platform.css";
@@ -48,7 +48,8 @@ export const area: Area = {
       <Route path="/alerts/rules" element={<AlertRulesPage />} />
       <Route path="/compliance" element={<CompliancePage />} />
       <Route path="/compliance/:frameworkId" element={<FrameworkPage />} />
-      <Route path="/ai-asm" element={<AiAsmPage />} />
+      <Route path="/ai-asm" element={<AttackSurfacePage />} />
+      <Route path="/attack-surface" element={<AttackSurfacePage />} />
       <Route path="/integrations" element={<IntegrationsPage />} />
       <Route path="/integrations/:integrationId" element={<IntegrationDetailPage />} />
       <Route path="/onboarding" element={<OnboardingPage />} />

@@ -5,13 +5,13 @@ import {
   useToast, copyText, toCsv,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { ago, fmtDate, personName } from "../../data/core";
+import { ago, fmtDate, personName, useScoredVulns } from "../../data/core";
 import { uid } from "../../data/store";
 import {
   frameworksSlice, frameworkStats, reqStatus, useQueryCtx, cachedQuery, runQuery, currentCtx, REQ_STATUS_LABEL,
   type Framework, type Requirement, type ReqStatus,
 } from "../../data/platform";
-import { QueryText, ReqStatusPill } from "./common";
+import { QueryText, ReqStatusPill, RiskPill } from "./common";
 
 const ME = "tapasvi@telecomsec.io";
 const STATUS_COLOR: Record<ReqStatus, string> = { pass: "var(--low)", fail: "var(--crit)", unknown: "#eab308", na: "var(--line-2)" };
@@ -44,7 +44,7 @@ export function CompliancePage() {
   const cats = [...new Set(fws.map((f) => f.category))];
 
   return (
-    <div className="page">
+    <div className="page pf-page">
       <PageHeader title="Compliance" actions={
         <button className="btn" onClick={async () => {
           const ok = await copyText(toCsv(stats.map(({ f, s }) => ({ framework: f.name, version: f.version, owner: f.owner, passing: `${s.pct}%`, pass: s.pass, fail: s.fail, unknown: s.unknown, notApplicable: s.na, lastReview: f.lastReview }))));
@@ -59,8 +59,8 @@ export function CompliancePage() {
       </div>
 
       <Card title="Frameworks" sub="Each requirement links to an evidence query that runs against your live asset and vulnerability data." actions={
-        <div className="row" style={{ gap: 8 }}>
-          <SearchInput value={q} onChange={setQ} placeholder="Search frameworks" style={{ width: 220 }} />
+        <div className="row wrap" style={{ gap: 8, justifyContent: "flex-end" }}>
+          <SearchInput value={q} onChange={setQ} placeholder="Search frameworks" style={{ width: 220, maxWidth: "100%" }} />
           <FilterChip label="Category" options={cats} selected={cat} onChange={setCat} />
         </div>
       }>
@@ -93,7 +93,7 @@ export function FrameworkPage() {
   const nav = useNavigate();
   if (!f) {
     return (
-      <div className="page">
+      <div className="page pf-page">
         <PageHeader title="Framework not found" crumbs={[{ label: "Compliance", to: "/compliance" }]} />
         <Card pad><EmptyState icon="file" title="This framework does not exist" action={<button className="btn" onClick={() => nav("/compliance")}>Back to compliance</button>} /></Card>
       </div>
@@ -120,7 +120,7 @@ function FrameworkView({ f }: { f: Framework }) {
   const r = 52, C = 2 * Math.PI * r;
 
   return (
-    <div className="page">
+    <div className="page pf-page">
       <PageHeader title={f.short} crumbs={[{ label: "Compliance", to: "/compliance" }]} actions={<>
         <button className="btn" onClick={async () => {
           const ok = await copyText(toCsv(stats.rows.map(({ q: x, status, count }) => ({ code: x.code, requirement: x.title, section: x.section, status: REQ_STATUS_LABEL[status], evidenceQuery: x.query ?? "", liveCount: count ?? "", evidenceItems: x.evidence.length, notes: x.notes, reviewed: x.reviewedAt ?? "" }))));
@@ -208,6 +208,8 @@ function RequirementDrawer({ f, req, onClose }: { f: Framework; req: Requirement
   const toast = useToast();
   const eff = reqStatus(req, ctx);
   const result = req.query ? cachedQuery(req.query, ctx) : null;
+  const scored = useScoredVulns();
+  const riskOf = useMemo(() => new Map(scored.map((v) => [v.id, v.score.risk])), [scored]);
   const [notes, setNotes] = useState(req.notes);
   const [editQuery, setEditQuery] = useState(false);
   const [queryDraft, setQueryDraft] = useState(req.query ?? "FIND UnifiedDevice WITH ");
@@ -224,8 +226,8 @@ function RequirementDrawer({ f, req, onClose }: { f: Framework; req: Requirement
   };
 
   return (
-    <Drawer open onClose={onClose} wide title={<span><span className="mono" style={{ marginRight: 10 }}>{req.code}</span>{req.title}</span>}
-      sub={<span className="row" style={{ gap: 8 }}>{f.short} · {req.section} <ReqStatusPill status={eff.status} />{req.priority && <Badge tone={req.priority === "P1" ? "crit" : req.priority === "P2" ? "high" : "med"}>{req.priority}</Badge>}</span>}>
+    <Drawer open onClose={onClose} wide title={<span className="ellipsis" style={{ display: "block", maxWidth: "100%" }} title={`${req.code} ${req.title}`}><span className="mono" style={{ marginRight: 10 }}>{req.code}</span>{req.title}</span>}
+      sub={<span className="row wrap" style={{ gap: 8 }}>{f.short} · {req.section} <ReqStatusPill status={eff.status} />{req.priority && <Badge tone={req.priority === "P1" ? "crit" : req.priority === "P2" ? "high" : "med"}>{req.priority}</Badge>}</span>}>
       <p style={{ color: "var(--ink-2)", lineHeight: 1.6 }}>{req.description}</p>
 
       <div className="grid g2">
@@ -281,6 +283,7 @@ function RequirementDrawer({ f, req, onClose }: { f: Framework; req: Requirement
                     <button key={id} className="menu-item small" onClick={() => nav(to)}>
                       <Icon name={v ? "bug" : c ? "checkCircle" : a?.class === "UnifiedIdentity" ? "user" : "server"} size={14} />
                       <span className="grow ellipsis">{v ? `${v.cve} · ${v.title}` : c ? `${c.id} · ${c.title}` : `${a?.displayName} · ${a?.lob}`}</span>
+                      {v && riskOf.has(id) && <RiskPill risk={riskOf.get(id)!} />}
                       <Icon name="arrowUpRight" size={13} style={{ color: "var(--ink-4)" }} />
                     </button>
                   );
@@ -303,8 +306,8 @@ function RequirementDrawer({ f, req, onClose }: { f: Framework; req: Requirement
           <div key={e.id} className="card flat row" style={{ padding: "10px 12px", alignItems: "flex-start", gap: 10 }}>
             <Icon name={e.fileName ? "file" : "message"} size={16} style={{ marginTop: 2, color: "var(--ink-3)" }} />
             <div className="grow" style={{ minWidth: 0 }}>
-              <div className="small">{e.note}</div>
-              {e.fileName && <div className="xs mono" style={{ marginTop: 2, color: "var(--accent)" }}>{e.fileName}</div>}
+              <div className="small" style={{ overflowWrap: "anywhere" }}>{e.note}</div>
+              {e.fileName && <div className="xs mono ellipsis" title={e.fileName} style={{ marginTop: 2, color: "var(--accent)" }}>{e.fileName}</div>}
               <div className="xs faint" style={{ marginTop: 2 }}>{personName(e.by)} · {ago(e.at)}</div>
             </div>
             <button className="icon-btn sm" aria-label="Remove evidence" onClick={() => { patchReq(f.id, req.id, { evidence: req.evidence.filter((x) => x.id !== e.id) }); toast("Evidence removed", "trash"); }}><Icon name="trash" size={14} /></button>
@@ -312,12 +315,12 @@ function RequirementDrawer({ f, req, onClose }: { f: Framework; req: Requirement
         ))}
         <div className="card flat col" style={{ padding: 12, gap: 8, background: "var(--surface-2)" }}>
           <textarea className="textarea" style={{ minHeight: 60 }} value={evNote} onChange={(e) => setEvNote(e.target.value)} placeholder="Describe the evidence: what it shows, where it lives, who approved it" />
-          <div className="row" style={{ gap: 8 }}>
+          <div className="row wrap" style={{ gap: 8 }}>
             <label className="btn sm" style={{ cursor: "pointer" }}>
               <Icon name="upload" size={13} /> {evFile ? "Change file" : "Attach file"}
               <input key={fileKey} type="file" style={{ display: "none" }} onChange={(e) => setEvFile(e.target.files?.[0]?.name)} />
             </label>
-            {evFile && <Tag>{evFile}<button className="icon-btn sm" style={{ width: 16, height: 16 }} onClick={() => { setEvFile(undefined); setFileKey((k) => k + 1); }} aria-label="Remove file"><Icon name="x" size={11} /></button></Tag>}
+            {evFile && <Tag><span className="ellipsis" style={{ maxWidth: 200 }} title={evFile}>{evFile}</span><button className="icon-btn sm" style={{ width: 16, height: 16 }} onClick={() => { setEvFile(undefined); setFileKey((k) => k + 1); }} aria-label="Remove file"><Icon name="x" size={11} /></button></Tag>}
             <div className="spacer" />
             <button className="btn sm primary" onClick={addEvidence}><Icon name="plus" size={13} /> Add evidence</button>
           </div>

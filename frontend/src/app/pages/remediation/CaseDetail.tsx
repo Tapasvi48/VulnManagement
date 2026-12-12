@@ -4,16 +4,17 @@ import {
   casesSlice, ousSlice, ticketsSlice, usersSlice, useAssetMap, useScoredVulns, CLOSURE_LABEL, STATUS_LABEL, fmtDate, personName,
   type ClosureReason, type ScoredVuln, type Asset, type CaseStatus,
 } from "../../data/core";
-import { caseEventsSlice, caseStepsDoneSlice, exceptionsSlice, exceptionStatus, setCaseStatus, updateCase, addCaseEvent, EXC_STATUS_LABEL, EXC_TONE } from "../../data/remediation";
+import { caseEventsSlice, caseStepsDoneSlice, exceptionsSlice, exceptionStatus, setCaseStatus, updateCase, addCaseEvent, caseRiskReduction, partnerProgressSlice, vendorUpdatesSlice, latestVendor, latestVendorForVuln, EXC_STATUS_LABEL, EXC_TONE } from "../../data/remediation";
 import {
-  Avatar, Badge, Card, CvssPill, DataTable, EmptyState, Menu, Modal, PageHeader, RiskBar, SeverityBadge, Tag, copyText, cx, toHref, useToast, type Column,
+  Avatar, Badge, Card, CvssPill, DataTable, EmptyState, Menu, Modal, PageHeader, SeverityBadge, Tag, copyText, cx, toHref, useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
-import { CaseStatusBadge, Due, Priority, Section, TicketStatusBadge, Timeline } from "./shared";
+import { CaseStatusBadge, Due, Priority, ProgressMini, RiskScore, ScoreBar, Section, TicketStatusBadge, Timeline } from "./shared";
+import { VendorBadge, VendorUpdatesPanel } from "./vendor";
 import { useCaseLob } from "./CasesPage";
 
 const STEPS: { status: CaseStatus; label: string }[] = [
@@ -52,6 +53,8 @@ export function CaseDetail() {
   const events = caseEventsSlice.use();
   const stepsDone = caseStepsDoneSlice.use();
   const exceptions = exceptionsSlice.use();
+  const vendorUpdates = vendorUpdatesSlice.use();
+  const progress = partnerProgressSlice.use();
   const scored = useScoredVulns();
   const assetMap = useAssetMap();
   const lobOf = useCaseLob();
@@ -78,6 +81,9 @@ export function CaseDetail() {
     );
   }
   const ticket = c.ticketId ? tickets.find((t) => t.id === c.ticketId) : undefined;
+  const tLatest = ticket ? latestVendor(vendorUpdates, ticket.id) : new Map();
+  const hasVendor = !!ticket && (!!ticket.organization || tLatest.size > 0 || !!progress[ticket.id]);
+  const openRisk = vulns.filter((v) => v.status !== "resolved").reduce((m, v) => Math.max(m, v.score.risk), 0);
   const ou = ous.find((o) => o.id === c.ou);
   const done = new Set(stepsDone[c.id] ?? []);
   const kev = vulns.filter((v) => v.kev).length;
@@ -107,14 +113,16 @@ export function CaseDetail() {
     { key: "cve", header: "Vulnerability", render: (v) => <div className="col" style={{ gap: 0, maxWidth: 360 }}><span className="mono small strong">{v.cve}</span><span className="faint xs ellipsis">{v.title}</span></div>, sort: (v) => v.cve },
     { key: "sev", header: "Severity", render: (v) => <SeverityBadge severity={v.severity} />, sort: (v) => v.cvss },
     { key: "cvss", header: "CVSS", render: (v) => <CvssPill score={v.cvss} />, sort: (v) => v.cvss },
-    { key: "risk", header: "Risk", render: (v) => <RiskBar value={v.score.risk} width={56} />, sort: (v) => v.score.risk },
+    { key: "risk", header: "Risk", render: (v) => <RiskScore value={v.score.risk} width={48} />, sort: (v) => v.score.risk },
     { key: "kev", header: "KEV", render: (v) => (v.kev ? <Tag tone="crit">KEV</Tag> : <span className="faint">—</span>), sort: (v) => (v.kev ? 1 : 0) },
     { key: "assets", header: "Assets", align: "right", render: (v) => <span className="num">{v.assetIds.length}</span>, sort: (v) => v.assetIds.length },
     { key: "status", header: "Status", render: (v) => <Badge tone={v.status === "resolved" ? "low" : v.status === "in_progress" ? "info" : "neutral"}>{STATUS_LABEL[v.status]}</Badge>, sort: (v) => v.status },
+    { key: "vendor", header: "Vendor", hidden: !hasVendor, render: (v) => { const u = latestVendorForVuln(vendorUpdates, v.id); return u ? <VendorBadge status={u.status} /> : <span className="faint">—</span>; }, sort: (v) => latestVendorForVuln(vendorUpdates, v.id)?.status ?? "" },
   ];
   const acols: Column<Asset>[] = [
-    { key: "name", header: "Asset", render: (a) => <div className="col" style={{ gap: 0 }}><span className="strong small">{a.displayName}</span><span className="faint xs">{a.os ? `${a.os} · ${a.osVersion ?? ""}` : a.kind}</span></div>, sort: (a) => a.displayName },
-    { key: "kind", header: "Type", render: (a) => <Tag>{a.nodeType ?? a.kind}</Tag>, sort: (a) => a.kind },
+    { key: "name", header: "Asset", render: (a) => <div className="col" style={{ gap: 0, maxWidth: 300 }}><span className="strong small ellipsis" title={a.displayName}>{a.displayName}</span><span className="faint xs">{a.os ? `${a.os} · ${a.osVersion ?? ""}` : a.kind}</span></div>, sort: (a) => a.displayName },
+    { key: "kind", header: "Type", render: (a) => <Tag>{a.nodeType ?? a.kind}</Tag>, sort: (a) => a.nodeType ?? a.kind },
+    { key: "oem", header: "OEM", render: (a) => <span className="small">{a.oem ?? "—"}</span>, sort: (a) => a.oem ?? "" },
     { key: "env", header: "Env", render: (a) => <span className="small">{a.environment}</span>, sort: (a) => a.environment },
     { key: "crit", header: "Criticality", render: (a) => <span className="mono small">{a.criticality}/5</span>, sort: (a) => a.criticality },
     { key: "exp", header: "Exposure", render: (a) => (a.public ? <Tag tone="high">Internet-facing</Tag> : <span className="faint small">Internal</span>), sort: (a) => (a.public ? 1 : 0) },
@@ -123,7 +131,7 @@ export function CaseDetail() {
 
   const owners = users.filter((u) => u.active && u.role !== "oem" && u.role !== "msp");
   return (
-    <div className="page">
+    <div className="page rm-page">
       <PageHeader title={c.id} crumbs={[{ label: "Remediation", to: "/remediation" }, { label: "Cases", to: "/remediation" }]}
         actions={<>
           {ticket ? <button className="btn sm" onClick={() => nav(`/remediation/tickets/${ticket.id}`)}><Icon name="ticket" size={14} /> {ticket.id}</button>
@@ -164,10 +172,10 @@ export function CaseDetail() {
       </Card>
 
       <div className="grid g4">
-        <Card pad><div className="muted small">Priority</div><div className="row" style={{ marginTop: 6 }}><select className="select sm" style={{ width: 140 }} value={c.priority} onChange={(e) => { updateCase(c.id, { priority: e.target.value as typeof c.priority }, `changed priority to ${e.target.value}`); toast("Priority updated"); }}>{["Critical", "High", "Medium", "Low"].map((p) => <option key={p}>{p}</option>)}</select><Priority value={c.priority} /></div></Card>
-        <Card pad><div className="muted small">Risk reduction if closed</div><div className="mono strong" style={{ fontSize: 24, marginTop: 2 }}>{c.riskReduction.toFixed(1)}</div></Card>
+        <Card pad><div className="muted small">Priority</div><div className="row wrap" style={{ marginTop: 6 }}><select className="select sm" style={{ width: 140, maxWidth: "100%" }} value={c.priority} onChange={(e) => { updateCase(c.id, { priority: e.target.value as typeof c.priority }, `changed priority to ${e.target.value}`); toast("Priority updated"); }}>{["Critical", "High", "Medium", "Low"].map((p) => <option key={p}>{p}</option>)}</select><Priority value={c.priority} /></div></Card>
+        <Card pad><div className="muted small">Risk reduction if closed</div><div className="row" style={{ marginTop: 2, gap: 10, alignItems: "baseline" }}><span className="mono strong" style={{ fontSize: 24 }}>{caseRiskReduction(c.riskReduction)}<span className="faint" style={{ fontSize: 14, fontWeight: 400 }}>/100</span></span><span className="faint xs">highest open risk {Math.round(openRisk * 100)}/100</span></div><div style={{ marginTop: 8 }}><ScoreBar value={caseRiskReduction(c.riskReduction)} width={120} /></div></Card>
         <Card pad><div className="muted small">Scope</div><div className="strong" style={{ fontSize: 20, marginTop: 4 }}>{c.vulnIds.length} <span className="muted small">vulns</span> · {c.assetIds.length} <span className="muted small">assets</span></div></Card>
-        <Card pad><div className="muted small">Due date</div><div className="row" style={{ marginTop: 6, justifyContent: "space-between" }}><Due iso={c.dueDate} done={c.status === "resolved"} /><input type="date" className="input sm" style={{ width: 140 }} value={c.dueDate.slice(0, 10)} onChange={(e) => { if (!e.target.value) return; updateCase(c.id, { dueDate: new Date(e.target.value + "T17:00:00").toISOString() }, `changed the due date to ${e.target.value}`); toast("Due date updated"); }} /></div></Card>
+        <Card pad><div className="muted small">Due date</div><div className="row wrap" style={{ marginTop: 6, justifyContent: "space-between" }}><Due iso={c.dueDate} done={c.status === "resolved"} /><input type="date" className="input sm" style={{ width: 140 }} value={c.dueDate.slice(0, 10)} onChange={(e) => { if (!e.target.value) return; updateCase(c.id, { dueDate: new Date(e.target.value + "T17:00:00").toISOString() }, `changed the due date to ${e.target.value}`); toast("Due date updated"); }} /></div></Card>
       </div>
 
       <div className="rm-detail">
@@ -198,6 +206,13 @@ export function CaseDetail() {
             <div className="rm-section-title">Affected assets <span className="chip-count">{assets.length}</span></div>
             <DataTable rows={assets} columns={acols} rowKey={(a) => a.id} onRowClick={(a) => setAssetId(a.id)} pageSize={8} initialSort={{ key: "crit", dir: "desc" }} dense />
           </div>
+
+          {hasVendor && ticket && (
+            <Section title={<>Vendor updates <span className="faint small" style={{ fontWeight: 400 }}>via {ticket.id}</span>{ticket.organization && <Tag tone={ticket.organization.includes("MSP") ? "high" : "violet"}>{ticket.organization}</Tag>}</>}
+              actions={<Link className="btn sm ghost" to={`/remediation/tickets/${ticket.id}`}>Open ticket <Icon name="arrowRight" size={13} /></Link>}>
+              <VendorUpdatesPanel ticket={ticket} compact />
+            </Section>
+          )}
 
           <Section title="Timeline">
             <div className="row" style={{ marginBottom: 14 }}>
@@ -233,6 +248,7 @@ export function CaseDetail() {
                   <div className="row"><Icon name="ticket" size={15} /><span className="mono small strong">{ticket.id}</span><span className="spacer" /><TicketStatusBadge status={ticket.status} /></div>
                   <div className="small" style={{ marginTop: 6 }}>{ticket.title}</div>
                   <div className="row faint xs" style={{ marginTop: 6 }}>{ticket.assignee ? <><Avatar name={personName(ticket.assignee)} size="sm" /> {personName(ticket.assignee)}</> : "Unassigned"}{ticket.resolution && <> · {ticket.resolution}</>}</div>
+                  {(ticket.organization || progress[ticket.id]) && <div className="col" style={{ gap: 6, marginTop: 8 }}><div className="row xs" style={{ gap: 6 }}><span className="grow ellipsis muted">{ticket.organization ?? "Partner"}</span><VendorBadge status={tLatest.get("")?.status} /></div><ProgressMini value={ticket.status === "Done" ? 100 : progress[ticket.id]?.progress ?? 0} width="100%" /></div>}
                 </Link>
               </div>
             ) : (

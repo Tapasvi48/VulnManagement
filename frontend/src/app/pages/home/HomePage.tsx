@@ -5,20 +5,26 @@ import { ResponsiveContainer, AreaChart, Area, Tooltip } from "recharts";
 import { Icon } from "../../ui/icons";
 import { PageHeader, Card, Kpi, Seg, Avatar, SeverityBadge, Progress, EmptyState, Badge, cx } from "../../ui/kit";
 import {
-  activitySlice, notificationsSlice, sessionSlice, personName, ago, fmtDate, compact, SOURCES, type Severity,
+  activitySlice, notificationsSlice, sessionSlice, personName, ago, fmtDate, compact, riskPct, SOURCES, type Severity,
 } from "../../data/core";
 import { onboardingSlice } from "../../shell/onboarding";
-import { historyFor, type TimeRange } from "../../data/insights";
+import { flowSeries, mttrBetween, monthFigures, riskBand, riskTone, type FlowPoint } from "../../data/insights";
 import { NOW, DAY } from "../../data/rng";
-import { useInsightsCtx, lobRows, riskBand, SEV_COLOR, PAL, OPENED_COLOR, FIXED_COLOR, RISK_COLOR, seriesFromHistory, type SeriesDef } from "../insights/catalog";
-import { SeriesChart, Donut, HBars, tooltipProps } from "../insights/widgets";
+import { useInsightsCtx, lobRows, SEV_COLOR, PAL, OPENED_COLOR, FIXED_COLOR, RISK_COLOR, type SeriesDef } from "../insights/catalog";
+import { SeriesChart, Donut, HBars, RiskScore, tooltipProps } from "../insights/widgets";
 import "./home.css";
 
 function greeting(d = new Date()) {
   const h = d.getHours();
   return h < 5 ? "Good evening" : h < 12 ? "Good morning" : h < 17 ? "Good afternoon" : "Good evening";
 }
-const bandTone = (r: number) => (r >= 8 ? "crit" : r >= 6 ? "high" : r >= 4 ? "med" : "low");
+const bandTone = riskTone;
+const startOfDay = (t: number) => { const d = new Date(t); return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime(); };
+const monthName = (t: number, opts: Intl.DateTimeFormatOptions = { month: "long" }) => new Date(t).toLocaleDateString(undefined, opts);
+const signed = (n: number) => `${n > 0 ? "+" : n < 0 ? "−" : ""}${Math.abs(n).toLocaleString()}`;
+function rows(points: FlowPoint[], keys: (keyof FlowPoint)[]) {
+  return points.map((p) => { const r: Record<string, string | number> = { label: p.label }; for (const k of keys) r[k] = p[k] as number; return r; });
+}
 
 type TrendView = "risk" | "flow" | "backlog";
 
@@ -38,25 +44,30 @@ export function HomePage() {
     const activeCases = ctx.cases.filter((c) => c.status !== "resolved");
     const overdue = activeCases.filter((c) => new Date(c.dueDate).getTime() < NOW);
     const exposedCrit = ctx.open.filter((v) => v.severity === "Critical" && v.score.exposed);
-    const h90 = historyFor(ctx.live, "90d");
-    const h30 = h90.slice(-31);
+    const from90 = startOfDay(NOW) - 89 * DAY;
+    const d90 = flowSeries(ctx.exposures, from90, NOW, "day", ctx.risk);
+    const w90 = flowSeries(ctx.exposures, from90, NOW, "week", ctx.risk);
+    const h30 = d90.slice(-30);
     const fixFirst = activeCases.slice().sort((a, b) => b.riskReduction - a.riskReduction).slice(0, 5);
     const bySource = SOURCES.map((s, i) => ({ name: s, value: ctx.findings.filter((f) => f.source === s).length, color: PAL[i % PAL.length], link: "/integrations" })).sort((a, b) => b.value - a.value);
-    return { prioritized, kev, activeCases, overdue, exposedCrit, h90, h30, fixFirst, bySource };
+    const mttr90 = mttrBetween(ctx.exposures, from90, NOW);
+    const month = monthFigures(ctx.exposures);
+    return { prioritized, kev, activeCases, overdue, exposedCrit, from90, d90, w90, h30, fixFirst, bySource, mttr90, month };
   }, [ctx]);
 
-  const trendRange: TimeRange = "90d";
   const trend = useMemo(() => {
-    const series: SeriesDef[] = view === "risk" ? [{ key: "risk", label: "Risk score", color: RISK_COLOR, as: "area" }]
-      : view === "flow" ? [{ key: "opened", label: "Opened", color: OPENED_COLOR, as: "bar" }, { key: "fixed", label: "Fixed", color: FIXED_COLOR, as: "bar" }]
-        : [{ key: "backlog", label: "Open vulnerabilities", color: PAL[1], as: "area" }];
-    return { series, data: seriesFromHistory(historyFor(ctx.live, trendRange, view === "flow"), series) };
-  }, [view, ctx.live]);
-  const opened90 = m.h90.reduce((s, p) => s + p.opened, 0);
-  const fixed90 = m.h90.reduce((s, p) => s + p.fixed, 0);
+    const series: SeriesDef[] = view === "risk" ? [{ key: "risk", label: "Risk score (/100)", color: RISK_COLOR, as: "area" }]
+      : view === "flow" ? [{ key: "opened", label: "New", color: OPENED_COLOR, as: "bar" }, { key: "closed", label: "Closed", color: FIXED_COLOR, as: "bar" }]
+        : [{ key: "backlog", label: "Open instances", color: PAL[1], as: "area" }, { key: "backlogCritical", label: "Critical", color: "var(--crit)", as: "line" }];
+    const pts = view === "flow" ? m.w90 : m.d90;
+    return { series, data: rows(pts, series.map((x) => x.key as keyof FlowPoint)) };
+  }, [view, m]);
+  const opened90 = m.d90.reduce((s, p) => s + p.opened, 0);
+  const closed90 = m.d90.reduce((s, p) => s + p.closed, 0);
   const risk30 = m.h30[0]?.risk ?? ctx.risk;
   const riskDelta = ctx.risk - risk30;
-  const backlog30 = m.h30[0]?.backlog ?? ctx.open.length;
+  const inst30 = m.h30[0]?.backlog ?? ctx.openExposures.length;
+  const instDelta = ctx.openExposures.length - inst30;
   const lobs = useMemo(() => lobRows(ctx), [ctx]);
   const steps = onboarding.steps;
   const done = steps.filter((s) => s.done).length;
@@ -71,7 +82,7 @@ export function HomePage() {
   };
 
   return (
-    <div className="page">
+    <div className="page hm-root">
       <PageHeader title="Home" actions={<>
         <button className="btn" onClick={() => nav("/insights")}><Icon name="grid" size={15} /> Dashboards</button>
         <button className="btn primary" onClick={() => nav("/vulnerabilities?tab=prioritized")}>Review prioritized <Icon name="arrowRight" size={15} /></button>
@@ -83,8 +94,8 @@ export function HomePage() {
           <div className="muted small">{new Date().toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" })}</div>
           <h1 className="hm-greet">{greeting()}, {firstName}</h1>
           <p className="hm-summary">
-            Portfolio risk is <b className={cx("hm-band", `tone-${bandTone(ctx.risk)}`)}>{ctx.risk.toFixed(1)} · {riskBand(ctx.risk).toLowerCase()}</b>
-            {" "}and {riskDelta <= 0 ? "down" : "up"} {Math.abs(riskDelta).toFixed(1)} over 30 days.{" "}
+            Portfolio risk is <b className={cx("hm-band", `tone-${bandTone(ctx.risk)}`)}>{ctx.risk}/100 · {riskBand(ctx.risk).toLowerCase()}</b>
+            {riskDelta === 0 ? <> and unchanged over 30 days.</> : <>{" "}and {riskDelta < 0 ? "down" : "up"} {Math.abs(riskDelta)} {Math.abs(riskDelta) === 1 ? "point" : "points"} over 30 days.</>}{" "}
             {m.kev.length} known-exploited {m.kev.length === 1 ? "vulnerability is" : "vulnerabilities are"} open
             {m.overdue.length ? <>, and {m.overdue.length} remediation {m.overdue.length === 1 ? "case is" : "cases are"} past due.</> : <> and no case is past due.</>}
           </p>
@@ -95,12 +106,15 @@ export function HomePage() {
             <button className="hm-chip" onClick={() => nav("/remediation")}><Icon name="checkCircle" size={14} /> {m.activeCases.length} active cases</button>
           </div>
         </div>
-        <div className="hm-spark" title="Risk score, last 30 days">
-          <div className="row" style={{ justifyContent: "space-between" }}>
+        <div className="hm-spark" title="Risk score out of 100, last 30 days">
+          <div className="row" style={{ justifyContent: "space-between", gap: 8 }}>
             <span className="muted small">Risk, 30 days</span>
-            <span className="small strong" style={{ color: riskDelta <= 0 ? "var(--low)" : "var(--crit)" }}>{riskDelta <= 0 ? "▼" : "▲"} {Math.abs(riskDelta).toFixed(1)}</span>
+            <span className="small strong nowrap" style={{ color: riskDelta <= 0 ? "var(--low)" : "var(--crit)" }}>{riskDelta === 0 ? "No change" : <>{riskDelta < 0 ? "▼" : "▲"} {Math.abs(riskDelta)} pts</>}</span>
           </div>
-          <div style={{ height: 64 }}>
+          <div className="row" style={{ alignItems: "baseline", gap: 4 }}>
+            <span className="mono strong" style={{ fontSize: 24, lineHeight: 1.1 }}>{ctx.risk}</span><span className="faint small">/100</span>
+          </div>
+          <div style={{ height: 56 }}>
             <ResponsiveContainer width="100%" height="100%">
               <AreaChart data={m.h30} margin={{ top: 6, right: 0, left: 0, bottom: 0 }}>
                 <defs>
@@ -109,8 +123,8 @@ export function HomePage() {
                     <stop offset="100%" style={{ stopColor: "var(--accent)", stopOpacity: 0 }} />
                   </linearGradient>
                 </defs>
-                <Tooltip {...tooltipProps} formatter={(v: number) => v.toFixed(2)} labelFormatter={(_l, p) => (p?.[0]?.payload as { label?: string } | undefined)?.label ?? ""} />
-                <Area type="monotone" dataKey="risk" name="Risk" stroke="var(--accent)" strokeWidth={2} fill="url(#hmSpark)" dot={false} />
+                <Tooltip {...tooltipProps} formatter={(v: unknown) => `${v}/100`} labelFormatter={(_l, p) => (p?.[0]?.payload as { label?: string } | undefined)?.label ?? ""} />
+                <Area type="monotone" dataKey="risk" name="Risk" stroke="var(--accent)" strokeWidth={2} fill="url(#hmSpark)" dot={false} isAnimationActive={false} />
               </AreaChart>
             </ResponsiveContainer>
           </div>
@@ -118,31 +132,76 @@ export function HomePage() {
         </div>
       </section>
 
+      {/* ---------------------------------------------------------------- this month */}
+      <section className="card hm-month">
+        <div className="hm-month-head">
+          <div style={{ minWidth: 0 }}>
+            <div className="strong">This month</div>
+            <div className="muted xs">{monthName(NOW, { month: "long", year: "numeric" })} · vulnerable instances (a vulnerability on one asset)</div>
+          </div>
+          <button className="btn sm ghost" onClick={() => nav("/insights/vuln-trends")}>Vulnerability trends <Icon name="arrowUpRight" size={14} /></button>
+        </div>
+        <div className="hm-month-grid">
+          <button className="hm-mstat" onClick={() => nav("/insights/vuln-trends")}>
+            <span className="hm-mstat-ico tone-high"><Icon name="plus" size={16} /></span>
+            <span className="hm-mstat-body">
+              <span className="muted small">New this month</span>
+              <b className="num">{m.month.opened.toLocaleString()}</b>
+              <span className="faint xs">{m.month.openedLastToDate.toLocaleString()} by this day in {monthName(m.month.lastStart, { month: "long" })}</span>
+            </span>
+          </button>
+          <button className="hm-mstat" onClick={() => nav("/insights/vuln-trends")}>
+            <span className="hm-mstat-ico tone-low"><Icon name="checkCircle" size={16} /></span>
+            <span className="hm-mstat-body">
+              <span className="muted small">Closed this month</span>
+              <b className="num">{m.month.closed.toLocaleString()}</b>
+              <span className="faint xs">{m.month.closedLastToDate.toLocaleString()} by this day in {monthName(m.month.lastStart, { month: "long" })}</span>
+            </span>
+          </button>
+          <button className="hm-mstat" onClick={() => nav("/insights/vuln-trends")}>
+            <span className="hm-mstat-ico tone-accent"><Icon name="calendar" size={16} /></span>
+            <span className="hm-mstat-body">
+              <span className="muted small">Closed since {monthName(m.month.lastStart, { day: "numeric", month: "short" })}</span>
+              <b className="num">{m.month.closedSinceLastStart.toLocaleString()}</b>
+              <span className="faint xs">{m.month.closedLastMonth.toLocaleString()} in {monthName(m.month.lastStart, { month: "long" })} + {m.month.closed.toLocaleString()} this month</span>
+            </span>
+          </button>
+          <button className="hm-mstat" onClick={() => nav("/insights/vuln-trends")}>
+            <span className={cx("hm-mstat-ico", m.month.net > 0 ? "tone-crit" : "tone-low")}><Icon name="trending" size={16} /></span>
+            <span className="hm-mstat-body">
+              <span className="muted small">Net change</span>
+              <b className="num" style={{ color: m.month.net > 0 ? "var(--crit)" : m.month.net < 0 ? "var(--low)" : undefined }}>{signed(m.month.net)}</b>
+              <span className="faint xs">{m.month.openNow.toLocaleString()} open now, {m.month.openAtMonthStart.toLocaleString()} on the 1st</span>
+            </span>
+          </button>
+        </div>
+      </section>
+
       {/* ---------------------------------------------------------------- KPIs */}
-      <div className="grid g6">
-        <Kpi value={ctx.risk.toFixed(1)} label="Overall risk score" icon="hash" tone={bandTone(ctx.risk)} meta={`${riskBand(ctx.risk)} · 0-10 scale`}
-          delta={Math.abs(riskDelta) >= 0.05 ? { value: `${Math.abs(riskDelta).toFixed(1)} vs 30d`, dir: riskDelta > 0 ? "up" : "down" } : undefined} onClick={() => nav("/vulnerabilities?tab=prioritized")} />
-        <Kpi value={ctx.open.length.toLocaleString()} label="Unresolved vulnerabilities" icon="alert" tone="crit" meta={`${ctx.findings.length.toLocaleString()} raw findings`}
-          delta={backlog30 !== ctx.open.length ? { value: `${Math.abs(ctx.open.length - backlog30)} vs 30d`, dir: ctx.open.length > backlog30 ? "up" : "down" } : undefined} onClick={() => nav("/vulnerabilities")} />
-        <Kpi value={m.prioritized.length.toLocaleString()} label="Prioritized" icon="target" tone="high" meta={`${m.prioritized.filter((v) => !v.caseId).length} without a plan`} onClick={() => nav("/vulnerabilities?tab=prioritized")} />
+      <div className="grid g6 hm-kpis">
+        <Kpi value={<>{ctx.risk}<span className="hm-kpi-suffix">/100</span></>} label="Overall risk score" icon="hash" tone={bandTone(ctx.risk)} meta={`${riskBand(ctx.risk)} risk`}
+          delta={riskDelta !== 0 ? { value: `${Math.abs(riskDelta)} pts vs 30d`, dir: riskDelta > 0 ? "up" : "down" } : undefined} onClick={() => nav("/vulnerabilities?tab=prioritized")} />
+        <Kpi value={ctx.open.length.toLocaleString()} label="Unresolved vulnerabilities" icon="alert" tone="crit" meta={`${ctx.openExposures.length.toLocaleString()} open instances`}
+          delta={instDelta !== 0 ? { value: `${Math.abs(instDelta).toLocaleString()} instances vs 30d`, dir: instDelta > 0 ? "up" : "down" } : undefined} onClick={() => nav("/vulnerabilities")} />
+        <Kpi value={m.prioritized.length.toLocaleString()} label="Prioritized" icon="target" tone="high" meta={`Risk ≥ ${riskPct(ctx.threshold)} · ${m.prioritized.filter((v) => !v.caseId).length} without a plan`} onClick={() => nav("/vulnerabilities?tab=prioritized")} />
         <Kpi value={m.kev.length.toLocaleString()} label="KEV open" icon="bolt" tone="pink" meta={`${m.kev.filter((v) => v.score.exposed).length} internet-facing`} onClick={() => nav("/vulnerabilities?tab=prioritized&kev=1")} />
         <Kpi value={m.overdue.length.toLocaleString()} label="Overdue cases" icon="clock" tone={m.overdue.length ? "high" : "low"} meta={`of ${m.activeCases.length} active cases`} onClick={() => nav("/remediation/deadlines")} />
-        <Kpi value={`${ctx.mttr.toFixed(1)}d`} label="Mean time to remediate" icon="activity" tone="info" meta={`SLA compliance ${ctx.slaPct.toFixed(0)}%`} onClick={() => nav("/insights/remediation-sla")} />
+        <Kpi value={m.mttr90 ? <>{m.mttr90.toFixed(1)}<span className="hm-kpi-suffix"> days</span></> : "—"} label="Mean time to remediate" icon="activity" tone="info" meta={`Last 90 days · SLA ${ctx.slaPct.toFixed(0)}%`} onClick={() => nav("/insights/remediation-sla")} />
       </div>
 
       {/* ---------------------------------------------------------------- main columns */}
       <div className="hm-cols">
         <div className="col" style={{ gap: 16, minWidth: 0 }}>
-          <Card title="Risk over the last 90 days" sub={view === "risk" ? "Daily portfolio risk score (0-10), ending at today's live score" : view === "flow" ? "Vulnerabilities opened and fixed each week" : "Open vulnerabilities at the end of each day"}
-            actions={<Seg size="sm" value={view} onChange={setView} options={[{ value: "risk", label: "Risk score" }, { value: "flow", label: "Opened vs fixed" }, { value: "backlog", label: "Backlog" }]} />}>
-            <SeriesChart data={trend.data} xKey="label" series={trend.series} yMax={view === "risk" ? 10 : undefined} height={250} />
+          <Card title="Last 90 days" sub={view === "risk" ? "Portfolio risk out of 100 each day, ending at today's live score" : view === "flow" ? "Vulnerable instances first seen and closed each week" : "Open vulnerable instances at the end of each day"}
+            actions={<Seg size="sm" value={view} onChange={setView} options={[{ value: "risk", label: "Risk score" }, { value: "flow", label: "New vs closed" }, { value: "backlog", label: "Backlog" }]} />}>
+            <SeriesChart data={trend.data} xKey="label" series={trend.series} yMax={view === "risk" ? 100 : undefined} tipSuffix={view === "risk" ? "/100" : undefined} height={250} />
             <div className="hm-stats">
-              <div><span className="muted small">Opened</span><b className="num">{opened90.toLocaleString()}</b></div>
-              <div><span className="muted small">Fixed</span><b className="num">{fixed90.toLocaleString()}</b></div>
-              <div><span className="muted small">Net change</span><b className="num" style={{ color: fixed90 >= opened90 ? "var(--low)" : "var(--crit)" }}>{opened90 - fixed90 > 0 ? "+" : ""}{(opened90 - fixed90).toLocaleString()}</b></div>
-              <div><span className="muted small">Risk 90 days ago</span><b className="num mono">{m.h90[0]?.risk.toFixed(1)}</b></div>
+              <div><span className="muted small">New</span><b className="num">{opened90.toLocaleString()}</b></div>
+              <div><span className="muted small">Closed</span><b className="num">{closed90.toLocaleString()}</b></div>
+              <div><span className="muted small">Net change</span><b className="num" style={{ color: closed90 >= opened90 ? "var(--low)" : "var(--crit)" }}>{signed(opened90 - closed90)}</b></div>
+              <div><span className="muted small">Risk 90 days ago</span><b className="num mono">{m.d90[0]?.risk ?? ctx.risk}<span className="faint xs">/100</span></b></div>
               <div className="spacer" />
-              <button className="btn sm ghost" onClick={() => nav("/insights/exec-summary")}>Open executive summary <Icon name="arrowUpRight" size={14} /></button>
+              <button className="btn sm ghost" onClick={() => nav("/insights/vuln-trends")}>Open trends <Icon name="arrowUpRight" size={14} /></button>
             </div>
           </Card>
 
@@ -185,16 +244,17 @@ export function HomePage() {
             )}
           </Card>
 
-          <Card title="Lines of business" sub="Open exposure and SLA compliance by business owner"
+          <Card title="Lines of business" sub="Risk out of 100, open exposure and SLA compliance by business owner"
             actions={<button className="btn sm" onClick={() => nav("/lobs")}>Manage</button>}>
             <div className="tbl-wrap" style={{ margin: "0 -20px -18px", borderTop: "1px solid var(--line)" }}>
               <table className="tbl">
-                <thead><tr><th>Line of business</th><th>Owner</th><th style={{ textAlign: "right" }}>Open</th><th style={{ textAlign: "right" }}>Critical</th><th style={{ textAlign: "right" }}>KEV</th><th style={{ width: 200 }}>SLA compliance</th></tr></thead>
+                <thead><tr><th>Line of business</th><th>Owner</th><th style={{ width: 120 }}>Risk /100</th><th style={{ textAlign: "right" }}>Open</th><th style={{ textAlign: "right" }}>Critical</th><th style={{ textAlign: "right" }}>KEV</th><th style={{ width: 180 }}>SLA compliance</th></tr></thead>
                 <tbody>
                   {lobs.map((r) => (
                     <tr key={r.lob.id} className="clickable" onClick={() => nav(`/lobs/${r.lob.id}`)}>
-                      <td><span className="row" style={{ gap: 8 }}><span className="status-dot" style={{ background: r.lob.color }} /><span className="strong">{r.lob.name}</span></span></td>
-                      <td><span className="row muted" style={{ gap: 6 }}><Avatar name={personName(r.lob.owner)} size="sm" />{personName(r.lob.owner)}</span></td>
+                      <td><span className="row" style={{ gap: 8, minWidth: 0 }}><span className="status-dot" style={{ background: r.lob.color }} /><span className="strong ellipsis hm-lobname" title={r.lob.name}>{r.lob.name}</span></span></td>
+                      <td><span className="row muted nowrap" style={{ gap: 6 }}><Avatar name={personName(r.lob.owner)} size="sm" />{personName(r.lob.owner)}</span></td>
+                      <td><RiskScore value={r.risk / 100} width={48} /></td>
                       <td className="num" style={{ textAlign: "right" }}>{r.open}</td>
                       <td className="num" style={{ textAlign: "right", color: r.critical ? "var(--crit)" : undefined, fontWeight: r.critical ? 600 : undefined }}>{r.critical}</td>
                       <td className="num" style={{ textAlign: "right" }}>{r.kev}</td>

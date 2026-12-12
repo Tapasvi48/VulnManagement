@@ -1,18 +1,18 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  PageHeader, Card, SeverityBadge, DataTable, SearchInput, Toggle, Modal, Field, Select, Seg, Menu, Tag, Badge, ConfirmDialog, EmptyState,
+  PageHeader, Card, SeverityBadge, DataTable, SearchInput, Toggle, Modal, Field, Select, Seg, Tag, Badge, ConfirmDialog, EmptyState,
   useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { ago, fmtDate, personName, workflowsSlice } from "../../data/core";
 import { uid } from "../../data/store";
 import {
-  alertRulesSlice, alertsSlice, evaluateRule, runQuery, currentCtx, useQueryCtx, cachedQuery, RULE_TEMPLATES, ALERT_SEVERITIES,
+  alertRulesSlice, alertsSlice, evaluateRule, focusConfigSlice, integrationsSlice, runQuery, currentCtx, useQueryCtx, cachedQuery, RULE_TEMPLATES, ALERT_SEVERITIES,
   type AlertRule, type AlertSeverity, type Schedule, type RuleTemplate,
 } from "../../data/platform";
 import { completeStep } from "../../shell/onboarding";
-import { QueryText, Spark } from "./common";
+import { QueryText, RowMenu, Spark } from "./common";
 
 const ME = "tapasvi@telecomsec.io";
 const TONE: Record<string, string> = { Exposure: "crit", Endpoint: "high", Identity: "violet", Vulnerability: "info", Remediation: "accent", "AI ASM": "pink" };
@@ -73,6 +73,7 @@ export function AlertRulesPage() {
       <span className="row" style={{ gap: 4 }}>
         {r.actions.emails.length > 0 && <Tag><Icon name="mail" size={12} /> {r.actions.emails.length}</Tag>}
         {r.actions.slackChannel && <Tag><Icon name="message" size={12} /> Slack</Tag>}
+        {r.actions.teams && <Tag><Icon name="message" size={12} /> Teams</Tag>}
         {r.actions.ticketWorkflowId && <Tag><Icon name="ticket" size={12} /> Ticket</Tag>}
       </span>
     ) },
@@ -81,7 +82,7 @@ export function AlertRulesPage() {
         <button className="btn sm" disabled={running.includes(r.id)} onClick={() => run([r.id])}>
           {running.includes(r.id) ? <span className="pf-spin" style={{ width: 12, height: 12 }} /> : <Icon name="play" size={12} />} Run now
         </button>
-        <Menu items={[
+        <RowMenu items={[
           { label: "Edit", icon: "pencil", onClick: () => setModal({ rule: r }) },
           { label: "Duplicate", icon: "copy", onClick: () => { const c = { ...r, id: uid("rule"), name: `${r.name} (copy)`, createdAt: new Date().toISOString(), createdBy: ME, enabled: false, history: [] }; alertRulesSlice.set((l) => [c, ...l]); toast("Rule duplicated (paused)"); } },
           { label: `View alerts (${alerts.filter((a) => a.ruleId === r.id).length})`, icon: "bell", onClick: () => { const a = alerts.find((x) => x.ruleId === r.id); nav(a ? `/alerts?id=${a.id}` : "/alerts"); } },
@@ -93,7 +94,7 @@ export function AlertRulesPage() {
   ];
 
   return (
-    <div className="page">
+    <div className="page pf-page">
       <PageHeader title="Rules" crumbs={[{ label: "Alerts", to: "/alerts" }]} actions={<>
         <button className="btn" disabled={running.length > 0} onClick={() => run(rules.filter((r) => r.enabled).map((r) => r.id))}><Icon name="refresh" size={16} /> Run all enabled</button>
         <button className="btn primary" onClick={() => setModal({})}><Icon name="plus" size={16} /> New rule</button>
@@ -108,9 +109,9 @@ export function AlertRulesPage() {
               <div key={t.id} className="card flat hover pf-tpl" onClick={() => setModal({ template: t })} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && setModal({ template: t })}>
                 <div className={`ico tone-${TONE[t.category] ?? "neutral"}`}><Icon name={t.icon} size={18} /></div>
                 <div className="grow" style={{ minWidth: 0 }}>
-                  <div className="strong small" style={{ lineHeight: 1.35 }}>{t.name}</div>
+                  <div className="strong small" style={{ lineHeight: 1.35, overflowWrap: "anywhere" }}>{t.name}</div>
                   <div className="xs muted" style={{ marginTop: 4 }}>{t.description}</div>
-                  <div className="row" style={{ gap: 6, marginTop: 8 }}><SeverityBadge severity={t.severity} /><TemplateCount q={t.query} />{used && <Badge tone="accent">In use</Badge>}</div>
+                  <div className="row wrap" style={{ gap: 6, marginTop: 8 }}><SeverityBadge severity={t.severity} /><TemplateCount q={t.query} />{used && <Badge tone="accent">In use</Badge>}</div>
                 </div>
               </div>
             );
@@ -141,6 +142,7 @@ function TemplateCount({ q }: { q: string }) {
 
 function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: RuleTemplate; onClose: () => void }) {
   const toast = useToast();
+  const nav = useNavigate();
   const workflows = workflowsSlice.use();
   const [name, setName] = useState(rule?.name ?? template?.name ?? "");
   const [desc, setDesc] = useState(rule?.description ?? template?.description ?? "");
@@ -151,6 +153,9 @@ function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: R
   const [emailDraft, setEmailDraft] = useState("");
   const [slack, setSlack] = useState(rule?.actions.slackChannel ?? "");
   const [wf, setWf] = useState(rule?.actions.ticketWorkflowId ?? "");
+  const [teams, setTeams] = useState(!!rule?.actions.teams);
+  const teamsCfg = focusConfigSlice.use().teams;
+  const teamsReady = !!integrationsSlice.use().find((s) => s.id === "teams")?.connected && teamsCfg.url.configured;
   const [test, setTest] = useState<ReturnType<typeof runQuery> | null>(null);
   const [tplId, setTplId] = useState(rule?.templateId ?? template?.id ?? "");
   const emailOk = (e: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(e);
@@ -172,7 +177,7 @@ function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: R
     if (!name.trim()) { toast("Give the rule a name", "info"); return; }
     if (!parsed.ok) { toast(`Fix the query first: ${parsed.error}`, "info"); return; }
     const pendingEmails = emailDraft.trim() && emailOk(emailDraft.trim()) ? [...emails, emailDraft.trim()] : emails;
-    const actions = { emails: pendingEmails, slackChannel: slack.trim() ? (slack.trim().startsWith("#") ? slack.trim() : `#${slack.trim()}`) : undefined, ticketWorkflowId: wf || undefined };
+    const actions = { emails: pendingEmails, slackChannel: slack.trim() ? (slack.trim().startsWith("#") ? slack.trim() : `#${slack.trim()}`) : undefined, ticketWorkflowId: wf || undefined, teams: teams || undefined };
     const templateId = RULE_TEMPLATES.find((t) => t.id === tplId && t.query === query) ? tplId : undefined;
     if (rule) {
       alertRulesSlice.set((l) => l.map((x) => x.id === rule.id ? { ...x, name: name.trim(), description: desc.trim(), query, severity, schedule, actions, templateId } : x));
@@ -231,6 +236,13 @@ function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: R
         <Field label="Create ticket in workflow" hint={wf ? "A ticket is raised when a new alert opens." : "No ticket is created."}>
           <Select value={wf} onChange={setWf} placeholder="Don't create tickets" options={workflows.map((w) => ({ value: w.id, label: `${w.name} (${w.system} · ${w.project})` }))} />
         </Field>
+      </div>
+      <div className="row" style={{ gap: 14, alignItems: "flex-start" }}>
+        <div className="grow" style={{ minWidth: 0 }}>
+          <div className="strong small">Post to Microsoft Teams</div>
+          <div className="xs muted">{teamsReady ? <>New alerts are posted to <b>{teamsCfg.channel}</b> as an adaptive card.</> : <>Teams is not set up yet. <a className="link" onClick={() => { onClose(); nav("/integrations/teams"); }}>Configure Microsoft Teams</a></>}</div>
+        </div>
+        <Toggle on={teams && teamsReady} label="Post to Microsoft Teams" onChange={(v) => { if (!teamsReady) { toast("Set up Microsoft Teams first", "info"); return; } setTeams(v); }} />
       </div>
       {rule && rule.history.length > 1 && (
         <div className="col" style={{ gap: 6 }}>

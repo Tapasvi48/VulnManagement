@@ -1,7 +1,8 @@
 import { useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } from "recharts";
-import { PageHeader, Card, Kpi, DataTable, Badge, Tag, EmptyState, type Column } from "../../ui/kit";
+import { Card, Kpi, DataTable, Badge, Tag, EmptyState, type Column } from "../../ui/kit";
+import { ScoreBar, TT } from "./common";
 import { Icon } from "../../ui/icons";
 import { assetsSlice, ago, type Asset } from "../../data/core";
 import { frameworksSlice, reqStatus, useQueryCtx, lastRotated, NHI_TYPE_COLORS, AI_PLATFORMS } from "../../data/platform";
@@ -16,7 +17,8 @@ const qs = (o: Record<string, string>) => new URLSearchParams(o).toString();
 /** Identities filter for every AI platform that has at least one NHI (repeated aiPlatform keys are OR-ed). */
 const allAi = (names: string[]) => { const u = new URLSearchParams({ nhi: "1" }); names.forEach((n) => u.append("aiPlatform", n)); return u.toString(); };
 
-export function AiAsmPage() {
+/** Identity & AI tab of the Attack surface page (the former AI ASM dashboard). */
+export function AiIdentityTab() {
   const assets = assetsSlice.use();
   const fws = frameworksSlice.use();
   const ctx = useQueryCtx();
@@ -45,10 +47,14 @@ export function AiAsmPage() {
     const platforms = AI_PLATFORMS.map((p) => ({ name: p, count: ai.filter((a) => a.aiPlatform === p).length })).filter((p) => p.count > 0).sort((a, b) => b.count - a.count);
     const risky = ai.map((a) => {
       const rotatedDays = Math.round((Date.now() - new Date(lastRotated(a)).getTime()) / 86400000);
-      const score = (a.privileged ? 40 : 0) + (a.public ? 25 : 0) + (a.protected === "Unprotected" ? 15 : 0) + (a.managed === "Unmanaged" ? 10 : 0) + Math.min(20, Math.floor(rotatedDays / 20)) + a.criticality * 2;
+      // Exposure out of 100: privilege 35, internet 20, credential age 15, unprotected 10, unmanaged 10, criticality 10.
+      const score = Math.min(100, (a.privileged ? 35 : 0) + (a.public ? 20 : 0) + Math.min(15, Math.floor(rotatedDays / 24)) + (a.protected === "Unprotected" ? 10 : 0) + (a.managed === "Unmanaged" ? 10 : 0) + a.criticality * 2);
       return { a, rotatedDays, score };
     }).sort((x, y) => y.score - x.score);
-    return { nhis, ai, reaching, reachable, failing, fwRisk, typeRows, platforms, risky };
+    const humans = assets.filter((a) => a.class === "UnifiedIdentity" && !a.nhi);
+    const noMfa = humans.filter((a) => a.mfa === false);
+    const staleNhi = nhis.filter((a) => a.privileged && Date.now() - new Date(lastRotated(a)).getTime() > 90 * 86400000);
+    return { nhis, ai, reaching, reachable, failing, fwRisk, typeRows, platforms, risky, humans, noMfa, staleNhi };
   }, [assets, fws, ctx]);
 
   const byPriority = PRIORITY.map((p) => ({ ...p, n: d.failing.filter((f) => (f.priority ?? "none") === p.key).length }));
@@ -57,11 +63,11 @@ export function AiAsmPage() {
   const BLOCKS = 16;
 
   const cols: Column<(typeof d.risky)[number]>[] = [
-    { key: "name", header: "Identity", sort: (r) => r.a.displayName, render: (r) => <span className="row" style={{ gap: 8 }}><Icon name="bot" size={15} style={{ color: "var(--ink-3)" }} /><span className="strong ellipsis" style={{ maxWidth: 280 }}>{r.a.displayName}</span></span> },
+    { key: "name", header: "Identity", sort: (r) => r.a.displayName, render: (r) => <span className="row" style={{ gap: 8, minWidth: 0 }}><Icon name="bot" size={15} style={{ color: "var(--ink-3)", flex: "none" }} /><span className="strong ellipsis" style={{ maxWidth: 260 }} title={r.a.displayName}>{r.a.displayName}</span></span> },
     { key: "type", header: "Type", sort: (r) => r.a.nhiType ?? "", render: (r) => <Tag style={{ borderColor: NHI_TYPE_COLORS[r.a.nhiType ?? "other"] }}>{r.a.nhiType}</Tag> },
     { key: "plat", header: "AI platform", sort: (r) => r.a.aiPlatform ?? "", render: (r) => r.a.aiPlatform },
     { key: "flags", header: "Risk factors", render: (r) => (
-      <span className="row" style={{ gap: 4 }}>
+      <span className="row wrap" style={{ gap: 4 }}>
         {r.a.privileged && <Badge tone="crit">Privileged</Badge>}
         {r.a.public && <Badge tone="high">Internet</Badge>}
         {r.a.managed === "Unmanaged" && <Badge tone="med">Unmanaged</Badge>}
@@ -69,13 +75,17 @@ export function AiAsmPage() {
       </span>
     ) },
     { key: "rot", header: "Last rotated", sort: (r) => r.rotatedDays, render: (r) => <span style={{ color: r.rotatedDays > 90 ? "var(--crit)" : "var(--ink-3)" }}>{ago(lastRotated(r.a))}</span> },
-    { key: "src", header: "Source", render: (r) => <span className="muted">{(r.a.sources as string[]).join(", ")}</span> },
-    { key: "score", header: "Exposure", align: "right", sort: (r) => r.score, render: (r) => <span className="mono num strong">{r.score}</span> },
+    { key: "src", header: "Source", render: (r) => <span className="muted ellipsis" style={{ display: "inline-block", maxWidth: 180 }} title={(r.a.sources as string[]).join(", ")}>{(r.a.sources as string[]).join(", ")}</span> },
+    { key: "score", header: "Exposure (0–100)", align: "right", sort: (r) => r.score, render: (r) => <ScoreBar value={r.score} /> },
   ];
 
   return (
-    <div className="page">
-      <PageHeader title="AI ASM dashboard" actions={<button className="btn" onClick={() => nav("/compliance/ai-asm-nhi")}><Icon name="file" size={16} /> NHI governance framework</button>} />
+    <>
+      <div className="row wrap" style={{ gap: 10 }}>
+        <div className="grow muted small" style={{ minWidth: 240 }}>Non-human identities (service accounts, bots, OAuth apps, roles and secrets) and the AI platforms that use them, with the controls that govern them.</div>
+        <button className="btn" onClick={() => nav(`/assets/identities?${qs({ nhi: "0", mfa: "0" })}`)}><Icon name="user" size={16} /> {d.noMfa.length} humans without MFA</button>
+        <button className="btn" onClick={() => nav("/compliance/ai-asm-nhi")}><Icon name="file" size={16} /> NHI governance framework</button>
+      </div>
 
       <div className="pf-kpi-row">
         <Kpi value={d.nhis.length.toLocaleString()} label="Total NHIs" icon="bot" tone="accent" onClick={() => nav(`/assets/identities?${qs({ nhi: "1" })}`)} />
@@ -83,7 +93,7 @@ export function AiAsmPage() {
         <Kpi value={`${d.fwRisk.length} impacted`} label="Frameworks" icon="file" tone="high" onClick={() => nav("/compliance")} />
         <Kpi value={`${d.failing.length} failing`} label="Controls" icon="triangle" tone="crit" onClick={() => nav("/compliance/ai-asm-nhi")} />
         <Kpi value={`${d.reaching.length} NHIs`} label="Reaching data" icon="database" tone="info" onClick={() => nav(`/assets/identities?${qs({ nhi: "1", privileged: "1" })}`)} />
-        <Kpi value={d.reachable.length} label="Reachable assets" icon="archive" tone="low" onClick={() => nav("/assets/devices")} />
+        <Kpi value={d.reachable.length} label="Reachable prod assets" icon="archive" tone="low" meta={`${d.staleNhi.length} privileged NHIs not rotated in 90 days`} onClick={() => nav("/assets/devices?environment=prod")} />
       </div>
 
       <div className="pf-split">
@@ -151,7 +161,7 @@ export function AiAsmPage() {
                       onClick={(e: { name?: string }) => e?.name && nav(`/assets/identities?${qs({ nhi: "1", nhiType: e.name })}`)} style={{ cursor: "pointer" }}>
                       {d.typeRows.map((t) => <Cell key={t.name} fill={NHI_TYPE_COLORS[t.name] ?? "#9a9aa2"} />)}
                     </Pie>
-                    <Tooltip formatter={(v: number, n: string) => [`${v} identities`, n]} />
+                    <Tooltip {...TT} formatter={(v: number, n: string) => [`${v} identities`, n]} />
                   </PieChart>
                 </ResponsiveContainer>
                 <div className="pf-donut-center"><div><b className="num">{d.typeRows.length}</b><span className="muted small">Groups</span></div></div>
@@ -169,8 +179,9 @@ export function AiAsmPage() {
       </div>
 
       <Card title="Most exposed AI identities" sub="Ranked by privilege, internet exposure, management state and credential age" actions={<span className="muted small">{d.ai.length} AI identities</span>}>
-        <DataTable rows={d.risky} columns={cols} rowKey={(r) => r.a.id} pageSize={8} initialSort={{ key: "score", dir: "desc" }} onRowClick={(r: { a: Asset }) => nav(`/assets?id=${r.a.id}`)} dense />
+        <DataTable rows={d.risky} columns={cols} rowKey={(r) => r.a.id} pageSize={8} initialSort={{ key: "score", dir: "desc" }} onRowClick={(r: { a: Asset }) => nav(`/assets?id=${r.a.id}`)} dense
+          empty={<EmptyState icon="bot" title="No AI identities" body="Connect an identity or cloud integration to discover AI service accounts." />} />
       </Card>
-    </div>
+    </>
   );
 }

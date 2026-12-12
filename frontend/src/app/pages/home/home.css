@@ -51,3 +51,24 @@
 .hm-link { display: flex; align-items: center; gap: 10px; padding: 9px 10px; border-radius: 11px; border: 1px solid var(--line); background: var(--surface); cursor: pointer; text-align: left; min-width: 0; }
 .hm-link:hover { background: var(--surface-2); border-color: var(--line-2); }
 .hm-link-ico { width: 30px; height: 30px; border-radius: 9px; display: grid; place-items: center; flex: none; }
+
+/* ---------- round 2 ---------- */
+.hm-root select option { background: var(--surface); color: var(--ink); }
+.nowrap { white-space: nowrap; }
+.hm-kpi-suffix { font-size: 14px; font-weight: 500; color: var(--ink-3); letter-spacing: 0; margin-left: 2px; }
+.hm-kpis .kpi { min-width: 0; }
+.hm-kpis .kpi .meta { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hm-lobname { max-width: 220px; display: inline-block; }
+
+.hm-month { padding: 14px 16px 16px; display: flex; flex-direction: column; gap: 12px; }
+.hm-month-head { display: flex; align-items: center; gap: 12px; justify-content: space-between; padding: 0 4px; }
+.hm-month-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
+@media (max-width: 1100px) { .hm-month-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 560px) { .hm-month-grid { grid-template-columns: minmax(0, 1fr); } }
+.hm-mstat { display: flex; align-items: flex-start; gap: 12px; padding: 12px 14px; border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); text-align: left; cursor: pointer; min-width: 0; transition: border-color .12s, background .12s; }
+.hm-mstat:hover { border-color: var(--line-2); background: var(--surface); }
+.hm-mstat-ico { width: 32px; height: 32px; border-radius: 9px; display: grid; place-items: center; flex: none; }
+.hm-mstat-body { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.hm-mstat-body b { font-size: 22px; font-weight: 650; letter-spacing: -0.02em; font-family: var(--mono); line-height: 1.25; }
+.hm-mstat-body .xs { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hm-spark { min-width: 0; }

@@ -46,6 +46,15 @@ _DEFAULTS = {
     "crowdstrike_api_base": "crowdstrike_api_base",
     "crowdstrike_client_id": "crowdstrike_client_id",
     "crowdstrike_client_secret": "crowdstrike_client_secret",
+    # Jira remediation channel - see get_jira_config() below.
+    "jira_server": "jira_server",
+    "jira_email": "jira_email",
+    "jira_api_token": "jira_api_token",
+    "jira_project_key": "jira_project_key",
+    "jira_issue_type": "jira_issue_type",
+    "jira_sync_interval_seconds": "jira_sync_interval_seconds",
+    "remediation_channel": "remediation_channel",
+    "teams_webhook_url": "teams_webhook_url",
 }
 
 DEDUP_FIELDS_KEY = "dedup_fields"
@@ -367,8 +376,12 @@ EXPLOIT_INTEL_SECRET_KEYS = (
     "crowdstrike_client_id",
     "crowdstrike_client_secret",
     "servicenow_password",
+    "servicenow_ticket_password",
+    "servicenow_client_secret",
     "tenable_sc_access_key",
     "tenable_sc_secret_key",
+    "jira_api_token",
+    "teams_webhook_url",
 )
 
 
@@ -456,3 +469,77 @@ def get_setting_json(db: Session, key: str):
     """The raw stored value of an app_setting (dict/list/scalar), or None."""
     row = db.get(AppSetting, key)
     return row.value if row is not None else None
+
+
+# ---------------------------------------------------------------------------
+# Jira remediation channel
+# ---------------------------------------------------------------------------
+# Connection settings (server, account email, project, issue type, sync interval), the active
+# remediation channel and the Jira-status -> ticket-status-option mapping. The API token is a
+# secret: it goes through get_secret()/set_secret() under "jira_api_token" and is never part
+# of get_jira_config().
+
+JIRA_TEXT_KEYS = ("jira_server", "jira_email", "jira_project_key", "jira_issue_type")
+JIRA_STATUS_MAP_KEY = "jira_status_map"
+JIRA_SYNC_STATE_KEY = "jira_sync_state"
+REMEDIATION_CHANNELS = ("email", "jira")
+
+
+def get_remediation_channel(db: Session) -> str:
+    """The active remediation channel: the DB value set on the Jira settings page, falling
+    back to the REMEDIATION_CHANNEL env value."""
+    value = str(get_setting(db, "remediation_channel") or "").strip().lower()
+    return value or "email"
+
+
+def get_jira_status_map(db: Session) -> dict[str, str]:
+    """{jira status name (lower-case): ticket status option key}. Empty when not configured -
+    jira_sync then matches by option label/key and the built-in fallback for standard names."""
+    row = db.get(AppSetting, JIRA_STATUS_MAP_KEY)
+    raw = row.value if row is not None and isinstance(row.value, dict) else {}
+    return {
+        str(k).strip().lower(): str(v).strip()
+        for k, v in raw.items()
+        if str(k).strip() and str(v or "").strip()
+    }
+
+
+def set_jira_status_map(db: Session, mapping: dict[str, str]) -> None:
+    clean = {
+        str(k).strip(): str(v).strip()
+        for k, v in (mapping or {}).items()
+        if str(k).strip() and str(v or "").strip()
+    }
+    set_setting(db, JIRA_STATUS_MAP_KEY, clean)
+
+
+def get_jira_config(db: Session) -> dict:
+    """Every non-secret Jira setting, DB value over env default."""
+    config: dict = {key: str(get_setting(db, key) or "").strip() for key in JIRA_TEXT_KEYS}
+    config["jira_server"] = config["jira_server"].rstrip("/")
+    config["jira_issue_type"] = config["jira_issue_type"] or "Task"
+    try:
+        interval = int(get_setting(db, "jira_sync_interval_seconds") or 600)
+    except (TypeError, ValueError):
+        interval = 600
+    config["jira_sync_interval_seconds"] = max(30, interval)
+    config["remediation_channel"] = get_remediation_channel(db)
+    config["jira_status_map"] = get_jira_status_map(db)
+    return config
+
+
+def get_jira_secret(db: Session) -> str:
+    """Raw Jira API token for server-side use only - never put it in a response or a log."""
+    return get_secret(db, "jira_api_token")
+
+
+def set_jira_secret(db: Session, token: str) -> None:
+    set_secret(db, "jira_api_token", token)
+
+
+def clear_jira_secret(db: Session) -> None:
+    clear_secret(db, "jira_api_token")
+
+
+def jira_secret_is_from_db(db: Session) -> bool:
+    return secret_is_from_db(db, "jira_api_token")

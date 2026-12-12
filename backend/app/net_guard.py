@@ -145,3 +145,55 @@ def install_extra_cas(folder: str = "/certs") -> int:
     except Exception:  # noqa: BLE001 - never block startup on this
         logger.exception("Could not load extra root certificates")
         return 0
+
+
+# ---------------------------------------------------------------------------
+# Outbound URL checks for admin-configured integrations
+# ---------------------------------------------------------------------------
+# Every integration that carries credentials (Jira, ServiceNow, CrowdStrike, Teams) is
+# configured with a URL an admin types in. The checks below are the common floor applied
+# before such a URL is stored or called: https only (credentials never travel in clear
+# text), a real host name, no user:password@ part (which would smuggle credentials or
+# disguise the real host), no fragment. Where the service lives on a known set of
+# domains (Microsoft Teams webhooks), the host must also be on that list - the URL is then
+# not a way to make this server call an arbitrary internal address.
+
+
+class UnsafeUrlError(ValueError):
+    """A configured URL failed the outbound checks. The message is safe to show an admin."""
+
+
+def validate_outbound_url(url: str, *, label: str = "URL",
+                          allowed_suffixes: tuple[str, ...] | None = None) -> str:
+    """Returns the URL normalised (stripped, no trailing slash) or raises UnsafeUrlError."""
+    from urllib.parse import urlsplit
+
+    text = (url or "").strip()
+    if not text:
+        raise UnsafeUrlError(f"{label} is empty.")
+    if any(ch in text for ch in ("\n", "\r", "\t", " ")):
+        raise UnsafeUrlError(f"{label} must not contain spaces or line breaks.")
+    try:
+        parts = urlsplit(text)
+        port = parts.port  # raises ValueError on a malformed port
+    except ValueError as exc:
+        raise UnsafeUrlError(f"{label} is not a valid URL.") from exc
+    if parts.scheme.lower() != "https":
+        raise UnsafeUrlError(f"{label} must start with https://")
+    host = (parts.hostname or "").lower().rstrip(".")
+    if not host:
+        raise UnsafeUrlError(f"{label} has no host name.")
+    if parts.username is not None or parts.password is not None or "@" in parts.netloc:
+        raise UnsafeUrlError(f"{label} must not contain a user name or password.")
+    if parts.fragment:
+        raise UnsafeUrlError(f"{label} must not contain a # fragment.")
+    if port is not None and not (0 < port < 65536):
+        raise UnsafeUrlError(f"{label} has an invalid port.")
+    if allowed_suffixes is not None and not any(
+        host == suffix or host.endswith("." + suffix) for suffix in allowed_suffixes
+    ):
+        raise UnsafeUrlError(
+            f"{label} host {host} is not allowed here (expected a host under: "
+            + ", ".join(allowed_suffixes) + ")."
+        )
+    return text.rstrip("/") if not parts.query else text

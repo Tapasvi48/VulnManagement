@@ -125,3 +125,54 @@ def test_plain_to_adf_keeps_lines():
     assert doc["type"] == "doc" and doc["version"] == 1
     texts = [n["text"] for p in doc["content"] for n in p.get("content", []) if n.get("type") == "text"]
     assert texts == ["A", "B"]
+
+
+def test_issue_type_from_the_per_project_createmeta(monkeypatch):
+    calls = []
+
+    def fake_request(method, url, **kwargs):
+        calls.append(url)
+        if url.endswith("/issue/createmeta/VULN/issuetypes"):
+            return _Resp(200, {"issueTypes": [{"id": "1", "name": "Sub-task", "subtask": True},
+                                              {"id": "10001", "name": "Task", "subtask": False}]})
+        return _Resp(201, {"key": "VULN-8"})
+
+    monkeypatch.setattr("app.remediation.jira_client.httpx.request", fake_request)
+    make_client().create_issue(summary="s", description="d", priority_name="High")
+    assert calls[0] == "https://acme.atlassian.net/rest/api/3/issue/createmeta/VULN/issuetypes"
+    assert not any(u.endswith("/rest/api/3/issue/createmeta") for u in calls)  # no legacy fallback needed
+
+
+def test_search_uses_search_jql_with_token_paging(monkeypatch):
+    pages = {None: {"issues": [{"key": "VULN-1"}, {"key": "VULN-2"}], "nextPageToken": "t2"},
+             "t2": {"issues": [{"key": "VULN-3"}], "isLast": True}}
+    seen = []
+
+    def fake_request(method, url, **kwargs):
+        seen.append((url, dict(kwargs.get("params") or {})))
+        return _Resp(200, pages[kwargs["params"].get("nextPageToken")])
+
+    monkeypatch.setattr("app.remediation.jira_client.httpx.request", fake_request)
+    issues = make_client().search("project = VULN")
+    assert [i["key"] for i in issues] == ["VULN-1", "VULN-2", "VULN-3"]
+    assert all(url == "https://acme.atlassian.net/rest/api/3/search/jql" for url, _ in seen)
+    assert seen[1][1]["nextPageToken"] == "t2" and seen[0][1]["jql"] == "project = VULN"
+
+
+@pytest.mark.parametrize("key", ["../../myself", "VULN-1/../../x", "", "VULN"])
+def test_issue_keys_are_validated(monkeypatch, key):
+    monkeypatch.setattr("app.remediation.jira_client.httpx.request",
+                        lambda *a, **k: pytest.fail("no request expected"))
+    with pytest.raises(JiraError):
+        make_client().get_issue(key)
+
+
+def test_comment_and_update(monkeypatch):
+    calls = []
+    monkeypatch.setattr("app.remediation.jira_client.httpx.request",
+                        lambda method, url, **kw: calls.append((method, url, kw)) or _Resp(204, {}))
+    client = make_client()
+    client.add_comment("VULN-1", "hello")
+    client.update_issue("VULN-1", summary="x" * 300, labels=["a"])
+    assert calls[0][0] == "POST" and calls[0][1].endswith("/issue/VULN-1/comment")
+    assert calls[1][0] == "PUT" and len(calls[1][2]["json"]["fields"]["summary"]) == 255

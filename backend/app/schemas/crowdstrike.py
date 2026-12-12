@@ -9,8 +9,17 @@ from pydantic import BaseModel
 from app.schemas.exploit_settings import ApiKeyStatus
 
 
+class CrowdStrikeCloudOut(BaseModel):
+    id: str
+    label: str
+    api_base: str
+
+
 class CrowdStrikeSettingsOut(BaseModel):
     api_base: str
+    # "us-1" / "us-2" / "eu-1" / "us-gov-1" when api_base is one of the four, else None.
+    cloud: str | None = None
+    clouds: list[CrowdStrikeCloudOut] = []
     client_id: ApiKeyStatus
     client_secret: ApiKeyStatus
     use_intel_api: bool
@@ -23,6 +32,8 @@ class CrowdStrikeSettingsUpdate(BaseModel):
     """Write-only patch: a blank/omitted credential means "leave the stored one alone"."""
 
     api_base: str | None = None
+    # Shortcut for api_base: one of the CLOUD_BASE_URLS keys. Wins over api_base when both given.
+    cloud: str | None = None
     client_id: str | None = None
     client_secret: str | None = None
     clear_credentials: bool = False
@@ -78,3 +89,29 @@ class CrowdStrikeCveOut(BaseModel):
 class CrowdStrikeCveListOut(BaseModel):
     total: int
     items: list[CrowdStrikeCveOut]
+
+
+class CrowdStrikeIngestSettings(BaseModel):
+    """Spotlight -> findings ingestion (app/ingestion/crowdstrike_spotlight.py)."""
+
+    enabled: bool = False
+    interval_hours: int = 6
+    default_lob_id: str = ""
+    rules: list[dict] = []
+    device_filter: str = ""
+    max_rows: int = 500000
+
+
+class CrowdStrikeIngestSettingsUpdate(BaseModel):
+    enabled: bool | None = None
+    interval_hours: int | None = None
+    default_lob_id: str | None = None
+    rules: list[dict] | None = None
+    device_filter: str | None = None
+    max_rows: int | None = None
+
+
+class CrowdStrikeIngestOut(BaseModel):
+    settings: CrowdStrikeIngestSettings
+    # Last (or running) ingestion, as written by crowdstrike_spotlight.ingest.
+    state: dict | None = None

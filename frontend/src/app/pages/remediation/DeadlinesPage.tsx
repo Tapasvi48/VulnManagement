@@ -83,7 +83,7 @@ export function DeadlinesPage() {
   const remindList = remind ? recipients(remind.groups, remind.owner) : [];
 
   return (
-    <div className="page">
+    <div className="page rm-page">
       <PageHeader title="SLA deadlines" crumbs={[{ label: "Remediation", to: "/remediation" }]} actions={<>
         <button className="btn sm" onClick={() => copyText(toCsv(shown.map((r) => ({ cve: r.cve, title: r.title, severity: r.severity, owner: r.owner, case: r.caseId ?? "", firstSeen: r.firstSeen.slice(0, 10), due: r.due.slice(0, 10), daysLeft: r.left })))).then((ok) => toast(ok ? `Copied ${shown.length} rows as CSV` : "Clipboard is blocked in this frame"))}><Icon name="copy" size={14} /> Copy as CSV</button>
         <Link className="btn sm" to="/configure/sla"><Icon name="settings" size={14} /> SLA policy</Link>

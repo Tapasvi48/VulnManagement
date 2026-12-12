@@ -1,14 +1,14 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  PageHeader, Kpi, SeverityBadge, DataTable, SearchInput, FilterChip, Seg, Drawer, Menu, Badge, Tag, EmptyState, ConfirmDialog,
+  PageHeader, Kpi, SeverityBadge, DataTable, SearchInput, FilterChip, Seg, Drawer, Badge, Tag, EmptyState, ConfirmDialog,
   useToast, copyText, toCsv, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { ago, fmtDate, personName, useAssetMap, vulnsSlice } from "../../data/core";
+import { ago, fmtDate, personName, useAssetMap, useScoredVulns, riskPct } from "../../data/core";
 import { alertsSlice, alertRulesSlice, addAlertEvent, evaluateRule, ALERT_SEVERITIES, type Alert } from "../../data/platform";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
-import { DropButton, QueryText, SEV_COLOR } from "./common";
+import { DropButton, QueryText, RiskPill, RowMenu, SEV_COLOR } from "./common";
 
 type View = "open" | "snoozed" | "acknowledged" | "dismissed" | "all";
 const ME = "tapasvi@telecomsec.io";
@@ -51,6 +51,20 @@ export function AlertsPage() {
     return c;
   }, [alerts]);
   const ruleName = (id: string) => rules.find((r) => r.id === id)?.name ?? "Deleted rule";
+  const scored = useScoredVulns();
+  /** Highest open-vulnerability risk behind each alert (its own vulnerabilities, else those on its assets). */
+  const maxRisk = useMemo(() => {
+    const byId = new Map(scored.map((v) => [v.id, v]));
+    const open = scored.filter((v) => v.status !== "resolved");
+    const m = new Map<string, number>();
+    alerts.forEach((a) => {
+      let r = 0;
+      if (a.vulnIds.length) a.vulnIds.forEach((id) => { const v = byId.get(id); if (v && v.status !== "resolved") r = Math.max(r, v.score.risk); });
+      else if (a.assetIds.length) { const set = new Set(a.assetIds); open.forEach((v) => { if (v.score.risk > r && v.assetIds.some((x) => set.has(x))) r = v.score.risk; }); }
+      m.set(a.id, r);
+    });
+    return m;
+  }, [alerts, scored]);
 
   const rows = useMemo(() => alerts.filter((a) =>
     (view === "all" || viewOf(a) === view) &&
@@ -67,8 +81,8 @@ export function AlertsPage() {
   const cols: Column<Alert>[] = [
     { key: "sev", header: "Severity", width: 120, sort: (a) => SEV_RANK[a.severity], render: (a) => <span className="row" style={{ gap: 10 }}><span className="pf-sev-strip" style={{ background: SEV_COLOR[a.severity], height: 22 }} /><SeverityBadge severity={a.severity} /></span> },
     { key: "title", header: "Alert", sort: (a) => a.title, render: (a) => (
-      <div style={{ minWidth: 0 }}>
-        <div className="strong ellipsis">{a.title}</div>
+      <div style={{ minWidth: 0, maxWidth: 380 }}>
+        <div className="strong ellipsis" title={a.title}>{a.title}</div>
         <div className="xs faint mono">{a.id}</div>
       </div>
     ) },
@@ -79,12 +93,13 @@ export function AlertsPage() {
         {a.vulnIds.length > 0 && <Tag><Icon name="bug" size={12} /> {a.vulnIds.length}</Tag>}
       </span>
     ) },
+    { key: "risk", header: "Max risk", align: "right", sort: (a) => maxRisk.get(a.id) ?? 0, render: (a) => (maxRisk.get(a.id) ?? 0) > 0 ? <RiskPill risk={maxRisk.get(a.id)!} /> : <span className="faint">—</span> },
     { key: "ticket", header: "Ticket", render: (a) => a.ticketId ? <a className="link mono small" onClick={(e) => { e.stopPropagation(); nav(`/remediation/tickets/${a.ticketId}`); }}>{a.ticketId}</a> : <span className="faint">—</span> },
     { key: "first", header: "First seen", sort: (a) => a.firstSeen, render: (a) => <span className="muted" title={fmtDate(a.firstSeen)}>{ago(a.firstSeen)}</span> },
     { key: "last", header: "Last seen", sort: (a) => a.lastSeen, render: (a) => <span className="muted" title={fmtDate(a.lastSeen)}>{ago(a.lastSeen)}</span> },
     { key: "status", header: "Status", sort: (a) => viewOf(a), render: (a) => <StatusBadge a={a} /> },
     { key: "act", header: "", width: 44, render: (a) => (
-      <Menu items={[
+      <RowMenu items={[
         { label: "Open details", icon: "eye", onClick: () => open(a.id) },
         { label: "Acknowledge", icon: "check", disabled: a.status === "acknowledged", onClick: () => { setAlertStatus([a.id], "acknowledged", "acknowledged the alert"); toast(`${a.id} acknowledged`); } },
         { label: "Snooze 1 day", icon: "clock", disabled: a.status === "dismissed", onClick: () => { snoozeAlert(a.id, 1); toast(`${a.id} snoozed for 1 day`); } },
@@ -98,10 +113,10 @@ export function AlertsPage() {
   ];
 
   return (
-    <div className="page">
+    <div className="page pf-page">
       <PageHeader title="Alerts" actions={<>
         <button className="btn" onClick={async () => {
-          const ok = await copyText(toCsv(rows.map((a) => ({ id: a.id, title: a.title, severity: a.severity, status: viewOf(a), rule: ruleName(a.ruleId), assets: a.assetIds.length, vulnerabilities: a.vulnIds.length, firstSeen: a.firstSeen, lastSeen: a.lastSeen, ticket: a.ticketId ?? "" }))));
+          const ok = await copyText(toCsv(rows.map((a) => ({ id: a.id, title: a.title, severity: a.severity, status: viewOf(a), maxRisk: maxRisk.get(a.id) ? riskPct(maxRisk.get(a.id)!) : "", rule: ruleName(a.ruleId), assets: a.assetIds.length, vulnerabilities: a.vulnIds.length, firstSeen: a.firstSeen, lastSeen: a.lastSeen, ticket: a.ticketId ?? "" }))));
           toast(ok ? `Copied ${rows.length} alerts as CSV` : "Clipboard is not available here", ok ? "copy" : "info");
         }}><Icon name="copy" size={16} /> Copy as CSV</button>
         <button className="btn primary" onClick={() => nav("/alerts/rules")}><Icon name="sliders" size={16} /> Manage rules</button>
@@ -157,18 +172,18 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
   const rules = alertRulesSlice.use();
   const rule = rules.find((r) => r.id === a.ruleId);
   const assetMap = useAssetMap();
-  const vulns = vulnsSlice.use();
+  const vulns = useScoredVulns();
   const nav = useNavigate();
   const toast = useToast();
   const [ticketOpen, setTicketOpen] = useState(false);
   const [confirmDismiss, setConfirmDismiss] = useState(false);
   const [showAll, setShowAll] = useState<{ assets: boolean; vulns: boolean }>({ assets: false, vulns: false });
   const assets = a.assetIds.map((id) => assetMap.get(id)).filter(Boolean) as NonNullable<ReturnType<typeof assetMap.get>>[];
-  const vl = a.vulnIds.map((id) => vulns.find((v) => v.id === id)).filter(Boolean) as typeof vulns;
+  const vl = (a.vulnIds.map((id) => vulns.find((v) => v.id === id)).filter(Boolean) as typeof vulns).sort((x, y) => y.score.risk - x.score.risk);
   const v = viewOf(a);
 
   return (
-    <Drawer open onClose={onClose} wide title={<span className="row" style={{ gap: 10 }}><SeverityBadge severity={a.severity} />{a.title}</span>}
+    <Drawer open onClose={onClose} wide title={<span className="row" style={{ gap: 10, minWidth: 0 }}><SeverityBadge severity={a.severity} /><span className="ellipsis" title={a.title}>{a.title}</span></span>}
       sub={<span className="row" style={{ gap: 8 }}><span className="mono">{a.id}</span>·<StatusBadge a={a} />{a.acknowledgedBy && a.status === "acknowledged" && <span>by {personName(a.acknowledgedBy)}</span>}</span>}>
       <div className="row wrap" style={{ gap: 8 }}>
         {a.status !== "acknowledged" && <button className="btn primary" onClick={() => { setAlertStatus([a.id], "acknowledged", "acknowledged the alert"); toast(`${a.id} acknowledged`); }}><Icon name="check" size={16} /> Acknowledge</button>}
@@ -221,14 +236,15 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
       {vl.length > 0 && (
         <div className="col" style={{ gap: 8 }}>
           <div className="section-label">Matched vulnerabilities ({vl.length})</div>
-          <div className="card flat" style={{ overflow: "hidden" }}>
+          <div className="card flat tbl-wrap" style={{ overflowX: "auto" }}>
             <table className="tbl">
-              <thead><tr><th>Vulnerability</th><th>Severity</th><th>KEV</th><th style={{ textAlign: "right" }}>Assets</th></tr></thead>
+              <thead><tr><th>Vulnerability</th><th>Severity</th><th>Risk</th><th>KEV</th><th style={{ textAlign: "right" }}>Assets</th></tr></thead>
               <tbody>
                 {(showAll.vulns ? vl : vl.slice(0, 10)).map((x) => (
                   <tr key={x.id} className="clickable" onClick={() => nav(`/vulnerabilities/${x.id}`)}>
-                    <td><div className="strong mono small">{x.cve}</div><div className="xs muted ellipsis" style={{ maxWidth: 360 }}>{x.title}</div></td>
+                    <td style={{ maxWidth: 380 }}><div className="strong mono small">{x.cve}</div><div className="xs muted ellipsis" title={x.title}>{x.title}</div></td>
                     <td><SeverityBadge severity={x.severity} /></td>
+                    <td><RiskPill risk={x.score.risk} /></td>
                     <td>{x.kev ? <Badge tone="crit">KEV</Badge> : <span className="faint">—</span>}</td>
                     <td className="num" style={{ textAlign: "right" }}>{x.assetIds.length}</td>
                   </tr>
@@ -245,8 +261,8 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
         {[...a.events].reverse().map((e) => (
           <div key={e.id} className="row" style={{ alignItems: "flex-start", gap: 10 }}>
             <span className="status-dot" style={{ background: e.actor === "system" ? "var(--ink-4)" : "var(--accent)", marginTop: 7 }} />
-            <div className="grow small"><span className="strong">{e.actor === "system" ? "System" : personName(e.actor)}</span> {e.text}</div>
-            <span className="xs faint">{ago(e.at)}</span>
+            <div className="grow small" style={{ minWidth: 0, overflowWrap: "anywhere" }}><span className="strong">{e.actor === "system" ? "System" : personName(e.actor)}</span> {e.text}</div>
+            <span className="xs faint" style={{ whiteSpace: "nowrap" }}>{ago(e.at)}</span>
           </div>
         ))}
       </div>

@@ -10,6 +10,8 @@ export const RAIL: RailItem[] = [
   { label: "Vulnerabilities", to: "/vulnerabilities", icon: "alert", match: ["/vulnerabilities"], tour: "rail-vulns" },
   { label: "Remediation", to: "/remediation", icon: "checkCircle", match: ["/remediation"], tour: "rail-remediation" },
   { label: "Lines of business", to: "/lobs", icon: "building", match: ["/lobs"] },
+  { label: "Network inventory", to: "/inventory", icon: "server", match: ["/inventory"] },
+  { label: "External ASM", to: "/easm", icon: "globe", match: ["/easm"] },
   { label: "Integrations", to: "/integrations", icon: "flow", match: ["/integrations"] },
-  { label: "AI ASM", to: "/ai-asm", icon: "bot", match: ["/ai-asm"] },
+  { label: "Attack surface", to: "/attack-surface", icon: "target", match: ["/ai-asm", "/attack-surface"] },
 ];

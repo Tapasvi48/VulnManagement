@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { ResponsiveContainer, ComposedChart, Area, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, PieChart, Pie, Cell } from "recharts";
 import { Icon } from "../../ui/icons";
 import { EmptyState, cx } from "../../ui/kit";
+import { riskPct } from "../../data/core";
 import type { WData, SeriesDef } from "./catalog";
 
 export const tooltipProps = {
@@ -13,12 +14,12 @@ export const tooltipProps = {
 };
 const axis = { stroke: "var(--line-2)", tickLine: false, axisLine: false, tick: { fill: "var(--ink-3)", fontSize: 11 } } as const;
 
-export function Legend({ items }: { items: { label: string; color: string; value?: ReactNode }[] }) {
+export function Legend({ items }: { items: { label: string; color: string; value?: ReactNode; dashed?: boolean }[] }) {
   return (
     <div className="row wrap in-legend">
       {items.map((i) => (
-        <span key={i.label} className="row" style={{ gap: 6 }}>
-          <span className="in-swatch" style={{ background: i.color }} />
+        <span key={i.label} className="row" style={{ gap: 6, minWidth: 0 }}>
+          <span className={cx("in-swatch", i.dashed && "dashed")} style={i.dashed ? { borderColor: i.color } : { background: i.color }} />
           <span className="muted small">{i.label}</span>
           {i.value !== undefined && <span className="small strong num">{i.value}</span>}
         </span>
@@ -27,15 +28,22 @@ export function Legend({ items }: { items: { label: string; color: string; value
   );
 }
 
-export function SeriesChart({ data, xKey, series, stacked, yMax, unit, height = 240, legend = true }: { data: Record<string, string | number>[]; xKey: string; series: SeriesDef[]; stacked?: boolean; yMax?: number; unit?: string; height?: number; legend?: boolean }) {
+const compactNum = (v: number) => (Math.abs(v) >= 10000 ? `${Math.round(v / 1000)}K` : Math.abs(v) >= 1000 ? `${(v / 1000).toFixed(1).replace(/\.0$/, "")}K` : String(v));
+
+export function SeriesChart({ data, xKey, series, stacked, yMax, unit, tipSuffix, totals, height = 240, legend = true }: { data: Record<string, string | number | null>[]; xKey: string; series: SeriesDef[]; stacked?: boolean; yMax?: number; unit?: string; tipSuffix?: string; totals?: Record<string, string>; height?: number; legend?: boolean }) {
   const gid = "g" + useId().replace(/[^a-zA-Z0-9]/g, "");
   const many = data.length > 14;
+  // long category labels (line of business, OEM) are cut on the axis; the tooltip shows them whole
+  const maxChars = data.length > 8 ? 9 : data.length > 5 ? 12 : 18;
+  const tick = (v: string | number) => { const s = String(v); return s.length > maxChars ? s.slice(0, maxChars - 1) + "…" : s; };
+  const suffix = tipSuffix ?? unit ?? "";
+  if (!data.length) return <EmptyState icon="activity" title="No data in this range" body="Widen the date range or clear a filter." />;
   return (
-    <div className="col" style={{ gap: 6 }}>
-      {legend && series.length > 1 && <Legend items={series.map((s) => ({ label: s.label, color: s.color }))} />}
-      <div style={{ height }}>
+    <div className="col in-chart" style={{ gap: 6 }}>
+      {legend && (series.length > 1 || totals) && <Legend items={series.map((s) => ({ label: s.label, color: s.color, dashed: s.dashed, value: totals?.[s.key] }))} />}
+      <div style={{ height, minWidth: 0 }}>
         <ResponsiveContainer width="100%" height="100%">
-          <ComposedChart data={data} margin={{ top: 8, right: 8, left: -14, bottom: 0 }} barGap={2} barCategoryGap={many ? "18%" : "28%"}>
+          <ComposedChart data={data} margin={{ top: 8, right: 8, left: -10, bottom: 0 }} barGap={2} barCategoryGap={many ? "18%" : "28%"}>
             <defs>
               {series.filter((s) => s.as === "area").map((s) => (
                 <linearGradient key={s.key} id={`${gid}-${s.key}`} x1="0" y1="0" x2="0" y2="1">
@@ -44,15 +52,16 @@ export function SeriesChart({ data, xKey, series, stacked, yMax, unit, height = 
                 </linearGradient>
               ))}
             </defs>
-            <CartesianGrid vertical={false} strokeDasharray="3 3" />
-            <XAxis dataKey={xKey} {...axis} interval="preserveStartEnd" minTickGap={24} />
-            <YAxis {...axis} width={44} domain={yMax ? [0, yMax] : [0, "auto"]} allowDecimals={!!yMax && yMax <= 10} tickFormatter={(v: number) => `${v}${unit ?? ""}`} />
-            <Tooltip {...tooltipProps} cursor={series.some((s) => s.as === "bar") ? { fill: "var(--surface-2)" } : { stroke: "var(--line-2)" }} formatter={(v: number) => `${Number.isInteger(v) ? v.toLocaleString() : v.toFixed(2)}${unit ?? ""}`} />
+            <CartesianGrid vertical={false} strokeDasharray="3 3" stroke="var(--line)" />
+            <XAxis dataKey={xKey} {...axis} interval={data.length <= 12 ? 0 : "preserveStartEnd"} minTickGap={many ? 24 : 4} tickFormatter={tick} />
+            <YAxis {...axis} width={44} domain={yMax ? [0, yMax] : [0, "auto"]} allowDecimals={false} tickFormatter={(v: number) => `${compactNum(v)}${unit ?? ""}`} />
+            <Tooltip {...tooltipProps} cursor={series.some((s) => s.as === "bar") ? { fill: "var(--surface-2)" } : { stroke: "var(--line-2)" }}
+              formatter={(v: unknown) => (typeof v !== "number" ? "—" : `${Number.isInteger(v) ? v.toLocaleString() : v.toFixed(1)}${suffix}`)} />
             {series.map((s, i) => s.as === "area"
-              ? <Area key={s.key} type="monotone" dataKey={s.key} name={s.label} stroke={s.color} strokeWidth={2} fill={`url(#${gid}-${s.key})`} dot={false} activeDot={{ r: 4 }} />
+              ? <Area key={s.key} type="monotone" dataKey={s.key} name={s.label} stroke={s.color} strokeWidth={2} fill={`url(#${gid}-${s.key})`} dot={false} activeDot={{ r: 4 }} isAnimationActive={false} />
               : s.as === "line"
-                ? <Line key={s.key} type="monotone" dataKey={s.key} name={s.label} stroke={s.color} strokeWidth={2} dot={false} activeDot={{ r: 4 }} />
-                : <Bar key={s.key} dataKey={s.key} name={s.label} fill={s.color} stackId={stacked ? "s" : undefined} maxBarSize={many ? 14 : 34}
+                ? <Line key={s.key} type="monotone" dataKey={s.key} name={s.label} stroke={s.color} strokeWidth={2} strokeDasharray={s.dashed ? "5 4" : undefined} dot={data.length <= 14 ? { r: 2.5, fill: s.color, strokeWidth: 0 } : false} activeDot={{ r: 4 }} connectNulls isAnimationActive={false} />
+                : <Bar key={s.key} dataKey={s.key} name={s.label} fill={s.color} stackId={stacked ? "s" : undefined} maxBarSize={many ? 14 : 34} isAnimationActive={false}
                   radius={stacked ? (i === series.length - 1 ? [4, 4, 0, 0] : [0, 0, 0, 0]) : [4, 4, 0, 0]} />)}
           </ComposedChart>
         </ResponsiveContainer>
@@ -95,14 +104,14 @@ export function Donut({ items, center, size = 168, onPick }: { items: { name: st
   );
 }
 
-export function HBars({ items, max, onPick, compact }: { items: { name: string; value: number; color?: string; link?: string; display?: string }[]; max?: number; onPick?: (link: string) => void; compact?: boolean }) {
+export function HBars({ items, max, onPick, compact, empty }: { items: { name: string; value: number; color?: string; link?: string; display?: string; hint?: string }[]; max?: number; onPick?: (link: string) => void; compact?: boolean; empty?: string }) {
   const m = max ?? Math.max(1, ...items.map((i) => i.value));
-  if (!items.length) return <EmptyState icon="kanban" title="No data yet" />;
+  if (!items.length) return <EmptyState icon="kanban" title={empty ?? "No data yet"} />;
   return (
     <div className="col" style={{ gap: compact ? 6 : 8 }}>
       {items.map((i) => (
-        <button key={i.name} className={cx("in-hbar", i.link && onPick && "click")} onClick={() => i.link && onPick?.(i.link)} disabled={!i.link || !onPick}>
-          <span className="in-hbar-name ellipsis" title={i.name}>{i.name}</span>
+        <button key={i.name} className={cx("in-hbar", i.link && onPick && "click")} onClick={() => i.link && onPick?.(i.link)} disabled={!i.link || !onPick} title={i.hint ?? `${i.name}: ${i.display ?? i.value.toLocaleString()}`}>
+          <span className="in-hbar-name ellipsis">{i.name}</span>
           <span className="in-hbar-track"><span style={{ width: `${Math.max(1.5, (i.value / m) * 100)}%`, background: i.color ?? "var(--accent)" }} /></span>
           <span className="in-hbar-val num">{i.display ?? i.value.toLocaleString()}</span>
         </button>
@@ -163,8 +172,8 @@ export function Markdown({ text, onLink }: { text: string; onLink?: (to: string)
 export function KpiBody({ d }: { d: Extract<WData, { kind: "kpi" }> }) {
   return (
     <div className="row" style={{ alignItems: "flex-start", gap: 12 }}>
-      <div className="grow">
-        <div className="in-kpi-val num">{d.value}</div>
+      <div className="grow" style={{ minWidth: 0 }}>
+        <div className="in-kpi-val num">{d.value}{d.suffix && <span className="in-kpi-suffix">{d.suffix === "%" ? "%" : ` ${d.suffix}`}</span>}</div>
         {d.meta && <div className="muted small" style={{ marginTop: 6 }}>{d.meta}</div>}
         {d.delta && (
           <div className="small strong" style={{ marginTop: 6, color: d.delta.good ? "var(--low)" : "var(--crit)" }}>
@@ -182,11 +191,65 @@ export function TableBody({ d, onPick }: { d: Extract<WData, { kind: "table" }>;
   return (
     <div className="tbl-wrap in-table">
       <table className="tbl">
-        <thead><tr>{d.columns.map((c) => <th key={c.label} style={{ textAlign: c.align }}>{c.label}</th>)}</tr></thead>
+        <thead><tr>{d.columns.map((c) => <th key={c.label} style={{ textAlign: c.align, width: c.width, whiteSpace: "nowrap" }}>{c.label}</th>)}</tr></thead>
         <tbody>
           {d.rows.map((r) => (
             <tr key={r.key} className={cx(r.link && "clickable")} onClick={() => r.link && onPick(r.link)}>
               {r.cells.map((cell, i) => <td key={i} style={{ textAlign: d.columns[i]?.align }}>{cell}</td>)}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+    </div>
+  );
+}
+
+/** Risk out of 100 (input 0-1): a short bar and the mono score. */
+export function RiskScore({ value, width = 64 }: { value: number; width?: number }) {
+  const r = riskPct(value);
+  const c = r >= 80 ? "var(--crit)" : r >= 60 ? "var(--high)" : r >= 40 ? "#d4a106" : "var(--low)";
+  return (
+    <span className="row nowrap" style={{ gap: 8 }} title={`Risk ${r} out of 100`}>
+      <span className="progress" style={{ width, flex: "none" }}><div style={{ width: `${r}%`, background: c }} /></span>
+      <span className="mono small num strong" style={{ minWidth: 22, textAlign: "right" }}>{r}</span>
+    </span>
+  );
+}
+
+/** Done and in-review share of a partner's tickets. */
+export function PartnerProgress({ done, review, total }: { done: number; review: number; total: number }) {
+  const p = (n: number) => (total ? (n / total) * 100 : 0);
+  return (
+    <span className="row nowrap" style={{ gap: 8 }} title={`${done} done, ${review} in review, ${total - done - review} open of ${total}`}>
+      <span className="in-stackbar"><span style={{ width: `${p(done)}%`, background: "var(--low)" }} /><span style={{ width: `${p(review)}%`, background: "var(--violet)" }} /></span>
+      <span className="small num strong" style={{ minWidth: 34, textAlign: "right" }}>{Math.round(p(done))}%</span>
+    </span>
+  );
+}
+
+/** Rows × columns heatmap; cell shade follows the column color and the cell's share of the max. */
+export function Heatmap({ d, onPick }: { d: Extract<WData, { kind: "heatmap" }>; onPick?: (to: string) => void }) {
+  if (!d.rows.length) return <EmptyState icon="grid" title={d.empty ?? "No data"} />;
+  const max = Math.max(1, ...d.rows.flatMap((r) => r.cells));
+  return (
+    <div className="in-heat-wrap">
+      <table className="in-heat">
+        <thead><tr><th />{d.cols.map((c) => <th key={c.name}>{c.name}</th>)}<th className="in-heat-total">Total</th></tr></thead>
+        <tbody>
+          {d.rows.map((r) => (
+            <tr key={r.name} className={cx(r.link && onPick && "click")} onClick={() => r.link && onPick?.(r.link)}>
+              <th scope="row"><span className="ellipsis" title={r.name}>{r.name}</span></th>
+              {r.cells.map((v, i) => {
+                const share = v / max;
+                const mix = v ? Math.round(12 + share * 78) : 0;
+                return (
+                  <td key={i} title={`${r.name} · ${d.cols[i].name}: ${v.toLocaleString()}`}
+                    style={{ background: v ? `color-mix(in srgb, ${d.cols[i].color} ${mix}%, var(--surface))` : "var(--surface-2)", color: mix > 55 ? d.cols[i].ink ?? "#fff" : v ? "var(--ink)" : "var(--ink-4)" }}>
+                    {v.toLocaleString()}
+                  </td>
+                );
+              })}
+              <td className="in-heat-total num">{r.cells.reduce((a, b) => a + b, 0).toLocaleString()}</td>
             </tr>
           ))}
         </tbody>
@@ -201,8 +264,9 @@ export function WidgetBody({ d, note, height = 240, onLink }: { d: WData; note?:
   const go = onLink ?? ((to: string) => nav(to));
   switch (d.kind) {
     case "kpi": return <KpiBody d={d} />;
-    case "series": return <SeriesChart data={d.data} xKey={d.xKey} series={d.series} stacked={d.stacked} yMax={d.yMax} unit={d.unit} height={height} />;
-    case "hbar": return <HBars items={d.items} max={d.max} onPick={go} />;
+    case "series": return <SeriesChart data={d.data} xKey={d.xKey} series={d.series} stacked={d.stacked} yMax={d.yMax} unit={d.unit} tipSuffix={d.tipSuffix} totals={d.totals} height={height} />;
+    case "hbar": return <HBars items={d.items} max={d.max} onPick={go} empty={d.empty} />;
+    case "heatmap": return <Heatmap d={d} onPick={go} />;
     case "donut": return <Donut items={d.items} center={d.center} onPick={go} />;
     case "table": return <TableBody d={d} onPick={go} />;
     case "note": return <Markdown text={note ?? ""} onLink={go} />;

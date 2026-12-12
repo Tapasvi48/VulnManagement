@@ -5,32 +5,37 @@
 import { useCallback, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
-  assetsSlice, casesSlice, findingsSlice, lobsSlice, riskSlice, useScoredVulns, useAssetMap, portfolioRisk,
+  assetsSlice, casesSlice, findingsSlice, lobsSlice, riskSlice, useScoredVulns, useAssetMap, riskPct,
   ago, compact, personName, PEOPLE, SOURCES, SEV_ORDER, STATUS_LABEL, CASE_STATUS_LABEL, RESOLUTION_LABEL,
   type Asset, type Finding, type Lob, type RemediationCase, type ScoredVuln, type Severity, type VulnStatus,
 } from "../../data/core";
-import { linkTicket } from "../../data/vulns";
+import { linkTicket, portfolioRiskPct } from "../../data/vulns";
 import { completeStep } from "../../shell/onboarding";
 import { Icon } from "../../ui/icons";
 import {
-  PageHeader, Kpi, Tabs, SearchInput, FilterChip, DataTable, CvssPill, SeverityBadge, RiskBar, Popover, Badge,
+  PageHeader, Kpi, Tabs, SearchInput, FilterChip, DataTable, CvssPill, SeverityBadge, Popover, Badge,
   copyText, toCsv, cx, useToast, useLocalState, type Column,
 } from "../../ui/kit";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
 import { Sankey, type SankeyData } from "./Sankey";
-import { AssignPopover, Person, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
+import { AssignPopover, Person, RiskMeter, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
+import { Trends } from "./Trends";
 
-type Tab = "vulnerabilities" | "unified" | "prioritized" | "remediation";
-const TABS: Tab[] = ["vulnerabilities", "unified", "prioritized", "remediation"];
+type Tab = "vulnerabilities" | "unified" | "prioritized" | "remediation" | "trends";
+const TABS: Tab[] = ["vulnerabilities", "unified", "prioritized", "remediation", "trends"];
 
 interface Filters {
   search: string; source: string[]; cvss: string[]; severity: string[]; status: string[]; kev: string[]; lob: string[]; assignee: string[];
+  oem: string[]; nodeType: string[];
   // remediation tab
   priority: string[]; caseStatus: string[]; owner: string[];
 }
-const EMPTY: Filters = { search: "", source: [], cvss: [], severity: [], status: [], kev: [], lob: [], assignee: [], priority: [], caseStatus: [], owner: [] };
+const EMPTY: Filters = { search: "", source: [], cvss: [], severity: [], status: [], kev: [], lob: [], assignee: [], oem: [], nodeType: [], priority: [], caseStatus: [], owner: [] };
+const UNKNOWN = "Unknown";
+const assetOem = (a?: Asset) => a?.oem || UNKNOWN;
+const assetNode = (a?: Asset) => a?.nodeType || UNKNOWN;
 const CVSS_BUCKETS = [
   { value: "9", label: "9.0 – 10.0", lo: 9, hi: 10 },
   { value: "7", label: "7.0 – 8.9", lo: 7, hi: 8.95 },
@@ -57,6 +62,8 @@ function parseParams(search: string, lobs: Lob[]): { tab?: Tab; filters: Filters
       lob: list("lob").map((x) => lobs.find((l) => l.id === x || l.name.toLowerCase() === x.toLowerCase())?.name ?? x),
       source: list("source"),
       assignee: list("assignee"),
+      oem: list("oem"),
+      nodeType: list("nodeType").concat(list("node")),
       priority: list("priority").map(cap),
     },
   };
@@ -82,7 +89,7 @@ export function VulnsPage() {
   const [selected, setSelected] = useState<string[]>([]);
   const [drawer, setDrawer] = useState<string | null>(null);
   const [sankeyOpen, setSankeyOpen] = useLocalState("vx.sankeyOpen", true);
-  const [hiddenCols, setHiddenCols] = useLocalState<string[]>("vx.hiddenCols", []);
+  const [hiddenCols, setHiddenCols] = useLocalState<string[]>("vx.hiddenCols.v2", []);
   const [statusOpen, setStatusOpen] = useState(false);
   const [ticket, setTicket] = useState<{ vulnIds?: string[]; assetIds?: string[]; caseId?: string; title?: string } | null>(null);
   const [excOpen, setExcOpen] = useState(false);
@@ -125,10 +132,11 @@ export function VulnsPage() {
     return { crit, critPrio, critNoPlan, sankey, bySource };
   }, [openFindings, prioritizedAll, vulnById, caseById, scored.length, activeCases.length]);
 
-  const risk = useMemo(() => portfolioRisk(scored), [scored]);
+  const risk = useMemo(() => portfolioRiskPct(scored), [scored]);
+  const thr = riskPct(cfg.threshold);
 
   /* ---------- filtering ---------- */
-  const matchVuln = useCallback((v: ScoredVuln, opts: { skipSource?: boolean; extraText?: string } = {}) => {
+  const matchVuln = useCallback((v: ScoredVuln, opts: { skipSource?: boolean; extraText?: string; asset?: Asset } = {}) => {
     if (f.search) {
       const q = f.search.toLowerCase();
       const hay = `${v.title} ${v.cve} ${v.vendor} ${v.product} ${v.cwe} ${opts.extraText ?? ""}`.toLowerCase();
@@ -139,10 +147,23 @@ export function VulnsPage() {
     if (f.severity.length && !f.severity.includes(v.severity)) return false;
     if (f.status.length && !f.status.includes(v.status)) return false;
     if (f.kev.length && !((f.kev.includes("kev") && v.kev) || (f.kev.includes("nokev") && !v.kev))) return false;
-    if (f.lob.length && !f.lob.includes(v.lob)) return false;
     if (f.assignee.length && !f.assignee.includes(v.assignee ?? "__none")) return false;
+    if (opts.asset) return assetOk(opts.asset, v);
+    if (f.lob.length || f.oem.length || f.nodeType.length) {
+      // line of business, OEM and node type must all hold on the same affected asset
+      const as = v.assetIds.map((id) => assetMap.get(id)).filter(Boolean) as Asset[];
+      if (!as.length) return (!f.lob.length || f.lob.includes(v.lob)) && !f.oem.length && !f.nodeType.length;
+      if (!as.some((a) => assetOk(a, v))) return false;
+    }
     return true;
-  }, [f]);
+  }, [f, assetMap]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  function assetOk(a: Asset, v: ScoredVuln) {
+    if (f.lob.length && !f.lob.includes(a.lob || v.lob)) return false;
+    if (f.oem.length && !f.oem.includes(assetOem(a))) return false;
+    if (f.nodeType.length && !f.nodeType.includes(assetNode(a))) return false;
+    return true;
+  }
 
   const findingRows = useMemo<FRow[]>(() => {
     if (tab !== "vulnerabilities") return [];
@@ -151,7 +172,7 @@ export function VulnsPage() {
       const v = vulnById.get(x.vulnId); if (!v) continue;
       if (f.source.length && !f.source.includes(x.source)) continue;
       const a = assetMap.get(x.assetId);
-      if (!matchVuln(v, { skipSource: true, extraText: a?.displayName })) continue;
+      if (!matchVuln(v, { skipSource: true, extraText: `${a?.displayName ?? ""} ${a?.oem ?? ""} ${a?.nodeType ?? ""}`, asset: a })) continue;
       out.push({ id: x.id, f: x, v, a });
     }
     return out;
@@ -190,6 +211,20 @@ export function VulnsPage() {
   const filtersActive = JSON.stringify({ ...f }) !== JSON.stringify(EMPTY);
 
   /* ---------- columns ---------- */
+  const assetDims = useMemo(() => {
+    const m = new Map<string, { oem: string[]; node: string[] }>();
+    for (const v of scored) {
+      const oem = new Map<string, number>(), node = new Map<string, number>();
+      for (const id of v.assetIds) { const a = assetMap.get(id); if (!a) continue; oem.set(assetOem(a), (oem.get(assetOem(a)) ?? 0) + 1); node.set(assetNode(a), (node.get(assetNode(a)) ?? 0) + 1); }
+      const order = (x: Map<string, number>) => [...x.entries()].sort((p, q) => q[1] - p[1]).map(([k]) => k);
+      m.set(v.id, { oem: order(oem), node: order(node) });
+    }
+    return m;
+  }, [scored, assetMap]);
+  const multi = (vals: string[] | undefined) => {
+    if (!vals?.length) return <span className="faint">—</span>;
+    return <span className="vx-cellmulti" title={vals.join(", ")}><span className="ellipsis">{vals[0]}</span>{vals.length > 1 && <span className="chip-count">+{vals.length - 1}</span>}</span>;
+  };
   const vulnCell = (v: ScoredVuln) => (
     <span className="row" style={{ gap: 8, maxWidth: 340 }}><VulnIcon v={v} /><span className="ellipsis strong-ish" title={v.title}>{v.title}</span></span>
   );
@@ -197,7 +232,7 @@ export function VulnsPage() {
     { key: "cve", header: "CVE", render: (r) => <span className="mono small">{get(r).cve}</span>, sort: (r) => get(r).cve, width: 150 },
     { key: "cvss", header: "CVSS", render: (r) => <CvssPill score={get(r).cvss} />, sort: (r) => get(r).cvss, width: 80 },
     { key: "severity", header: "Severity", render: (r) => <SeverityBadge severity={get(r).severity} />, sort: (r) => SEV_ORDER[get(r).severity as Severity], width: 100 },
-    { key: "risk", header: "Risk", render: (r) => <RiskBar value={get(r).score.risk} width={56} />, sort: (r) => get(r).score.risk, width: 120 },
+    { key: "risk", header: "Risk /100", render: (r) => <RiskMeter value={get(r).score.risk} width={52} />, sort: (r) => get(r).score.risk, width: 120 },
     { key: "epss", header: "EPSS", render: (r) => <span className="mono small">{(get(r).epss * 100).toFixed(1)}%</span>, sort: (r) => get(r).epss, width: 80 },
     { key: "kev", header: "KEV", render: (r) => (get(r).kev ? <Badge tone="pink">KEV</Badge> : <span className="faint">—</span>), sort: (r) => (get(r).kev ? 1 : 0), width: 70 },
   ];
@@ -212,7 +247,9 @@ export function VulnsPage() {
   const findingCols: Column<FRow>[] = [
     { key: "title", header: "Vulnerability", render: (r) => vulnCell(r.v), sort: (r) => r.v.title, width: 340 },
     common((r: FRow) => r.v)[0],
-    { key: "asset", header: "Asset", render: (r) => <span className="row" style={{ gap: 6 }}><Icon name="server" size={14} style={{ color: "var(--ink-4)" }} /><span className="ellipsis">{r.a?.displayName ?? r.f.assetId}</span>{r.a?.public && <span title="Internet-exposed" style={{ color: "var(--high)", display: "inline-flex" }}><Icon name="globe" size={13} /></span>}</span>, sort: (r) => r.a?.displayName ?? "", width: 190 },
+    { key: "asset", header: "Asset", render: (r) => <span className="row" style={{ gap: 6 }}><Icon name="server" size={14} style={{ color: "var(--ink-4)" }} /><span className="ellipsis" title={r.a?.displayName ?? r.f.assetId}>{r.a?.displayName ?? r.f.assetId}</span>{r.a?.public && <span title="Internet-exposed" style={{ color: "var(--high)", display: "inline-flex" }}><Icon name="globe" size={13} /></span>}</span>, sort: (r) => r.a?.displayName ?? "", width: 190 },
+    { key: "nodeType", header: "Node type", render: (r) => <span className="ellipsis vx-cell" title={assetNode(r.a)}>{assetNode(r.a)}</span>, sort: (r) => assetNode(r.a), width: 130 },
+    { key: "oem", header: "OEM", render: (r) => <span className="ellipsis vx-cell" title={assetOem(r.a)}>{assetOem(r.a)}</span>, sort: (r) => assetOem(r.a), width: 110 },
     { key: "sources", header: "Sources", render: (r) => <SourceTag source={r.f.source} />, sort: (r) => r.f.source, width: 130 },
     ...common((r: FRow) => r.v).slice(1),
     ...tail((r: FRow) => r.v, (r: FRow) => r.f.detectedAt),
@@ -222,11 +259,13 @@ export function VulnsPage() {
     common((v: ScoredVuln) => v)[0],
     { key: "sources", header: "Sources", render: (v) => <SourceList sources={v.sources} />, sort: (v) => v.sources.length, width: 200 },
     { key: "assets", header: "Assets", render: (v) => <span className="num">{v.assetIds.length}</span>, sort: (v) => v.assetIds.length, width: 70, align: "right" },
+    { key: "nodeType", header: "Node type", render: (v) => multi(assetDims.get(v.id)?.node), sort: (v) => assetDims.get(v.id)?.node[0] ?? "~", width: 140 },
+    { key: "oem", header: "OEM", render: (v) => multi(assetDims.get(v.id)?.oem), sort: (v) => assetDims.get(v.id)?.oem[0] ?? "~", width: 120 },
     ...common((v: ScoredVuln) => v).slice(1),
     ...tail((v: ScoredVuln) => v, (v: ScoredVuln) => v.firstSeen),
   ];
-  const OPTIONAL = ["epss", "kev", "lob", "assets", "asset"];
-  const DEFAULT_HIDDEN = ["epss", "kev", "lob"];
+  const OPTIONAL = ["epss", "kev", "lob", "assets", "asset", "oem", "nodeType"];
+  const DEFAULT_HIDDEN = ["epss", "kev", "lob", "oem"];
   const isHidden = (k: string) => (hiddenCols.length ? hiddenCols.includes(k) : DEFAULT_HIDDEN.includes(k));
   const withHidden = <T,>(cols: Column<T>[]) => cols.map((c) => ({ ...c, hidden: c.key !== "title" && isHidden(c.key) }));
   const allColDefs = tab === "vulnerabilities" ? findingCols : vulnCols;
@@ -250,13 +289,13 @@ export function VulnsPage() {
   /* ---------- CSV ---------- */
   const csvRows = (): Record<string, unknown>[] => {
     if (tab === "remediation") return caseRows.map((c) => ({ id: c.id, title: c.title, priority: c.priority, vulnerabilities: c.vulnIds.length, assets: c.assetIds.length, risk_reduction: c.riskReduction, owner: c.owner ?? "", status: CASE_STATUS_LABEL[c.status], ticket: c.ticketId ?? "", due: c.dueDate.slice(0, 10) }));
-    const vrow = (v: ScoredVuln) => ({ cve: v.cve, title: v.title, cvss: v.cvss, severity: v.severity, risk: v.score.risk.toFixed(2), epss: v.epss, kev: v.kev ? "yes" : "no", status: v.status === "resolved" && v.resolution ? `Resolved (${RESOLUTION_LABEL[v.resolution]})` : STATUS_LABEL[v.status], assignee: v.assignee ?? "", lob: v.lob, remediation: v.caseId ? caseById.get(v.caseId)?.title ?? "" : "" });
+    const vrow = (v: ScoredVuln) => ({ cve: v.cve, title: v.title, cvss: v.cvss, severity: v.severity, risk: riskPct(v.score.risk), epss: v.epss, kev: v.kev ? "yes" : "no", status: v.status === "resolved" && v.resolution ? `Resolved (${RESOLUTION_LABEL[v.resolution]})` : STATUS_LABEL[v.status], assignee: v.assignee ?? "", lob: v.lob, remediation: v.caseId ? caseById.get(v.caseId)?.title ?? "" : "" });
     if (tab === "vulnerabilities") {
       const rows = selected.length ? findingRows.filter((r) => selected.includes(r.id)) : findingRows;
-      return rows.map((r) => ({ finding: r.f.id, asset: r.a?.displayName ?? r.f.assetId, source: r.f.source, detected: r.f.detectedAt.slice(0, 10), ...vrow(r.v) }));
+      return rows.map((r) => ({ finding: r.f.id, asset: r.a?.displayName ?? r.f.assetId, node_type: assetNode(r.a), oem: assetOem(r.a), source: r.f.source, detected: r.f.detectedAt.slice(0, 10), ...vrow(r.v) }));
     }
     const rows = selected.length ? vulnRows.filter((v) => selected.includes(v.id)) : vulnRows;
-    return rows.map((v) => ({ ...vrow(v), sources: v.sources.join("; "), assets: v.assetIds.length, first_seen: v.firstSeen.slice(0, 10) }));
+    return rows.map((v) => ({ ...vrow(v), sources: v.sources.join("; "), assets: v.assetIds.length, node_types: assetDims.get(v.id)?.node.join("; ") ?? "", oems: assetDims.get(v.id)?.oem.join("; ") ?? "", first_seen: v.firstSeen.slice(0, 10) }));
   };
   const copyCsv = async () => {
     const rows = csvRows();
@@ -267,7 +306,21 @@ export function VulnsPage() {
 
   /* ---------- filter options ---------- */
   const sourceOpts = SOURCES.map((s) => ({ value: s, label: s, count: stats.bySource.get(s) ?? 0 }));
-  const lobOpts = lobs.map((l) => ({ value: l.name, label: l.name, count: scored.filter((v) => v.lob === l.name).length }));
+  const dimCounts = useMemo(() => {
+    // open findings per line of business / OEM / node type of the affected asset
+    const lob = new Map<string, number>(), oem = new Map<string, number>(), node = new Map<string, number>();
+    for (const x of openFindings) {
+      const a = assetMap.get(x.assetId); const v = vulnById.get(x.vulnId);
+      const l = a?.lob || v?.lob; if (l) lob.set(l, (lob.get(l) ?? 0) + 1);
+      oem.set(assetOem(a), (oem.get(assetOem(a)) ?? 0) + 1);
+      node.set(assetNode(a), (node.get(assetNode(a)) ?? 0) + 1);
+    }
+    return { lob, oem, node };
+  }, [openFindings, assetMap, vulnById]);
+  const toOpts = (m: Map<string, number>) => [...m.entries()].sort((a, b) => (a[0] === UNKNOWN ? 1 : b[0] === UNKNOWN ? -1 : a[0].localeCompare(b[0]))).map(([value, count]) => ({ value, label: value, count }));
+  const lobOpts = lobs.map((l) => ({ value: l.name, label: l.name, count: dimCounts.lob.get(l.name) ?? 0 }));
+  const oemOpts = toOpts(dimCounts.oem);
+  const nodeOpts = toOpts(dimCounts.node);
   const assigneeOpts = [{ value: "__none", label: "Unassigned" }, ...PEOPLE.map(([n, e]) => ({ value: e, label: n }))];
   const setFilter = (k: keyof Filters) => (v: string[]) => { setF({ ...f, [k]: v }); setSelected([]); };
 
@@ -277,13 +330,13 @@ export function VulnsPage() {
   return (
     <div className="page vx-page">
       <PageHeader title="Vulnerabilities" actions={<>
-        <button className="btn" onClick={copyCsv}><Icon name="copy" size={15} />Copy as CSV</button>
+        {tab !== "trends" && <button className="btn" onClick={copyCsv}><Icon name="copy" size={15} />Copy as CSV</button>}
         <button className="btn" onClick={() => nav("/configure/risk")}><Icon name="sliders" size={15} />Risk settings</button>
       </>} />
 
       <div className="grid g4" data-tour="kpis">
-        <Kpi value={risk.toFixed(1)} label="Overall risk score" icon="hash" tone="neutral" editable onEdit={() => nav("/configure/risk")}
-          meta={<>Top-decile risk · threshold {cfg.threshold.toFixed(2)}</>} onClick={() => applyKpi("prioritized", {})} />
+        <Kpi value={<span className="vx-kpi-risk">{risk}<span className="of"> /100</span></span>} label="Overall risk score" icon="hash" tone="neutral" editable onEdit={() => nav("/configure/risk")}
+          meta={<>Top-decile open risk · prioritized at risk ≥ {thr}</>} onClick={() => applyKpi("prioritized", {})} />
         <Kpi value={unresolved.length.toLocaleString()} label="Unresolved vulnerabilities" icon="bell" tone="crit"
           meta={<>{unresolved.filter((v) => v.kev).length} KEV-listed · {unresolved.filter((v) => !v.assignee).length} unassigned</>}
           onClick={() => applyKpi("unified", { status: UNRESOLVED })} />
@@ -302,7 +355,7 @@ export function VulnsPage() {
             <Icon name="chevronRight" size={14} className="chev" />
             <button className="vx-fstep" onClick={() => applyKpi("unified", {})}><b>{compact(stats.sankey.instances)}</b> deduplicated <span className="faint">({compact(scored.length)} unique)</span></button>
             <Icon name="chevronRight" size={14} className="chev" />
-            <button className="vx-fstep" onClick={() => applyKpi("prioritized", {})}><b>{compact(prioritizedAll.length)}</b> prioritized (risk ≥ {cfg.threshold.toFixed(2)})</button>
+            <button className="vx-fstep" onClick={() => applyKpi("prioritized", {})}><b>{compact(prioritizedAll.length)}</b> prioritized (risk ≥ {thr})</button>
             <Icon name="chevronRight" size={14} className="chev" />
             <button className="vx-fstep" onClick={() => applyKpi("remediation", {})}><b>{activeCases.length}</b> remediation plans</button>
           </div>
@@ -329,10 +382,12 @@ export function VulnsPage() {
             { value: "unified", label: "Unified", count: compact(tabCounts.unified) },
             { value: "prioritized", label: "Prioritized", count: compact(tabCounts.prioritized) },
             { value: "remediation", label: "Remediation", count: compact(tabCounts.remediation) },
+            { value: "trends", label: <span className="row" style={{ gap: 6 }}><Icon name="activity" size={14} />Trends</span> },
           ]} />
         </div>
 
-        <div className="row wrap" data-tour="filters" style={{ gap: 8 }}>
+        {tab === "trends" ? <Trends onOpenVuln={(id) => setDrawer(id)} /> : <>
+        <div className="row wrap vx-filters" data-tour="filters" style={{ gap: 8 }}>
           <SearchInput value={f.search} onChange={(s) => setF({ ...f, search: s })} placeholder={tab === "remediation" ? "Search plans, products, tickets" : "Search CVE, title, product…"} />
           {tab !== "remediation" ? (
             <>
@@ -342,6 +397,8 @@ export function VulnsPage() {
               <FilterChip label="Status" options={(Object.keys(STATUS_LABEL) as VulnStatus[]).map((s) => ({ value: s, label: STATUS_LABEL[s] }))} selected={f.status} onChange={setFilter("status")} />
               <FilterChip label="KEV" single options={[{ value: "kev", label: "KEV listed" }, { value: "nokev", label: "Not KEV listed" }]} selected={f.kev} onChange={setFilter("kev")} />
               <FilterChip label="Line of business" options={lobOpts} selected={f.lob} onChange={setFilter("lob")} />
+              <FilterChip label="OEM" options={oemOpts} selected={f.oem} onChange={setFilter("oem")} searchable />
+              <FilterChip label="Node type" options={nodeOpts} selected={f.nodeType} onChange={setFilter("nodeType")} searchable />
               <FilterChip label="Assignee" options={assigneeOpts} selected={f.assignee} onChange={setFilter("assignee")} searchable />
             </>
           ) : (
@@ -398,13 +455,14 @@ export function VulnsPage() {
           {(tab === "unified" || tab === "prioritized") && (
             <DataTable key={tab} rows={vulnRows} columns={withHidden(vulnCols)} rowKey={(v) => v.id} onRowClick={(v) => setDrawer(v.id)}
               selectable selected={selected} onSelectedChange={setSelected} initialSort={{ key: "risk", dir: "desc" }} pageSize={25}
-              empty={tab === "prioritized" && !filtersActive ? <div className="empty"><div className="strong" style={{ color: "var(--ink)" }}>Nothing above the threshold</div><div>No unresolved vulnerability scores at or above {cfg.threshold.toFixed(2)}.</div></div> : undefined} />
+              empty={tab === "prioritized" && !filtersActive ? <div className="empty"><div className="strong" style={{ color: "var(--ink)" }}>Nothing above the threshold</div><div>No unresolved vulnerability has risk ≥ {thr} (out of 100).</div></div> : undefined} />
           )}
           {tab === "remediation" && (
             <DataTable key="r" rows={caseRows} columns={caseCols} rowKey={(c) => c.id} onRowClick={(c) => nav(`/remediation/cases/${c.id}`)}
               initialSort={{ key: "rr", dir: "desc" }} pageSize={25} />
           )}
         </div>
+        </>}
       </div>
 
       <VulnDrawer vulnId={drawer} onClose={() => setDrawer(null)} />

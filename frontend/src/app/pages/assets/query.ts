@@ -159,7 +159,8 @@ export function evalCond(c: Cond | undefined, r: Rec): boolean {
   return c.kind === "and" ? c.items.every((x) => evalCond(x, r)) : c.items.some((x) => evalCond(x, r));
 }
 
-/** Entities related to `r` in any of `target` classes. */
+/** Entities related to `r` in any of `target` classes. Relationships come from findings and ownership only;
+ *  two devices are never related or merged because they report the same IP. */
 export function related(r: Rec, target: EntityClass[], g: Graphable): Rec[] {
   const out: Rec[] = [];
   const want = new Set(target);
@@ -185,7 +186,7 @@ export function related(r: Rec, target: EntityClass[], g: Graphable): Rec[] {
 export interface QueryResult { parsed: Parsed; rows: Rec[]; total: number; ms: number; links: Map<string, Rec[]>; columns: string[] }
 
 const DEFAULT_COLS: Record<string, string[]> = {
-  UnifiedDevice: ["displayName", "_class", "ip", "os", "lob", "criticality", "public", "openVulnCount"],
+  UnifiedDevice: ["displayName", "nodeType", "oem", "lob", "edrInstalled", "hostType", "ip", "openVulnCount", "maxRisk"],
   UnifiedIdentity: ["displayName", "_class", "email", "mfa", "privileged", "nhiType", "aiPlatform", "lob"],
   UnifiedVulnerability: ["displayName", "_class", "title", "severity", "cvss", "risk", "kev", "status", "assetCount"],
   mixed: ["displayName", "_class", "lob", "lastSeen"],
@@ -232,10 +233,13 @@ export const SHORTCUTS: Shortcut[] = [
   { label: "admins without mfa", test: /(admin|privileged).*(no|without|missing).*mfa|mfa.*(disabled|off)/i, query: () => "FIND UnifiedIdentity WITH privileged = true AND mfa = false AND nhi = false" },
   { label: "ai agents", test: /\b(ai|llm|agent|agents|openai|anthropic|bedrock|sagemaker)\b/i, query: () => "FIND UnifiedIdentity WITH nhi = true AND aiPlatform != null RETURN displayName, nhiType, aiPlatform, privileged, managed" },
   { label: "non-human identities", test: /non[- ]?human|service accounts?|\bnhi\b|\bbots?\b/i, query: () => "FIND UnifiedIdentity WITH nhi = true" },
-  { label: "unmanaged devices", test: /unmanaged|no agent|without (edr|agent)/i, query: () => "FIND UnifiedDevice WITH managed = 'Unmanaged'" },
-  { label: "unprotected devices", test: /unprotected|no edr/i, query: () => "FIND UnifiedDevice WITH protected = 'Unprotected'" },
+  { label: "devices without EDR", test: /(no|without|missing) edr|edr (missing|not installed)/i, query: () => "FIND UnifiedDevice WITH edrInstalled = false RETURN displayName, nodeType, oem, lob, hostType, openVulnCount, maxRisk" },
+  { label: "shared IPs (kept as separate assets)", test: /(shared|same|duplicate) ip/i, query: () => "FIND UnifiedDevice WITH sharedIpCount > 0 RETURN displayName, ip, lob, hostType, hypervisor, identityKey" },
+  { label: "virtual machines on KVM hosts", test: /(vms?|virtual machines?|kvm|hypervisor)/i, query: () => "FIND UnifiedDevice WITH hostType = 'Virtual machine' RETURN displayName, hypervisor, ip, lob, nodeType" },
+  { label: "unmanaged devices", test: /unmanaged|no agent/i, query: () => "FIND UnifiedDevice WITH managed = 'Unmanaged'" },
+  { label: "unprotected devices", test: /unprotected/i, query: () => "FIND UnifiedDevice WITH protected = 'Unprotected'" },
   { label: "kev vulnerabilities", test: /\bkev\b|known exploited/i, query: () => "FIND UnifiedVulnerability WITH kev = true AND status != 'resolved'" },
-  { label: "high risk vulnerabilities", test: /(high|top)[- ]risk|prioriti[sz]ed/i, query: () => "FIND UnifiedVulnerability WITH risk >= 0.7 AND status != 'resolved'" },
+  { label: "high risk vulnerabilities", test: /(high|top)[- ]risk|prioriti[sz]ed/i, query: () => "FIND UnifiedVulnerability WITH risk >= 70 AND status != 'resolved'" },
   { label: "internet facing devices", test: /internet|public|exposed/i, query: () => "FIND UnifiedDevice WITH public = true" },
   { label: "windows servers", test: /windows server/i, query: () => "FIND UnifiedDevice WITH osVersion ~= 'Windows Server'" },
   { label: "linux hosts", test: /\blinux\b/i, query: () => "FIND UnifiedDevice WITH os = 'Linux'" },

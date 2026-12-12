@@ -4,7 +4,7 @@
  * (vulnerability counts, live risk) so one evaluator can filter all of them.
  */
 import { useMemo } from "react";
-import { assetsSlice, ousSlice, riskSlice, scoreAll, vulnsSlice, lobsSlice, SEV_ORDER, type Asset, type ScoredVuln, type Severity } from "../../data/core";
+import { assetsSlice, ousSlice, riskSlice, scoreAll, vulnsSlice, lobsSlice, riskPct, SEV_ORDER, type Asset, type ScoredVuln, type Severity } from "../../data/core";
 
 export type EntityClass = "UnifiedDevice" | "UnifiedIdentity" | "UnifiedVulnerability";
 export type Rec = Record<string, unknown> & { id: string; _class: EntityClass; displayName: string };
@@ -55,12 +55,20 @@ export const PROPS: PropDef[] = [
   { key: "region", label: "region", type: "enum", classes: DI },
   { key: "nodeType", label: "nodeType", type: "enum", classes: D },
   { key: "oem", label: "oem", type: "enum", classes: D },
+  { key: "edrInstalled", label: "edrInstalled", type: "boolean", classes: D, boolLabels: ["Installed", "Not installed"] },
+  { key: "edrProduct", label: "edrProduct", type: "enum", classes: D },
+  { key: "hostType", label: "hostType", type: "enum", classes: D },
+  { key: "hypervisorName", label: "hypervisor", type: "string", classes: D },
+  { key: "identityKey", label: "identityKey", type: "string", classes: D },
+  { key: "sharedIpCount", label: "sharedIpCount", type: "number", classes: D },
   { key: "sources", label: "sourceIntegration", type: "list", classes: ALL },
   { key: "tags", label: "tags", type: "list", classes: ALL },
   { key: "vulnCount", label: "vulnCount", type: "number", classes: D },
   { key: "openVulnCount", label: "openVulnCount", type: "number", classes: D },
   { key: "criticalVulnCount", label: "criticalVulnCount", type: "number", classes: D },
   { key: "kevCount", label: "kevCount", type: "number", classes: D },
+  { key: "highVulnCount", label: "highVulnCount", type: "number", classes: D },
+  { key: "topVuln", label: "riskiestVuln", type: "string", classes: D },
   { key: "maxRisk", label: "maxRisk", type: "number", classes: D },
   { key: "lastSeen", label: "lastSeen", type: "date", classes: ALL },
   // vulnerabilities
@@ -90,6 +98,8 @@ const ALIASES: Record<string, string> = {
   host: "hostname", lineofbusiness: "lob", businessunit: "lob", source: "sources", sourceintegration: "sources", integration: "sources", tag: "tags",
   orgunit: "ouName", owner_org_unit: "ouName", ownerorgunit: "ouName", internetfacing: "public", exposed: "public", ai: "aiPlatform", platform: "aiPlatform",
   vulns: "vulnCount", openvulns: "openVulnCount", criticalvulns: "criticalVulnCount", kevs: "kevCount", env: "environment", score: "risk", assets: "assetCount",
+  edr: "edrInstalled", hasedr: "edrInstalled", edrinstalled: "edrInstalled", edrproduct: "edrProduct", hosttype: "hostType", hypervisor: "hypervisorName", kvmhost: "hypervisorName",
+  identitykey: "identityKey", sharedip: "sharedIpCount", sharedips: "sharedIpCount", highvulns: "highVulnCount", riskiestvuln: "topVuln", topvuln: "topVuln", nodetype: "nodeType", vendor: "vendor",
 };
 export function resolveProp(name: string): string | undefined {
   const n = name.trim();
@@ -103,23 +113,34 @@ export function resolveProp(name: string): string | undefined {
 export const CLASS_ICON: Record<string, string> = { UnifiedDevice: "server", UnifiedIdentity: "user", UnifiedVulnerability: "bug", LineOfBusiness: "building", SbomComponent: "package" };
 export const CLASS_COLOR: Record<string, string> = { UnifiedDevice: "#4f46e5", UnifiedIdentity: "#0f766e", UnifiedVulnerability: "#dc2626", LineOfBusiness: "#ea580c", SbomComponent: "#a16207" };
 
-export function assetRecord(a: Asset, vulns: ScoredVuln[], ouNames: Map<string, string>): Rec {
-  let open = 0, crit = 0, kev = 0, maxRisk = 0;
+export function assetRecord(a: Asset, vulns: ScoredVuln[], ouNames: Map<string, string>, ctx?: { names: Map<string, string>; ipCount: Map<string, number> }): Rec {
+  let open = 0, crit = 0, high = 0, kev = 0, maxRisk = 0;
+  let top: ScoredVuln | undefined;
   for (const v of vulns) {
-    if (v.status !== "resolved") { open++; if (v.severity === "Critical") crit++; if (v.kev) kev++; if (v.score.risk > maxRisk) maxRisk = v.score.risk; }
+    if (v.status !== "resolved") {
+      open++; if (v.severity === "Critical") crit++; if (v.severity === "High") high++; if (v.kev) kev++;
+      if (!top || v.score.risk > top.score.risk) top = v;
+      if (v.score.risk > maxRisk) maxRisk = v.score.risk;
+    }
   }
+  const dev = a.class === "UnifiedDevice";
   return {
     id: a.id, _class: a.class, _type: a.type, displayName: a.displayName, kind: a.kind,
     protected: a.protected, encrypted: a.encrypted, managed: a.managed, deviceId: a.deviceId, hostname: a.hostname, public: a.public,
     macAddress: a.mac, ip: a.ip, os: a.os, osVersion: a.osVersion, email: a.email, mfa: a.mfa, privileged: a.privileged, nhi: a.nhi, nhiType: a.nhiType, aiPlatform: a.aiPlatform,
     lob: a.lob, owner: a.owner, ou: a.ou, ouName: ouNames.get(a.ou) ?? a.ou, criticality: a.criticality, environment: a.environment, region: a.region, nodeType: a.nodeType, oem: a.oem,
-    sources: a.sources as string[], tags: a.tags, vulnCount: vulns.length, openVulnCount: open, criticalVulnCount: crit, kevCount: kev, maxRisk: Math.round(maxRisk * 100) / 100, lastSeen: a.lastSeen,
+    edrInstalled: dev ? !!a.edrInstalled : undefined, edrProduct: dev ? a.edrProduct : undefined, hostType: a.hostType, hypervisorId: a.hypervisorId,
+    hypervisorName: a.hypervisorId ? ctx?.names.get(a.hypervisorId) ?? a.hypervisorId : undefined, identityKey: a.identityKey,
+    sharedIpCount: dev ? (a.ip ? Math.max(0, (ctx?.ipCount.get(a.ip) ?? 1) - 1) : 0) : undefined,
+    sources: a.sources as string[], tags: a.tags,
+    vulnCount: dev ? vulns.length : undefined, openVulnCount: dev ? open : undefined, criticalVulnCount: dev ? crit : undefined, highVulnCount: dev ? high : undefined, kevCount: dev ? kev : undefined,
+    topVuln: top?.cve, topVulnId: top?.id, topVulnSeverity: top?.severity, maxRisk: dev ? riskPct(maxRisk) : undefined, lastSeen: a.lastSeen,
   };
 }
 export function vulnRecord(v: ScoredVuln): Rec {
   return {
     id: v.id, _class: "UnifiedVulnerability", _type: "unified_entity", displayName: v.cve, cve: v.cve, title: v.title, severity: v.severity, cvss: v.cvss, epss: v.epss,
-    risk: Math.round(v.score.risk * 100) / 100, prioritized: v.score.prioritized, kev: v.kev, status: v.status, exploitMaturity: v.exploitMaturity, vendor: v.vendor, product: v.product, cwe: v.cwe,
+    risk: riskPct(v.score.risk), prioritized: v.score.prioritized, kev: v.kev, status: v.status, exploitMaturity: v.exploitMaturity, vendor: v.vendor, product: v.product, cwe: v.cwe,
     assetCount: v.assetIds.length, findingsCount: v.findingsCount, solutionStatus: v.solutionStatus, lob: v.lob, sources: v.sources, tags: v.tags, firstSeen: v.firstSeen, lastSeen: v.lastSeen,
   };
 }
@@ -136,7 +157,10 @@ export function buildEntities(assets: Asset[], scored: ScoredVuln[], ouNames: Ma
   if (cache && cache.a === assets && cache.s === scored && cache.ou === ousRef) return cache.out;
   const vulnsByAsset = new Map<string, ScoredVuln[]>();
   for (const v of scored) for (const id of v.assetIds) { const l = vulnsByAsset.get(id); if (l) l.push(v); else vulnsByAsset.set(id, [v]); }
-  const records: Rec[] = [...assets.map((a) => assetRecord(a, vulnsByAsset.get(a.id) ?? [], ouNames)), ...scored.map(vulnRecord)];
+  const names = new Map(assets.map((a) => [a.id, a.displayName]));
+  const ipCount = new Map<string, number>();
+  for (const a of assets) if (a.class === "UnifiedDevice" && a.ip) ipCount.set(a.ip, (ipCount.get(a.ip) ?? 0) + 1);
+  const records: Rec[] = [...assets.map((a) => assetRecord(a, vulnsByAsset.get(a.id) ?? [], ouNames, { names, ipCount })), ...scored.map(vulnRecord)];
   const out = { records, byId: new Map(records.map((r) => [r.id, r])), vulnsByAsset, scored, assets };
   cache = { a: assets, s: scored, ou: ousRef, out };
   return out;
@@ -216,7 +240,11 @@ function cmpOne(key: string, field: unknown, op: Op, value: Val): boolean {
   return op === ">" ? x > y : op === ">=" ? x >= y : op === "<" ? x < y : x <= y;
 }
 
+/** Risk is shown and queried out of 100. A fraction such as 0.8 (the old 0-1 scale) still works: it reads as 80. */
+const RISK_KEYS = new Set(["risk", "maxRisk"]);
 export function compare(r: Rec, key: string, op: Op, value: Val): boolean {
+  if (RISK_KEYS.has(key) && typeof value === "number" && value > 0 && value < 1) value = Math.round(value * 100);
+  if (RISK_KEYS.has(key) && typeof value === "string" && /^0?\.\d+$/.test(value.trim())) value = Math.round(Number(value) * 100);
   const field = r[key];
   if (Array.isArray(field) && op !== "exists" && op !== "missing") {
     if (op === "!=") return !field.some((f) => cmpOne(key, f, "=", value));
@@ -240,7 +268,7 @@ export function parseVal(s: string): Val {
 export interface GNode { id: string; label: string; cls: string; ref?: string }
 export interface GEdge { a: string; b: string; label: string }
 
-/** Relationship graph for a set of records: assets ↔ vulnerabilities ↔ owners and LOBs. Capped. */
+/** Relationship graph for a set of records: assets ↔ vulnerabilities ↔ owners, LOBs and KVM hosts. Capped. Never links assets by IP. */
 export function relationshipGraph(seed: Rec[], g: Graphable, cap = 60): { nodes: GNode[]; edges: GEdge[] } {
   const nodes = new Map<string, GNode>();
   const edges: GEdge[] = [];
@@ -263,6 +291,14 @@ export function relationshipGraph(seed: Rec[], g: Graphable, cap = 60): { nodes:
   for (const n of [...nodes.values()]) {
     const r = g.byId.get(n.id);
     if (!r || r._class === "UnifiedVulnerability") continue;
+    if (r._class === "UnifiedDevice" && r.hypervisorId) {
+      const h = g.byId.get(String(r.hypervisorId));
+      if (h && add({ id: h.id, label: h.displayName, cls: h._class, ref: h.id })) addEdge(r.id, h.id, "RUNS_ON");
+    }
+    if (r._class === "UnifiedDevice" && r.hostType === "KVM host" && primary.some((p) => p.id === r.id)) {
+      const vms = g.records.filter((x) => x.hypervisorId === r.id).slice(0, 4);
+      for (const vm of vms) if (add({ id: vm.id, label: vm.displayName, cls: vm._class, ref: vm.id })) addEdge(vm.id, r.id, "RUNS_ON");
+    }
     if (r._class === "UnifiedDevice" && r.owner) {
       const idn = identityByEmail.get(String(r.owner));
       if (idn && add({ id: idn.id, label: idn.displayName, cls: "UnifiedIdentity", ref: idn.id })) addEdge(idn.id, r.id, "OWNS");
@@ -271,4 +307,33 @@ export function relationshipGraph(seed: Rec[], g: Graphable, cap = 60): { nodes:
     if (lob && add({ id: lob.id, label: lob.name, cls: "LineOfBusiness", ref: lob.id })) addEdge(lob.id, r.id, "CONTAINS");
   }
   return { nodes: [...nodes.values()], edges };
+}
+
+/* ------------------------------------------------------------------ shared IPs (never merged) */
+export interface SharedIpReason { label: string; detail: string; kind: "lob" | "kvm" | "device" }
+/** Why asset `b` reports the same IP as asset `a` but stays a separate entity. */
+export function sharedIpReason(a: Rec, b: Rec, nameOf: (id: string) => string): SharedIpReason {
+  if (a.lob !== b.lob) return { kind: "lob", label: "IP reused in another line of business", detail: `${b.lob} uses the same private range as ${a.lob}` };
+  if (a.hypervisorId && a.hypervisorId === b.id) return { kind: "kvm", label: "VM sharing its KVM host's IP", detail: `${a.displayName} runs on KVM host ${b.displayName} and answers on its management IP` };
+  if (b.hypervisorId && b.hypervisorId === a.id) return { kind: "kvm", label: "VM sharing its KVM host's IP", detail: `${b.displayName} is a VM on this KVM host and answers on its management IP` };
+  if (a.hypervisorId && a.hypervisorId === b.hypervisorId) return { kind: "kvm", label: "VMs on the same KVM host", detail: `Both run on ${nameOf(String(a.hypervisorId))} and use its management IP` };
+  return { kind: "device", label: "Different device identity", detail: "Same IP, but a different device ID, so the platform keeps two entities" };
+}
+
+export interface SharedIpGroup { ip: string; members: Rec[]; lobs: string[]; reasons: SharedIpReason["kind"][] }
+/** IPs reported by more than one device, grouped by IP. Used to explain why those assets are not merged. */
+export function sharedIpGroups(g: Graphable): SharedIpGroup[] {
+  const byIp = new Map<string, Rec[]>();
+  for (const r of g.records) if (r._class === "UnifiedDevice" && r.ip) { const k = String(r.ip); const l = byIp.get(k); if (l) l.push(r); else byIp.set(k, [r]); }
+  const nameOf = (id: string) => g.byId.get(id)?.displayName ?? id;
+  const out: SharedIpGroup[] = [];
+  for (const [ip, members] of byIp) {
+    if (members.length < 2) continue;
+    const reasons = new Set<SharedIpReason["kind"]>();
+    for (let i = 1; i < members.length; i++) for (let j = 0; j < i; j++) reasons.add(sharedIpReason(members[j], members[i], nameOf).kind);
+    // KVM hosts first, then their VMs, then the rest
+    members.sort((x, y) => (x.hostType === "KVM host" ? 0 : 1) - (y.hostType === "KVM host" ? 0 : 1) || String(x.lob).localeCompare(String(y.lob)) || x.displayName.localeCompare(y.displayName));
+    out.push({ ip, members, lobs: [...new Set(members.map((m) => String(m.lob)))], reasons: [...reasons] });
+  }
+  return out.sort((a, b) => b.members.length - a.members.length || a.ip.localeCompare(b.ip, undefined, { numeric: true }));
 }

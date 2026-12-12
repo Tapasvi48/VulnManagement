@@ -23,11 +23,24 @@ logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 500
 
+def _parse_crowdstrike_spotlight(file_path: str) -> Iterator[ParsedHostFinding]:
+    # Imported lazily: the CrowdStrike module pulls in the API client, which a plain
+    # scanner upload does not need.
+    from app.ingestion.crowdstrike_spotlight import parse_spotlight_file
+
+    return parse_spotlight_file(file_path)
+
+
 _PARSERS: dict[str, Callable[[str], Iterator[ParsedHostFinding]]] = {
     "nessus_xml": parse_nessus_file,
     "tenable_csv": parse_nessus_csv_file,
     "tenable_xlsx": parse_nessus_xlsx_file,
+    # Written by app/ingestion/crowdstrike_spotlight.py from the Falcon API (JSON lines).
+    "crowdstrike_spotlight": _parse_crowdstrike_spotlight,
 }
+# Formats that hold the source's full result for every host in them (so a finding missing
+# from a host is fixed there). A CSV export may be filtered, so it is not one of them.
+_COMPLETE_FORMATS = ("nessus_xml", "crowdstrike_spotlight")
 
 
 def _flush_batch(db: Session, batch: list[RawFinding]) -> None:
@@ -104,7 +117,7 @@ def run_ingestion(
             scan_import_id,
             scan_import.scan_timestamp or scan_import.uploaded_at,
             # A .nessus file is the scanner's full result; a CSV export may be filtered.
-            complete_by_default=scan_import.file_format == "nessus_xml",
+            complete_by_default=scan_import.file_format in _COMPLETE_FORMATS,
         )
         hosts_seen: dict = {}
 

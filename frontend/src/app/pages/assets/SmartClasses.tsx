@@ -82,7 +82,7 @@ export function SmartClassDetail() {
   const m = useMemo(() => (sc ? members(sc, g) : []), [sc, g]);
   if (!sc) return <div className="page"><PageHeader title="Smart class" back={{ label: "Smart classes", to: "/assets/smart-classes" }} /><div className="card"><EmptyState icon="layers" title="This smart class was deleted" action={<button className="btn" onClick={() => nav("/assets/smart-classes")}>Back to smart classes</button>} /></div></div>;
   const isId = sc.target === "UnifiedIdentity";
-  const keys = isId ? ["displayName", "_class", "email", "mfa", "privileged", "nhiType", "aiPlatform", "managed", "lob", "lastSeen"] : ["displayName", "_class", "hostname", "ip", "os", "osVersion", "public", "managed", "lob", "criticality", "openVulnCount", "criticalVulnCount", "maxRisk", "lastSeen"];
+  const keys = isId ? ["displayName", "_class", "email", "mfa", "privileged", "nhiType", "aiPlatform", "managed", "lob", "lastSeen"] : ["displayName", "nodeType", "oem", "lob", "edrInstalled", "hostType", "openVulnCount", "topVuln", "maxRisk", "ip", "osVersion", "public", "criticality", "lastSeen"];
   const q = classQuery(sc);
   return (
     <div className="page as-page">
@@ -126,10 +126,10 @@ export function SmartClassDetail() {
         <div className="section-label" style={{ margin: "14px 0 6px" }}>Equivalent query</div>
         <div className="codeblock">{q}</div>
       </section>
-      <DataTable rows={m} columns={columnsFor(keys)} rowKey={(r) => r.id} onRowClick={(r) => setAssetId(r.id)} pageSize={20} initialSort={isId ? undefined : { key: "maxRisk", dir: "desc" }}
+      <div className="as-tblcard"><DataTable rows={m} columns={columnsFor(keys)} rowKey={(r) => r.id} onRowClick={(r) => setAssetId(r.id)} pageSize={20} initialSort={isId ? undefined : { key: "maxRisk", dir: "desc" }}
         toolbar={<><span className="strong">Members</span><span className="chip-count">{m.length}</span><span className="spacer" />
           <button className="btn sm" onClick={async () => { const ok = await copyText(toCsv(csvRows(m, keys))); toast(ok ? `Copied ${m.length} members as CSV` : "Clipboard is blocked here", ok ? "copy" : "alert"); }}><Icon name="copy" size={14} /> Copy as CSV</button></>}
-        empty={<EmptyState icon="layers" title="No members right now" body="No asset currently matches these rules. Membership updates as data changes." />} />
+        empty={<EmptyState icon="layers" title="No members right now" body="No asset currently matches these rules. Membership updates as data changes." />} /></div>
       <AssetDrawer assetId={assetId} onClose={() => setAssetId(null)} />
       {edit && <ClassEditor initial={sc} onClose={() => setEdit(false)} />}
       <ConfirmDialog open={del} onClose={() => setDel(false)} danger title={`Delete "${sc.name}"?`} confirmLabel="Delete smart class"
@@ -205,15 +205,15 @@ export function ClassEditor({ initial, onClose, onSaved }: { initial?: SmartClas
           return (
             <div key={r.id} className="row as-rule-row">
               <span className="faint small" style={{ width: 44 }}>{i === 0 ? "Where" : match === "all" ? "and" : "or"}</span>
-              <select className="select sm" style={{ width: 190 }} value={r.prop} onChange={(e) => setRule(r.id, { prop: e.target.value, value: "" })}>
+              <select className="select sm as-select" style={{ width: 190, maxWidth: "100%" }} value={r.prop} onChange={(e) => setRule(r.id, { prop: e.target.value, value: "" })}>
                 {props.map((p) => <option key={p.key} value={p.key}>{p.label}</option>)}
               </select>
-              <select className="select sm" style={{ width: 150 }} value={r.op} onChange={(e) => setRule(r.id, { op: e.target.value as RuleOp })}>
+              <select className="select sm as-select" style={{ width: 150, maxWidth: "100%" }} value={r.op} onChange={(e) => setRule(r.id, { op: e.target.value as RuleOp })}>
                 {OPS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
               </select>
               {r.op !== "exists" && r.op !== "missing" ? (
                 <>
-                  <input className="input sm grow" list={`sugg-${r.id}`} value={r.value} placeholder="Value" onChange={(e) => setRule(r.id, { value: e.target.value })} />
+                  <input className="input sm grow as-rule-val" list={`sugg-${r.id}`} value={r.value} placeholder="Value" onChange={(e) => setRule(r.id, { value: e.target.value })} />
                   <datalist id={`sugg-${r.id}`}>{sugg.map((s) => <option key={s} value={s} />)}</datalist>
                 </>
               ) : <span className="grow" />}

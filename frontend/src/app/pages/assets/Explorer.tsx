@@ -1,31 +1,32 @@
 /** Asset explorer: filter chips, table / graph views, find, bulk actions and a column picker. */
-import { useMemo, useState } from "react";
+import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { assetsSlice, logActivity, ousSlice, vulnsSlice } from "../../data/core";
+import { assetsSlice, lobsSlice, logActivity, ousSlice, vulnsSlice } from "../../data/core";
 import { openInSearch, smartClassesSlice, type Rule } from "../../data/assets";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
-import { copyText, cx, DataTable, FilterChip, Modal, Field, PageHeader, Popover, Seg, toCsv, useLocalState, useToast } from "../../ui/kit";
+import { copyText, cx, DataTable, EmptyState, FilterChip, Modal, Field, PageHeader, Popover, Seg, toCsv, useLocalState, useToast } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { VulnDrawer } from "../../components/VulnDrawer";
-import { chipValues, PROP_BY_KEY, PROPS, relationshipGraph, resolveProp, useEntities, type EntityClass, type Rec } from "./model";
-import { columnsFor, csvRows } from "./cells";
+import { chipValues, PROP_BY_KEY, PROPS, relationshipGraph, resolveProp, sharedIpGroups, useEntities, type EntityClass, type Rec, type SharedIpGroup } from "./model";
+import { columnsFor, csvRows, headerFor, HostType, renderCell } from "./cells";
 import { RelationshipGraph } from "./Graph";
 import { termToText } from "./query";
 
 export type ExplorerView = "all" | "devices" | "identities" | "vulnerabilities";
 
 interface ViewCfg { title: string; classes: EntityClass[]; chips: [string, string][]; cols: string[] }
+const DEVICE_CHIPS: [string, string][] = [["nodeType", "Node type"], ["oem", "OEM"], ["edrInstalled", "EDR installed"], ["hostType", "Host type"], ["lob", "Line of business"]];
 const VIEWS: Record<ExplorerView, ViewCfg> = {
   all: {
     title: "All assets", classes: ["UnifiedDevice", "UnifiedIdentity"],
-    chips: [["_class", "Class"], ["sources", "Source integration"], ["os", "OS type"], ["managed", "Managed"], ["lastSeen", "Last seen"], ["lob", "Line of business"], ["criticality", "Criticality"]],
-    cols: ["displayName", "_class", "protected", "encrypted", "managed", "_type", "kind", "public", "ip", "os", "email", "lob", "owner", "criticality", "openVulnCount", "lastSeen"],
+    chips: [["_class", "Class"], ...DEVICE_CHIPS, ["sources", "Source integration"], ["os", "OS type"], ["criticality", "Criticality"], ["lastSeen", "Last seen"]],
+    cols: ["displayName", "_class", "nodeType", "oem", "lob", "edrInstalled", "hostType", "openVulnCount", "topVuln", "maxRisk", "ip", "email", "criticality", "lastSeen"],
   },
   devices: {
     title: "UnifiedDevice", classes: ["UnifiedDevice"],
-    chips: [["sources", "Source integration"], ["os", "OS type"], ["osVersion", "OS version"], ["encrypted", "Encrypted"], ["protected", "Protected"], ["managed", "Managed"], ["lastSeen", "Last seen"], ["lob", "Line of business"], ["criticality", "Criticality"]],
-    cols: ["displayName", "_class", "protected", "encrypted", "managed", "_type", "deviceId", "hostname", "public", "macAddress", "ip", "os", "osVersion", "lob", "owner", "criticality", "openVulnCount", "lastSeen"],
+    chips: [...DEVICE_CHIPS, ["sources", "Source integration"], ["os", "OS type"], ["osVersion", "OS version"], ["managed", "Managed"], ["criticality", "Criticality"], ["lastSeen", "Last seen"]],
+    cols: ["displayName", "nodeType", "oem", "lob", "edrInstalled", "hostType", "openVulnCount", "topVuln", "maxRisk", "ip", "osVersion", "owner", "criticality", "lastSeen"],
   },
   identities: {
     title: "UnifiedIdentity", classes: ["UnifiedIdentity"],
@@ -39,6 +40,24 @@ const VIEWS: Record<ExplorerView, ViewCfg> = {
   },
 };
 
+interface SortOpt { id: string; label: string; key: string; dir: "asc" | "desc" }
+const ASSET_SORTS: SortOpt[] = [
+  { id: "risk", label: "Riskiest first", key: "maxRisk", dir: "desc" },
+  { id: "open", label: "Most open vulnerabilities", key: "openVulnCount", dir: "desc" },
+  { id: "crit", label: "Most critical vulnerabilities", key: "criticalVulnCount", dir: "desc" },
+  { id: "kev", label: "Most KEV vulnerabilities", key: "kevCount", dir: "desc" },
+  { id: "criticality", label: "Highest criticality", key: "criticality", dir: "desc" },
+  { id: "seen", label: "Recently seen", key: "lastSeen", dir: "desc" },
+  { id: "name", label: "Name A to Z", key: "displayName", dir: "asc" },
+];
+const SORTS: Record<ExplorerView, SortOpt[]> = {
+  all: ASSET_SORTS,
+  devices: ASSET_SORTS,
+  identities: [{ id: "criticality", label: "Highest criticality", key: "criticality", dir: "desc" }, { id: "seen", label: "Recently seen", key: "lastSeen", dir: "desc" }, { id: "name", label: "Name A to Z", key: "displayName", dir: "asc" }],
+  vulnerabilities: [{ id: "risk", label: "Riskiest first", key: "risk", dir: "desc" }, { id: "cvss", label: "Highest CVSS", key: "cvss", dir: "desc" }, { id: "assets", label: "Most affected assets", key: "assetCount", dir: "desc" }, { id: "seen", label: "Recently seen", key: "lastSeen", dir: "desc" }],
+};
+
+type Mode = "table" | "graph" | "shared";
 const LAST_SEEN = [{ value: "1", label: "Last 24 hours" }, { value: "7", label: "Last 7 days" }, { value: "30", label: "Last 30 days" }, { value: "old7", label: "Not seen for 7+ days" }];
 const CRIT_LABEL: Record<string, string> = { "1": "1 · Low", "2": "2 · Moderate", "3": "3 · Important", "4": "4 · High", "5": "5 · Crown jewel" };
 const norm = (s: string) => s.toLowerCase().replace(/[^a-z0-9]/g, "");
@@ -80,12 +99,18 @@ export function Explorer({ view }: { view: ExplorerView }) {
   const [filters, setFilters] = useState<Record<string, string[]>>(init.filters);
   const [extra, setExtra] = useState<string[]>(init.extra);
   const [match, setMatch] = useState<"all" | "any">("all");
-  const [mode, setMode] = useLocalState<"table" | "graph">(`assets.mode.${view}`, "table");
+  const canShare = view === "all" || view === "devices";
+  const [storedMode, setStoredMode] = useLocalState<Mode>(`assets.mode.${view}`, "table");
+  const [urlShared, setUrlShared] = useState(() => canShare && params.get("view") === "shared-ips");
+  const mode: Mode = urlShared ? "shared" : storedMode === "shared" && !canShare ? "table" : storedMode;
+  const setMode = (m: Mode) => { setUrlShared(false); setStoredMode(m); };
+  const [sortId, setSortId] = useLocalState<string>(`assets.sort.${view}`, SORTS[view][0].id);
+  const sortOpt = SORTS[view].find((o) => o.id === sortId) ?? SORTS[view][0];
   const [findOpen, setFindOpen] = useState(false);
   const [q, setQ] = useState("");
   const [selecting, setSelecting] = useState(false);
   const [selected, setSelected] = useState<string[]>([]);
-  const [visible, setVisible] = useLocalState<string[]>(`assets.cols.${view}`, cfg.cols);
+  const [visible, setVisible] = useLocalState<string[]>(`assets.cols.v2.${view}`, cfg.cols);
   const [vulnId, setVulnId] = useState<string | null>(params.get("vuln"));
   const [saveOpen, setSaveOpen] = useState(false);
   const assetId = params.get("id");
@@ -98,7 +123,7 @@ export function Explorer({ view }: { view: ExplorerView }) {
       const counts = new Map<string, number>();
       for (const r of base) for (const v of chipValues(k, r)) counts.set(v, (counts.get(v) ?? 0) + 1);
       out[k] = [...counts.entries()].sort((a, b) => (k === "criticality" ? Number(b[0]) - Number(a[0]) : b[1] - a[1])).slice(0, 60)
-        .map(([v, c]) => ({ value: v, label: k === "criticality" ? CRIT_LABEL[v] ?? v : k === "owner" ? v : v, count: c }));
+        .map(([v, c]) => ({ value: v, label: k === "criticality" ? CRIT_LABEL[v] ?? v : v === "(none)" && PROP_BY_KEY.get(k)?.classes.length === 1 && PROP_BY_KEY.get(k)?.classes[0] === "UnifiedDevice" && cfg.classes.length > 1 ? "Not a device" : v, count: c }));
     }
     return out;
   }, [base, chipKeys.join("|")]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -120,17 +145,29 @@ export function Explorer({ view }: { view: ExplorerView }) {
   }, [base, filters, match, q]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const allCols = PROPS.filter((p) => p.classes.some((c) => cfg.classes.includes(c))).map((p) => p.key);
-  const cols = columnsFor(visible.filter((k) => allCols.includes(k)));
+  const shownKeys = visible.filter((k) => allCols.includes(k));
+  // sort presets work even when their column is hidden
+  const cols = [...columnsFor(shownKeys), ...columnsFor(SORTS[view].map((o) => o.key).filter((k, i, l) => !shownKeys.includes(k) && l.indexOf(k) === i)).map((c) => ({ ...c, hidden: true }))];
+  const groups = useMemo(() => (canShare ? sharedIpGroups(g) : []), [g, canShare]);
+  const visibleGroups = useMemo(() => { const ids = new Set(rows.map((r) => r.id)); return groups.filter((gr) => gr.members.some((m) => ids.has(m.id))); }, [groups, rows]);
   const graph = useMemo(() => (mode === "graph" ? relationshipGraph(rows, g, 60) : { nodes: [], edges: [] }), [mode, rows, g]);
 
   const openRow = (r: Rec) => {
     if (selecting) { setSelected((s) => (s.includes(r.id) ? s.filter((x) => x !== r.id) : [...s, r.id])); return; }
     if (r._class === "UnifiedVulnerability") setVulnId(r.id);
-    else { const p = new URLSearchParams(params); p.set("id", r.id); setParams(p); }
+    else openAsset(r.id);
   };
   const closeAsset = () => { const p = new URLSearchParams(params); p.delete("id"); setParams(p); };
   const setChip = (k: string, v: string[]) => setFilters((f) => ({ ...f, [k]: v }));
-  const clear = () => { setFilters({}); setExtra([]); setQ(""); if ([...params.keys()].some((k) => k !== "id")) setParams(assetId ? { id: assetId } : {}); };
+  const clear = () => {
+    setFilters({}); setExtra([]); setQ("");
+    // keep the open drawer and the shared-IP view; drop URL filters
+    const keep: Record<string, string> = {};
+    if (assetId) keep.id = assetId;
+    const v = params.get("view"); if (v) keep.view = v;
+    if ([...params.keys()].some((k) => k !== "id" && k !== "view")) setParams(keep);
+  };
+  const openAsset = (id: string) => { const p = new URLSearchParams(params); p.set("id", id); setParams(p); };
 
   const filterQuery = () => {
     const cls = cfg.classes.length === 1 ? cfg.classes[0] : "*";
@@ -148,6 +185,12 @@ export function Explorer({ view }: { view: ExplorerView }) {
     return `FIND ${cls}${parts.length ? ` WITH ${parts.join(match === "all" ? " AND " : " OR ")}` : ""}`;
   };
 
+  const toolbarProps = {
+    mode, setMode, canShare, findOpen, setFindOpen, q, setQ, selecting, setSelecting: (b: boolean) => { setSelecting(b); if (!b) setSelected([]); },
+    visible, setVisible, allCols, defaults: cfg.cols, count: mode === "shared" ? visibleGroups.length : rows.length, countLabel: mode === "shared" ? "shared IPs" : "entities",
+    sorts: mode === "table" ? SORTS[view] : undefined, sortId: sortOpt.id, setSortId,
+    onCopy: async () => { const ok = await copyText(toCsv(csvRows(rows, shownKeys))); toast(ok ? `Copied ${rows.length} rows as CSV` : "Clipboard is blocked here", ok ? "copy" : "alert"); },
+  };
   const selRows = rows.filter((r) => selected.includes(r.id));
   const patchAssets = (fn: (a: ReturnType<typeof assetsSlice.get>[number]) => typeof a) => {
     const ids = new Set(selected);
@@ -172,6 +215,11 @@ export function Explorer({ view }: { view: ExplorerView }) {
             </span>
           );
         })}
+        {canShare && (
+          <button className={cx("fchip as-quick", mode === "shared" && "active on")} onClick={() => setMode(mode === "shared" ? "table" : "shared")} title="IPs reported by more than one asset. They are kept as separate assets.">
+            <Icon name="link" size={14} /> Shared IPs <span className="chip-count">{groups.length}</span>
+          </button>
+        )}
         <Popover width={260} trigger={({ toggle }) => <button className="fchip" onClick={toggle}><Icon name="plus" size={14} /> Add filter</button>}>
           {(close) => <AddFilter classes={cfg.classes} exclude={chipKeys} onPick={(k) => { setExtra((e) => [...e, k]); close(); }} />}
         </Popover>
@@ -219,24 +267,33 @@ export function Explorer({ view }: { view: ExplorerView }) {
       )}
 
       {mode === "table" ? (
-        <DataTable rows={rows} columns={cols} rowKey={(r) => r.id} onRowClick={openRow} pageSize={20}
-          selectable={selecting} selected={selected} onSelectedChange={setSelected}
-          initialSort={view === "vulnerabilities" ? { key: "risk", dir: "desc" } : undefined}
-          toolbar={<Toolbar {...{ mode, setMode, findOpen, setFindOpen, q, setQ, selecting, setSelecting: (b: boolean) => { setSelecting(b); if (!b) setSelected([]); }, visible, setVisible, allCols, defaults: cfg.cols, count: rows.length, onCopy: async () => { const ok = await copyText(toCsv(csvRows(rows, visible))); toast(ok ? `Copied ${rows.length} rows as CSV` : "Clipboard is blocked here", ok ? "copy" : "alert"); } }} />}
-          maxHeight="calc(100vh - 290px)" />
-      ) : (
-        <div className="card flat" style={{ overflow: "hidden" }}>
+        <div className="as-tblcard">
+          <DataTable key={`${sortOpt.key}-${sortOpt.dir}`} rows={rows} columns={cols} rowKey={(r) => r.id} onRowClick={openRow} pageSize={20}
+            selectable={selecting} selected={selected} onSelectedChange={setSelected}
+            initialSort={{ key: sortOpt.key, dir: sortOpt.dir }}
+            toolbar={<Toolbar {...toolbarProps} />}
+            maxHeight="calc(100vh - 300px)" />
+        </div>
+      ) : mode === "graph" ? (
+        <div className="card flat as-tblcard-graph">
           <div className="tbl-toolbar">
-            <Toolbar {...{ mode, setMode, findOpen, setFindOpen, q, setQ, selecting: false, setSelecting: () => setMode("table"), visible, setVisible, allCols, defaults: cfg.cols, count: rows.length, onCopy: undefined }} />
+            <Toolbar {...toolbarProps} selecting={false} setSelecting={() => setMode("table")} onCopy={undefined} />
           </div>
           {rows.length > 24 && <div className="muted small" style={{ padding: "8px 14px 0" }}>Showing the first {Math.min(rows.length, 24)} of {rows.length.toLocaleString()} matches with their relationships. Add a filter to focus the graph.</div>}
-          <RelationshipGraph nodes={graph.nodes} edges={graph.edges} height={560}
-            onNodeClick={(n) => {
-              if (n.cls === "UnifiedVulnerability") setVulnId(n.id);
-              else if (n.cls === "LineOfBusiness") nav(`/lobs/${n.id}`);
-              else { const p = new URLSearchParams(params); p.set("id", n.id); setParams(p); }
-            }} />
+          <div style={{ overflow: "hidden", borderRadius: "0 0 var(--radius-lg) var(--radius-lg)" }}>
+            <RelationshipGraph nodes={graph.nodes} edges={graph.edges} height={560}
+              onNodeClick={(n) => {
+                if (n.cls === "UnifiedVulnerability") setVulnId(n.id);
+                else if (n.cls === "LineOfBusiness") nav(`/lobs/${n.id}`);
+                else openAsset(n.id);
+              }} />
+          </div>
         </div>
+      ) : (
+        <SharedIps groups={visibleGroups} total={groups.length} filtered={active.length > 0 || !!q} onOpen={openAsset} toolbar={<Toolbar {...toolbarProps} selecting={false} setSelecting={() => setMode("table")} onCopy={async () => {
+          const ok = await copyText(toCsv(visibleGroups.flatMap((gr) => gr.members.map((m) => ({ ip: gr.ip, asset: m.displayName, line_of_business: String(m.lob), host_type: String(m.hostType ?? ""), node_type: String(m.nodeType ?? ""), identity_key: String(m.identityKey ?? "") })))));
+          toast(ok ? `Copied ${visibleGroups.length} shared IPs as CSV` : "Clipboard is blocked here", ok ? "copy" : "alert");
+        }} />} />
       )}
 
       <AssetDrawer assetId={assetId} onClose={closeAsset} />
@@ -247,48 +304,131 @@ export function Explorer({ view }: { view: ExplorerView }) {
 }
 
 function Toolbar(p: {
-  mode: "table" | "graph"; setMode: (m: "table" | "graph") => void; findOpen: boolean; setFindOpen: (b: boolean) => void; q: string; setQ: (s: string) => void;
-  selecting: boolean; setSelecting: (b: boolean) => void; visible: string[]; setVisible: (v: string[]) => void; allCols: string[]; defaults: string[]; count: number; onCopy?: () => void;
+  mode: Mode; setMode: (m: Mode) => void; canShare: boolean; findOpen: boolean; setFindOpen: (b: boolean) => void; q: string; setQ: (s: string) => void;
+  selecting: boolean; setSelecting: (b: boolean) => void; visible: string[]; setVisible: (v: string[]) => void; allCols: string[]; defaults: string[]; count: number; countLabel: string;
+  sorts?: SortOpt[]; sortId: string; setSortId: (s: string) => void; onCopy?: () => void;
 }) {
+  const modes: { value: Mode; label: string; icon: string }[] = [{ value: "table", label: "Table", icon: "table" }, { value: "graph", label: "Graph", icon: "graph" }, ...(p.canShare ? [{ value: "shared" as Mode, label: "Shared IPs", icon: "link" }] : [])];
+  const cur = modes.find((m) => m.value === p.mode) ?? modes[0];
+  const sort = p.sorts?.find((o) => o.id === p.sortId);
   return (
     <>
-      <Popover width={180} trigger={({ toggle }) => (
-        <button className="btn sm" onClick={toggle}><Icon name={p.mode === "table" ? "table" : "graph"} size={14} /> {p.mode === "table" ? "Table" : "Graph"} <Icon name="chevronDown" size={12} /></button>
+      <Popover width={200} trigger={({ toggle }) => (
+        <button className="btn sm" onClick={toggle}><Icon name={cur.icon} size={14} /> {cur.label} <Icon name="chevronDown" size={12} /></button>
       )}>
-        {(close) => (["table", "graph"] as const).map((m) => (
-          <button key={m} className="menu-item" onClick={() => { p.setMode(m); close(); }}>
-            <Icon name={m === "table" ? "table" : "graph"} size={16} /><span className="grow">{m === "table" ? "Table" : "Graph"}</span>{p.mode === m && <Icon name="check" size={14} />}
+        {(close) => modes.map((m) => (
+          <button key={m.value} className="menu-item" onClick={() => { p.setMode(m.value); close(); }}>
+            <Icon name={m.icon} size={16} /><span className="grow">{m.label}</span>{p.mode === m.value && <Icon name="check" size={14} />}
           </button>
         ))}
       </Popover>
       <span className="as-vsep" />
       {p.findOpen ? (
-        <div className="search" style={{ width: 240 }}>
+        <div className="search" style={{ width: 240, maxWidth: "100%" }}>
           <Icon name="search" size={15} />
           <input className="input sm" autoFocus placeholder="Find by name, IP, email…" value={p.q} onChange={(e) => p.setQ(e.target.value)} onKeyDown={(e) => { if (e.key === "Escape") { p.setQ(""); p.setFindOpen(false); } }} />
         </div>
       ) : <button className="btn sm ghost" onClick={() => p.setFindOpen(true)}><Icon name="search" size={14} /> Find</button>}
       {p.mode === "table" && <button className={cx("btn sm", p.selecting ? "primary" : "ghost")} onClick={() => p.setSelecting(!p.selecting)}><Icon name="checkSquare" size={14} /> {p.selecting ? "Done selecting" : "Select"}</button>}
+      {p.sorts && (
+        <Popover width={250} trigger={({ toggle }) => <button className="btn sm ghost" onClick={toggle}><Icon name="sort" size={14} /> {sort?.label ?? "Sort"} <Icon name="chevronDown" size={12} /></button>}>
+          {(close) => (
+            <>
+              <div className="section-label" style={{ padding: "6px 10px 4px" }}>Sort rows by</div>
+              {p.sorts!.map((o) => (
+                <button key={o.id} className="menu-item" onClick={() => { p.setSortId(o.id); close(); }}>
+                  <span className="grow">{o.label}</span>{o.id === p.sortId && <Icon name="check" size={14} />}
+                </button>
+              ))}
+            </>
+          )}
+        </Popover>
+      )}
       <span className="spacer" />
-      <span className="muted small">{p.count.toLocaleString()} entities</span>
-      <Popover align="right" width={260} trigger={({ toggle }) => <button className="icon-btn" onClick={toggle} aria-label="Table options"><Icon name="more" /></button>}>
+      <span className="muted small">{p.count.toLocaleString()} {p.countLabel}</span>
+      <Popover align="right" width={280} trigger={({ toggle }) => <button className="icon-btn" onClick={toggle} aria-label="Table options" title="Columns and export"><Icon name="columns" /></button>}>
         {(close) => (
           <>
-            {p.onCopy && <button className="menu-item" onClick={() => { p.onCopy!(); close(); }}><Icon name="copy" size={16} /> Copy all rows as CSV</button>}
-            <div className="menu-sep" />
-            <div className="row" style={{ padding: "4px 10px" }}><span className="section-label grow">Columns</span><button className="link small" onClick={() => p.setVisible(p.defaults)}>Reset</button></div>
-            {p.allCols.map((k) => {
-              const on = p.visible.includes(k);
-              return (
-                <button key={k} className="menu-item" onClick={() => p.setVisible(on ? p.visible.filter((x) => x !== k) : [...p.visible, k])}>
-                  <input type="checkbox" className="checkbox" readOnly checked={on} tabIndex={-1} /> <span className="mono small">{PROP_BY_KEY.get(k)?.label ?? k}</span>
-                </button>
-              );
-            })}
+            {p.onCopy && <button className="menu-item" onClick={() => { p.onCopy!(); close(); }}><Icon name="copy" size={16} /> Copy {p.mode === "shared" ? "shared IPs" : "all rows"} as CSV</button>}
+            {p.mode === "table" && (
+              <>
+                <div className="menu-sep" />
+                <div className="row" style={{ padding: "4px 10px" }}><span className="section-label grow">Columns</span><button className="link small" onClick={() => p.setVisible(p.defaults)}>Reset</button></div>
+                {[...p.allCols].sort((a, b) => Number(!p.visible.includes(a)) - Number(!p.visible.includes(b))).map((k) => {
+                  const on = p.visible.includes(k);
+                  return (
+                    <button key={k} className="menu-item" onClick={() => p.setVisible(on ? p.visible.filter((x) => x !== k) : [...p.visible, k])}>
+                      <input type="checkbox" className="checkbox" readOnly checked={on} tabIndex={-1} />
+                      <span className="grow ellipsis">{headerFor(k)}</span>
+                      {headerFor(k) !== (PROP_BY_KEY.get(k)?.label ?? k) && <span className="mono faint xs">{PROP_BY_KEY.get(k)?.label ?? k}</span>}
+                    </button>
+                  );
+                })}
+              </>
+            )}
           </>
         )}
       </Popover>
     </>
+  );
+}
+
+const REASON_LABEL: Record<SharedIpGroup["reasons"][number], { label: string; tone: string }> = {
+  lob: { label: "Reused across lines of business", tone: "violet" },
+  kvm: { label: "VM on KVM host IP", tone: "info" },
+  device: { label: "Different device IDs", tone: "neutral" },
+};
+
+function SharedIps({ groups, total, filtered, onOpen, toolbar }: { groups: SharedIpGroup[]; total: number; filtered: boolean; onOpen: (id: string) => void; toolbar: ReactNode }) {
+  const lobs = lobsSlice.use();
+  const [limit, setLimit] = useState(25);
+  const lobColor = (name: unknown) => lobs.find((l) => l.name === name)?.color ?? "var(--ink-4)";
+  const assetsInvolved = groups.reduce((s, gr) => s + gr.members.length, 0);
+  return (
+    <div className="card flat as-tblcard-graph">
+      <div className="tbl-toolbar">{toolbar}</div>
+      <div className="as-shared-body">
+        <div className="callout info as-shared-note">
+          <Icon name="info" size={16} style={{ marginTop: 2, flex: "none" }} />
+          <div className="small">
+            <b>Kept separate, never merged on IP.</b> {groups.length} IP address{groups.length === 1 ? " is" : "es are"} reported by {assetsInvolved} assets{filtered ? " matching your filters" : ""}{filtered && total !== groups.length ? ` (${total} in the whole inventory)` : ""}.
+            Assets are unified on line of business + stable device ID (agent ID, serial or cloud instance ID). Telco lines of business reuse the same private ranges, and VMs often answer on their KVM host's management IP, so an IP is never treated as an identity.
+          </div>
+        </div>
+        {groups.length === 0 ? (
+          <EmptyState icon="link" title="No shared IPs here" body={filtered ? "None of the assets that match your filters share an IP with another asset." : "Every device reports a unique IP address."} />
+        ) : groups.slice(0, limit).map((gr) => (
+          <section key={gr.ip} className="as-ipgroup">
+            <div className="as-ipgroup-head">
+              <span className="mono strong">{gr.ip}</span>
+              <span className="chip-count">{gr.members.length} assets</span>
+              {gr.reasons.map((k) => <span key={k} className={`badge tone-${REASON_LABEL[k].tone}`}>{REASON_LABEL[k].label}</span>)}
+              <span className="spacer" />
+              <span className="badge outline"><Icon name="checkCircle" size={12} />Shared IP, not merged</span>
+            </div>
+            <div className="tbl-wrap">
+              <table className="tbl as-iptbl">
+                <thead><tr><th>Asset</th><th>Line of business</th><th>Host type</th><th>Node type</th><th>Runs on</th><th>Identity key</th><th>Open vulns</th></tr></thead>
+                <tbody>
+                  {gr.members.map((m) => (
+                    <tr key={m.id} className="clickable" onClick={() => onOpen(m.id)}>
+                      <td>{renderCell("displayName", m)}</td>
+                      <td><span className="row" style={{ gap: 6 }}><span className="status-dot" style={{ background: lobColor(m.lob) }} /><span className="ellipsis" style={{ maxWidth: 140 }} title={String(m.lob)}>{String(m.lob)}</span></span></td>
+                      <td><HostType value={m.hostType as string | undefined} /></td>
+                      <td>{renderCell("nodeType", m)}</td>
+                      <td>{m.hypervisorName ? <span className="ellipsis small" style={{ display: "inline-block", maxWidth: 150, verticalAlign: "middle" }} title={String(m.hypervisorName)}>{String(m.hypervisorName)}</span> : <span className="faint">—</span>}</td>
+                      <td>{renderCell("identityKey", m)}</td>
+                      <td>{renderCell("openVulnCount", m)}</td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        ))}
+        {groups.length > limit && <button className="btn sm" style={{ alignSelf: "center" }} onClick={() => setLimit(limit + 25)}>Show {Math.min(25, groups.length - limit)} more of {groups.length - limit}</button>}
+      </div>
+    </div>
   );
 }
 

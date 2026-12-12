@@ -26,13 +26,18 @@ from app.schemas.jira_settings import (
     JiraSettingsUpdate,
     JiraTestOut,
 )
+from app.net_guard import UnsafeUrlError, validate_outbound_url
 from app.settings_store import (
+    JIRA_SYNC_STATE_KEY,
+    REMEDIATION_CHANNELS,
     clear_jira_secret,
     get_jira_config,
     get_jira_secret,
     get_remediation_channel,
+    get_setting_json,
     jira_secret_is_from_db,
     set_jira_secret,
+    set_jira_status_map,
     set_setting,
 )
 
@@ -40,8 +45,10 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/jira", tags=["jira"])
 
-_ALLOWED_CHANNELS = {"email", "jira"}
-_TEXT_KEYS = ("jira_server", "jira_email", "jira_project_key", "jira_issue_type")
+_ALLOWED_CHANNELS = set(REMEDIATION_CHANNELS)
+# Payload field -> stored setting key.
+_TEXT_KEYS = {"server": "jira_server", "email": "jira_email", "project_key": "jira_project_key",
+              "issue_type": "jira_issue_type"}
 
 
 def _mask(secret: str) -> str | None:
@@ -82,6 +89,8 @@ def _settings_out(db: Session) -> JiraSettingsOut:
         channel=config["remediation_channel"],
         token=_token_status(db),
         linked_issues=linked,
+        status_map=config["jira_status_map"],
+        last_sync=get_setting_json(db, JIRA_SYNC_STATE_KEY) or None,
     )
 
 
@@ -92,19 +101,28 @@ def get_settings(db: Session = Depends(get_db)) -> JiraSettingsOut:
 
 @router.put("/settings", response_model=JiraSettingsOut)
 def update_settings(payload: JiraSettingsUpdate, db: Session = Depends(get_db)) -> JiraSettingsOut:
-    for key, value in payload.model_dump().items():
+    data = payload.model_dump()
+    # Validate everything first so a bad value never leaves a half-applied save behind.
+    if data.get("channel") is not None and data["channel"] not in _ALLOWED_CHANNELS:
+        raise HTTPException(status_code=400, detail=f"Unknown channel: {data['channel']}")
+    if data.get("server"):
+        try:
+            data["server"] = validate_outbound_url(data["server"], label="Jira server URL")
+        except UnsafeUrlError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+    for key, value in data.items():
         if key in ("api_token", "clear_api_token"):
             continue  # handled below - write-only
         if value is None:
             continue
         if key == "channel":
-            if value not in _ALLOWED_CHANNELS:
-                raise HTTPException(status_code=400, detail=f"Unknown channel: {value}")
             set_setting(db, "remediation_channel", value)
         elif key in _TEXT_KEYS:
-            set_setting(db, key, str(value).strip())
+            set_setting(db, _TEXT_KEYS[key], str(value).strip())
         elif key == "sync_interval_seconds":
-            set_setting(db, key, max(30, int(value)))
+            set_setting(db, "jira_sync_interval_seconds", max(30, int(value)))
+        elif key == "status_map":
+            set_jira_status_map(db, value)
     if payload.clear_api_token:
         clear_jira_secret(db)
     elif payload.api_token:

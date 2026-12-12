@@ -106,6 +106,20 @@ class Settings(BaseSettings):
     smtp_from_address: str = ""
     smtp_use_tls: bool = True
 
+    # --- Jira (remediation channel "jira") ----------------------------------
+    # Env defaults; the Jira settings page stores DB overrides (app/settings_store.py).
+    jira_server: str = ""
+    jira_email: str = ""
+    jira_api_token: str = ""
+    jira_project_key: str = ""
+    jira_issue_type: str = "Task"
+    jira_sync_interval_seconds: int = 600
+
+    # --- Microsoft Teams notifications -----------------------------------
+    # Incoming-webhook / Workflows URL. A secret (the URL carries its own signature): masked
+    # on read, settable on the Teams settings page.
+    teams_webhook_url: str = ""
+
     # --- Remediation ticketing --------------------------------------------
     remediation_channel: str = "email"
     remediation_token_secret: str = "change-me-in-env"

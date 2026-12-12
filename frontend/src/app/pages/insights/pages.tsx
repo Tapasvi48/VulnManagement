@@ -8,13 +8,13 @@ import {
 import { personName, ago, sessionSlice } from "../../data/core";
 import {
   dashboardsSlice, createDashboard, duplicateDashboard, deleteDashboard, updateDashboard, toggleStar, addWidget, updateWidget,
-  moveWidget, removeWidget, RANGE_DAYS, type Dashboard, type DashWidget, type TimeRange, type WidgetSize,
+  moveWidget, removeWidget, setDashFilters, dashFilters, DEFAULT_FILTERS, DASHBOARD_TEMPLATES, type Dashboard, type DashWidget, type WidgetSize,
 } from "../../data/insights";
-import { CATALOG_BY_ID, VISUAL_ICON, useInsightsCtx, toRows, type Ctx } from "./catalog";
+import { CATALOG_BY_ID, VISUAL_ICON, useInsightsCtx, toRows, captionFor, type Ctx } from "./catalog";
+import { DashFilterBar } from "./filters";
 import { WidgetBody } from "./widgets";
 import { DashboardFormModal, WidgetEditModal, AddWidgetModal, SIZE_OPTIONS } from "./modals";
 
-const RANGES: { value: TimeRange; label: string }[] = [{ value: "7d", label: "7d" }, { value: "30d", label: "30d" }, { value: "90d", label: "90d" }];
 
 export function StarIcon({ on, size = 16 }: { on: boolean; size?: number }) {
   return <Icon name="star" size={size} className={on ? "in-star-on" : undefined} />;
@@ -72,7 +72,7 @@ export function DashboardsListPage() {
   ];
 
   return (
-    <div className="page">
+    <div className="page in-root">
       <PageHeader title="Dashboards" actions={<button className="btn primary" onClick={() => setCreating(true)}><Icon name="plus" size={16} /> New dashboard</button>} />
       <div className="row wrap" style={{ gap: 10 }}>
         <Seg value={view} onChange={setView} options={[
@@ -138,11 +138,11 @@ export function DashboardsListPage() {
 }
 
 /* ================================================================ single dashboard */
-function WidgetCard({ w, ctx, range, editing, index, total, onEdit, onRemove, dashId }: { w: DashWidget; ctx: Ctx; range: TimeRange; editing: boolean; index: number; total: number; onEdit: () => void; onRemove: () => void; dashId: string }) {
+function WidgetCard({ w, ctx, editing, index, total, onEdit, onRemove, dashId }: { w: DashWidget; ctx: Ctx; editing: boolean; index: number; total: number; onEdit: () => void; onRemove: () => void; dashId: string }) {
   const nav = useNavigate();
   const toast = useToast();
   const entry = CATALOG_BY_ID.get(w.type);
-  const data = useMemo(() => entry?.compute(ctx, range), [entry, ctx, range]);
+  const data = useMemo(() => entry?.compute(ctx), [entry, ctx]);
   const span = w.size;
   if (!entry || !data) {
     return (
@@ -164,7 +164,7 @@ function WidgetCard({ w, ctx, range, editing, index, total, onEdit, onRemove, da
       <div className="in-wh">
         <div className="grow" style={{ minWidth: 0 }}>
           <h3 className="ellipsis" title={w.title}>{w.title}</h3>
-          {entry.trend && !editing && <div className="faint xs">Last {RANGE_DAYS[range]} days</div>}
+          {!editing && captionFor(entry, ctx) && <div className="faint xs ellipsis" title={captionFor(entry, ctx)}>{captionFor(entry, ctx)}</div>}
         </div>
         {editing ? (
           <div className="row" style={{ gap: 2 }}>
@@ -191,7 +191,8 @@ function WidgetCard({ w, ctx, range, editing, index, total, onEdit, onRemove, da
 export function DashboardPage() {
   const { dashId } = useParams();
   const dash = dashboardsSlice.useSelect((l) => l.find((d) => d.id === dashId));
-  const ctx = useInsightsCtx();
+  const filters = dash ? dashFilters(dash) : DEFAULT_FILTERS;
+  const ctx = useInsightsCtx(filters);
   const nav = useNavigate();
   const toast = useToast();
   const [params, setParams] = useSearchParams();
@@ -205,17 +206,16 @@ export function DashboardPage() {
 
   if (!dash) {
     return (
-      <div className="page">
+      <div className="page in-root">
         <PageHeader title="Dashboard not found" crumbs={[{ label: "Dashboards", to: "/insights" }]} />
         <div className="card"><EmptyState icon="grid" title="This dashboard does not exist" body="It may have been deleted. Pick another dashboard or create a new one." action={<button className="btn primary" onClick={() => nav("/insights")}>All dashboards</button>} /></div>
       </div>
     );
   }
-  const range = dash.range;
+  const tplFilters = { ...DEFAULT_FILTERS, ...(DASHBOARD_TEMPLATES.find((t) => t.id === dash.template)?.filters ?? {}) };
   const actions = (
     <>
       <button className="icon-btn" title={dash.starred ? "Unstar" : "Star"} aria-label={dash.starred ? "Unstar" : "Star"} onClick={() => toggleStar(dash.id)}><StarIcon on={dash.starred} size={18} /></button>
-      <Seg size="sm" value={range} options={RANGES} onChange={(v) => updateDashboard(dash.id, { range: v })} />
       {editing
         ? <button className="btn primary" onClick={() => { setEditing(false); toast("Layout saved"); }}><Icon name="check" size={16} /> Done</button>
         : <button className="btn" onClick={() => setEditing(true)}><Icon name="pencil" size={15} /> Edit</button>}
@@ -227,7 +227,7 @@ export function DashboardPage() {
           const flat = dash.widgets.flatMap((w) => {
             const e = CATALOG_BY_ID.get(w.type);
             if (!e || e.visual === "note") return [];
-            return toRows(e.compute(ctx, range), w.title).map((r) => ({ widget: w.title, data: Object.entries(r).map(([k, v]) => `${k}=${v}`).join("; ") }));
+            return toRows(e.compute(ctx), w.title).map((r) => ({ widget: w.title, data: Object.entries(r).map(([k, v]) => `${k}=${v}`).join("; ") }));
           });
           const ok = await copyText(toCsv(flat)); toast(ok ? `Copied ${flat.length} rows` : "Clipboard is blocked here", ok ? "copy" : "info");
         } },
@@ -238,12 +238,12 @@ export function DashboardPage() {
   );
 
   return (
-    <div className="page">
+    <div className="page in-root">
       <PageHeader title={dash.name} crumbs={[{ label: "Dashboards", to: "/insights" }]} actions={actions} />
       <div className="row wrap" style={{ gap: 10, alignItems: "flex-start" }}>
         <div className="grow" style={{ minWidth: 260 }}>
           {dash.description && <div style={{ color: "var(--ink-2)" }}>{dash.description}</div>}
-          <div className="row small muted" style={{ gap: 8, marginTop: 4 }}>
+          <div className="row wrap small muted" style={{ gap: 8, rowGap: 4, marginTop: 4 }}>
             <Avatar name={personName(dash.owner)} size="sm" /> {personName(dash.owner)}
             <span className="faint">·</span> {dash.widgets.length} widgets
             <span className="faint">·</span> Edited {ago(dash.updatedAt)}
@@ -251,6 +251,8 @@ export function DashboardPage() {
           </div>
         </div>
       </div>
+
+      <DashFilterBar f={filters} base={tplFilters} onChange={(f) => setDashFilters(dash.id, f)} />
 
       {editing && (
         <div className="in-editbar">
@@ -276,7 +278,7 @@ export function DashboardPage() {
       ) : (
         <div className="in-grid">
           {dash.widgets.map((w, i) => (
-            <WidgetCard key={w.id} w={w} ctx={ctx} range={range} editing={editing} index={i} total={dash.widgets.length} dashId={dash.id}
+            <WidgetCard key={w.id} w={w} ctx={ctx} editing={editing} index={i} total={dash.widgets.length} dashId={dash.id}
               onEdit={() => setEditW(w)} onRemove={() => setRemoving(w)} />
           ))}
           {editing && (
@@ -287,7 +289,7 @@ export function DashboardPage() {
         </div>
       )}
 
-      <AddWidgetModal open={adding} onClose={() => setAdding(false)} range={range} existing={dash.widgets.map((w) => w.type)}
+      <AddWidgetModal open={adding} onClose={() => setAdding(false)} ctx={ctx} existing={dash.widgets.map((w) => w.type)}
         onAdd={(e, title, size, note) => { addWidget(dash.id, { type: e.id, title, size, ...(note ? { note } : {}) }); toast(<>Added <b>{title}</b></>, "plus"); if (!editing) setEditing(true); }} />
       <WidgetEditModal open={!!editW} widget={editW} onClose={() => setEditW(undefined)} onSave={(c) => { if (editW) { updateWidget(dash.id, editW.id, c); toast("Widget updated"); } }} />
       <ConfirmDialog open={!!removing} danger title="Remove widget?" confirmLabel="Remove" body={<>Remove “{removing?.title}” from this dashboard? You can add it again from the catalog.</>}

@@ -3,7 +3,7 @@
  * small query language (FIND … WITH … THAT …) used by rules and compliance evidence.
  */
 import { createSlice, uid } from "./store";
-import { assetsSlice, vulnsSlice, casesSlice, findingsSlice, ticketsSlice, workflowsSlice, notificationsSlice, logActivity, type Asset, type Vulnerability, type RemediationCase, type Ticket } from "./core";
+import { assetsSlice, vulnsSlice, casesSlice, findingsSlice, ticketsSlice, workflowsSlice, notificationsSlice, logActivity, type Asset, type Vulnerability, type RemediationCase, type Ticket, type Finding, type ScoredVuln, type CasePriority } from "./core";
 import { mulberry32, pick, int, chance, daysAgo, DAY, NOW } from "./rng";
 
 /* =========================================================================================
@@ -165,7 +165,7 @@ export function cachedQuery(q: string, ctx: QueryCtx) {
 export type AlertSeverity = "Critical" | "High" | "Medium" | "Low" | "Info";
 export const ALERT_SEVERITIES: AlertSeverity[] = ["Critical", "High", "Medium", "Low", "Info"];
 export type Schedule = "hourly" | "daily" | "weekly";
-export interface RuleActions { emails: string[]; slackChannel?: string; ticketWorkflowId?: string }
+export interface RuleActions { emails: string[]; slackChannel?: string; ticketWorkflowId?: string; teams?: boolean }
 export interface AlertRule {
   id: string; name: string; description: string; query: string; severity: AlertSeverity; schedule: Schedule;
   enabled: boolean; templateId?: string; lastEvaluated?: string; matchCount: number; actions: RuleActions;
@@ -306,7 +306,12 @@ export function evaluateRule(ruleId: string): { ok: boolean; count: number; erro
     alertsSlice.set((l) => [a, ...l]);
   }
   // actions
-  const via = [rule.actions.emails.length ? `email to ${rule.actions.emails.length}` : "", rule.actions.slackChannel ? `Slack ${rule.actions.slackChannel}` : ""].filter(Boolean).join(" and ");
+  const teamsCfg = focusConfigSlice.get().teams;
+  const teamsOn = !!rule.actions.teams && teamsCfg.url.configured && !!integrationsSlice.get().find((s) => s.id === "teams")?.connected;
+  const via = [rule.actions.emails.length ? `email to ${rule.actions.emails.length}` : "", rule.actions.slackChannel ? `Slack ${rule.actions.slackChannel}` : "", teamsOn ? `Teams ${teamsCfg.channel}` : ""].filter(Boolean).join(", ");
+  if (isNew && teamsOn) {
+    focusConfigSlice.set((c) => ({ ...c, teams: { ...c.teams, sent: [{ id: uid("tm"), at: now, event: "critical" as const, title: `Alert rule fired: ${rule.name} (${res.count} matches)`, mode: "demo" as const, ok: true }, ...c.teams.sent].slice(0, 50) } }));
+  }
   if (isNew && via) {
     notificationsSlice.set((l) => [{ id: uid("n"), title: `Alert rule fired: ${rule.name}`, body: `${res.count} matches. Notified via ${via}.`, at: now, read: false, link: "/alerts", tone: rule.severity === "Critical" ? "crit" : rule.severity === "High" ? "high" : "info" }, ...l]);
   }
@@ -649,7 +654,7 @@ export const INTEGRATIONS: IntegrationDef[] = [
   { id: "tenable-sc", name: "Tenable.sc", vendor: "Tenable", category: "Vulnerability scanners", color: "#14388f", description: "On-premises Security Center repositories and scan results.", classes: ["UnifiedDevice", "Finding"], fields: [{ key: "url", label: "Server URL", placeholder: "https://tenablesc.corp.local" }, { key: "accessKey", label: "Access key" }, { key: "secretKey", label: "Secret key", secret: true }] },
   { id: "qualys", name: "Qualys", vendor: "Qualys", category: "Vulnerability scanners", color: "#d9282f", description: "VMDR host detections and knowledge base.", classes: ["UnifiedDevice", "Finding", "UnifiedVulnerability"], fields: [{ key: "username", label: "Username" }, { key: "password", label: "Password", secret: true }], regions: ["US1", "US2", "EU1", "IN1"] },
   { id: "rapid7", name: "Rapid7", vendor: "Rapid7", category: "Vulnerability scanners", color: "#e85e26", description: "InsightVM assets and vulnerability findings.", classes: ["UnifiedDevice", "Finding"], fields: [KEY()], regions: ["us", "eu", "ap", "ca"] },
-  { id: "crowdstrike", name: "CrowdStrike", vendor: "CrowdStrike", category: "EDR", color: "#e01e1e", description: "Falcon hosts, Spotlight vulnerabilities and sensor status.", classes: ["UnifiedDevice", "Finding", "UnifiedVulnerability"], fields: [{ key: "clientId", label: "Client ID" }, { key: "secret", label: "Client secret", secret: true }], regions: ["us-1", "us-2", "eu-1", "us-gov-1"] },
+  { id: "crowdstrike", name: "CrowdStrike", vendor: "CrowdStrike", category: "EDR", color: "#e01e1e", description: "Falcon hosts, Spotlight vulnerabilities and sensor status.", classes: ["UnifiedDevice", "Finding", "UnifiedVulnerability"], fields: [{ key: "clientId", label: "API client ID", secret: true }, { key: "secret", label: "API client secret", secret: true }], regions: ["US-1", "US-2", "EU-1", "US-GOV-1"] },
   { id: "sentinelone", name: "SentinelOne", vendor: "SentinelOne", category: "EDR", color: "#6b2fd9", description: "Singularity agents, application inventory and risks.", classes: ["UnifiedDevice", "Finding"], fields: [{ key: "url", label: "Console URL", placeholder: "https://usea1.sentinelone.net" }, KEY("API token")] },
   { id: "defender", name: "Microsoft Defender", vendor: "Microsoft", category: "EDR", color: "#0078d4", description: "Defender for Endpoint devices and TVM recommendations.", classes: ["UnifiedDevice", "Finding"], fields: [{ key: "tenant", label: "Tenant ID" }, { key: "clientId", label: "Application ID" }, { key: "secret", label: "Client secret", secret: true }] },
   { id: "aws", name: "AWS", vendor: "Amazon", category: "Cloud", color: "#ff9900", description: "EC2, EKS, IAM roles and Inspector findings across accounts.", classes: ["UnifiedDevice", "UnifiedIdentity", "Finding"], fields: [{ key: "roleArn", label: "Role ARN", placeholder: "arn:aws:iam::123456789012:role/ReadOnly" }, { key: "externalId", label: "External ID", secret: true }], regions: ["us-east-1", "us-west-2", "eu-west-1", "ap-south-1"] },
@@ -659,8 +664,8 @@ export const INTEGRATIONS: IntegrationDef[] = [
   { id: "okta", name: "Okta", vendor: "Okta", category: "Identity", color: "#00297a", description: "Users, groups, MFA factors and applications.", classes: ["UnifiedIdentity"], fields: [{ key: "domain", label: "Okta domain", placeholder: "telecomsec.okta.com" }, KEY("API token")] },
   { id: "azure-ad", name: "Azure AD", vendor: "Microsoft", category: "Identity", color: "#0067b8", description: "Entra ID users, service principals and sign-in methods.", classes: ["UnifiedIdentity"], fields: [{ key: "tenant", label: "Tenant ID" }, { key: "clientId", label: "Client ID" }, { key: "secret", label: "Client secret", secret: true }] },
   { id: "google-workspace", name: "Google Workspace", vendor: "Google", category: "Identity", color: "#ea4335", description: "Users, 2-step verification and OAuth tokens.", classes: ["UnifiedIdentity"], fields: [{ key: "customer", label: "Customer ID" }, { key: "admin", label: "Admin email" }, { key: "json", label: "Service account key (JSON)", secret: true }] },
-  { id: "jira", name: "Jira", vendor: "Atlassian", category: "Ticketing", color: "#0052cc", description: "Create and sync remediation tickets; map statuses to resolutions.", classes: ["Ticket"], fields: [{ key: "url", label: "Site URL", placeholder: "https://telecomsec.atlassian.net" }, { key: "email", label: "Account email" }, KEY("API token")] },
-  { id: "servicenow", name: "ServiceNow", vendor: "ServiceNow", category: "Ticketing", color: "#62d84e", description: "Incidents and change requests for remediation.", classes: ["Ticket"], fields: [{ key: "url", label: "Instance URL", placeholder: "https://telecomsec.service-now.com" }, { key: "username", label: "Username" }, { key: "password", label: "Password", secret: true }] },
+  { id: "jira", name: "Jira", vendor: "Atlassian", category: "Ticketing", color: "#0052cc", description: "Create and sync remediation tickets; map statuses to resolutions.", classes: ["Ticket"], fields: [{ key: "url", label: "Site URL", placeholder: "https://your-site.atlassian.net" }, { key: "email", label: "Account email", placeholder: "vm-bot@your-company.com" }, { key: "apiToken", label: "API token", secret: true }, { key: "projectKey", label: "Project key", placeholder: "VMT" }] },
+  { id: "servicenow", name: "ServiceNow", vendor: "ServiceNow", category: "Ticketing", color: "#62d84e", description: "Incidents or vulnerable items for remediation, with assignment groups per org unit.", classes: ["Ticket"], fields: [{ key: "url", label: "Instance URL", placeholder: "https://your-instance.service-now.com" }, { key: "username", label: "Username" }, { key: "password", label: "Password", secret: true }] },
   { id: "github", name: "GitHub", vendor: "GitHub", category: "Code", color: "#24292f", description: "Repositories, Dependabot alerts, apps and deploy keys.", classes: ["CodeRepo", "Finding", "UnifiedIdentity"], fields: [{ key: "org", label: "Organization" }, KEY("App private key")] },
   { id: "gitlab", name: "GitLab", vendor: "GitLab", category: "Code", color: "#fc6d26", description: "Projects, dependency scanning and access tokens.", classes: ["CodeRepo", "Finding"], fields: [{ key: "url", label: "GitLab URL", placeholder: "https://gitlab.com" }, KEY("Access token")] },
   { id: "cisa-kev", name: "CISA KEV", vendor: "CISA", category: "Threat intel", color: "#1f3b70", description: "Known Exploited Vulnerabilities catalog, refreshed daily.", classes: ["ThreatIntel"], fields: [] },
@@ -668,14 +673,14 @@ export const INTEGRATIONS: IntegrationDef[] = [
   { id: "nvd", name: "NVD", vendor: "NIST", category: "Threat intel", color: "#334155", description: "CVE records, CVSS vectors and CWE mappings.", classes: ["ThreatIntel"], fields: [KEY("NVD API key (optional)")] },
   { id: "crowdstrike-intel", name: "CrowdStrike Intelligence", vendor: "CrowdStrike", category: "Threat intel", color: "#b91c1c", description: "Actor attribution and exploit status for CVEs.", classes: ["ThreatIntel"], fields: [{ key: "clientId", label: "Client ID" }, { key: "secret", label: "Client secret", secret: true }] },
   { id: "slack", name: "Slack", vendor: "Slack", category: "Messaging", color: "#4a154b", description: "Send alert notifications and ticket updates to channels.", classes: ["Notification"], fields: [{ key: "webhook", label: "Bot token", secret: true }] },
-  { id: "teams", name: "Microsoft Teams", vendor: "Microsoft", category: "Messaging", color: "#5059c9", description: "Post alerts to Teams channels with adaptive cards.", classes: ["Notification"], fields: [{ key: "webhook", label: "Incoming webhook URL", secret: true }] },
+  { id: "teams", name: "Microsoft Teams", vendor: "Microsoft", category: "Messaging", color: "#5059c9", description: "Post KEV matches, critical vulnerabilities, SLA breaches and ticket changes to a Teams channel.", classes: ["Notification"], fields: [{ key: "webhook", label: "Incoming webhook or Workflows URL", secret: true }, { key: "channel", label: "Channel name", placeholder: "Security / Vulnerability alerts" }] },
 ];
 
 export interface SyncJob { id: string; instanceId: string; startedAt: string; durationSec: number; created: number; updated: number; deleted: number; status: "success" | "partial" | "failed" | "running"; message?: string }
 export interface Instance { id: string; name: string; region?: string; schedule: Schedule | "manual"; createdAt: string; createdBy: string; config: Record<string, string>; enabled: boolean }
 export interface IntegrationState { id: string; connected: boolean; instances: Instance[]; jobs: SyncJob[]; lastSync?: string; settings: { ingestInformational: boolean; autoClose: boolean; tagPrefix: string; ownershipFromTags: boolean } }
 
-const CONNECTED = ["tenable-io", "tenable-sc", "qualys", "crowdstrike", "sentinelone", "wiz", "aws", "okta", "azure-ad", "google-workspace", "jira", "servicenow", "github", "cisa-kev", "epss", "nvd", "slack"];
+const CONNECTED = ["tenable-io", "tenable-sc", "qualys", "crowdstrike", "sentinelone", "wiz", "aws", "okta", "azure-ad", "google-workspace", "jira", "servicenow", "github", "cisa-kev", "epss", "nvd", "slack", "teams"];
 const SOURCE_NAME: Record<string, string> = { "tenable-io": "Tenable.io", "tenable-sc": "Tenable.sc", qualys: "Qualys", crowdstrike: "CrowdStrike", sentinelone: "SentinelOne", wiz: "Wiz", okta: "Okta", "azure-ad": "Azure AD", "google-workspace": "Google Workspace", aws: "AWS IAM", github: "GitHub" };
 
 /** Entities by class an integration contributes, from the live data where it can be derived. */
@@ -698,6 +703,7 @@ export function entityCounts(id: string): Record<string, number> {
   if (id === "cisa-kev") out.ThreatIntel = vulnsSlice.get().filter((v) => v.kev).length;
   if (id === "epss" || id === "nvd") out.ThreatIntel = vulnsSlice.get().filter((v) => v.cve.startsWith("CVE")).length;
   if (id === "slack") out.Notification = 1264;
+  if (id === "teams") out.Notification = 412;
   return out;
 }
 
@@ -731,3 +737,343 @@ export const NHI_TYPE_COLORS: Record<string, string> = {
   oauth_app: "#4f86f7", credential: "#5b4bd6", other: "#3f3f46",
 };
 export const AI_PLATFORMS = ["Anthropic", "AWS SageMaker", "Foqal Agent", "Intercom", "OpenAI", "AWS Bedrock", "Cursor"];
+
+/* =========================================================================================
+   Backend connection (optional). Empty base URL = demo mode: every integration action is
+   simulated in the browser. When set, Test connection / Sync now call the real FastAPI routes.
+   The session token is kept in memory only (never persisted), and no credential is seeded.
+   ========================================================================================= */
+export interface BackendConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string } }
+export const backendSlice = createSlice<BackendConn>("platform.backend", () => ({ baseUrl: "", timeoutSec: 15 }));
+let backendToken = "";
+export function setBackendToken(t: string) { backendToken = t.trim(); }
+export function hasBackendToken() { return !!backendToken; }
+export function backendBase(): string { return backendSlice.get().baseUrl.trim().replace(/\/+$/, ""); }
+export function isBackendUrl(u: string) { return /^https?:\/\/[^\s/]+/i.test(u.trim()); }
+export const DEMO_NOTE = "Demo mode: no backend connected";
+
+export interface BackendResult<T = unknown> { ok: boolean; status: number; data?: T; error?: string; demo?: boolean; ms?: number }
+function fmtDetail(d: unknown): string {
+  if (typeof d === "string") return d;
+  if (Array.isArray(d)) return d.map((x) => (x && typeof x === "object" && "msg" in x ? `${((x as { loc?: unknown[] }).loc ?? []).slice(1).join(".")}: ${(x as { msg: string }).msg}` : String(x))).join("; ");
+  try { return JSON.stringify(d); } catch { return String(d); }
+}
+/** Call the backend with a timeout. Never throws; `error` holds the real failure text. */
+export async function backendFetch<T = unknown>(path: string, init: { method?: string; body?: unknown } = {}): Promise<BackendResult<T>> {
+  const base = backendBase();
+  if (!base) return { ok: false, status: 0, demo: true, error: DEMO_NOTE };
+  if (!isBackendUrl(base)) return { ok: false, status: 0, error: `"${base}" is not an http(s) URL` };
+  const { timeoutSec } = backendSlice.get();
+  const ctrl = new AbortController();
+  const started = Date.now();
+  const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutSec) * 1000);
+  try {
+    const headers: Record<string, string> = { Accept: "application/json" };
+    if (init.body !== undefined) headers["Content-Type"] = "application/json";
+    if (backendToken) headers.Authorization = `Bearer ${backendToken}`;
+    const res = await fetch(base + path, { method: init.method ?? "GET", headers, body: init.body !== undefined ? JSON.stringify(init.body) : undefined, signal: ctrl.signal });
+    const text = await res.text();
+    let data: unknown = undefined;
+    try { data = text ? JSON.parse(text) : undefined; } catch { data = text; }
+    const ms = Date.now() - started;
+    if (!res.ok) {
+      const detail = data && typeof data === "object" && "detail" in (data as object) ? fmtDetail((data as { detail: unknown }).detail) : typeof data === "string" && data ? data.slice(0, 300) : res.statusText || "request failed";
+      return { ok: false, status: res.status, data: data as T, error: `HTTP ${res.status} from ${path}: ${detail}`, ms };
+    }
+    return { ok: true, status: res.status, data: data as T, ms };
+  } catch (e) {
+    const aborted = e instanceof DOMException && e.name === "AbortError";
+    const msg = e instanceof Error ? e.message : String(e);
+    return { ok: false, status: 0, ms: Date.now() - started, error: aborted
+      ? `Timed out after ${timeoutSec}s waiting for ${base}${path}`
+      : `${msg} (${base}${path}). Check the URL, that the backend is running, and that it allows this origin in CORS_ORIGINS.` };
+  } finally { clearTimeout(timer); }
+}
+export async function checkBackend(): Promise<BackendResult<{ status: string }>> {
+  const r = await backendFetch<{ status: string }>("/api/health");
+  if (!r.demo) backendSlice.set((b) => ({ ...b, lastCheck: { at: new Date().toISOString(), ok: r.ok, detail: r.ok ? `Healthy (${r.ms} ms)` : r.error ?? "failed" } }));
+  return r;
+}
+
+/* =========================================================================================
+   Focus integration configuration (Jira, ServiceNow, CrowdStrike, Microsoft Teams).
+   Shapes follow the backend: routes/jira_settings.py, routes/exceptions.py (ServiceNow),
+   routes/crowdstrike.py. Secrets are write-only: only {configured, hint} is kept; a typed value
+   lives in memory until it is saved to the backend, then it is dropped.
+   ========================================================================================= */
+export interface SecretStatus { configured: boolean; hint?: string; source?: string }
+export function maskHint(v: string) { return v.length < 8 ? "••••••••" : `••••${v.slice(-4)}`; }
+const pendingSecrets = new Map<string, string>();
+export function setPendingSecret(key: string, v: string) { if (v) pendingSecrets.set(key, v); else pendingSecrets.delete(key); }
+export function takePendingSecret(key: string) { const v = pendingSecrets.get(key); pendingSecrets.delete(key); return v; }
+export function peekPendingSecret(key: string) { return pendingSecrets.get(key); }
+
+export const JIRA_PRIORITIES = ["Highest", "High", "Medium", "Low", "Lowest"];
+export const CASE_PRIORITIES: CasePriority[] = ["Critical", "High", "Medium", "Low"];
+export interface JiraFieldRow { id: string; source: string; jiraField: string; transform: string }
+export interface JiraConfig {
+  server: string; email: string; token: SecretStatus; projectKey: string; issueType: string;
+  syncIntervalSec: number; channel: "jira" | "email";
+  autoCreate: boolean; autoCreateMin: CasePriority;
+  priorityMap: Record<CasePriority, string>; labels: string; componentsFrom: "lob" | "nodeType" | "fixed"; componentsFixed: string;
+  fieldMap: JiraFieldRow[];
+}
+export const JIRA_SOURCE_FIELDS = ["Case title", "Case priority", "Remediation steps", "Due date (SLA)", "Case owner", "Line of business", "Node type", "CVE list", "Risk score (0–100)", "Affected asset count"];
+export const JIRA_TARGET_FIELDS = ["summary", "priority", "description", "duedate", "assignee", "labels", "components", "customfield_10031 (CVE)", "customfield_10032 (Risk)", "customfield_10033 (Assets)", "— not synced —"];
+/** The backend's fallback Jira status -> ticket status mapping (jira_sync._JIRA_STATUS_FALLBACK). */
+export const JIRA_STATUS_FALLBACK: [string, string][] = [["To Do / Open / Backlog / New", "Acknowledged"], ["In Progress / In Review / Reopened", "In progress"], ["Done / Closed / Resolved", "Resolved"]];
+
+export type SnowTable = "incident" | "sn_vul_vulnerable_item";
+export interface SnowStateRow { state: string; label: string; vulnStatus: "open" | "in_progress" | "resolved" | "risk_accepted" | "false_positive" }
+export interface SnowConfig {
+  instanceUrl: string; authType: "basic" | "oauth"; username: string; password: SecretStatus; clientId: string; clientSecret: SecretStatus;
+  table: SnowTable; query: string; assignmentGroups: Record<string, string>; defaultGroup: string;
+  stateMap: Record<SnowTable, SnowStateRow[]>; intervalHours: number; enabled: boolean;
+}
+export const SNOW_VULN_STATUS: { value: SnowStateRow["vulnStatus"]; label: string }[] = [
+  { value: "open", label: "Open" }, { value: "in_progress", label: "In progress" }, { value: "resolved", label: "Resolved · patched" },
+  { value: "risk_accepted", label: "Resolved · risk accepted" }, { value: "false_positive", label: "Resolved · false positive" },
+];
+
+export type CsCloud = "US-1" | "US-2" | "EU-1" | "US-GOV-1";
+export const CS_CLOUDS: Record<CsCloud, string> = { "US-1": "https://api.crowdstrike.com", "US-2": "https://api.us-2.crowdstrike.com", "EU-1": "https://api.eu-1.crowdstrike.com", "US-GOV-1": "https://api.laggar.gcw.crowdstrike.com" };
+export interface CsConfig { cloud: CsCloud; clientId: SecretStatus; clientSecret: SecretStatus; spotlight: boolean; hosts: boolean; intel: boolean; schedule: Schedule | "manual"; fullSync: boolean; telecomActors: string }
+
+export interface TeamsEvents { kev: boolean; critical: boolean; sla: boolean; ticket: boolean }
+export interface TeamsMessage { id: string; at: string; event: keyof TeamsEvents | "test"; title: string; mode: "demo" | "backend"; ok: boolean; detail?: string }
+export interface TeamsConfig { mode: "webhook" | "workflow"; url: SecretStatus; channel: string; events: TeamsEvents; minRiskPct: number; mention: string; sent: TeamsMessage[] }
+
+export interface FocusConfigs { jira: JiraConfig; servicenow: SnowConfig; crowdstrike: CsConfig; teams: TeamsConfig }
+export const FOCUS_INTEGRATIONS = ["jira", "servicenow", "crowdstrike", "teams"] as const;
+export type FocusId = (typeof FOCUS_INTEGRATIONS)[number];
+export const isFocus = (id: string): id is FocusId => (FOCUS_INTEGRATIONS as readonly string[]).includes(id);
+
+const INCIDENT_STATES: SnowStateRow[] = [
+  { state: "1", label: "New", vulnStatus: "open" }, { state: "2", label: "In Progress", vulnStatus: "in_progress" }, { state: "3", label: "On Hold", vulnStatus: "in_progress" },
+  { state: "6", label: "Resolved", vulnStatus: "resolved" }, { state: "7", label: "Closed", vulnStatus: "resolved" }, { state: "8", label: "Canceled", vulnStatus: "false_positive" },
+];
+const VIT_STATES: SnowStateRow[] = [
+  { state: "open", label: "Open", vulnStatus: "open" }, { state: "under_investigation", label: "Under Investigation", vulnStatus: "in_progress" },
+  { state: "awaiting_implementation", label: "Awaiting Implementation", vulnStatus: "in_progress" }, { state: "deferred", label: "Deferred", vulnStatus: "risk_accepted" },
+  { state: "resolved", label: "Resolved", vulnStatus: "resolved" }, { state: "closed", label: "Closed", vulnStatus: "resolved" },
+];
+function seedFocus(): FocusConfigs {
+  return {
+    jira: {
+      server: "https://your-site.atlassian.net", email: "vm-bot@telecomsec.io", token: { configured: true, hint: "••••demo", source: "demo" }, projectKey: "VMT", issueType: "Task",
+      syncIntervalSec: 300, channel: "jira", autoCreate: true, autoCreateMin: "High",
+      priorityMap: { Critical: "Highest", High: "High", Medium: "Medium", Low: "Low" }, labels: "telecomsec, vulnerability", componentsFrom: "lob", componentsFixed: "",
+      fieldMap: [
+        { id: "f1", source: "Case title", jiraField: "summary", transform: "[{priority}] {title}" },
+        { id: "f2", source: "Case priority", jiraField: "priority", transform: "Priority mapping below" },
+        { id: "f3", source: "Remediation steps", jiraField: "description", transform: "Steps, CVEs and affected assets" },
+        { id: "f4", source: "Due date (SLA)", jiraField: "duedate", transform: "SLA policy due date" },
+        { id: "f5", source: "Case owner", jiraField: "assignee", transform: "Matched by email" },
+        { id: "f6", source: "Line of business", jiraField: "components", transform: "Components setting below" },
+        { id: "f7", source: "CVE list", jiraField: "labels", transform: "cve-<id> per CVE" },
+        { id: "f8", source: "Risk score (0–100)", jiraField: "customfield_10032 (Risk)", transform: "Number 0–100" },
+      ],
+    },
+    servicenow: {
+      instanceUrl: "https://your-instance.service-now.com", authType: "basic", username: "svc_telecomsec", password: { configured: true, hint: "••••demo", source: "demo" }, clientId: "", clientSecret: { configured: false },
+      table: "sn_vul_vulnerable_item", query: "active=true^assignment_groupISNOTEMPTY", assignmentGroups: {}, defaultGroup: "Vulnerability Management",
+      stateMap: { incident: INCIDENT_STATES, sn_vul_vulnerable_item: VIT_STATES }, intervalHours: 4, enabled: true,
+    },
+    crowdstrike: { cloud: "US-1", clientId: { configured: true, hint: "••••demo", source: "demo" }, clientSecret: { configured: true, hint: "••••demo", source: "demo" }, spotlight: true, hosts: true, intel: true, schedule: "hourly", fullSync: false, telecomActors: "LIGHT BASIN, VELVET CHOLLIMA, HAFNIUM" },
+    teams: {
+      mode: "workflow", url: { configured: true, hint: "••••demo", source: "demo" }, channel: "Security / Vulnerability alerts",
+      events: { kev: true, critical: true, sla: true, ticket: false }, minRiskPct: 70, mention: "@VM on-call",
+      sent: [
+        { id: "tm-1", at: daysAgo(0.4), event: "kev", title: "New KEV match: CVE-2025-24813 on 14 assets", mode: "demo", ok: true },
+        { id: "tm-2", at: daysAgo(1.3), event: "sla", title: "SLA breach: 3 critical cases past due (Packet Core Ops)", mode: "demo", ok: true },
+        { id: "tm-3", at: daysAgo(2.8), event: "critical", title: "Critical prioritized vulnerability: risk 91 on pgw-03", mode: "demo", ok: true },
+      ],
+    },
+  };
+}
+export const focusConfigSlice = createSlice<FocusConfigs>("platform.focusConfig", seedFocus);
+export function patchFocus<K extends FocusId>(id: K, fn: (c: FocusConfigs[K]) => FocusConfigs[K]) {
+  focusConfigSlice.set((s) => ({ ...s, [id]: fn(s[id]) }));
+}
+
+/** Payloads for the backend PUT routes (secrets only when freshly typed). */
+export function jiraPayload(c: JiraConfig) {
+  const tok = takePendingSecret("jira.token");
+  return { server: c.server.trim(), email: c.email.trim(), project_key: c.projectKey.trim(), issue_type: c.issueType.trim(), sync_interval_seconds: Math.max(30, c.syncIntervalSec), channel: c.channel, ...(tok ? { api_token: tok } : {}) };
+}
+export function snowPayload(c: SnowConfig) {
+  const pw = takePendingSecret("servicenow.password");
+  // field_map stays as configured on the backend (Configure > exceptions); only connection fields are sent.
+  return { instance_url: c.instanceUrl.trim(), username: c.username.trim(), table: c.table, query: c.query, interval_hours: c.intervalHours, enabled: c.enabled, ...(pw ? { password: pw } : {}) };
+}
+export function csPayload(c: CsConfig) {
+  const id = takePendingSecret("crowdstrike.clientId"), sec = takePendingSecret("crowdstrike.clientSecret");
+  return { api_base: CS_CLOUDS[c.cloud], use_intel_api: c.intel, telecom_actors: c.telecomActors.split(",").map((x) => x.trim()).filter(Boolean), ...(id ? { client_id: id } : {}), ...(sec ? { client_secret: sec } : {}) };
+}
+/** Backend routes per focus integration; Teams has none yet. */
+export const BACKEND_ROUTES: Record<FocusId, { settings?: string; test?: string; sync?: string } > = {
+  jira: { settings: "/api/jira/settings", test: "/api/jira/test", sync: "/api/jira/sync" },
+  servicenow: { settings: "/api/exceptions/servicenow", test: "/api/exceptions/servicenow/test", sync: "/api/exceptions/servicenow/sync" },
+  crowdstrike: { settings: "/api/crowdstrike/settings", test: "/api/crowdstrike/test", sync: "/api/crowdstrike/sync" },
+  teams: {},
+};
+/** Turn a backend sync response into a job summary. */
+export function summarizeSync(id: FocusId, data: unknown): { created: number; updated: number; deleted: number; status: SyncJob["status"]; message: string } {
+  const d = (data ?? {}) as Record<string, unknown>;
+  const n = (k: string) => (typeof d[k] === "number" ? (d[k] as number) : 0);
+  if (id === "jira") return { created: n("created"), updated: n("pushed") + n("pulled"), deleted: 0, status: n("errors") ? "partial" : "success", message: `${n("tickets")} tickets across ${n("contacts")} contacts; ${n("created")} created, ${n("pushed")} pushed, ${n("pulled")} pulled${n("errors") ? `, ${n("errors")} errors` : ""}` };
+  if (id === "servicenow") {
+    if (d.status === "failed") return { created: 0, updated: 0, deleted: 0, status: "failed", message: String(d.error ?? "ServiceNow sync failed") };
+    const errs = Array.isArray(d.errors) ? d.errors.length : 0;
+    return { created: n("created"), updated: n("updated"), deleted: 0, status: errs || n("skipped") ? "partial" : "success", message: `${n("records")} records read; ${n("skipped")} skipped${errs ? `; first error: ${(d.errors as string[])[0]}` : ""}` };
+  }
+  if (id === "crowdstrike") return { created: 0, updated: n("total_cves"), deleted: 0, status: "running", message: `Sync started on the backend; ${n("total_cves")} CVEs held, ${n("scan_cves_covered")} of ${n("scan_cves")} scan CVEs covered` };
+  return { created: 0, updated: 0, deleted: 0, status: "success", message: "Done" };
+}
+
+/* =========================================================================================
+   Attack surface: the host -> exposed service -> vulnerability view (after the backend's
+   routes/attack_surface.py). Services come from the port each finding was seen on plus a
+   deterministic per-node baseline; port 0 / blank findings are host-local and never counted
+   as exposure. Assets are never merged by IP.
+   ========================================================================================= */
+export type SvcCategory = "Web" | "Management" | "Signalling" | "Database" | "File sharing" | "Mail" | "Directory" | "Other";
+export const WELL_KNOWN: Record<number, { svc: string; proto: "tcp" | "udp" | "sctp"; cat: SvcCategory }> = {
+  21: { svc: "FTP", proto: "tcp", cat: "File sharing" }, 22: { svc: "SSH", proto: "tcp", cat: "Management" }, 23: { svc: "Telnet", proto: "tcp", cat: "Management" },
+  25: { svc: "SMTP", proto: "tcp", cat: "Mail" }, 53: { svc: "DNS", proto: "udp", cat: "Other" }, 80: { svc: "HTTP", proto: "tcp", cat: "Web" },
+  161: { svc: "SNMP", proto: "udp", cat: "Management" }, 389: { svc: "LDAP", proto: "tcp", cat: "Directory" }, 443: { svc: "HTTPS", proto: "tcp", cat: "Web" },
+  445: { svc: "SMB", proto: "tcp", cat: "File sharing" }, 636: { svc: "LDAPS", proto: "tcp", cat: "Directory" }, 830: { svc: "NETCONF", proto: "tcp", cat: "Management" },
+  1521: { svc: "Oracle DB", proto: "tcp", cat: "Database" }, 2123: { svc: "GTP-C", proto: "udp", cat: "Signalling" }, 2152: { svc: "GTP-U", proto: "udp", cat: "Signalling" },
+  2905: { svc: "M3UA (SIGTRAN)", proto: "sctp", cat: "Signalling" }, 3306: { svc: "MySQL", proto: "tcp", cat: "Database" }, 3389: { svc: "RDP", proto: "tcp", cat: "Management" },
+  3868: { svc: "Diameter", proto: "sctp", cat: "Signalling" }, 5060: { svc: "SIP", proto: "udp", cat: "Signalling" }, 5061: { svc: "SIP-TLS", proto: "tcp", cat: "Signalling" },
+  5432: { svc: "PostgreSQL", proto: "tcp", cat: "Database" }, 5900: { svc: "VNC", proto: "tcp", cat: "Management" }, 6379: { svc: "Redis", proto: "tcp", cat: "Database" },
+  6443: { svc: "Kubernetes API", proto: "tcp", cat: "Management" }, 8080: { svc: "HTTP-alt", proto: "tcp", cat: "Web" }, 8443: { svc: "HTTPS-alt", proto: "tcp", cat: "Web" },
+  9200: { svc: "Elasticsearch", proto: "tcp", cat: "Database" }, 27017: { svc: "MongoDB", proto: "tcp", cat: "Database" },
+};
+export const RISKY_REASON: Partial<Record<SvcCategory, string>> = {
+  Management: "Management plane reachable from the internet", Signalling: "Telecom signalling port exposed",
+  Database: "Database listener exposed", "File sharing": "File sharing exposed",
+};
+const TLS_PORTS = new Set([443, 8443, 636, 5061, 6443]);
+const LOB_ZONE: Record<string, string> = { "Core Network": "core.telecomsec.io", "Radio Access": "ran.telecomsec.io", "Enterprise IT": "corp.telecomsec.io", "Cloud Platform": "apps.telecomsec.io", "Billing & BSS": "billing.telecomsec.io", "Capital Markets": "markets.telecomsec.io" };
+const ISSUERS = ["DigiCert TLS RSA SHA256 2020 CA1", "Let's Encrypt R11", "Sectigo RSA Domain Validation", "TelecomSec Internal CA G2", "GlobalSign GCC R3 DV TLS CA 2020"];
+
+function baselinePorts(a: Asset): number[] {
+  const nt = (a.nodeType ?? "").toLowerCase();
+  if (/hss|pcrf|dra/.test(nt)) return [443, 3868, 22, 161];
+  if (/mme|amf/.test(nt)) return [443, 3868, 2123, 22];
+  if (/sgw|pgw|smf|upf/.test(nt)) return [2123, 2152, 443, 161, 22];
+  if (/ims/.test(nt)) return [5060, 5061, 443, 22];
+  if (/enodeb|gnodeb|bbu|son|oss/.test(nt)) return [443, 830, 161, 22, 2905];
+  if (/domain controller/.test(nt)) return [443, 389, 636, 3389];
+  if (/mail/.test(nt)) return [443, 25, 3389];
+  if (/file server/.test(nt)) return [443, 445, 3389];
+  if (/workstation|laptop/.test(nt)) return [3389, 5900, 443];
+  if (/k8s|ingress/.test(nt)) return [443, 6443, 8080];
+  if (/ci runner|cloud vm/.test(nt)) return [443, 22, 9200, 8443];
+  if (/billing|charging|crm|mediation/.test(nt)) return [443, 1521, 8443, 22];
+  return [443, 8443, 22, 6379];
+}
+
+export interface TlsCert { id: string; assetId: string; host: string; port: number; issuer: string; expiresAt: string; daysLeft: number; selfSigned: boolean }
+export interface ExposedService {
+  key: string; assetId: string; port: number; proto: string; service: string; category: SvcCategory;
+  risky: boolean; reason?: string; firstSeen: string; vulnIds: string[]; worstSeverity?: string; tls?: TlsCert; fromScan: boolean;
+}
+export interface ExposedAsset {
+  asset: Asset; publicIp: string; fqdn: string; services: ExposedService[]; openVulns: ScoredVuln[]; critKev: ScoredVuln[];
+  maxRisk: number; topVuln?: ScoredVuln; firstExposed: string; riskyCount: number;
+}
+export interface DomainRow { fqdn: string; zone: string; assetId?: string; ip?: string; lob?: string; record: "A" | "CNAME"; target?: string; tls?: TlsCert; status: "live" | "dangling"; firstSeen: string }
+export interface AttackSurface { exposed: ExposedAsset[]; services: ExposedService[]; certs: TlsCert[]; domains: DomainRow[] }
+
+const SEV_RANK_AS: Record<string, number> = { Critical: 4, High: 3, Medium: 2, Low: 1 };
+let asCache: { k: unknown[]; out: AttackSurface } | undefined;
+export function buildAttackSurface(assets: Asset[], findings: Finding[], scored: ScoredVuln[]): AttackSurface {
+  const k = [assets, findings, scored];
+  if (asCache && asCache.k.every((x, i) => x === k[i])) return asCache.out;
+  const byVuln = new Map(scored.map((v) => [v.id, v]));
+  const fByAsset = new Map<string, Finding[]>();
+  for (const f of findings) { const l = fByAsset.get(f.assetId); if (l) l.push(f); else fByAsset.set(f.assetId, [f]); }
+  const exposed: ExposedAsset[] = [];
+  const certs: TlsCert[] = [];
+  const lobIdx = (l: string) => Math.max(0, Object.keys(LOB_ZONE).indexOf(l));
+  for (const a of assets) {
+    if (a.class !== "UnifiedDevice" || !a.public) continue;
+    const h = hashNum(a.id);
+    const nets = ["203.0.113", "198.51.100", "192.0.2"];
+    const publicIp = `${nets[lobIdx(a.lob) % 3]}.${1 + Math.floor(h * 253)}`;
+    const zone = LOB_ZONE[a.lob] ?? "telecomsec.io";
+    const fqdn = `${(a.hostname ?? a.displayName).toLowerCase().replace(/[^a-z0-9-]/g, "-")}.${zone}`;
+    const mine = (fByAsset.get(a.id) ?? []).filter((f) => f.state === "open");
+    const portSet = new Map<number, Finding[]>();
+    for (const f of mine) { if (!f.port) continue; const l = portSet.get(f.port) ?? []; l.push(f); portSet.set(f.port, l); }
+    const base = baselinePorts(a);
+    base.forEach((p, i) => { if (!portSet.has(p) && (i === 0 || hashNum(a.id + ":" + p) < 0.55)) portSet.set(p, []); });
+    const services: ExposedService[] = [];
+    for (const [port, fs] of portSet) {
+      const wk = WELL_KNOWN[port] ?? { svc: "service", proto: "tcp" as const, cat: "Other" as SvcCategory };
+      const vulnIds = [...new Set(fs.map((f) => f.vulnId))].filter((id) => byVuln.get(id)?.status !== "resolved");
+      const worst = vulnIds.map((id) => byVuln.get(id)?.severity ?? "Low").sort((x, y) => SEV_RANK_AS[y] - SEV_RANK_AS[x])[0];
+      const detected = fs.map((f) => Date.parse(f.detectedAt)).filter(Number.isFinite);
+      const firstSeen = detected.length ? new Date(Math.min(...detected)).toISOString() : new Date(NOW - Math.round(3 + hashNum(a.id + "/" + port) * 240) * DAY).toISOString();
+      const risky = !!RISKY_REASON[wk.cat] || port === 23;
+      let tls: TlsCert | undefined;
+      if (TLS_PORTS.has(port)) {
+        const hh = hashNum(a.id + "#" + port);
+        const daysLeft = Math.round(hh * 420 - 25);
+        tls = { id: `${a.id}-${port}`, assetId: a.id, host: port === 443 ? fqdn : `${fqdn}:${port}`, port, issuer: ISSUERS[Math.floor(hashNum(a.id + "iss") * ISSUERS.length)], expiresAt: new Date(NOW + daysLeft * DAY).toISOString(), daysLeft, selfSigned: hh > 0.9 };
+        certs.push(tls);
+      }
+      services.push({ key: `${a.id}:${port}`, assetId: a.id, port, proto: wk.proto, service: wk.svc, category: wk.cat, risky, reason: port === 23 ? "Cleartext management protocol" : RISKY_REASON[wk.cat], firstSeen, vulnIds, worstSeverity: worst, tls, fromScan: fs.length > 0 });
+    }
+    services.sort((x, y) => Number(y.risky) - Number(x.risky) || (SEV_RANK_AS[y.worstSeverity ?? ""] ?? 0) - (SEV_RANK_AS[x.worstSeverity ?? ""] ?? 0) || x.port - y.port);
+    const openVulns = scored.filter((v) => v.status !== "resolved" && v.assetIds.includes(a.id)).sort((x, y) => y.score.risk - x.score.risk);
+    const critKev = openVulns.filter((v) => v.severity === "Critical" || v.kev);
+    exposed.push({ asset: a, publicIp, fqdn, services, openVulns, critKev, maxRisk: openVulns[0]?.score.risk ?? 0, topVuln: openVulns[0], firstExposed: services.map((s) => s.firstSeen).sort()[0] ?? a.lastSeen, riskyCount: services.filter((s) => s.risky).length });
+  }
+  exposed.sort((x, y) => y.maxRisk - x.maxRisk);
+  const services = exposed.flatMap((e) => e.services);
+  const domains: DomainRow[] = exposed.map((e) => ({ fqdn: e.fqdn, zone: e.fqdn.split(".").slice(1).join("."), assetId: e.asset.id, ip: e.publicIp, lob: e.asset.lob, record: "A" as const, tls: e.services.find((s) => s.port === 443)?.tls, status: "live" as const, firstSeen: e.firstExposed }));
+  const apex: DomainRow[] = [
+    { fqdn: "telecomsec.io", zone: "telecomsec.io", record: "A", ip: "203.0.113.10", status: "live", firstSeen: daysAgo(2400) },
+    { fqdn: "www.telecomsec.io", zone: "telecomsec.io", record: "CNAME", target: "telecomsec.io", status: "live", firstSeen: daysAgo(2400) },
+    { fqdn: "my.telecomsec.io", zone: "telecomsec.io", record: "CNAME", target: "selfcare.billing.telecomsec.io", lob: "Billing & BSS", status: "live", firstSeen: daysAgo(900) },
+    { fqdn: "old-vpn.corp.telecomsec.io", zone: "corp.telecomsec.io", record: "CNAME", target: "vpn-legacy.cloudapp.example.net", lob: "Enterprise IT", status: "dangling", firstSeen: daysAgo(1300) },
+    { fqdn: "promo-2023.telecomsec.io", zone: "telecomsec.io", record: "CNAME", target: "promo-2023.storage.example.net", status: "dangling", firstSeen: daysAgo(700) },
+    { fqdn: "status.apps.telecomsec.io", zone: "apps.telecomsec.io", record: "CNAME", target: "statuspage.example.org", lob: "Cloud Platform", status: "live", firstSeen: daysAgo(400) },
+  ];
+  const out = { exposed, services, certs: certs.sort((x, y) => x.daysLeft - y.daysLeft), domains: [...apex, ...domains] };
+  asCache = { k, out };
+  return out;
+}
+
+/* EDR & control coverage --------------------------------------------------------------------- */
+/** Day the EDR sensor first checked in (deterministic per device); undefined without EDR. */
+export function sensorSince(a: Asset): number | undefined {
+  if (!a.edrInstalled) return undefined;
+  return NOW - Math.round(20 + hashNum(a.id + "edr") * 520) * DAY;
+}
+export interface CoverageRow { key: string; total: number; covered: number; pct: number; unmanaged: number; exposedNoEdr: number }
+export function coverageBy(devices: Asset[], key: (a: Asset) => string | undefined): CoverageRow[] {
+  const m = new Map<string, CoverageRow>();
+  for (const a of devices) {
+    const k = key(a) || "Unknown";
+    const r = m.get(k) ?? { key: k, total: 0, covered: 0, pct: 0, unmanaged: 0, exposedNoEdr: 0 };
+    r.total++; if (a.edrInstalled) r.covered++; if (a.managed === "Unmanaged") r.unmanaged++; if (a.public && !a.edrInstalled) r.exposedNoEdr++;
+    m.set(k, r);
+  }
+  return [...m.values()].map((r) => ({ ...r, pct: Math.round((r.covered / Math.max(1, r.total)) * 100) })).sort((a, b) => a.pct - b.pct || b.total - a.total);
+}
+/** Monthly EDR coverage for the last `months` months, from each sensor's first check-in. */
+export function coverageTrend(devices: Asset[], months = 12): { label: string; pct: number; covered: number; total: number }[] {
+  const out: { label: string; pct: number; covered: number; total: number }[] = [];
+  const since = devices.map((a) => sensorSince(a));
+  for (let i = months - 1; i >= 0; i--) {
+    const d = new Date(NOW); d.setDate(1); d.setMonth(d.getMonth() - i + 1); d.setDate(0); // end of month i months ago
+    const t = i === 0 ? NOW : d.getTime();
+    const covered = since.filter((s) => s !== undefined && s <= t).length;
+    out.push({ label: new Date(t).toLocaleDateString(undefined, { month: "short", year: "2-digit" }), pct: Math.round((covered / Math.max(1, devices.length)) * 1000) / 10, covered, total: devices.length });
+  }
+  return out;
+}

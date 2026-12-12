@@ -7,7 +7,7 @@ import { PEOPLE } from "../../data/core";
 
 export const SETTINGS_PAGES: Record<string, string> = {
   risk: "Risk configuration", jira: "Jira status mapping", sla: "SLA policy", "sop-rules": "SOP rules", "unified-rules": "Unified rules",
-  "node-criticality": "Node criticality", ownership: "Org units & alert workflows", contacts: "Contacts", "contact-types": "Contact types",
+  "node-criticality": "Advanced weight rules", "node-types": "Node types", ownership: "Org units & alert workflows", contacts: "Contacts", "contact-types": "Contact types",
   "email-templates": "Email templates", "template-fields": "Template fields", users: "Users & roles", notifications: "Notifications",
 };
 
@@ -159,3 +159,26 @@ export function WeightPill({ w }: { w: number }) {
 }
 
 export const SWATCHES = ["#6d5ce7", "#ea580c", "#0f766e", "#dc2626", "#2563eb", "#db2777", "#16a34a", "#ca8a04", "#475569"];
+
+/** 1–5 criticality picker: five compact squares, the chosen one filled in the level's colour. */
+export function LevelPicker({ value, onChange, label = "Criticality", suggested }: { value?: number; onChange: (v: 1 | 2 | 3 | 4 | 5) => void; label?: string; suggested?: number }) {
+  return (
+    <span className="st-lvl" role="radiogroup" aria-label={label} onClick={(e) => e.stopPropagation()}>
+      {([1, 2, 3, 4, 5] as const).map((l) => (
+        <button key={l} type="button" role="radio" aria-checked={value === l} title={`Level ${l}${suggested === l && value !== l ? " (suggested)" : ""}`}
+          className={cx(`l${l}`, value === l && "on", suggested === l && value !== l && "sugg")} onClick={() => onChange(l)}>{l}</button>
+      ))}
+    </span>
+  );
+}
+
+/** Score out of 100 with a slim bar (risk is 0–1 internally). */
+export function Score100({ r, w = 70 }: { r: number; w?: number }) {
+  const p = Math.round(Math.max(0, Math.min(1, r)) * 100);
+  const tone = p >= 80 ? "var(--crit)" : p >= 60 ? "var(--high)" : p >= 40 ? "var(--med)" : "var(--low)";
+  return (
+    <span className="st-score" title={`Risk ${p} out of 100`}>
+      <b>{p}</b><span className="bar" style={{ width: w }}><span style={{ width: `${p}%`, background: tone }} /></span>
+    </span>
+  );
+}

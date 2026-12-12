@@ -49,11 +49,35 @@ def _periodic(db) -> None:
             db.rollback()
 
 
+# How often the integrations loop wakes. Each step decides for itself whether it is due
+# (its own interval setting), so this is only the resolution of those intervals.
+INTEGRATIONS_TICK_SECONDS = 300
+
+
+def _integrations(db) -> None:
+    """Every few minutes: Jira channel sync, ticket sync with ServiceNow / Jira, CrowdStrike
+    Spotlight ingestion and the Teams watch (KEV, criticals, SLA breaches) - each only when
+    configured, enabled and due. Each step is independent."""
+    from app.ingestion.crowdstrike_spotlight import ingest_if_due as cs_ingest_if_due
+    from app.notifications.teams import watch as teams_watch
+    from app.remediation.external_tickets import sync_if_due as tickets_sync_if_due
+    from app.remediation.jira_sync import jira_sync_if_due
+
+    for step in (jira_sync_if_due, tickets_sync_if_due, cs_ingest_if_due, teams_watch):
+        try:
+            step(db)
+        except Exception:  # noqa: BLE001 - one failing step must not stop the others
+            logger.exception("Integration step %s failed", getattr(step, "__name__", step))
+            db.rollback()
+
+
 def start_scheduler() -> None:
     _stop.clear()
     # Vendor follow-up and exception expiry run whatever the ticket channel is: they are
-    # about the vulnerability's own deadline, not about the email reply loop.
-    specs = [(settings.remediation_sweep_interval_seconds, _periodic)]
+    # about the vulnerability's own deadline, not about the email reply loop. The integrations
+    # loop likewise runs whatever the channel is (each step checks its own settings).
+    specs = [(settings.remediation_sweep_interval_seconds, _periodic),
+             (INTEGRATIONS_TICK_SECONDS, _integrations)]
     if settings.remediation_channel == "email":
         specs += [
             (settings.remediation_ingest_interval_seconds, lambda db: run_ingest(db, get_mailbox_reader())),

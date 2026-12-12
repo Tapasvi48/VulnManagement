@@ -88,7 +88,7 @@ export function UnifiedRulesPage() {
       </Section>
 
       <Section title="Rules">
-        <div className="card flat" style={{ overflow: "hidden" }}>
+        <div className="card flat st-list">
           {sorted.map((r, i) => {
             const p = sim.perRule.get(r.id);
             return (

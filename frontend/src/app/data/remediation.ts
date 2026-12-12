@@ -5,7 +5,7 @@
 import { createSlice, uid } from "./store";
 import { DAY, NOW, daysAgo, daysFromNow } from "./rng";
 import {
-  casesSlice, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
+  assetsSlice, casesSlice, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
   type AppNotification, type CaseStatus, type ClosureReason, type RemediationCase, type Severity, type SolutionStatus,
   type Ticket, type TicketEvent, type TicketStatus, type VulnResolution, type Vulnerability,
 } from "./core";
@@ -286,21 +286,216 @@ export function syncServiceNow(): { created: number; updated: number } {
 }
 
 /* ============================== partner portal ============================== */
-export interface PartnerProgress { progress: number; updatedAt: string; by: string; eta?: string }
+/**
+ * OEM / MSP partners work their tickets in the partner portal: they report progress, give a
+ * vendor status per vulnerability (and for the ticket overall), comment and attach files.
+ */
+export type VendorStatus = "acknowledged" | "investigating" | "patch_available" | "patch_scheduled" | "workaround" | "not_affected" | "wont_fix" | "fixed";
+export const VENDOR_STATUSES: VendorStatus[] = ["acknowledged", "investigating", "patch_available", "patch_scheduled", "workaround", "not_affected", "wont_fix", "fixed"];
+export const VENDOR_STATUS_LABEL: Record<VendorStatus, string> = {
+  acknowledged: "Acknowledged", investigating: "Investigating", patch_available: "Patch available", patch_scheduled: "Patch scheduled",
+  workaround: "Workaround provided", not_affected: "Not affected", wont_fix: "Won't fix", fixed: "Fixed",
+};
+export const VENDOR_STATUS_TONE: Record<VendorStatus, string> = {
+  acknowledged: "neutral", investigating: "info", patch_available: "accent", patch_scheduled: "violet",
+  workaround: "med", not_affected: "pink", wont_fix: "crit", fixed: "low",
+};
+export const VENDOR_STATUS_HELP: Record<VendorStatus, string> = {
+  acknowledged: "You received the request and will look into it.",
+  investigating: "Your team is confirming impact and the fix.",
+  patch_available: "A patch or firmware release that fixes it exists today.",
+  patch_scheduled: "A fix is planned for a release; give the ETA.",
+  workaround: "A configuration change or mitigation reduces the risk until a fix ships.",
+  not_affected: "Your product is not affected. TelecomSec verifies before closing it as a false positive.",
+  wont_fix: "No fix will be provided (e.g. end of support).",
+  fixed: "The fix is deployed on the affected nodes.",
+};
+/** Tag set on a vulnerability while a vendor's "not affected" statement waits for internal verification. */
+export const FP_PENDING_TAG = "vendor-not-affected";
+
+export interface VendorUpdate {
+  id: string;
+  ticketId: string;
+  /** Vulnerability the status is for; undefined = the ticket overall. */
+  vulnId?: string;
+  org: string;
+  status: VendorStatus;
+  version?: string;
+  eta?: string;
+  advisory?: string;
+  comment?: string;
+  at: string;
+  by: string;
+}
+export interface TicketAttachment { id: string; ticketId: string; name: string; size: number; type?: string; by: string; at: string }
+export interface PartnerProgress { progress: number; updatedAt: string; by: string; eta?: string; note?: string }
+
+const PARTNER_OEM: Record<string, string> = { Ericsson: "Ericsson (OEM)", Nokia: "Nokia (OEM)" };
+/**
+ * Partner tickets for the demo: open internal tickets whose assets are mostly one OEM's nodes are
+ * shared with that OEM, and some enterprise IT tickets with the MSP. Runs once per browser.
+ */
+const partnerSeedSlice = createSlice<boolean>("rmPartnerSeedV2", () => false);
+function seedPartnerTickets() {
+  try {
+    if (partnerSeedSlice.get()) return;
+    const assets = new Map(assetsSlice.get().map((a) => [a.id, a]));
+    const counts: Record<string, number> = {};
+    ticketsSlice.get().forEach((t) => { if (t.organization) counts[t.organization] = (counts[t.organization] ?? 0) + 1; });
+    let changed = false;
+    const next = ticketsSlice.get().map((t, i) => {
+      if (t.organization || t.status === "Done") return t;
+      const oems: Record<string, number> = {};
+      t.assetIds.forEach((id) => { const o = assets.get(id)?.oem; if (o) oems[o] = (oems[o] ?? 0) + 1; });
+      const top = Object.entries(oems).sort((a, b) => b[1] - a[1])[0]?.[0];
+      let org = top ? PARTNER_OEM[top] : undefined;
+      if (!org && (/IT|Enterprise|Cloud/i.test(t.lob)) && i % 2 === 0) org = "Accenture (MSP)";
+      if (!org || (counts[org] ?? 0) >= 6) return t;
+      counts[org] = (counts[org] ?? 0) + 1;
+      changed = true;
+      return { ...t, organization: org, events: [...t.events, { id: uid("e"), at: t.createdAt, actor: ME, text: `shared with ${org} in the partner portal` }] };
+    });
+    if (changed) ticketsSlice.set(next);
+    partnerSeedSlice.set(true);
+  } catch { /* storage unavailable: keep the seed as is */ }
+}
+seedPartnerTickets();
+
 export const partnerProgressSlice = createSlice<Record<string, PartnerProgress>>("rmPartnerProgress", () => {
   const out: Record<string, PartnerProgress> = {};
   ticketsSlice.get().filter((t) => t.organization).forEach((t, i) => {
-    out[t.id] = { progress: t.status === "Done" ? 100 : t.status === "In Review" ? 90 : t.status === "Waiting on vendor" ? 40 + (i % 3) * 10 : t.status === "In Progress" ? 25 + (i % 4) * 10 : 0, updatedAt: daysAgo(1 + (i % 5)), by: "partner", eta: daysFromNow(7 + i * 3) };
+    out[t.id] = { progress: t.status === "Done" ? 100 : t.status === "In Review" ? 90 : t.status === "Waiting on vendor" ? 40 + (i % 3) * 10 : t.status === "In Progress" ? 25 + (i % 4) * 10 : 0, updatedAt: daysAgo(1 + (i % 5)), by: t.organization!, eta: daysFromNow(7 + i * 3) };
   });
   return out;
 });
+
+const VERSIONS: Record<string, string[]> = {
+  "Ericsson (OEM)": ["Cloud Core 1.14 CP3", "vEPG 3.21 EP2", "CCDM 1.12.4", "PCC 1.30 HF1"],
+  "Nokia (OEM)": ["Cloud Mobile Gateway 23.10 R2", "NetAct 22 FP2304", "TAS 21.8 SP3", "SR OS 23.10.R4"],
+  "Accenture (MSP)": ["Ansible playbook rel-2025.11", "Golden image 2025-11", "WSUS ring 2", "Intune baseline v14"],
+};
+export const vendorUpdatesSlice = createSlice<VendorUpdate[]>("rmVendorUpdates", () => {
+  const out: VendorUpdate[] = [];
+  ticketsSlice.get().filter((t) => t.organization).forEach((t, i) => {
+    const org = t.organization!;
+    const vers = VERSIONS[org] ?? VERSIONS["Accenture (MSP)"];
+    const base: VendorStatus = t.status === "Done" || t.status === "In Review" ? "fixed" : t.status === "Waiting on vendor" ? "patch_scheduled" : t.status === "In Progress" ? "patch_available" : "acknowledged";
+    if (t.status === "To Do" && i % 2 === 0) return; // not picked up yet
+    const at = daysAgo(1 + (i % 6));
+    out.push({ id: uid("vu"), ticketId: t.id, org, status: base, version: base === "acknowledged" ? undefined : vers[i % vers.length], eta: base === "patch_scheduled" ? daysFromNow(10 + i * 2) : undefined,
+      advisory: org.includes("OEM") ? `${org.startsWith("Ericsson") ? "PSIRT" : "NSA"}-2025-${String(310 + i * 7).padStart(4, "0")}` : undefined,
+      comment: base === "patch_scheduled" ? "Fix is in the next correction package; lab validation is booked." : base === "patch_available" ? "Patch released; install guide attached to the advisory." : base === "fixed" ? "Rolled out in the agreed change window." : "Request received; triaging impact on your release.", at, by: org });
+    t.vulnIds.slice(0, 6).forEach((vid, j) => {
+      const st: VendorStatus = j === 2 && base !== "acknowledged" ? "workaround" : j === 4 && base !== "fixed" ? "investigating" : base;
+      out.push({ id: uid("vu"), ticketId: t.id, vulnId: vid, org, status: st, version: st === "patch_available" || st === "patch_scheduled" || st === "fixed" ? vers[(i + j) % vers.length] : undefined,
+        eta: st === "patch_scheduled" ? daysFromNow(10 + i * 2 + j) : undefined, comment: st === "workaround" ? "Restrict the management interface to the OAM VLAN until the fix ships." : undefined, at: daysAgo(1 + (i % 6) + j * 0.3), by: org });
+    });
+  });
+  return out;
+});
+export const attachmentsSlice = createSlice<TicketAttachment[]>("rmAttachments", () => {
+  const out: TicketAttachment[] = [];
+  ticketsSlice.get().filter((t) => t.organization && t.status !== "To Do").forEach((t, i) => {
+    const org = t.organization!;
+    if (i % 2 === 1) return;
+    out.push({ id: uid("at"), ticketId: t.id, name: org.includes("OEM") ? `${org.split(" ")[0]}_security_advisory_${t.id}.pdf` : `change_plan_${t.id}.docx`, size: 182_000 + i * 23_517, type: org.includes("OEM") ? "application/pdf" : "application/msword", by: org, at: daysAgo(2 + (i % 4)) });
+  });
+  return out;
+});
+
+/** Latest vendor update per vulnerability (key = vulnId) and for the ticket overall (key = ""). */
+export function latestVendor(updates: VendorUpdate[], ticketId: string): Map<string, VendorUpdate> {
+  const m = new Map<string, VendorUpdate>();
+  for (const u of updates) {
+    if (u.ticketId !== ticketId) continue;
+    const k = u.vulnId ?? "";
+    const cur = m.get(k);
+    if (!cur || u.at >= cur.at) m.set(k, u);
+  }
+  return m;
+}
+/** Latest vendor status for a vulnerability across all tickets. */
+export function latestVendorForVuln(updates: VendorUpdate[], vulnId: string): VendorUpdate | undefined {
+  let best: VendorUpdate | undefined;
+  for (const u of updates) if (u.vulnId === vulnId && (!best || u.at >= best.at)) best = u;
+  return best;
+}
+
+export interface VendorInput { status: VendorStatus; version?: string; eta?: string; advisory?: string; comment?: string }
+function applyVendorToVuln(v: Vulnerability, s: VendorStatus): Vulnerability {
+  if (v.status === "resolved") return v;
+  const tags = v.tags.filter((t) => t !== FP_PENDING_TAG);
+  if (s === "not_affected") return { ...v, tags: [...tags, FP_PENDING_TAG] };
+  if (s === "patch_available" || s === "patch_scheduled" || s === "fixed" || s === "workaround") return { ...v, tags, solutionStatus: "solution_available" };
+  if (s === "wont_fix") return { ...v, tags, solutionStatus: "solution_not_available" };
+  return { ...v, tags };
+}
+/**
+ * Record vendor statuses. `vulnIds` empty = the ticket overall; `all` also sets the ticket-level
+ * status. Each saved status updates the vulnerability's solution status (see applyVendorToVuln).
+ */
+export function setVendorStatus(ticketId: string, org: string, vulnIds: string[], input: VendorInput, opts: { overall?: boolean; actor?: string } = {}) {
+  const t = ticketsSlice.get().find((x) => x.id === ticketId);
+  if (!t) return;
+  const actor = opts.actor ?? org;
+  const at = new Date().toISOString();
+  const clean = { status: input.status, version: input.version?.trim() || undefined, eta: input.eta || undefined, advisory: input.advisory?.trim() || undefined, comment: input.comment?.trim() || undefined };
+  const entries: VendorUpdate[] = [];
+  if (opts.overall || vulnIds.length === 0) entries.push({ id: uid("vu"), ticketId, org, ...clean, at, by: actor });
+  vulnIds.forEach((vid) => entries.push({ id: uid("vu"), ticketId, vulnId: vid, org, ...clean, at, by: actor }));
+  vendorUpdatesSlice.set((l) => [...l, ...entries]);
+  if (vulnIds.length) {
+    const byId = new Map(vulnIds.map((id) => [id, true]));
+    vulnsSlice.set((l) => l.map((v) => (byId.has(v.id) ? applyVendorToVuln(v, clean.status) : v)));
+  }
+  const label = VENDOR_STATUS_LABEL[clean.status];
+  const vulns = vulnsSlice.get();
+  const what = vulnIds.length === 0 ? "the ticket" : vulnIds.length === 1 ? (vulns.find((v) => v.id === vulnIds[0])?.cve ?? "1 vulnerability") : `${vulnIds.length} vulnerabilities`;
+  const extra = [clean.version && `version ${clean.version}`, clean.eta && `ETA ${new Date(clean.eta).toLocaleDateString()}`, clean.advisory && `advisory ${clean.advisory}`].filter(Boolean).join(", ");
+  patchTicket(ticketId, (x) => addTicketEvent(x, `set vendor status “${label}” for ${what}${extra ? ` (${extra})` : ""}`, actor));
+  if (clean.comment) addTicketComment(ticketId, `[${label}] ${clean.comment}`, actor);
+  if (clean.status === "not_affected" && vulnIds.length) notify(`${org}: not affected on ${ticketId}`, `${what} flagged as not affected; verify and close as false positive.`, `/remediation/tickets/${ticketId}`, "high");
+  else notify(`${org} updated ${ticketId}`, `Vendor status: ${label} for ${what}`, `/remediation/tickets/${ticketId}`, "info");
+  logActivity(`${org} set vendor status “${label}” for ${what} on ${ticketId}`, actor, `/remediation/tickets/${ticketId}`);
+}
+/** Internal: confirm or reject a vendor's "not affected" statement. */
+export function verifyNotAffected(ticketId: string, vulnId: string, confirm: boolean) {
+  vulnsSlice.set((l) => l.map((v) => {
+    if (v.id !== vulnId) return v;
+    const tags = v.tags.filter((t) => t !== FP_PENDING_TAG);
+    return confirm ? { ...v, tags, status: "resolved", resolution: "false_positive", solutionStatus: "resolved" } : { ...v, tags };
+  }));
+  const cve = vulnsSlice.get().find((v) => v.id === vulnId)?.cve ?? vulnId;
+  patchTicket(ticketId, (x) => addTicketEvent(x, confirm ? `verified the vendor's not-affected statement and closed ${cve} as a false positive` : `rejected the vendor's not-affected statement for ${cve}`));
+  logActivity(confirm ? `closed ${cve} as a false positive (vendor not affected)` : `rejected the not-affected statement for ${cve}`, ME, `/remediation/tickets/${ticketId}`);
+}
+
 export function partnerUpdate(ticketId: string, org: string, p: { progress: number; status?: TicketStatus; note?: string; eta?: string }) {
   const actor = `${org}`;
-  partnerProgressSlice.set((m) => ({ ...m, [ticketId]: { progress: p.progress, updatedAt: new Date().toISOString(), by: actor, eta: p.eta } }));
-  patchTicket(ticketId, (t) => addTicketEvent(t, `reported ${p.progress}% progress${p.eta ? `, ETA ${new Date(p.eta).toLocaleDateString()}` : ""}`, actor));
-  if (p.note) addTicketComment(ticketId, p.note, actor);
+  const at = new Date().toISOString();
+  const prev = partnerProgressSlice.get()[ticketId];
+  const pct = Math.max(0, Math.min(100, Math.round(p.progress)));
+  partnerProgressSlice.set((m) => ({ ...m, [ticketId]: { progress: pct, updatedAt: at, by: actor, eta: p.eta ?? prev?.eta, note: p.note } }));
+  patchTicket(ticketId, (t) => addTicketEvent({ ...t, progress: pct, progressNote: p.note, progressAt: at } as Ticket, `reported ${pct}% progress${prev ? ` (was ${prev.progress}%)` : ""}${p.eta ? `, ETA ${new Date(p.eta).toLocaleDateString()}` : ""}${p.note ? ` — “${p.note}”` : ""}`, actor));
   if (p.status) moveTicket(ticketId, p.status, undefined, actor);
-  notify(`${org} updated ${ticketId}`, `${p.progress}% complete${p.note ? ` · ${p.note}` : ""}`, `/remediation/tickets/${ticketId}`, "info");
+  notify(`${org} updated ${ticketId}`, `${pct}% complete${p.note ? ` · ${p.note}` : ""}`, `/remediation/tickets/${ticketId}`, "info");
+  logActivity(`${org} reported ${pct}% progress on ${ticketId}`, actor, `/remediation/tickets/${ticketId}`);
+}
+export function addAttachment(ticketId: string, file: { name: string; size: number; type?: string }, by: string) {
+  const a: TicketAttachment = { id: uid("at"), ticketId, name: file.name, size: file.size, type: file.type || undefined, by, at: new Date().toISOString() };
+  attachmentsSlice.set((l) => [...l, a]);
+  patchTicket(ticketId, (x) => addTicketEvent(x, `attached ${file.name}`, by));
+  logActivity(`attached ${file.name} to ${ticketId}`, by, `/remediation/tickets/${ticketId}`);
+  return a;
+}
+export function removeAttachment(id: string, by: string) {
+  const a = attachmentsSlice.get().find((x) => x.id === id);
+  if (!a) return;
+  attachmentsSlice.set((l) => l.filter((x) => x.id !== id));
+  patchTicket(a.ticketId, (x) => addTicketEvent(x, `removed the attachment ${a.name}`, by));
+}
+export function fmtBytes(n: number) {
+  return n >= 1_048_576 ? `${(n / 1_048_576).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`;
 }
 export function setSolutionStatus(ticketId: string, s: SolutionStatus, org: string) {
   const t = ticketsSlice.get().find((x) => x.id === ticketId);
@@ -309,6 +504,9 @@ export function setSolutionStatus(ticketId: string, s: SolutionStatus, org: stri
   patchTicket(ticketId, (x) => addTicketEvent(x, `marked the solution as ${s === "solution_available" ? "available" : "not available"}`, org));
   logActivity(`${org} marked the solution for ${ticketId} as ${s === "solution_available" ? "available" : "not available"}`, "system", `/remediation/tickets/${ticketId}`);
 }
+
+/** Risk reduction of a case on a 0–100 scale (saturating, so large cases approach 100). */
+export function caseRiskReduction(raw: number) { return Math.max(0, Math.min(100, Math.round(100 * (1 - Math.exp(-raw / 400))))); }
 
 /* ============================== SLA ============================== */
 export function slaDays(sla: SlaPolicy, sev: Severity) {

@@ -1,13 +1,20 @@
 /** Lines of business: portfolio cards and create / edit / delete. */
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { assetsSlice, lobsSlice, logActivity, personName, PEOPLE, ticketsSlice, useScoredVulns, vulnsSlice, type Lob, type ScoredVuln, type Severity } from "../../data/core";
+import { assetsSlice, lobsSlice, logActivity, personName, PEOPLE, riskPct, ticketsSlice, useScoredVulns, vulnsSlice, type Lob, type ScoredVuln, type Severity } from "../../data/core";
 import { slaSlice } from "../../data/governance";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
-import { Avatar, ConfirmDialog, EmptyState, Field, Kpi, Menu, Modal, PageHeader, Progress, Select, useToast } from "../../ui/kit";
+import { Avatar, ConfirmDialog, EmptyState, Field, Kpi, Menu, Modal, PageHeader, Progress, Seg, Select, useLocalState, useToast } from "../../ui/kit";
 
-export interface LobStats { lob: Lob; assetIds: Set<string>; assets: number; devices: number; vulns: ScoredVuln[]; open: ScoredVuln[]; bySev: Record<Severity, number>; kev: number; sla: number; overdue: number; risk: number }
+export interface LobStats {
+  lob: Lob; assetIds: Set<string>; assets: number; devices: number; vulns: ScoredVuln[]; open: ScoredVuln[]; bySev: Record<Severity, number>; kev: number; sla: number; overdue: number;
+  /** 0-100: mean live risk of the ten riskiest open vulnerabilities. */
+  risk: number;
+  /** % of devices with an EDR agent. */
+  edrCoverage: number;
+  nodeTypes: [string, number][];
+}
 
 const DAY = 86_400_000;
 export function slaDays(sev: Severity, sla: { critical: number; high: number; medium: number; low: number }) {
@@ -31,10 +38,15 @@ export function useLobStats(): LobStats[] {
     let within = 0;
     for (const v of open) { bySev[v.severity]++; if (dueDate(v, sla).getTime() >= Date.now()) within++; }
     const top = open.map((v) => v.score.risk).sort((a, b) => b - a).slice(0, 10);
+    const devs = mine.filter((a) => a.class === "UnifiedDevice");
+    const nt = new Map<string, number>();
+    for (const a of devs) { const k = a.nodeType ?? a.kind; nt.set(k, (nt.get(k) ?? 0) + 1); }
     return {
-      lob, assetIds: ids, assets: mine.length, devices: mine.filter((a) => a.class === "UnifiedDevice").length, vulns, open, bySev, kev: open.filter((v) => v.kev).length,
+      lob, assetIds: ids, assets: mine.length, devices: devs.length, vulns, open, bySev, kev: open.filter((v) => v.kev).length,
       sla: open.length ? Math.round((within / open.length) * 100) : 100, overdue: open.length - within,
-      risk: top.length ? Math.round((top.reduce((s, x) => s + x, 0) / top.length) * 100) / 10 : 0,
+      risk: top.length ? riskPct(top.reduce((s, x) => s + x, 0) / top.length) : 0,
+      edrCoverage: devs.length ? Math.round((devs.filter((a) => a.edrInstalled).length / devs.length) * 100) : 0,
+      nodeTypes: [...nt.entries()].sort((a, b) => b[1] - a[1]),
     };
   }), [lobs, assets, scored, sla]);
 }
@@ -59,6 +71,10 @@ export function LobsPage() {
   const totalAssets = stats.reduce((s, x) => s + x.assets, 0);
   const totalOpen = new Set(stats.flatMap((s) => s.open.map((v) => v.id))).size;
   const avgSla = stats.length ? Math.round(stats.reduce((s, x) => s + x.sla, 0) / stats.length) : 100;
+  const [sortBy, setSortBy] = useLocalState<"risk" | "critical" | "open" | "name">("lobs.sort", "risk");
+  const sorted = stats.slice().sort((a, b) => sortBy === "name" ? a.lob.name.localeCompare(b.lob.name)
+    : sortBy === "critical" ? b.bySev.Critical - a.bySev.Critical || b.bySev.High - a.bySev.High
+    : sortBy === "open" ? b.open.length - a.open.length : b.risk - a.risk);
   return (
     <div className="page as-page">
       <PageHeader title="Lines of business" actions={<button className="btn sm primary" onClick={() => setEdit("new")}><Icon name="plus" size={14} /> New line of business</button>} />
@@ -68,46 +84,19 @@ export function LobsPage() {
         <Kpi value={totalOpen.toLocaleString()} label="Open vulnerabilities" meta={`${stats.reduce((s, x) => s + x.bySev.Critical, 0)} critical across lines`} icon="bug" tone="crit" />
         <Kpi value={`${avgSla}%`} label="Average SLA compliance" meta={`${stats.reduce((s, x) => s + x.overdue, 0)} findings past due`} icon="clock" tone={avgSla >= 80 ? "low" : "high"} />
       </div>
+      {stats.length > 0 && (
+        <div className="row wrap" style={{ gap: 10 }}>
+          <span className="strong">{stats.length} lines of business</span>
+          <span className="spacer" />
+          <span className="muted small">Sort by</span>
+          <Seg size="sm" value={sortBy} onChange={setSortBy} options={[{ value: "risk", label: "Risk" }, { value: "critical", label: "Critical + high" }, { value: "open", label: "Open vulns" }, { value: "name", label: "Name" }]} />
+        </div>
+      )}
       {stats.length === 0 ? (
         <div className="card"><EmptyState icon="building" title="No lines of business" body="Create one to group assets so owners, contacts and SLAs follow the business." action={<button className="btn primary" onClick={() => setEdit("new")}>New line of business</button>} /></div>
       ) : (
         <div className="grid g3">
-          {stats.map((s) => (
-            <section key={s.lob.id} className="card hover as-lob-card" onClick={() => nav(`/lobs/${s.lob.id}`)}>
-              <div className="as-lob-stripe" style={{ background: s.lob.color }} />
-              <div className="row" style={{ alignItems: "flex-start", gap: 10 }}>
-                <span className="as-sc-ico" style={{ background: s.lob.color + "1f", color: s.lob.color }}><Icon name="building" size={20} /></span>
-                <div className="grow" style={{ minWidth: 0 }}>
-                  <div className="strong" style={{ fontSize: 16 }}>{s.lob.name}</div>
-                  <div className="muted small as-clamp">{s.lob.description}</div>
-                </div>
-                <span onClick={(e) => e.stopPropagation()}>
-                  <Menu items={[
-                    { label: "Open workspace", icon: "arrowUpRight", onClick: () => nav(`/lobs/${s.lob.id}`) },
-                    { label: "Upload scan", icon: "upload", onClick: () => nav(`/lobs/${s.lob.id}?tab=uploads`) },
-                    { label: "Edit", icon: "pencil", onClick: () => setEdit(s.lob) },
-                    { sep: true, label: "" },
-                    { label: "Delete", icon: "trash", danger: true, onClick: () => setDel(s) },
-                  ]} />
-                </span>
-              </div>
-              <div className="grid g3 as-lob-stats">
-                <div><div className="num strong as-big">{s.assets}</div><div className="faint xs">Assets</div></div>
-                <div><div className="num strong as-big">{s.open.length}</div><div className="faint xs">Open vulns</div></div>
-                <div><div className="num strong as-big" style={{ color: s.bySev.Critical ? "var(--crit)" : undefined }}>{s.bySev.Critical}</div><div className="faint xs">Critical</div></div>
-              </div>
-              <SevBar bySev={s.bySev} />
-              <div className="col" style={{ gap: 4 }}>
-                <div className="row small"><span className="muted grow">SLA compliance</span><span className="mono strong">{s.sla}%</span></div>
-                <Progress value={s.sla} color={s.sla >= 85 ? "var(--low)" : s.sla >= 65 ? "#d4a106" : "var(--crit)"} />
-              </div>
-              <div className="row small" style={{ gap: 8 }}>
-                <Avatar name={personName(s.lob.owner)} size="sm" /><span className="grow ellipsis muted">{personName(s.lob.owner)}</span>
-                {s.kev > 0 && <span className="badge tone-crit">{s.kev} KEV</span>}
-                <span className="badge outline mono" title="Line-of-business risk (0-10)">risk {s.risk.toFixed(1)}</span>
-              </div>
-            </section>
-          ))}
+          {sorted.map((s) => <LobCard key={s.lob.id} s={s} onOpen={() => nav(`/lobs/${s.lob.id}`)} onUpload={() => nav(`/lobs/${s.lob.id}?tab=uploads`)} onEdit={() => setEdit(s.lob)} onDelete={() => setDel(s)} />)}
         </div>
       )}
       {edit && <LobModal initial={edit === "new" ? undefined : edit} onClose={() => setEdit(null)} onCreated={(id) => nav(`/lobs/${id}`)} />}
@@ -122,6 +111,71 @@ export function LobsPage() {
           toast(`${name} deleted`);
         }} />
     </div>
+  );
+}
+
+export function riskTone(r: number) { return r >= 80 ? "var(--crit)" : r >= 60 ? "var(--high)" : r >= 40 ? "#d4a106" : "var(--low)"; }
+
+function LobCard({ s, onOpen, onUpload, onEdit, onDelete }: { s: LobStats; onOpen: () => void; onUpload: () => void; onEdit: () => void; onDelete: () => void }) {
+  const c = s.lob.color;
+  const slaColor = s.sla >= 85 ? "var(--low)" : s.sla >= 65 ? "#d4a106" : "var(--crit)";
+  return (
+    <section className="card hover as-lob-card" onClick={onOpen} role="link" tabIndex={0} onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
+      <div className="as-lob-band" style={{ background: `linear-gradient(120deg, ${c}, ${c}d0)` }}>
+        <span className="as-lob-ico"><Icon name="building" size={18} /></span>
+        <div className="grow" style={{ minWidth: 0 }}>
+          <div className="as-lob-name ellipsis" title={s.lob.name}>{s.lob.name}</div>
+          <div className="as-lob-desc ellipsis" title={s.lob.description}>{s.lob.description || "No description"}</div>
+        </div>
+        <div className="as-lob-risk" title="Risk score: mean live risk of the ten riskiest open vulnerabilities, out of 100">
+          <span className="mono">{s.risk}</span><span className="as-lob-risk-of">/100</span>
+          <span className="as-lob-risk-lbl">risk</span>
+        </div>
+        <span className="as-lob-menu" onClick={(e) => e.stopPropagation()}>
+          <Menu items={[
+            { label: "Open workspace", icon: "arrowUpRight", onClick: onOpen },
+            { label: "Upload scan", icon: "upload", onClick: onUpload },
+            { label: "Edit", icon: "pencil", onClick: onEdit },
+            { sep: true, label: "" },
+            { label: "Delete", icon: "trash", danger: true, onClick: onDelete },
+          ]} />
+        </span>
+      </div>
+      <div className="as-lob-body">
+        <div className="row small" style={{ gap: 8, minWidth: 0 }}>
+          <Avatar name={personName(s.lob.owner)} size="sm" />
+          <span className="ellipsis grow" title={s.lob.owner}>{personName(s.lob.owner)}</span>
+          <span className="faint xs as-nowrap">Owner</span>
+        </div>
+        <div className="as-lob-stats">
+          <div><div className="num strong as-big">{s.assets.toLocaleString()}</div><div className="faint xs">Assets</div></div>
+          <div><div className="num strong as-big">{s.open.length.toLocaleString()}</div><div className="faint xs">Open vulns</div></div>
+          <div><div className="num strong as-big" style={{ color: s.bySev.Critical ? "var(--crit)" : undefined }}>{s.bySev.Critical}</div><div className="faint xs">Critical</div></div>
+          <div><div className="num strong as-big" style={{ color: s.bySev.High ? "var(--high)" : undefined }}>{s.bySev.High}</div><div className="faint xs">High</div></div>
+          <div><div className="num strong as-big" style={{ color: s.kev ? "var(--crit)" : undefined }}>{s.kev}</div><div className="faint xs">KEV</div></div>
+        </div>
+        <div className="col" style={{ gap: 6 }}>
+          <SevBar bySev={s.bySev} height={7} />
+          <div className="row xs muted wrap" style={{ gap: 10 }}>
+            {(Object.keys(s.bySev) as Severity[]).map((k) => <span key={k} className="row" style={{ gap: 4 }}><span className="status-dot" style={{ background: SEV_COLOR[k], width: 6, height: 6 }} />{k} <span className="mono">{s.bySev[k]}</span></span>)}
+          </div>
+        </div>
+        <div className="grid g2" style={{ gap: 12 }}>
+          <div className="col" style={{ gap: 4, minWidth: 0 }}>
+            <div className="row xs"><span className="muted grow">SLA compliance</span><span className="mono strong" style={{ color: slaColor }}>{s.sla}%</span></div>
+            <Progress value={s.sla} color={slaColor} />
+          </div>
+          <div className="col" style={{ gap: 4, minWidth: 0 }}>
+            <div className="row xs"><span className="muted grow">EDR coverage</span><span className="mono strong">{s.edrCoverage}%</span></div>
+            <Progress value={s.edrCoverage} color={s.edrCoverage >= 80 ? "var(--low)" : s.edrCoverage >= 50 ? "#d4a106" : "var(--crit)"} />
+          </div>
+        </div>
+        <div className="row as-lob-nt">
+          {s.nodeTypes.length ? s.nodeTypes.slice(0, 4).map(([k, n]) => <span key={k} className="tag" title={`${n} ${k}`}><span className="ellipsis" style={{ maxWidth: 110 }}>{k}</span><span className="faint mono">{n}</span></span>) : <span className="faint xs">No devices yet</span>}
+          {s.nodeTypes.length > 4 && <span className="faint xs">+{s.nodeTypes.length - 4}</span>}
+        </div>
+      </div>
+    </section>
   );
 }
 
@@ -165,7 +219,7 @@ export function LobModal({ initial, onClose, onCreated }: { initial?: Lob; onClo
       </Field>
       <Field label="Description"><textarea className="textarea" style={{ minHeight: 70 }} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Systems and services this line of business covers" /></Field>
       <div className="grid g2">
-        <Field label="Owner"><Select value={owner} onChange={setOwner} options={PEOPLE.map(([n, e]) => ({ value: e, label: n }))} /></Field>
+        <Field label="Owner"><Select className="as-select" value={owner} onChange={setOwner} options={PEOPLE.map(([n, e]) => ({ value: e, label: n }))} /></Field>
         <Field label="Tenable repository" hint="Optional: scans from this repository land here"><input className="input" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="e.g. core-repo" /></Field>
       </div>
       <Field label="Color"><div className="row" style={{ gap: 6 }}>{PALETTE.map((c) => <button key={c} type="button" className="as-swatch" aria-label={`Color ${c}`} style={{ background: c, outline: c === color ? "2px solid var(--ink)" : undefined }} onClick={() => setColor(c)} />)}</div></Field>

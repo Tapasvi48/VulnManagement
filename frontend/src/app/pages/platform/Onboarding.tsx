@@ -6,7 +6,7 @@ import { startTour } from "../../shell/Tour";
 
 const CONCEPTS = [
   { icon: "layers", tone: "violet", title: "Unified vulnerabilities", body: "Findings from every scanner and EDR are deduplicated into one record per vulnerability, with each source and affected asset kept as evidence.", to: "/vulnerabilities?tab=unified", cta: "See unified records" },
-  { icon: "target", tone: "crit", title: "Risk scoring", body: "Each vulnerability gets a 0–1 risk from threat (impact versus exploitation likelihood, with a KEV floor), asset context (criticality, internet exposure) and compensating controls.", to: "/configure/risk", cta: "Tune the model" },
+  { icon: "target", tone: "crit", title: "Risk scoring", body: "Each vulnerability gets a risk score out of 100 from threat (impact versus exploitation likelihood, with a KEV floor), asset context (criticality, internet exposure) and compensating controls.", to: "/configure/risk", cta: "Tune the model" },
   { icon: "checkCircle", tone: "accent", title: "Remediation cases", body: "Prioritized vulnerabilities that share a fix are grouped into one case with steps, a due date and a ticket, so owners work a short list instead of thousands of findings.", to: "/remediation", cta: "Open cases" },
   { icon: "users", tone: "info", title: "Ownership", body: "Assets roll up to teams, accounts and integrations. Each org unit has an owner and a ticketing workflow, so cases route to the right queue automatically.", to: "/configure/ownership", cta: "Assign owners" },
 ];

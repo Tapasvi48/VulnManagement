@@ -2,8 +2,8 @@
 import { useEffect, useMemo, useState } from "react";
 import { Icon } from "../../ui/icons";
 import { Modal, Field, Seg, SearchInput, Badge, EmptyState, cx } from "../../ui/kit";
-import { DASHBOARD_TEMPLATES, type Dashboard, type DashWidget, type TimeRange, type WidgetSize } from "../../data/insights";
-import { CATALOG, CATEGORIES, VISUAL_ICON, VISUAL_LABEL, useInsightsCtx, type CatalogEntry, type Category } from "./catalog";
+import { DASHBOARD_TEMPLATES, type Dashboard, type DashWidget, type WidgetSize } from "../../data/insights";
+import { CATALOG, CATEGORIES, VISUAL_ICON, VISUAL_LABEL, captionFor, type CatalogEntry, type Category, type Ctx } from "./catalog";
 import { WidgetBody } from "./widgets";
 
 export const SIZE_OPTIONS: { value: "1" | "2" | "3"; label: string }[] = [{ value: "1", label: "1 col" }, { value: "2", label: "2 col" }, { value: "3", label: "Full" }];
@@ -86,8 +86,7 @@ export function WidgetEditModal({ open, onClose, widget, onSave }: { open: boole
 }
 
 /* ---------------------------------------------------------------- add widget */
-export function AddWidgetModal({ open, onClose, existing, range, onAdd }: { open: boolean; onClose: () => void; existing: string[]; range: TimeRange; onAdd: (e: CatalogEntry, title: string, size: WidgetSize, note?: string) => void }) {
-  const ctx = useInsightsCtx();
+export function AddWidgetModal({ open, onClose, existing, ctx, onAdd }: { open: boolean; onClose: () => void; existing: string[]; ctx: Ctx; onAdd: (e: CatalogEntry, title: string, size: WidgetSize, note?: string) => void }) {
   const [q, setQ] = useState("");
   const [cat, setCat] = useState<Category | "All">("All");
   const [sel, setSel] = useState<string>(CATALOG[0].id);
@@ -98,7 +97,7 @@ export function AddWidgetModal({ open, onClose, existing, range, onAdd }: { open
   const list = useMemo(() => CATALOG.filter((e) => (cat === "All" || e.category === cat) && (!q || `${e.title} ${e.description} ${VISUAL_LABEL[e.visual]}`.toLowerCase().includes(q.toLowerCase()))), [q, cat]);
   const entry = CATALOG.find((e) => e.id === sel) ?? CATALOG[0];
   function choose(e: CatalogEntry) { setSel(e.id); setTitle(e.title); setSize(e.defaultSize); }
-  const data = useMemo(() => entry.compute(ctx, range), [entry, ctx, range]);
+  const data = useMemo(() => (open ? entry.compute(ctx) : ({ kind: "note" } as const)), [open, entry, ctx]);
   const add = () => { onAdd(entry, title.trim() || entry.title, size, entry.visual === "note" ? note : undefined); };
   return (
     <Modal open={open} onClose={onClose} title="Add widget" size="wide"
@@ -131,7 +130,9 @@ export function AddWidgetModal({ open, onClose, existing, range, onAdd }: { open
         <div className="in-picker-side">
           <div className="section-label">Preview</div>
           <div className="card pad in-preview">
-            <div className="strong" style={{ marginBottom: 10 }}>{title || entry.title}</div>
+            <div className="strong ellipsis" title={title || entry.title}>{title || entry.title}</div>
+            {captionFor(entry, ctx) && <div className="faint xs ellipsis">{captionFor(entry, ctx)}</div>}
+            <div style={{ height: 10 }} />
             {entry.visual === "note"
               ? <WidgetBody d={data} note={note} onLink={() => {}} />
               : <div style={{ pointerEvents: "none" }}><WidgetBody d={data} height={170} onLink={() => {}} /></div>}
@@ -139,7 +140,7 @@ export function AddWidgetModal({ open, onClose, existing, range, onAdd }: { open
           <Field label="Title"><input className="input" value={title} onChange={(e) => setTitle(e.target.value)} /></Field>
           <Field label="Width"><Seg value={String(size) as "1" | "2" | "3"} options={SIZE_OPTIONS} onChange={(v) => setSize(Number(v) as WidgetSize)} size="sm" /></Field>
           {entry.visual === "note" && <Field label="Text" hint="Markdown supported."><textarea className="textarea mono" style={{ fontSize: 12.5 }} value={note} onChange={(e) => setNote(e.target.value)} /></Field>}
-          {entry.trend && <div className="muted xs row" style={{ gap: 6 }}><Icon name="clock" size={13} /> Follows the dashboard time range</div>}
+          {entry.trend && <div className="muted xs row" style={{ gap: 6 }}><Icon name="clock" size={13} /> Follows the dashboard date range and granularity</div>}
         </div>
       </div>
     </Modal>

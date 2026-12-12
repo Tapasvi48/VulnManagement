@@ -75,7 +75,7 @@ export function ExceptionsPage() {
   ];
 
   return (
-    <div className="page">
+    <div className="page rm-page">
       <PageHeader title="Exceptions" crumbs={[{ label: "Remediation", to: "/remediation" }]} actions={<>
         <button className="btn sm" onClick={() => copyText(toCsv(rows.map((e) => ({ id: e.id, scope: e.title, vulns: e.vulnIds.length, assets: e.assetIds.length, status: EXC_STATUS_LABEL[e.eff], requester: e.requester, approver: e.approver, expires: e.expiresAt.slice(0, 10), servicenow: e.snowId ?? "", justification: e.justification, control: e.compensatingControl })))).then((ok) => toast(ok ? `Copied ${rows.length} exceptions as CSV` : "Clipboard is blocked in this frame"))}><Icon name="copy" size={14} /> Copy as CSV</button>
         <button className="btn sm" onClick={doSync} disabled={syncing}><Icon name="refresh" size={14} style={syncing ? { animation: "spin 1s linear infinite" } : undefined} /> {syncing ? "Syncing…" : "Sync with ServiceNow"}</button>

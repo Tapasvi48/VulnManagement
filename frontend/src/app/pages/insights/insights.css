@@ -90,3 +90,57 @@
 .in-cat:hover { background: var(--surface-2); }
 .in-cat.on { border-color: var(--ink); box-shadow: 0 0 0 1px var(--ink); }
 .in-cat-ico { width: 34px; height: 34px; border-radius: 9px; display: grid; place-items: center; background: var(--accent-soft); color: var(--accent); flex: none; }
+
+/* ---------- round 2: overflow, readability, filters ---------- */
+.in-root select option, .in-fbar select option { background: var(--surface); color: var(--ink); }
+.nowrap { white-space: nowrap; }
+.in-cell { display: inline-block; vertical-align: middle; max-width: 360px; min-width: 0; }
+.in-widget .in-wh { flex-wrap: wrap; }
+.in-widget .in-wh > .grow { min-width: 120px; flex: 1 1 140px; }
+.in-widget .in-wb { overflow: hidden; display: flex; flex-direction: column; border-radius: 0 0 var(--radius-lg) var(--radius-lg); }
+.in-widget .in-wb > * { min-width: 0; }
+.in-chart { min-width: 0; }
+.in-chart .recharts-wrapper, .in-chart svg { overflow: visible; }
+.in-table { max-width: none; }
+.in-table .tbl { min-width: 100%; }
+.in-table .tbl td { max-width: 380px; white-space: nowrap; }
+.in-rank { display: inline-grid; place-items: center; width: 22px; height: 22px; border-radius: 6px; background: var(--surface-2); border: 1px solid var(--line); font-size: 11px; font-weight: 700; color: var(--ink-2); }
+.in-kpi-suffix { font-size: 15px; font-weight: 500; color: var(--ink-3); letter-spacing: 0; margin-left: 2px; }
+.in-swatch.dashed { background: none; border-top: 2px dashed; border-radius: 0; height: 0; width: 14px; }
+.in-hbar-name { min-width: 0; }
+.in-hbar-val { white-space: nowrap; }
+.in-stackbar { display: flex; width: 100%; min-width: 60px; height: 8px; border-radius: 999px; background: var(--surface-3); overflow: hidden; }
+.in-stackbar > span { display: block; height: 100%; }
+
+/* heatmap */
+.in-heat-wrap { overflow: auto; margin: 0 -4px; }
+.in-heat { width: 100%; border-collapse: separate; border-spacing: 4px; table-layout: fixed; font-size: 13px; min-width: 380px; }
+.in-heat th { font-size: 11.5px; font-weight: 600; color: var(--ink-3); text-align: center; padding: 0 2px 2px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.in-heat thead th:first-child { width: 34%; }
+.in-heat tbody th { text-align: left; color: var(--ink-2); font-weight: 500; font-size: 13px; padding: 0 6px 0 2px; }
+.in-heat tbody th > span { display: block; }
+.in-heat td { height: 34px; border-radius: 8px; text-align: center; font-family: var(--mono); font-weight: 600; font-size: 12.5px; transition: filter .12s; }
+.in-heat td.in-heat-total { background: none; color: var(--ink); font-weight: 650; }
+.in-heat th.in-heat-total { width: 56px; }
+.in-heat tr.click { cursor: pointer; }
+.in-heat tr.click:hover td:not(.in-heat-total) { filter: brightness(.94); }
+:root[data-mode="dark"] .in-heat tr.click:hover td:not(.in-heat-total) { filter: brightness(1.15); }
+
+/* filter bar */
+.in-fbar { display: flex; flex-direction: column; gap: 8px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 14px; background: var(--surface); box-shadow: var(--shadow-sm); }
+.in-fbar-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; min-width: 0; }
+.in-fbar-gran { display: inline-flex; align-items: center; gap: 8px; }
+.in-fbar-sep { width: 1px; height: 22px; background: var(--line); margin: 0 2px; }
+.in-fbar-sum { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; color: var(--ink-3); font-size: 12px; min-width: 0; }
+.in-fbar-tag { max-width: 180px; overflow: hidden; text-overflow: ellipsis; height: 20px; font-size: 11.5px; display: inline-block; line-height: 18px; }
+.in-fbar-hint { min-width: 0; }
+.in-range-btn { max-width: 280px; }
+.in-range-btn .ellipsis { min-width: 0; }
+.in-range-pop { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 8px; }
+.in-range-presets { display: flex; flex-direction: column; border-right: 1px solid var(--line); padding-right: 6px; }
+.in-range-presets .menu-item.on { font-weight: 600; background: var(--surface-2); }
+.in-range-custom { display: flex; flex-direction: column; gap: 8px; padding: 4px 6px; }
+.in-range-custom .field .label { font-size: 12px; }
+@media (max-width: 560px) { .in-range-pop { grid-template-columns: minmax(0, 1fr); } .in-range-presets { border-right: 0; border-bottom: 1px solid var(--line); padding: 0 0 6px; } }
+.in-editbar { flex-wrap: wrap; }
+.in-editbar > .grow { min-width: 200px; }

@@ -5,7 +5,7 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
-  activitySlice, casesSlice, findingsSlice, ticketsSlice, useAssetMap, useScoredVulns, riskSlice,
+  activitySlice, casesSlice, findingsSlice, ticketsSlice, useAssetMap, useScoredVulns, riskSlice, riskPct,
   ago, fmtDate, personName, CASE_STATUS_LABEL, type Asset, type Finding,
 } from "../../data/core";
 import { addVulnNote, setVulnTags, vulnNotesSlice, SOURCE_COLOR } from "../../data/vulns";
@@ -77,7 +77,7 @@ export function VulnDetailPage() {
   events.sort((a, b) => new Date(b.at).getTime() - new Date(a.at).getTime());
 
   const assetCols: Column<AssetRow>[] = [
-    { key: "name", header: "Asset", render: (r) => <span className="row" style={{ gap: 6 }}><Icon name="server" size={14} style={{ color: "var(--ink-4)" }} /><span className="ellipsis strong-ish">{r.a.displayName}</span></span>, sort: (r) => r.a.displayName },
+    { key: "name", header: "Asset", render: (r) => <span className="row" style={{ gap: 6 }}><Icon name="server" size={14} style={{ color: "var(--ink-4)" }} /><span className="ellipsis strong-ish" style={{ maxWidth: 240 }} title={r.a.displayName}>{r.a.displayName}</span></span>, sort: (r) => r.a.displayName },
     { key: "kind", header: "Type", render: (r) => <span className="muted">{r.a.nodeType ?? r.a.kind}{r.a.osVersion ? ` · ${r.a.osVersion}` : ""}</span>, sort: (r) => r.a.kind },
     { key: "crit", header: "Criticality", render: (r) => <span className="mono small">{"●".repeat(r.a.criticality)}<span className="faint">{"●".repeat(5 - r.a.criticality)}</span></span>, sort: (r) => r.a.criticality },
     { key: "exp", header: "Exposure", render: (r) => (r.a.public ? <Badge tone="high">Internet</Badge> : <span className="muted">Internal</span>), sort: (r) => (r.a.public ? 1 : 0) },
@@ -89,7 +89,7 @@ export function VulnDetailPage() {
   const findingCols: Column<Finding>[] = [
     { key: "id", header: "Finding", render: (x) => <span className="mono small">{x.id}</span> },
     { key: "src", header: "Source", render: (x) => <SourceTag source={x.source} />, sort: (x) => x.source },
-    { key: "asset", header: "Asset", render: (x) => assetMap.get(x.assetId)?.displayName ?? x.assetId, sort: (x) => assetMap.get(x.assetId)?.displayName ?? "" },
+    { key: "asset", header: "Asset", render: (x) => <span className="ellipsis vx-cell" style={{ maxWidth: 220 }} title={assetMap.get(x.assetId)?.displayName ?? x.assetId}>{assetMap.get(x.assetId)?.displayName ?? x.assetId}</span>, sort: (x) => assetMap.get(x.assetId)?.displayName ?? "" },
     { key: "plugin", header: "Plugin", render: (x) => <span className="mono small">{x.pluginId}</span> },
     { key: "port", header: "Port", render: (x) => <span className="mono small">{x.port ?? "—"}</span> },
     { key: "at", header: "Detected", render: (x) => <span className="muted">{ago(x.detectedAt)}</span>, sort: (x) => new Date(x.detectedAt).getTime() },
@@ -132,8 +132,8 @@ export function VulnDetailPage() {
           </div>
           <div className="vx-hero-risk">
             <div className="faint xs">Risk score</div>
-            <div className={cx("mono vx-risk-big", v.score.prioritized && "hot")}>{v.score.risk.toFixed(2)}</div>
-            <div className="xs muted">{v.score.prioritized ? "Prioritized" : "Below threshold"} · {cfg.threshold.toFixed(2)}</div>
+            <div className={cx("mono vx-risk-big", v.score.prioritized && "hot")}>{riskPct(v.score.risk)}<span className="of">/100</span></div>
+            <div className="xs muted">{v.score.prioritized ? "Prioritized" : "Below threshold"} · risk ≥ {riskPct(cfg.threshold)}</div>
           </div>
         </div>
       </section>
@@ -141,7 +141,7 @@ export function VulnDetailPage() {
       <div className="vx-detail">
         <div className="col" style={{ gap: 16, minWidth: 0 }}>
           <Card title={<span className="row" style={{ gap: 8 }}><Icon name="info" size={16} />How this risk is scored</span>}
-            sub="Threat × asset context × compensating controls, under the current risk configuration"
+            sub="Threat × asset context × compensating controls, scored out of 100 under the current risk configuration"
             actions={<Link className="btn sm" to="/configure/risk"><Icon name="sliders" size={14} />Tune scoring</Link>}>
             <ScoreBreakdown v={v} />
           </Card>

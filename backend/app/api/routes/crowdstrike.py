@@ -17,10 +17,15 @@ from app.api.deps import get_db
 from app.api.routes.exploit_settings import _key_status
 from app.db.session import SessionLocal
 from app.models.threat_intel import CrowdStrikeCve
+from app.ingestion import crowdstrike_spotlight as spotlight
 from app.prioritization import crowdstrike_client as cs
 from app.schemas.crowdstrike import (
+    CrowdStrikeCloudOut,
     CrowdStrikeCveListOut,
     CrowdStrikeCveOut,
+    CrowdStrikeIngestOut,
+    CrowdStrikeIngestSettings,
+    CrowdStrikeIngestSettingsUpdate,
     CrowdStrikeSettingsOut,
     CrowdStrikeSettingsUpdate,
     CrowdStrikeStatusOut,
@@ -48,6 +53,9 @@ def _settings_out(db: Session) -> CrowdStrikeSettingsOut:
     cfg = get_crowdstrike_settings(db)
     return CrowdStrikeSettingsOut(
         api_base=cfg["api_base"],
+        cloud=cs.cloud_for(cfg["api_base"]),
+        clouds=[CrowdStrikeCloudOut(id=c, label=cs.CLOUD_LABELS[c], api_base=url)
+                for c, url in cs.CLOUD_BASE_URLS.items()],
         client_id=_key_status(db, "crowdstrike_client_id"),
         client_secret=_key_status(db, "crowdstrike_client_secret"),
         use_intel_api=cfg["use_intel_api"],
@@ -71,9 +79,16 @@ def get_settings(db: Session = Depends(get_db)) -> CrowdStrikeSettingsOut:
 def update_settings(
     payload: CrowdStrikeSettingsUpdate, db: Session = Depends(get_db)
 ) -> CrowdStrikeSettingsOut:
-    if payload.api_base is not None and payload.api_base.strip():
-        if not payload.api_base.strip().lower().startswith("https://"):
-            raise HTTPException(status_code=400, detail="API base URL must start with https://")
+    values = payload.model_dump(exclude_unset=True)
+    if payload.cloud:
+        if payload.cloud not in cs.CLOUD_BASE_URLS:
+            raise HTTPException(status_code=400, detail=f"Unknown Falcon cloud: {payload.cloud}")
+        values["api_base"] = cs.CLOUD_BASE_URLS[payload.cloud]
+    elif payload.api_base is not None and payload.api_base.strip():
+        try:
+            values["api_base"] = cs.validate_api_base(payload.api_base)
+        except cs.CrowdStrikeError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
     if payload.clear_credentials:
         clear_secret(db, "crowdstrike_client_id")
         clear_secret(db, "crowdstrike_client_secret")
@@ -81,14 +96,97 @@ def update_settings(
         set_secret(db, "crowdstrike_client_id", payload.client_id)
     if payload.client_secret and payload.client_secret.strip():
         set_secret(db, "crowdstrike_client_secret", payload.client_secret)
-    set_crowdstrike_settings(db, payload.model_dump(exclude_unset=True))
+    set_crowdstrike_settings(db, values)
     return _settings_out(db)
 
 
 @router.post("/test", response_model=ExploitTestOut)
 def test_crowdstrike(db: Session = Depends(get_db)) -> ExploitTestOut:
+    """Authenticates and probes both scopes the integration uses: Spotlight (Vulnerabilities:
+    Read) decides ok; Hosts (Hosts: Read, needed for ingestion and coverage) is reported."""
     ok, detail = cs.check_connection(db)
+    if ok:
+        hosts_ok, hosts_detail = spotlight.check_hosts_scope(db)
+        detail = f"{detail} {hosts_detail}" + ("" if hosts_ok else
+                                                " Add the Hosts: Read scope for host ingestion and sensor coverage.")
     return ExploitTestOut(ok=ok, detail=detail)
+
+
+# --- Spotlight findings ingestion and sensor coverage -------------------------------------
+
+
+def _ingest_out(db: Session) -> CrowdStrikeIngestOut:
+    return CrowdStrikeIngestOut(settings=CrowdStrikeIngestSettings(**spotlight.get_settings(db)),
+                                state=spotlight.get_state(db))
+
+
+@router.get("/ingest", response_model=CrowdStrikeIngestOut)
+def get_ingest(db: Session = Depends(get_db)) -> CrowdStrikeIngestOut:
+    return _ingest_out(db)
+
+
+@router.put("/ingest", response_model=CrowdStrikeIngestOut)
+def put_ingest(payload: CrowdStrikeIngestSettingsUpdate, db: Session = Depends(get_db)) -> CrowdStrikeIngestOut:
+    import uuid as _uuid
+
+    from app.models.line_of_business import LineOfBusiness
+
+    values = payload.model_dump(exclude_unset=True)
+    lob_ids = [values.get("default_lob_id") or ""] + [str(r.get("lob_id") or "") for r in values.get("rules") or []]
+    for lob_id in [i for i in lob_ids if i]:
+        try:
+            found = db.get(LineOfBusiness, _uuid.UUID(lob_id))
+        except ValueError:
+            found = None
+        if found is None:
+            raise HTTPException(status_code=400, detail=f"Unknown LOB id: {lob_id}")
+    try:
+        spotlight.set_settings(db, values)
+    except cs.CrowdStrikeError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return _ingest_out(db)
+
+
+def _run_ingest() -> None:
+    db = SessionLocal()
+    try:
+        spotlight.ingest(db)
+    except Exception:  # noqa: BLE001 - ingest records its own failures; last resort
+        logger.exception("CrowdStrike ingestion thread crashed")
+    finally:
+        db.close()
+
+
+@router.post("/ingest/run", response_model=CrowdStrikeIngestOut, status_code=202)
+def run_ingest(db: Session = Depends(get_db)) -> CrowdStrikeIngestOut:
+    """Starts a Spotlight -> findings ingestion on a background thread; poll GET /ingest."""
+    if not _configured(db):
+        raise HTTPException(status_code=400, detail="Save a CrowdStrike API client ID and secret first.")
+    cfg = spotlight.get_settings(db)
+    if not cfg["default_lob_id"] and not cfg["rules"]:
+        raise HTTPException(status_code=400, detail="Choose the LOB CrowdStrike hosts are imported into first.")
+    state = spotlight.get_state(db)
+    if state and state.get("status") == "running":
+        raise HTTPException(status_code=409, detail="A CrowdStrike ingestion is already running.")
+    from app.settings_store import set_setting
+
+    set_setting(db, spotlight.INGEST_STATE_KEY, {"status": "running", "started_at": None})
+    threading.Thread(target=_run_ingest, name="crowdstrike-ingest", daemon=True).start()
+    return _ingest_out(db)
+
+
+@router.get("/coverage")
+def get_coverage(db: Session = Depends(get_db)) -> dict:
+    """Sensor (EDR) coverage of the asset inventory, as of the last refresh or ingestion."""
+    return spotlight.get_coverage(db) or {"status": "never"}
+
+
+@router.post("/coverage/refresh")
+def refresh_coverage(db: Session = Depends(get_db)) -> dict:
+    """Pulls the sensor host list now (Hosts: Read) and recomputes coverage."""
+    if not _configured(db):
+        raise HTTPException(status_code=400, detail="Save a CrowdStrike API client ID and secret first.")
+    return spotlight.refresh_coverage(db)
 
 
 def _status_out(db: Session) -> CrowdStrikeStatusOut:

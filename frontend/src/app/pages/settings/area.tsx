@@ -1,8 +1,9 @@
 /** Settings area (/configure/*): scoring, ticketing, ownership, governance and access. */
 import { Navigate, Route } from "react-router-dom";
 import { SubnavPanel, type Area } from "../../shell/area";
-import { ousSlice, usersSlice } from "../../data/core";
-import { contactsSlice, emailTemplatesSlice, sopRulesSlice } from "../../data/governance";
+import { assetsSlice, ousSlice, registerExceptionSource, usersSlice } from "../../data/core";
+import { contactsSlice, emailTemplatesSlice, nodeTypeKey, nodeTypesSlice, sopRulesSlice } from "../../data/governance";
+import { exceptionsSlice } from "../../data/remediation";
 import "./settings.css";
 import { RiskPage } from "./RiskPage";
 import { JiraPage } from "./JiraPage";
@@ -13,6 +14,20 @@ import { NotificationsPage } from "./NotificationsPage";
 import { SopRulesPage } from "./SopRulesPage";
 import { UnifiedRulesPage } from "./UnifiedRulesPage";
 import { NodeCriticalityPage } from "./NodeCriticalityPage";
+import { NodeTypesPage } from "./NodeTypesPage";
+
+// Approved, unexpired risk exceptions discount the risk score (core reads them through this source).
+registerExceptionSource({ get: () => exceptionsSlice.get(), subscribe: (fn) => exceptionsSlice.subscribe(fn) });
+
+/** Node types reported by assets that the registry has not classified yet. */
+function useNewNodeTypes() {
+  const types = nodeTypesSlice.use();
+  const assets = assetsSlice.use();
+  const known = new Set(types.map((t) => nodeTypeKey(t.name)));
+  const seen = new Set<string>();
+  for (const a of assets) if (a.nodeType?.trim() && !known.has(nodeTypeKey(a.nodeType))) seen.add(nodeTypeKey(a.nodeType));
+  return seen.size;
+}
 import { TemplateFieldsPage } from "./TemplateFieldsPage";
 import { ContactTypesPage, ContactsPage } from "./ContactsPage";
 import { EmailTemplatesPage } from "./EmailTemplatesPage";
@@ -23,6 +38,7 @@ function SettingsSubnav() {
   const contacts = contactsSlice.useSelect((l) => l.length);
   const sop = sopRulesSlice.useSelect((l) => l.filter((r) => r.enabled).length);
   const tpl = emailTemplatesSlice.useSelect((l) => l.length);
+  const newTypes = useNewNodeTypes();
   return (
     <SubnavPanel title="Settings" groups={[
       { label: "Vulnerability management", items: [
@@ -31,7 +47,8 @@ function SettingsSubnav() {
         { label: "SLA policy", to: "/configure/sla", icon: "clock" },
         { label: "SOP rules", to: "/configure/sop-rules", icon: "list", count: sop },
         { label: "Unified rules", to: "/configure/unified-rules", icon: "layers" },
-        { label: "Node criticality", to: "/configure/node-criticality", icon: "target" },
+        { label: "Node types", to: "/configure/node-types", icon: "server", count: newTypes ? `${newTypes} new` : undefined },
+        { label: "Advanced weight rules", to: "/configure/node-criticality", icon: "target" },
       ] },
       { label: "Ownership", items: [
         { label: "Org units & alert workflows", to: "/configure/ownership", icon: "building", count: unowned ? `${unowned} unowned` : undefined },
@@ -66,6 +83,7 @@ export const area: Area = {
       <Route path="/configure/sop-rules" element={<SopRulesPage />} />
       <Route path="/configure/unified-rules" element={<UnifiedRulesPage />} />
       <Route path="/configure/node-criticality" element={<NodeCriticalityPage />} />
+      <Route path="/configure/node-types" element={<NodeTypesPage />} />
       <Route path="/configure/template-fields" element={<TemplateFieldsPage />} />
       <Route path="/configure/contacts" element={<ContactsPage />} />
       <Route path="/configure/contact-types" element={<ContactTypesPage />} />

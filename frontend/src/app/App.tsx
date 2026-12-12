@@ -13,8 +13,10 @@ import { area as assets } from "./pages/assets/area";
 import { area as settings } from "./pages/settings/area";
 import { area as platform } from "./pages/platform/area";
 import { area as insights } from "./pages/insights/area";
+import { area as inventory } from "./pages/inventory/area";
+import { area as easm } from "./pages/easm/area";
 
-const AREAS = [vulns, remediation, assets, settings, platform, insights];
+const AREAS = [vulns, remediation, assets, settings, platform, insights, inventory, easm];
 
 export function ConsoleApp() {
   const initial = hashToPath(window.location.hash);

@@ -4,11 +4,11 @@ import { useNavigate } from "react-router-dom";
 import { assetsSlice, ago, SEV_ORDER, useScoredVulns, type ScoredVuln } from "../../data/core";
 import { ECOSYSTEMS, licenseRisk, openInSearch, sbomSlice, type SbomComponent } from "../../data/assets";
 import { Icon } from "../../ui/icons";
-import { copyText, CvssPill, DataTable, Drawer, FilterChip, Kpi, PageHeader, RiskBar, SearchInput, SeverityBadge, toCsv, useToast, type Column } from "../../ui/kit";
+import { copyText, CvssPill, DataTable, Drawer, FilterChip, Kpi, PageHeader, SearchInput, SeverityBadge, toCsv, useToast, type Column } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
-import { ClassIcon } from "./cells";
+import { ClassIcon, RiskScore } from "./cells";
 
 type Row = SbomComponent & { vulns: ScoredVuln[]; worst?: ScoredVuln; open: ScoredVuln[] };
 const LIC_TONE: Record<string, string> = { copyleft: "crit", weak: "med", permissive: "low", commercial: "violet" };
@@ -61,7 +61,7 @@ export function SbomPage() {
     { key: "supplier", header: "Supplier", sort: (r) => r.supplier, render: (r) => <span className="ellipsis" style={{ display: "inline-block", maxWidth: 180, verticalAlign: "middle" }}>{r.supplier}</span> },
     { key: "assets", header: "Assets", align: "right", sort: (r) => r.assetIds.length, render: (r) => <span className="mono small">{r.assetIds.length}</span> },
     { key: "vulns", header: "Vulnerabilities", sort: (r) => r.open.length * 10 + (r.worst ? SEV_ORDER[r.worst.severity] : 0), render: (r) => r.open.length ? <span className="row" style={{ gap: 6 }}><SeverityBadge severity={r.open.slice().sort((a, b) => SEV_ORDER[b.severity] - SEV_ORDER[a.severity])[0].severity} /><span className="mono small">{r.open.length}</span>{r.open.some((v) => v.kev) && <span className="badge tone-crit">KEV</span>}</span> : <span className="muted small">None known</span> },
-    { key: "risk", header: "Max risk", sort: (r) => r.worst?.score.risk ?? 0, render: (r) => r.worst ? <RiskBar value={r.worst.score.risk} width={50} /> : <span className="faint">—</span> },
+    { key: "risk", header: "Max risk /100", sort: (r) => r.worst?.score.risk ?? 0, render: (r) => r.worst ? <RiskScore value={r.worst.score.risk} fraction width={44} /> : <span className="faint">—</span> },
     { key: "fix", header: "Fixed in", sort: (r) => r.fixVersion ?? "", render: (r) => r.fixVersion && r.open.length ? <span className="mono small" style={{ color: "var(--low)" }}>{r.fixVersion}</span> : <span className="faint">—</span> },
     { key: "seen", header: "First seen", sort: (r) => r.firstSeen, render: (r) => <span className="muted">{ago(r.firstSeen)}</span> },
   ];
@@ -79,7 +79,7 @@ export function SbomPage() {
         <Kpi value={rows.filter((r) => ["copyleft", "commercial"].includes(licenseRisk(r.license))).length} label="License review needed" meta="Strong copyleft or commercial terms" icon="file" tone="med" onClick={() => setLic(["copyleft", "commercial"])} />
         <Kpi value={assetsCovered} label="Assets with an SBOM" meta={`of ${assetsSlice.get().filter((a) => a.class === "UnifiedDevice").length} devices`} icon="server" tone="info" />
       </div>
-      <DataTable rows={filtered} columns={cols} rowKey={(r) => r.id} onRowClick={(r) => setOpenId(r.id)} pageSize={25} initialSort={{ key: "vulns", dir: "desc" }} maxHeight="calc(100vh - 360px)"
+      <div className="as-tblcard"><DataTable rows={filtered} columns={cols} rowKey={(r) => r.id} onRowClick={(r) => setOpenId(r.id)} pageSize={25} initialSort={{ key: "vulns", dir: "desc" }} maxHeight="calc(100vh - 360px)"
         toolbar={<>
           <SearchInput value={q} onChange={setQ} placeholder="Search name, version or purl" />
           <FilterChip label="Ecosystem" options={ECOSYSTEMS.map((e) => ({ value: e, label: e, count: rows.filter((r) => r.ecosystem === e).length }))} selected={eco} onChange={setEco} />
@@ -87,7 +87,7 @@ export function SbomPage() {
           <FilterChip label="Supplier" options={suppliers} selected={sup} onChange={setSup} searchable />
           <FilterChip label="State" options={[{ value: "vulnerable", label: "Has open vulnerabilities" }, { value: "clean", label: "No known vulnerabilities" }, { value: "outdated", label: "Newer version available" }, { value: "direct", label: "Direct dependency" }, { value: "transitive", label: "Transitive dependency" }]} selected={state} onChange={setState} />
           {(q || eco.length || lic.length || sup.length || state.length) ? <button className="btn ghost sm" onClick={() => { setQ(""); setEco([]); setLic([]); setSup([]); setState([]); }}><Icon name="x" size={14} /> Clear</button> : null}
-        </>} />
+        </>} /></div>
       <ComponentDrawer row={rows.find((r) => r.id === openId) ?? null} onClose={() => setOpenId(null)} />
     </div>
   );
@@ -131,7 +131,7 @@ function ComponentDrawer({ row, onClose }: { row: Row | null; onClose: () => voi
           {row.vulns.length ? row.vulns.slice().sort((a, b) => b.score.risk - a.score.risk).map((v) => (
             <div key={v.id} className="list-row" onClick={() => setVulnId(v.id)} style={{ opacity: v.status === "resolved" ? 0.55 : 1 }}>
               <SeverityBadge severity={v.severity} /><span className="mono small strong">{v.cve}</span>{v.kev && <span className="badge tone-crit">KEV</span>}
-              <span className="grow ellipsis muted small">{v.title}</span><CvssPill score={v.cvss} /><RiskBar value={v.score.risk} width={46} />
+              <span className="grow ellipsis muted small">{v.title}</span><CvssPill score={v.cvss} /><RiskScore value={v.score.risk} fraction width={40} />
             </div>
           )) : <div className="muted small">No vulnerabilities are known for this version.</div>}
         </div>

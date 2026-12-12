@@ -442,6 +442,10 @@ def snow_sync(db: Session) -> dict:
         state = {"status": "failed", "error": _snow_error(exc)}
     state.update(started_at=started.isoformat(), finished_at=datetime.now(timezone.utc).isoformat())
     set_setting(db, SNOW_STATE_KEY, state)
+    if state["status"] == "failed":
+        from app.notifications import teams
+
+        teams.notify_sync_failure(db, "ServiceNow exceptions", state["error"])
     return state
 
 

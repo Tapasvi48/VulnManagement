@@ -329,6 +329,11 @@ def sync(db: Session, session_factory=None) -> dict:
         imported=imported, skipped=skipped[:100], failed=failed[:100],
     )
     set_setting(db, STATE_KEY, state)
+    if state["status"] == "failed" or failed:
+        from app.notifications import teams
+
+        teams.notify_sync_failure(
+            db, "Tenable.sc", state.get("error") or f"{len(failed)} scan result(s) failed to import")
     return state
 
 

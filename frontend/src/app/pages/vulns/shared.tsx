@@ -3,7 +3,7 @@
  */
 import { useMemo, useState, type ReactNode } from "react";
 import {
-  PEOPLE, personName, RESOLUTION_LABEL, STATUS_LABEL, riskSlice, ago,
+  PEOPLE, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL, riskSlice, ago,
   type RiskConfig, type ScoredVuln, type Source, type Vulnerability, type VulnResolution, type VulnStatus,
 } from "../../data/core";
 import { slaSlice } from "../../data/governance";
@@ -59,8 +59,41 @@ export function useSla(v: Pick<Vulnerability, "severity" | "firstSeen" | "status
   return { days, due: due.toISOString(), overdue };
 }
 
+/* ------------------------------------------------------------------ risk out of 100 */
+export function riskTone(r: number) { return r >= 0.8 ? "var(--crit)" : r >= 0.6 ? "var(--high)" : r >= 0.4 ? "var(--med)" : "var(--low)"; }
+
+/** Risk bar with the score out of 100 ("73"); risk stays 0–1 internally. */
+export function RiskMeter({ value, width = 56, suffix }: { value: number; width?: number; suffix?: boolean }) {
+  const p = riskPct(value);
+  return (
+    <span className="row vx-riskm" style={{ gap: 8 }} title={`Risk ${p} / 100`}>
+      <span className="progress" style={{ width, flex: "none" }}><div style={{ width: `${p}%`, background: riskTone(value) }} /></span>
+      <span className="mono small num" style={{ minWidth: 22 }}>{p}{suffix && <span className="faint">/100</span>}</span>
+    </span>
+  );
+}
+
+/** Optional per-factor list that the scoring model may add to the breakdown. */
+interface ScoreFactor { label: string; value?: unknown; effect?: unknown; layer?: unknown }
+function factorsOf(s: unknown): ScoreFactor[] {
+  const f = (s as { factors?: unknown } | undefined)?.factors;
+  if (!Array.isArray(f)) return [];
+  return f.filter((x): x is ScoreFactor => !!x && typeof x === "object" && "label" in x).slice(0, 20);
+}
+function fmtEffect(x: unknown): string {
+  if (typeof x !== "number") return fmtFactor(x);
+  const r = Math.round(x);
+  return r > 0 ? `+${r}` : r < 0 ? `−${Math.abs(r)}` : "±0";
+}
+function fmtFactor(x: unknown): string {
+  if (x === undefined || x === null || x === "") return "";
+  if (typeof x === "number") return Number.isInteger(x) ? String(x) : x.toFixed(2);
+  if (typeof x === "boolean") return x ? "yes" : "no";
+  return String(x);
+}
+
 /* ------------------------------------------------------------------ score breakdown */
-/** The "How this risk is scored" block, computed from the live risk configuration. */
+/** The "How this risk is scored" block, computed from the live risk configuration. All scores out of 100. */
 export function ScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskConfig; compact?: boolean }) {
   const live = riskSlice.use();
   const c = cfg ?? live;
@@ -69,24 +102,38 @@ export function ScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskC
   const expMult = s.exposed ? c.exposedMultiplier : 1;
   const capped = critMult * expMult > c.contextCap;
   const impactW = Math.round(c.impactWeight * 100);
+  const thr = riskPct(c.threshold);
+  const impactPts = Math.round(Math.min(1, v.impact / 6) * 100);
+  const epssPts = Math.round(v.epss * 100);
   const threatNote = (() => {
-    const base = `${impactW}% technical impact + ${100 - impactW}% exploitation likelihood`;
-    if (s.kevFloorApplied) return `${base}, raised to the KEV floor (${c.kevFloor.toFixed(2)})`;
-    if (v.kev && c.kevEnabled) return `${base}, above the KEV floor`;
-    if (v.kev && !c.kevEnabled) return `${base} (KEV floor disabled)`;
+    const base = <>{impactW}% × impact {impactPts} + {100 - impactW}% × EPSS {epssPts}</>;
+    if (s.kevFloorApplied) return <>{base}, raised to the KEV floor ({riskPct(c.kevFloor)})</>;
+    if (v.kev && c.kevEnabled) return <>{base}, above the KEV floor ({riskPct(c.kevFloor)})</>;
+    if (v.kev && !c.kevEnabled) return <>{base} (KEV floor disabled)</>;
     return base;
   })();
-  const pct = Math.round(c.threshold * 100);
-  const lines: { op: string; label: string; val: string; note: ReactNode; total?: boolean }[] = [
-    { op: "", label: "Threat", val: s.threat.toFixed(2), note: threatNote },
-    { op: "×", label: "Context", val: s.context.toFixed(2), note: <>criticality ×{critMult.toFixed(2)} · {s.exposed ? <>exposed ×{expMult.toFixed(2)}</> : "not internet-exposed ×1.00"}{capped && <> · capped at ×{c.contextCap.toFixed(1)}</>}</> },
-    { op: "×", label: "Controls", val: s.controls.toFixed(2), note: s.passingControls ? <>{s.passingControls} passing relevant control — single −{Math.round(c.controlDiscount * 100)}% discount</> : "no passing relevant control — no discount" },
-    { op: "=", label: "Risk score", val: s.risk.toFixed(2), note: s.prioritized ? <>at or above the {pct}% threshold — <b>prioritized</b></> : <>below the {pct}% threshold — not prioritized</>, total: true },
+  const afterContext = Math.min(1, s.threat * s.context);
+  const lines: { op: string; label: string; val: ReactNode; note: ReactNode; total?: boolean }[] = [
+    { op: "", label: "Threat", val: <>{riskPct(s.threat)}<span className="of">/100</span></>, note: threatNote },
+    { op: "×", label: "Context", val: <>×{s.context.toFixed(2)}</>, note: <>criticality {s.criticality} ×{critMult.toFixed(2)} · {s.exposed ? <>internet-exposed ×{expMult.toFixed(2)}</> : "internal ×1.00"}{capped && <> · capped at ×{c.contextCap.toFixed(2)}</>} → {riskPct(afterContext)}/100</> },
+    { op: "×", label: "Controls", val: <>×{s.controls.toFixed(2)}</>, note: s.passingControls ? <>{s.passingControls} passing compensating control · −{Math.round(c.controlDiscount * 100)}%</> : "no passing compensating control · no discount" },
+    { op: "=", label: "Risk score", val: <>{riskPct(s.risk)}<span className="of">/100</span></>, note: s.prioritized ? <>risk ≥ {thr} — <b>prioritized</b></> : <>below risk ≥ {thr} — not prioritized</>, total: true },
   ];
+  const factors = factorsOf(s);
+  // when the scoring model explains itself, describe each layer with its own factors
+  if (factors.length) {
+    const byLayer = (layer: string) => factors.filter((f) => f.layer === layer).map((f) => `${fmtFactor(f.label)}${f.value !== undefined && f.value !== "" ? ` ${fmtFactor(f.value)}` : ""}`).join(" · ");
+    const map: Record<string, string> = { Threat: "threat", Context: "context", Controls: "controls" };
+    lines.forEach((l) => { const t = map[l.label] && byLayer(map[l.label]); if (t) l.note = l.label === "Threat" && s.kevFloorApplied ? <>{t} · raised to the KEV floor ({riskPct(c.kevFloor)})</> : t; });
+    const time = (s as { time?: unknown }).time;
+    if (typeof time === "number" && Math.abs(time - 1) > 0.001) {
+      lines.splice(3, 0, { op: "×", label: "Time", val: <>×{time.toFixed(2)}</>, note: byLayer("time") || "SLA breach boost" });
+    }
+  }
   return (
     <div className={cx("vx-score", compact && "compact")}>
       <div className="vx-score-ex">
-        CVSS {v.cvss.toFixed(1)} (impact {v.impact.toFixed(1)}) · EPSS {fmtPct(v.epss)}{v.kev ? " · KEV-listed" : ""}, on {s.exposed ? "an internet-exposed" : "an internal"} asset at criticality {s.criticality}
+        CVSS {v.cvss.toFixed(1)} (impact {v.impact.toFixed(1)}/6) · EPSS {fmtPct(v.epss)}{v.kev ? " · KEV-listed" : ""}, on {s.exposed ? "an internet-exposed" : "an internal"} asset at criticality {s.criticality}
       </div>
       {lines.map((l) => (
         <div key={l.label} className={cx("vx-score-line", l.total && "total")}>
@@ -96,6 +143,19 @@ export function ScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskC
           <span className="note">{l.note}</span>
         </div>
       ))}
+      <div className="vx-score-meter"><span style={{ width: `${riskPct(s.risk)}%`, background: riskTone(s.risk) }} /><i style={{ left: `${thr}%` }} title={`Threshold: risk ≥ ${thr}`} /></div>
+      {factors.length > 0 && (
+        <div className="vx-score-factors">
+          <div className="vx-score-ftitle">Contributing factors <span className="faint">· points added or removed, out of 100</span></div>
+          {factors.map((x, i) => (
+            <div key={i} className="vx-score-factor">
+              <span className="lbl ellipsis" title={fmtFactor(x.label)}>{fmtFactor(x.label)}</span>
+              <span className="val ellipsis" title={fmtFactor(x.value)}>{fmtFactor(x.value)}</span>
+              <span className={cx("eff", typeof x.effect === "number" && (x.effect > 0.5 ? "up" : x.effect < -0.5 ? "down" : ""))}>{fmtEffect(x.effect)}</span>
+            </div>
+          ))}
+        </div>
+      )}
     </div>
   );
 }

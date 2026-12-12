@@ -130,3 +130,101 @@
 .st-ev > div:not(:first-child) { display: flex; justify-content: center; }
 .st-swatch { width: 22px; height: 22px; border-radius: 6px; border: 2px solid var(--surface); box-shadow: 0 0 0 1px var(--line-2); cursor: pointer; padding: 0; }
 .st-swatch.on { box-shadow: 0 0 0 2px var(--ink); }
+
+/* ===================== round 2: readability, overflow and new pages ===================== */
+/* selects and options must stay readable in light and dark mode (native dropdowns ignore inherited colours) */
+.st-page select, .st-dlg select, .modal select.select { background-color: var(--surface); color: var(--ink); }
+.st-page select option, .st-page select optgroup, .st-dlg select option, .modal select.select option { background-color: var(--surface); color: var(--ink); }
+.st-page select:disabled, .st-dlg select:disabled, .modal select.select:disabled { background-color: var(--surface-2); color: var(--ink-3); cursor: not-allowed; opacity: 1; }
+.st-page .mrow .select, .st-page .mrow .input { min-width: 0; }
+.st-page input.input, .st-dlg input.input { background-color: var(--surface); color: var(--ink); }
+
+/* popovers: the Jira resolutions table hosts the "Add resolution" popover, so it must not clip */
+.st-res.mtable { overflow: visible; }
+.st-res.mtable .mhead { border-radius: 14px 14px 0 0; }
+.st-list { overflow: visible; }
+/* while a row menu or picker is open, the cell, table scroller and card around it stop clipping it */
+.st-page .tbl td:has(.popover), .st-page .tbl-wrap:has(.popover), .st-page .card:has(.popover), .st-page .mtable:has(.popover) { overflow: visible; }
+
+.st-btn-off, .st-btn-off:disabled { background: var(--ink-4); color: var(--surface); border-color: transparent; opacity: 1; }
+.st-prev-pill { display: inline-flex; align-items: center; gap: 6px; height: 36px; padding: 0 12px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); font-size: 13px; color: var(--ink-2); white-space: nowrap; }
+.st-prev-pill b { font-family: var(--mono); color: var(--ink); }
+
+/* scoring method */
+.st-method { display: flex; flex-direction: column; gap: 14px; }
+.st-formula { display: flex; flex-wrap: wrap; align-items: baseline; gap: 8px 10px; font-family: var(--mono); font-size: 17px; font-weight: 650; color: var(--ink); }
+.st-formula .op { color: var(--ink-3); font-weight: 500; }
+.st-formula .t { padding: 2px 10px; border-radius: 8px; background: var(--surface-2); border: 1px solid var(--line); }
+.st-layers { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 1100px) { .st-layers { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 640px) { .st-layers { grid-template-columns: minmax(0, 1fr); } }
+.st-layer { border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--surface); min-width: 0; }
+.st-layer .h { display: flex; align-items: center; gap: 6px; font-weight: 650; margin-bottom: 6px; }
+.st-layer p { margin: 0; color: var(--ink-2); font-size: 13px; line-height: 1.5; }
+
+/* worked example: layer · factor · points · detail */
+.st-explain .ex-row { grid-template-columns: 70px minmax(110px, 190px) 46px minmax(0, 1fr); }
+.st-explain .ex-op { font-size: 11.5px; text-transform: uppercase; letter-spacing: .04em; }
+.st-explain .ex-note { overflow-wrap: anywhere; font-size: 13px; }
+.st-explain .ex-val.up { color: var(--crit); }
+.st-explain .ex-val.down { color: var(--low); }
+.st-explain .ex-zero .ex-name, .st-explain .ex-zero .ex-val { color: var(--ink-3); font-weight: 500; }
+@media (max-width: 720px) { .st-explain .ex-row { grid-template-columns: 0 minmax(0, 1fr) 46px; } .st-explain .ex-op { display: none; } .st-explain .ex-note { grid-column: 2 / -1; } }
+
+.st-g3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+@media (max-width: 900px) { .st-g3 { grid-template-columns: minmax(0, 1fr); } }
+.st-mini { min-width: 0; }
+.st-toggles { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 900px) { .st-toggles { grid-template-columns: minmax(0, 1fr); } }
+.st-toggle-card { display: flex; gap: 14px; align-items: flex-start; border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; background: var(--surface); min-width: 0; }
+
+/* score histogram with threshold marker */
+.st-hist { position: relative; display: grid; grid-template-columns: repeat(20, minmax(0, 1fr)); gap: 3px; height: 64px; align-items: end; padding-top: 4px; }
+.st-hist .b { height: 100%; display: flex; align-items: flex-end; }
+.st-hist .b span { display: block; width: 100%; border-radius: 3px 3px 0 0; background: var(--surface-3); }
+.st-hist .b.on span { background: var(--ink); }
+.st-hist .mk { position: absolute; top: -2px; bottom: -2px; width: 2px; background: var(--crit); border-radius: 2px; transform: translateX(-1px); transition: left .1s; }
+.st-score { display: inline-flex; align-items: center; gap: 8px; }
+.st-score b { font-family: var(--mono); color: var(--ink); min-width: 22px; text-align: right; }
+.st-score .bar { height: 6px; border-radius: 999px; background: var(--surface-3); overflow: hidden; display: inline-block; }
+.st-score .bar span { display: block; height: 100%; border-radius: 999px; }
+
+/* criticality level picker */
+.st-lvl { display: inline-flex; gap: 3px; }
+.st-lvl button { width: 26px; height: 26px; border-radius: 7px; border: 1px solid var(--line-2); background: var(--surface); color: var(--ink-3); font-family: var(--mono); font-size: 12px; font-weight: 650; cursor: pointer; padding: 0; }
+.st-lvl button:hover { border-color: var(--ink-3); color: var(--ink); }
+.st-lvl button.sugg { border-style: dashed; border-color: var(--high); color: var(--high); }
+.st-lvl button.on { color: #fff; border-color: transparent; }
+.st-lvl button.on.l1 { background: var(--low); }
+.st-lvl button.on.l2 { background: var(--info); }
+.st-lvl button.on.l3 { background: var(--med); color: #1c1917; }
+.st-lvl button.on.l4 { background: var(--high); }
+.st-lvl button.on.l5 { background: var(--crit); }
+
+/* node types */
+.st-callout { align-items: flex-start; flex-wrap: wrap; }
+.st-how { padding: 16px 20px; display: flex; flex-direction: column; gap: 12px; }
+.st-how-body { display: grid; grid-template-columns: minmax(0, 1fr) 280px; gap: 24px; align-items: start; }
+@media (max-width: 1000px) { .st-how-body { grid-template-columns: minmax(0, 1fr); } }
+.st-steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 8px; color: var(--ink-2); line-height: 1.5; }
+.st-steps b { color: var(--ink); }
+.st-prec { display: flex; flex-direction: column; gap: 6px; background: var(--surface-2); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; min-width: 0; }
+.st-prec-step { display: flex; align-items: center; gap: 8px; font-size: 13px; min-width: 0; }
+.st-prec-step .n { width: 20px; height: 20px; border-radius: 6px; background: var(--surface); border: 1px solid var(--line-2); display: grid; place-items: center; font-family: var(--mono); font-size: 11px; font-weight: 650; flex: none; }
+.st-nt-card { overflow: hidden; }
+.st-nt td { overflow: hidden; }
+.st-nt .st-grp td { background: var(--surface-2); font-size: 13px; padding: 8px 12px; max-width: none; }
+.st-nt .st-grp:hover td { background: var(--surface-2); }
+.st-nt tr.st-new-row td:first-child { box-shadow: inset 3px 0 0 var(--high); }
+.st-defaults { display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 12px; }
+.st-mini-fallback { background: var(--surface-2); }
+.st-ov-row { display: grid; grid-template-columns: minmax(0, 1fr) 170px minmax(0, 1.2fr) 32px; gap: 8px; align-items: center; }
+@media (max-width: 640px) { .st-ov-row { grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); } }
+.st-impact { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-2); min-width: 0; }
+.st-impact b { color: var(--ink); }
+.st-pick { display: flex; flex-direction: column; gap: 2px; max-height: 320px; overflow: auto; border: 1px solid var(--line); border-radius: 12px; padding: 4px; }
+.st-dlg { min-width: 0; }
+.st-dlg .seg { flex-wrap: wrap; max-width: 100%; }
+.st-page .seg { max-width: 100%; flex-wrap: wrap; }
+.st-head .grow { min-width: 0; }
+.st-head h1 { overflow-wrap: anywhere; }
