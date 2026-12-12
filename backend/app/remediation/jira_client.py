@@ -79,7 +79,10 @@ class JiraClient:
         if resp.status_code >= 400:
             raise JiraError(f"Jira {method} {path} failed: {_safe_detail(resp)}")
         if resp.status_code in (200, 201):
-            return resp.json()
+            try:
+                return resp.json()
+            except ValueError as exc:  # e.g. an HTML login/proxy page answered with 200
+                raise JiraError(f"Jira {method} {path} returned a non-JSON response") from exc
         return {}
 
     def issue_url(self, key: str) -> str:

@@ -5,6 +5,7 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
 import { useRect, navigateTo } from "../ui/kit";
+import { Icon } from "../ui/icons";
 import { completeStep, onboardingSlice } from "./onboarding";
 
 interface Step { target?: string; title: string; body: string; path?: string }
@@ -54,7 +55,7 @@ export function Tour() {
   const next = () => (i >= TOUR.length - 1 ? finish() : setI(i + 1));
   const back = () => i > 0 && setI(i - 1);
 
-  const W = 380;
+  const W = Math.min(380, window.innerWidth - 32);
   let style: React.CSSProperties = { left: "50%", top: "50%", transform: "translate(-50%,-50%)" };
   if (rect) {
     const below = rect.bottom + 16 + 260 < window.innerHeight;
@@ -62,14 +63,16 @@ export function Tour() {
     style = rect.width < 80 && rect.left < 100
       ? { left: rect.right + 16, top: Math.min(window.innerHeight - 280, Math.max(16, rect.top - 40)) }
       : below ? { left, top: rect.bottom + 14 } : { left, top: Math.max(16, rect.top - 14 - 250) };
+    // A target taller than the viewport: keep the card on screen, in the lower right corner.
+    if (!(rect.width < 80 && rect.left < 100) && rect.height > window.innerHeight - 300) style = { right: 24, bottom: 24 };
   }
   return createPortal(
     <>
-      {rect ? <div className="tour-hl" style={{ left: rect.left - 6, top: rect.top - 6, width: rect.width + 12, height: rect.height + 12 }} /> : <div className="overlay" style={{ background: "rgba(10,10,14,.45)", zIndex: 298 }} />}
+      {rect ? <div className="tour-hl" style={{ left: rect.left - 6, top: rect.top - 6, width: rect.width + 12, height: rect.height + 12 }} /> : <div className="tour-scrim" />}
       <div className="tour-pop" style={style} role="dialog" aria-label="Product tour">
         <div className="bar"><div style={{ width: `${((i + 1) / TOUR.length) * 100}%` }} /></div>
         <div style={{ padding: "18px 20px 6px" }}>
-          <div className="row"><h3 className="grow" style={{ fontSize: 18 }}>{step.title}</h3><button className="icon-btn sm" onClick={finish} aria-label="Close tour">✕</button></div>
+          <div className="row"><h3 className="grow" style={{ fontSize: 18 }}>{step.title}</h3><button className="icon-btn sm" onClick={finish} aria-label="Close tour"><Icon name="x" size={14} /></button></div>
           <p style={{ marginTop: 10, color: "var(--ink-2)", lineHeight: 1.6 }}>{step.body}</p>
         </div>
         <div className="row" style={{ padding: "12px 14px 14px" }}>

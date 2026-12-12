@@ -5,7 +5,7 @@
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { Drawer, navigateTo } from "../ui/kit";
 import { Icon } from "../ui/icons";
-import { assetsSlice, casesSlice, riskSlice, scoreAll, vulnsSlice, ticketsSlice, ousSlice, portfolioRisk, personName, compact } from "../data/core";
+import { assetsSlice, casesSlice, riskSlice, scoreAll, vulnsSlice, ticketsSlice, ousSlice, portfolioRisk100, personName, compact, fmtRisk } from "../data/core";
 
 interface Msg { who: "me" | "ai"; body: ReactNode }
 const SUGGESTIONS = [
@@ -30,7 +30,7 @@ function answer(q: string): ReactNode {
     const list = open.filter((v) => v.score.exposed && (v.severity === "Critical" || /critical/.test(s) === false)).sort((a, b) => b.score.risk - a.score.risk).slice(0, 6);
     return <>
       <p><b>{open.filter((v) => v.score.exposed && v.severity === "Critical").length}</b> critical vulnerabilities sit on at least one internet-exposed asset. The riskiest:</p>
-      <ul>{list.map((v) => <li key={v.id}><Link to={`/vulnerabilities/${v.id}`}>{v.cve}</Link> · {v.product} · risk {v.score.risk.toFixed(2)} · {v.assetIds.filter((id) => assets.get(id)?.public).length} exposed assets</li>)}</ul>
+      <ul>{list.map((v) => <li key={v.id}><Link to={`/vulnerabilities/${v.id}`}>{v.cve}</Link> · {v.product} · risk {fmtRisk(v.score.risk)}/100 · {v.assetIds.filter((id) => assets.get(id)?.public).length} exposed assets</li>)}</ul>
     </>;
   }
   if (/(first|priorit|top|fix)/.test(s)) {
@@ -59,13 +59,13 @@ function answer(q: string): ReactNode {
     const ous = ousSlice.get();
     const rows = [...by.entries()].sort((a, b) => b[1] - a[1]).slice(0, 5);
     return <>
-      <p>Risk carried by each team (sum of open risk scores on their assets):</p>
-      <ol>{rows.map(([id, r]) => <li key={id}>{ous.find((o) => o.id === id)?.name ?? id} · {r.toFixed(1)}</li>)}</ol>
+      <p>Risk carried by each team (sum of open risk points, each vulnerability scored out of 100, on their assets):</p>
+      <ol>{rows.map(([id, r]) => <li key={id}>{ous.find((o) => o.id === id)?.name ?? id} · {compact(Math.round(r * 100))} risk points</li>)}</ol>
     </>;
   }
   const t = ticketsSlice.get();
   return <>
-    <p>Overall risk is <b>{portfolioRisk(scored)}</b>. There are <b>{compact(open.length)}</b> unresolved vulnerabilities, <b>{open.filter((v) => v.score.prioritized).length}</b> above your prioritization threshold, and <b>{t.filter((x) => x.status !== "Done").length}</b> open tickets.</p>
+    <p>Overall risk is <b>{portfolioRisk100(scored)}/100</b>. There are <b>{compact(open.length)}</b> unresolved vulnerabilities, <b>{open.filter((v) => v.score.prioritized).length}</b> above your prioritization threshold, and <b>{t.filter((x) => x.status !== "Done").length}</b> open tickets.</p>
     <p>Most of the risk comes from {[...new Set(open.sort((a, b) => b.score.risk - a.score.risk).slice(0, 8).map((v) => v.product))].slice(0, 3).join(", ")}. <Link to="/vulnerabilities?tab=prioritized">Open the prioritized list</Link>.</p>
   </>;
 }
@@ -92,7 +92,7 @@ export function AskAI({ open, onClose }: { open: boolean; onClose: () => void })
         {msgs.map((m, i) => <div key={i} className={`chat-msg ${m.who}`}>{m.body}</div>)}
         <div ref={end} />
       </div>
-      <form className="row" style={{ position: "sticky", bottom: 0, background: "var(--surface)", paddingTop: 8 }} onSubmit={(e) => { e.preventDefault(); ask(q); }}>
+      <form className="row" style={{ position: "sticky", bottom: -18, background: "var(--surface)", padding: "10px 0 18px", marginBottom: -18, borderTop: msgs.length ? "1px solid var(--line)" : undefined }} onSubmit={(e) => { e.preventDefault(); ask(q); }}>
         <input className="input" placeholder="Ask about your vulnerabilities, assets or cases…" value={q} onChange={(e) => setQ(e.target.value)} autoFocus />
         <button className="btn primary" type="submit" aria-label="Send"><Icon name="send" size={16} /></button>
       </form>

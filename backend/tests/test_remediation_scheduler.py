@@ -20,14 +20,24 @@ def _run(monkeypatch, channel: str) -> int:
     return len(_FakeThread.started)
 
 
-def test_only_the_deadline_sweep_and_integrations_run_when_not_email(monkeypatch):
-    # Vendor follow-up, exception expiry and the integrations loop (Jira, ServiceNow,
-    # CrowdStrike, Teams - each checks its own settings) do not depend on the ticket channel.
-    assert _run(monkeypatch, "jira") == 2
-
-
-def test_email_adds_the_two_ticket_loops(monkeypatch):
+def test_every_loop_starts_whatever_the_env_channel(monkeypatch):
+    # The channel is a runtime setting (DB over env), so the two email loops always start and
+    # decide on each tick whether to work - see test_email_loops_follow_the_runtime_channel.
+    assert _run(monkeypatch, "jira") == 4
     assert _run(monkeypatch, "email") == 4
+
+
+def test_email_loops_follow_the_runtime_channel(db):
+    from app.settings_store import set_setting
+
+    calls = []
+    work = sch._when_email_channel(lambda _db: calls.append(1))
+    set_setting(db, "remediation_channel", "jira")
+    work(db)
+    assert calls == []  # switched to Jira on the settings page: no email polling/reminders
+    set_setting(db, "remediation_channel", "email")
+    work(db)
+    assert calls == [1]
 
 
 def test_integrations_loop_runs_every_step_even_when_one_fails(monkeypatch):

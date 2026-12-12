@@ -1,6 +1,7 @@
-"""Two background loops for the email channel: poll the reply mailbox and sweep overdue
-tickets. Plain threading, no new dependency. No-op unless the email channel is active; each
-loop owns its DB session and never lets one bad iteration kill the loop."""
+"""Background loops: the hourly deadline sweep and pulls, the integrations loop, and two loops
+for the email channel (poll the reply mailbox, sweep overdue tickets) that are no-ops unless
+the email channel is active. Plain threading, no new dependency; each loop owns its DB
+session and never lets one bad iteration kill the loop."""
 
 import logging
 import threading
@@ -71,20 +72,35 @@ def _integrations(db) -> None:
             db.rollback()
 
 
+def _when_email_channel(work):
+    """Wraps an email-channel loop body so it only runs while the effective remediation
+    channel is "email". The channel is a runtime setting (Jira settings page, DB value over
+    the REMEDIATION_CHANNEL env default), so it is checked on every tick: switching to Jira
+    stops the reply polling and email reminders without a restart, and switching back to
+    email resumes them."""
+
+    def run(db) -> None:
+        from app.settings_store import get_remediation_channel
+
+        if get_remediation_channel(db) == "email":
+            work(db)
+
+    return run
+
+
 def start_scheduler() -> None:
     _stop.clear()
     # Vendor follow-up and exception expiry run whatever the ticket channel is: they are
     # about the vulnerability's own deadline, not about the email reply loop. The integrations
-    # loop likewise runs whatever the channel is (each step checks its own settings).
-    specs = [(settings.remediation_sweep_interval_seconds, _periodic),
-             (INTEGRATIONS_TICK_SECONDS, _integrations)]
-    if settings.remediation_channel == "email":
-        specs += [
-            (settings.remediation_ingest_interval_seconds, lambda db: run_ingest(db, get_mailbox_reader())),
-            (settings.remediation_sweep_interval_seconds, lambda db: sweep_reminders(db)),
-        ]
-    else:
-        logger.info("Ticket email loops disabled (channel=%s)", settings.remediation_channel)
+    # loop likewise runs whatever the channel is (each step checks its own settings). The two
+    # email loops always start but do nothing while another channel is active.
+    specs = [
+        (settings.remediation_sweep_interval_seconds, _periodic),
+        (INTEGRATIONS_TICK_SECONDS, _integrations),
+        (settings.remediation_ingest_interval_seconds,
+         _when_email_channel(lambda db: run_ingest(db, get_mailbox_reader()))),
+        (settings.remediation_sweep_interval_seconds, _when_email_channel(lambda db: sweep_reminders(db))),
+    ]
     for interval, work in specs:
         thread = threading.Thread(target=_loop, args=(interval, work), daemon=True)
         _threads.append(thread)

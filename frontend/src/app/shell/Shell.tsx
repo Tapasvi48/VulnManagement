@@ -2,10 +2,10 @@
  * App frame: icon rail, optional secondary nav, top bar and the routed page.
  * Also hosts the global overlays: command palette, Ask AI, notifications and the tour.
  */
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type FocusEvent, type MouseEvent as ReactMouseEvent, type ReactNode } from "react";
 import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { Icon, Mark } from "../ui/icons";
-import { Avatar, Popover, TopbarProvider, cx, setNavigator, pathToHash, hashToPath, useLocalState, useToast } from "../ui/kit";
+import { Avatar, EmptyState, Popover, TopbarProvider, cx, setNavigator, pathToHash, hashToPath, useLocalState, useToast } from "../ui/kit";
 import { notificationsSlice, sessionSlice, ago, PEOPLE, type Role } from "../data/core";
 import { resetAll } from "../data/store";
 import type { Area } from "./area";
@@ -17,8 +17,21 @@ import { onboardingSlice } from "./onboarding";
 import { RAIL, type RailItem } from "./rail";
 export { RAIL };
 
-function isActive(item: RailItem, path: string) {
+export function isActive(item: RailItem, path: string) {
   return item.match.some((m) => (m === "/" ? path === "/" : path === m || path.startsWith(m + "/")));
+}
+
+/** Rail tooltips render outside the (scrollable) rail so they are never clipped. */
+function useRailTip() {
+  const [tip, setTip] = useState<{ label: string; top: number; left: number } | null>(null);
+  const show = useCallback((label: string) => (e: ReactMouseEvent<HTMLElement> | FocusEvent<HTMLElement>) => {
+    const r = e.currentTarget.getBoundingClientRect();
+    setTip({ label, top: r.top + r.height / 2, left: r.right + 10 });
+  }, []);
+  const hide = useCallback(() => setTip(null), []);
+  const props = (label: string) => ({ onMouseEnter: show(label), onFocus: show(label), onMouseLeave: hide, onBlur: hide, onMouseDown: hide });
+  const node = tip ? <div className="rail-tip" role="tooltip" style={{ top: tip.top, left: tip.left }}>{tip.label}</div> : null;
+  return { props, node, hide };
 }
 
 /** Keeps the in-memory router and the page's #hash in step, so views can be bookmarked. */
@@ -48,22 +61,29 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
   const [topbar, setTopbar] = useState<HTMLElement | null>(null);
   const [palette, setPalette] = useState(false);
   const [ai, setAi] = useState(false);
+  const [subOpen, setSubOpen] = useState(false);
   const [mode, setMode] = useLocalState<"light" | "dark">("mode", "light");
   const notes = notificationsSlice.use();
   const session = sessionSlice.use();
   const onboarding = onboardingSlice.use();
   const unread = notes.filter((n) => !n.read).length;
   const contentRef = useRef<HTMLDivElement>(null);
+  const tip = useRailTip();
 
-  useEffect(() => { document.documentElement.dataset.mode = mode; }, [mode]);
-  useEffect(() => { contentRef.current?.scrollTo({ top: 0 }); }, [loc.pathname]);
+  useEffect(() => {
+    const root = document.documentElement;
+    root.dataset.mode = mode;
+    root.style.colorScheme = mode;
+  }, [mode]);
+  useEffect(() => { contentRef.current?.scrollTo({ top: 0 }); setSubOpen(false); }, [loc.pathname]);
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") { e.preventDefault(); setPalette((p) => !p); }
+      if (e.key === "Escape" && subOpen) setSubOpen(false);
     };
     window.addEventListener("keydown", h);
     return () => window.removeEventListener("keydown", h);
-  }, []);
+  }, [subOpen]);
   useEffect(() => {
     const open = () => setAi(true);
     window.addEventListener("open-ask-ai", open);
@@ -74,92 +94,105 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
   const Sub = area?.Subnav;
   const me = PEOPLE.find((p) => p[1] === session.userEmail)?.[0] ?? "Tapasvi Arora";
   const doneSteps = onboarding.steps.filter((s) => s.done).length;
+  const roleLabel = (r: Role) => (r === "oem" ? "OEM partner" : r === "msp" ? "MSP partner" : r[0].toUpperCase() + r.slice(1));
 
   return (
-    <div className="shell">
+    <div className={cx("shell", subOpen && "sub-open")}>
       <HashSync />
-      <aside className="rail" aria-label="Main">
-        <NavLink to="/" className="mark" aria-label="TelecomSec home"><Mark size={26} /></NavLink>
-        {RAIL.map((it) => (
-          <NavLink key={it.to} to={it.to} className={cx("rail-btn", isActive(it, loc.pathname) && "active")} aria-label={it.label} data-tour={it.tour}>
-            <Icon name={it.icon} size={20} />
-            <span className="tip">{it.label}</span>
-          </NavLink>
-        ))}
+      <aside className="rail" aria-label="Main" onScroll={tip.hide}>
+        <NavLink to="/" className="mark" aria-label="TelecomSec home" {...tip.props("TelecomSec home")}><Mark size={26} /></NavLink>
+        {RAIL.map((it) => {
+          const on = isActive(it, loc.pathname);
+          return (
+            <NavLink key={it.to} to={it.to} className={() => cx("rail-btn", on && "active")} aria-label={it.label} aria-current={on ? "page" : undefined} data-tour={it.tour} {...tip.props(it.label)}>
+              <Icon name={it.icon} size={20} />
+            </NavLink>
+          );
+        })}
         <div className="spacer" />
         {doneSteps < onboarding.steps.length && (
-          <NavLink to="/onboarding" className={cx("rail-btn", loc.pathname === "/onboarding" && "active")} aria-label="Get started">
+          <NavLink to="/onboarding" className={() => cx("rail-btn", loc.pathname === "/onboarding" && "active")} aria-label="Get started" {...tip.props(`Get started · ${doneSteps}/${onboarding.steps.length} done`)}>
             <Icon name="rocket" size={20} />
             <span className="dot" style={{ background: "var(--accent)" }}>{onboarding.steps.length - doneSteps}</span>
-            <span className="tip">Get started · {doneSteps}/{onboarding.steps.length}</span>
           </NavLink>
         )}
-        <NavLink to="/configure" className={cx("rail-btn", loc.pathname.startsWith("/configure") && "active")} aria-label="Settings" data-tour="rail-settings">
-          <Icon name="settings" size={20} /><span className="tip">Settings</span>
+        <NavLink to="/configure" className={() => cx("rail-btn", loc.pathname.startsWith("/configure") && "active")} aria-label="Settings" data-tour="rail-settings" {...tip.props("Settings")}>
+          <Icon name="settings" size={20} />
         </NavLink>
-        <Popover align="left" width={360} trigger={({ toggle }) => (
-          <button className="rail-btn" onClick={toggle} aria-label="Notifications">
-            <Icon name="bell" size={20} />{unread > 0 && <span className="dot">{unread}</span>}
-            <span className="tip">Notifications</span>
+        <Popover placement="right" width={380} trigger={({ toggle, open }) => (
+          <button className={cx("rail-btn", open && "active")} onClick={() => { tip.hide(); toggle(); }} aria-label={`Notifications${unread ? `, ${unread} unread` : ""}`} aria-expanded={open} {...tip.props("Notifications")}>
+            <Icon name="bell" size={20} />{unread > 0 && <span className="dot">{unread > 99 ? "99+" : unread}</span>}
           </button>
         )}>
           {(close) => (
-            <div style={{ position: "fixed", left: 64, bottom: 60, width: 360, background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 14, boxShadow: "var(--shadow-lg)", padding: 6, zIndex: 80 }}>
-              <div className="row" style={{ padding: "8px 10px" }}>
+            <div className="col" style={{ gap: 2 }}>
+              <div className="panel-head">
                 <span className="strong grow">Notifications</span>
-                <button className="link small" onClick={() => notificationsSlice.set((l) => l.map((n) => ({ ...n, read: true })))}>Mark all read</button>
+                {unread > 0 && <span className="badge tone-crit">{unread} new</span>}
+                <button className="link small" disabled={unread === 0} style={unread === 0 ? { color: "var(--ink-4)", cursor: "default" } : undefined}
+                  onClick={() => notificationsSlice.set((l) => l.map((n) => ({ ...n, read: true })))}>Mark all read</button>
               </div>
+              {notes.length === 0 && <EmptyState icon="bell" title="You're all caught up" body="Alerts that match your rules show up here." />}
               {notes.map((n) => (
-                <button key={n.id} className="menu-item" style={{ alignItems: "flex-start" }} onClick={() => { notificationsSlice.set((l) => l.map((x) => (x.id === n.id ? { ...x, read: true } : x))); if (n.link) nav(n.link); close(); }}>
-                  <span className="status-dot" style={{ marginTop: 6, background: n.read ? "transparent" : n.tone === "crit" ? "var(--crit)" : n.tone === "high" ? "var(--high)" : n.tone === "low" ? "var(--low)" : "var(--info)" }} />
+                <button key={n.id} className={cx("menu-item notif-item", !n.read && "unread")} onClick={() => { notificationsSlice.set((l) => l.map((x) => (x.id === n.id ? { ...x, read: true } : x))); if (n.link) nav(n.link); close(); }}>
+                  <span className="status-dot" style={{ marginTop: 6, background: n.read ? "var(--line-2)" : n.tone === "crit" ? "var(--crit)" : n.tone === "high" ? "var(--high)" : n.tone === "low" ? "var(--low)" : "var(--info)" }} />
                   <span className="grow">
-                    <div className="strong" style={{ fontSize: 13 }}>{n.title}</div>
-                    <div className="muted small">{n.body}</div>
-                    <div className="faint xs">{ago(n.at)}</div>
+                    <div className="nt">{n.title}</div>
+                    <div className="nb">{n.body}</div>
+                    <div className="faint xs" style={{ marginTop: 2 }}>{ago(n.at)}</div>
                   </span>
                 </button>
               ))}
+              <div className="menu-sep" />
+              <button className="menu-item" onClick={() => { close(); nav("/alerts"); }}><Icon name="bell" size={16} /> <span className="grow">Open alerts</span><Icon name="chevronRight" size={14} /></button>
             </div>
           )}
         </Popover>
-        <Popover align="left" width={260} trigger={({ toggle }) => (
-          <button className="rail-btn" onClick={toggle} aria-label="Account"><Avatar name={me} size="sm" /></button>
+        <Popover placement="right" width={280} trigger={({ toggle, open }) => (
+          <button className={cx("rail-btn", open && "active")} onClick={() => { tip.hide(); toggle(); }} aria-label="Account" aria-expanded={open} {...tip.props(me)}><Avatar name={me} size="sm" /></button>
         )}>
           {(close) => (
-            <div style={{ position: "fixed", left: 64, bottom: 12, width: 270, background: "var(--surface)", border: "1px solid var(--line)", borderRadius: 14, boxShadow: "var(--shadow-lg)", padding: 6, zIndex: 80 }}>
+            <div className="col" style={{ gap: 0 }}>
               <div className="row" style={{ padding: 10 }}>
                 <Avatar name={me} />
-                <div className="grow"><div className="strong">{me}</div><div className="muted small">{session.userEmail}</div></div>
+                <div className="grow"><div className="strong ellipsis">{me}</div><div className="muted small ellipsis" title={session.userEmail}>{session.userEmail}</div></div>
               </div>
               <div className="menu-sep" />
               <div className="subnav-group" style={{ paddingTop: 6 }}>View as</div>
               {(["admin", "analyst", "viewer", "oem", "msp"] as Role[]).map((r) => (
-                <button key={r} className="menu-item" onClick={() => {
+                <button key={r} className="menu-item" aria-pressed={session.viewAs === r} onClick={() => {
                   sessionSlice.set((s) => ({ ...s, viewAs: r, organization: r === "oem" ? "Ericsson (OEM)" : r === "msp" ? "Accenture (MSP)" : undefined }));
                   close();
                   if (r === "oem" || r === "msp") nav("/remediation/portal");
-                  toast(`Viewing as ${r === "oem" ? "OEM partner" : r === "msp" ? "MSP partner" : r}`);
+                  toast(`Viewing as ${roleLabel(r)}`);
                 }}>
-                  <span className="grow" style={{ textTransform: "capitalize" }}>{r === "oem" ? "OEM partner" : r === "msp" ? "MSP partner" : r}</span>
+                  <span className="grow">{roleLabel(r)}</span>
                   {session.viewAs === r && <Icon name="check" size={14} />}
                 </button>
               ))}
               <div className="menu-sep" />
-              <button className="menu-item" onClick={() => { setMode(mode === "light" ? "dark" : "light"); close(); }}><Icon name={mode === "light" ? "moon" : "sun"} size={16} /> {mode === "light" ? "Dark mode" : "Light mode"}</button>
-              <button className="menu-item" onClick={() => { close(); nav("/vulnerabilities"); setTimeout(() => startTour(), 400); }}><Icon name="play" size={16} /> Take the product tour</button>
-              <button className="menu-item" onClick={() => { close(); setPalette(true); }}><Icon name="search" size={16} /> Search everything <span className="spacer" /><span className="kbd">⌘K</span></button>
+              <button className="menu-item" onClick={() => { setMode(mode === "light" ? "dark" : "light"); close(); }}><Icon name={mode === "light" ? "moon" : "sun"} size={16} /> <span className="grow">{mode === "light" ? "Dark mode" : "Light mode"}</span></button>
+              <button className="menu-item" onClick={() => { close(); nav("/vulnerabilities"); setTimeout(() => startTour(), 400); }}><Icon name="play" size={16} /> <span className="grow">Take the product tour</span></button>
+              <button className="menu-item" onClick={() => { close(); setPalette(true); }}><Icon name="search" size={16} /> <span className="grow">Search everything</span><span className="kbd">⌘K</span></button>
               <div className="menu-sep" />
-              <button className="menu-item danger" onClick={() => { resetAll(); close(); toast("Demo data reset"); }}><Icon name="reset" size={16} /> Reset demo data</button>
+              <button className="menu-item danger" onClick={() => { resetAll(); close(); toast("Demo data reset"); }}><Icon name="reset" size={16} /> <span className="grow">Reset demo data</span></button>
             </div>
           )}
         </Popover>
       </aside>
+      {tip.node}
       {Sub && <Sub />}
+      {Sub && <div className="subnav-scrim" onClick={() => setSubOpen(false)} />}
       <div className="main">
         <header className="topbar">
-          <div ref={setTopbar} className="row grow" style={{ gap: 12, minWidth: 0 }} />
-          <button className="btn sm pill" onClick={() => setPalette(true)} title="Search (⌘K)" style={{ color: "var(--ink-3)" }}>
-            <Icon name="search" size={14} /> Search <span className="kbd">⌘K</span>
+          {Sub && (
+            <button className="icon-btn subnav-toggle" onClick={() => setSubOpen((o) => !o)} aria-label={subOpen ? "Hide section menu" : "Show section menu"} aria-expanded={subOpen} title="Section menu">
+              <Icon name={subOpen ? "chevronsLeft" : "list"} size={18} />
+            </button>
+          )}
+          <div ref={setTopbar} className="row topbar-host" style={{ gap: 12 }} />
+          <button className="btn sm pill topbar-search" onClick={() => setPalette(true)} title="Search (⌘K)" aria-label="Search" style={{ color: "var(--ink-3)" }}>
+            <Icon name="search" size={14} /> <span className="lbl">Search</span> <span className="kbd">⌘K</span>
           </button>
           <button className="btn sm pill ask-ai" onClick={() => setAi(true)} data-tour="ask-ai"><Icon name="sparkle" size={14} /> Ask AI</button>
         </header>

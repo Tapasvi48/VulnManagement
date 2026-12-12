@@ -1,0 +1,253 @@
+import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
+import { createPortal } from "react-dom";
+import { Icon } from "../../ui/icons";
+import { cx, copyText, toCsv, useToast, Select } from "../../ui/kit";
+import { createSlice } from "../../data/store";
+import { CATEGORIES, type Category, lobName, lobColor, SEVS, telcoClassify, type EaSev, type EaHost, type EaTarget, type Grade, type ScanPhase, type ScanLog, type Triage, type EaFinding } from "../../data/easm";
+
+/* ---------------------------------------------------------------- UI state shared by every EASM page */
+export const eaUi = createSlice<{ host: string | null; finding: string | null; asset: string | null }>("easm.ui", () => ({ host: null, finding: null, asset: null }), { persist: false });
+export const openHost = (id: string) => eaUi.set((s) => ({ ...s, host: id }));
+export const openFinding = (id: string) => eaUi.set((s) => ({ ...s, finding: id }));
+export const openAsset = (id: string) => eaUi.set((s) => ({ ...s, asset: id }));
+
+export const SEV_COLOR: Record<EaSev, string> = { critical: "var(--crit)", high: "var(--high)", medium: "var(--med)", low: "var(--low)", info: "var(--ink-4)" };
+export const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+export const fmtN = (n: number) => n.toLocaleString();
+export function agoShort(iso?: string) {
+  if (!iso) return "—";
+  const s = (Date.now() - new Date(iso).getTime()) / 1000;
+  if (Number.isNaN(s)) return "—";
+  if (s < 0) { const d = -s / 86400; return d < 1 ? `in ${Math.max(1, Math.round(-s / 3600))}h` : `in ${Math.round(d)}d`; }
+  if (s < 60) return "just now";
+  if (s < 3600) return `${Math.round(s / 60)}m ago`;
+  if (s < 86400) return `${Math.round(s / 3600)}h ago`;
+  return `${Math.round(s / 86400)}d ago`;
+}
+export const dateShort = (iso?: string) => (iso ? new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" }) : "—");
+export const dateTime = (iso?: string) => (iso ? new Date(iso).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }) : "—");
+
+/* ---------------------------------------------------------------- small pieces */
+export function Sev({ s }: { s: EaSev }) {
+  return <span className={cx("badge", `sev-${s}`)}>{s === "critical" && <Icon name="triangle" size={12} stroke={2.25} />}{cap(s)}</span>;
+}
+export function Kev() { return <span className="badge" style={{ background: "var(--crit-soft)", color: "var(--crit)" }} title="Listed in CISA's Known Exploited Vulnerabilities catalog">KEV</span>; }
+export function Cvss({ v }: { v: number }) {
+  if (!v) return <span className="faint mono small">—</span>;
+  const c = v >= 9 ? "var(--crit)" : v >= 7 ? "var(--high)" : v >= 4 ? "#d4a106" : "var(--low)";
+  return <span className="cvss" style={{ background: c }}>{v.toFixed(1)}</span>;
+}
+export function Epss({ v }: { v: number }) { return <span className="mono small" title="EPSS: probability of exploitation in the next 30 days" style={{ color: v >= 0.5 ? "var(--crit)" : v >= 0.1 ? "var(--high)" : "var(--ink-3)" }}>{v ? `${(v * 100).toFixed(v < 0.1 ? 1 : 0)}%` : "—"}</span>; }
+export function GradeBadge({ g }: { g?: Grade }) {
+  if (!g) return <span className="faint">—</span>;
+  return <span className={cx("ea-grade", `ea-g-${g === "A+" ? "Ap" : g}`)} title={`TLS grade ${g}`}>{g}</span>;
+}
+export function RiskMeter({ v }: { v: number }) {
+  const c = v >= 80 ? "var(--crit)" : v >= 60 ? "var(--high)" : v >= 40 ? "#d4a106" : "var(--low)";
+  return <span className="ea-risk" title={`Risk ${v}/100`}><span className="m"><span style={{ width: `${v}%`, background: c }} /></span><span className="v">{v}</span></span>;
+}
+export const TRIAGE_LABEL: Record<Triage, string> = { open: "Open", "in-progress": "In progress", accepted: "Risk accepted", "false-positive": "False positive", fixed: "Fixed" };
+const TRIAGE_TONE: Record<Triage, string> = { open: "", "in-progress": "info", accepted: "violet", "false-positive": "", fixed: "live" };
+export function TriagePill({ s }: { s: Triage }) { return <span className={cx("ea-pill", TRIAGE_TONE[s])}>{TRIAGE_LABEL[s]}</span>; }
+export function LobTag({ id }: { id?: string }) {
+  if (!id) return <span className="faint">—</span>;
+  return <span className="tag" title={lobName(id)} style={{ maxWidth: 160 }}><span className="status-dot" style={{ background: lobColor(id) }} /><span className="ellipsis">{lobName(id)}</span></span>;
+}
+export function TelcoTag({ port, proto, service, product, title }: { port: number; proto: string; service?: string; product?: string; title?: string }) {
+  const t = telcoClassify(port, proto, service, product, title);
+  if (!t) return null;
+  return <span className="ea-pill bad" title={t.risk}><Icon name="wifi" size={12} />{t.short}</span>;
+}
+export function IpLink({ host, ip }: { host?: string; ip: string }) {
+  if (!host) return <span className="mono small">{ip}</span>;
+  return <button className="ea-ipl" onClick={(e) => { e.stopPropagation(); openHost(host); }} title="Open host">{ip}</button>;
+}
+export function Cell({ children, title, mono, sub }: { children: ReactNode; title?: string; mono?: boolean; sub?: ReactNode }) {
+  if (sub !== undefined) return <span className="ea-cell2" title={title}><span className={mono ? "mono small" : undefined}>{children}</span><span className="s">{sub}</span></span>;
+  return <span className={cx("ea-cell", mono && "mono small")} title={title ?? (typeof children === "string" ? children : undefined)}>{children}</span>;
+}
+export function ESelect<T extends string>(p: { value: T | ""; onChange: (v: T) => void; options: ({ value: T; label: string } | T)[]; placeholder?: string; style?: CSSProperties; size?: "sm" | "lg"; disabled?: boolean }) {
+  return <Select {...p} className="ea-sel" />;
+}
+
+/* ---------------------------------------------------------------- charts (SVG, SSR-safe) */
+export function Spark({ data, color = "var(--accent)", height = 34 }: { data: number[]; color?: string; height?: number }) {
+  if (data.length < 2) return <svg className="ea-spark" style={{ height }} />;
+  const w = 120, h = height, min = Math.min(...data), max = Math.max(...data), span = max - min || 1;
+  const pts = data.map((v, i) => [(i / (data.length - 1)) * w, h - 3 - ((v - min) / span) * (h - 6)]);
+  const d = pts.map((p, i) => `${i ? "L" : "M"}${p[0].toFixed(1)},${p[1].toFixed(1)}`).join(" ");
+  return (
+    <svg className="ea-spark" viewBox={`0 0 ${w} ${h}`} preserveAspectRatio="none" style={{ height }} aria-hidden>
+      <path className="a" d={`${d} L${w},${h} L0,${h} Z`} fill={color} />
+      <path className="l" d={d} stroke={color} vectorEffect="non-scaling-stroke" />
+      <circle cx={pts[pts.length - 1][0]} cy={pts[pts.length - 1][1]} r={2.6} fill={color} />
+    </svg>
+  );
+}
+export function Ring({ value, size = 168, label, sub, color }: { value: number; size?: number; label?: ReactNode; sub?: string; color?: string }) {
+  const r = size / 2 - 12, c = 2 * Math.PI * r;
+  const col = color ?? (value >= 80 ? "var(--low)" : value >= 65 ? "#65a30d" : value >= 50 ? "#d4a106" : value >= 35 ? "var(--high)" : "var(--crit)");
+  return (
+    <svg width={size} height={size} viewBox={`0 0 ${size} ${size}`} role="img" aria-label={`Score ${value} out of 100`}>
+      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke="var(--surface-3)" strokeWidth={12} />
+      <circle cx={size / 2} cy={size / 2} r={r} fill="none" stroke={col} strokeWidth={12} strokeLinecap="round" strokeDasharray={`${(value / 100) * c} ${c}`} transform={`rotate(-90 ${size / 2} ${size / 2})`} />
+      <text x="50%" y="48%" textAnchor="middle" className="ea-ring-num" dominantBaseline="middle">{label ?? value}</text>
+      {sub && <text x="50%" y="66%" textAnchor="middle" className="ea-ring-sub">{sub}</text>}
+    </svg>
+  );
+}
+export function SevStack({ counts, total }: { counts: Partial<Record<EaSev, number>>; total?: number }) {
+  const t = total ?? SEVS.reduce((s, k) => s + (counts[k] ?? 0), 0);
+  return <div className="ea-stack">{SEVS.map((k) => (counts[k] ? <span key={k} title={`${cap(k)}: ${counts[k]}`} className={`ea-c-${k}`} style={{ width: `${((counts[k] ?? 0) / Math.max(1, t)) * 100}%` }} /> : null))}</div>;
+}
+export function SevCounters({ counts, active, onPick, extra }: { counts: Record<EaSev, number>; active: EaSev[]; onPick: (s: EaSev) => void; extra?: ReactNode }) {
+  return (
+    <div className="ea-sevbar">
+      {SEVS.map((s) => (
+        <button key={s} className={cx("ea-sevc", active.includes(s) && "on")} onClick={() => onPick(s)} aria-pressed={active.includes(s)}>
+          <span className={cx("sw", `ea-c-${s}`)} />
+          <span className="col" style={{ gap: 4 }}><span className={cx("n", `ea-t-${s}`)}>{fmtN(counts[s] ?? 0)}</span><span className="t">{s}</span></span>
+        </button>
+      ))}
+      {extra}
+    </div>
+  );
+}
+export interface BarRow { label: ReactNode; value: number; color?: string; onClick?: () => void; segs?: { value: number; color: string; title?: string }[]; title?: string }
+export function BarList({ rows, max, unit }: { rows: BarRow[]; max?: number; unit?: string }) {
+  const m = max ?? Math.max(1, ...rows.map((r) => r.value));
+  if (!rows.length) return <div className="ea-empty-sm">Nothing to show</div>;
+  return (
+    <div className="ea-bars">
+      {rows.map((r, i) => (
+        <div key={i} className="ea-bar" onClick={r.onClick} role={r.onClick ? "button" : undefined} title={r.title}>
+          <span className="ellipsis">{r.label}</span>
+          <span className="track">{r.segs ? r.segs.map((s, j) => <span key={j} title={s.title} style={{ width: `${(s.value / m) * 100}%`, background: s.color }} />) : <span style={{ width: `${(r.value / m) * 100}%`, background: r.color ?? "var(--ink-2)" }} />}</span>
+          <span className="n">{fmtN(r.value)}{unit}</span>
+        </div>
+      ))}
+    </div>
+  );
+}
+export function PhaseStrip({ phases }: { phases: ScanPhase[] }) {
+  return (
+    <div className="ea-phases">
+      {phases.map((p) => (
+        <div key={p.key} className={cx("ea-ph", p.status)} title={`${p.label}: ${p.status}${p.engines.length ? " · " + p.engines.join(", ") : ""}`}>
+          <div className="k"><span className="ea-ph-dot" />{p.label}</div>
+          <div className="e">{p.status === "running" ? "running…" : p.status === "skipped" ? "skipped" : p.durationMs ? `${Math.round(p.durationMs / 1000)}s` : p.status}{p.found !== undefined ? ` · ${p.found}` : ""}</div>
+        </div>
+      ))}
+    </div>
+  );
+}
+export function MiniPhases({ phases }: { phases: ScanPhase[] }) {
+  return <span className="ea-mini-ph" title={phases.map((p) => `${p.label}: ${p.status}`).join("\n")}>{phases.map((p) => <span key={p.key} className={p.status} />)}</span>;
+}
+export function LogView({ logs, filter }: { logs: ScanLog[]; filter?: string }) {
+  const ref = useRef<HTMLDivElement>(null);
+  const shown = filter ? logs.filter((l) => l.phase === filter) : logs;
+  useEffect(() => { if (ref.current) ref.current.scrollTop = ref.current.scrollHeight; }, [shown.length]);
+  if (!shown.length) return <div className="ea-log"><span className="faint">No log lines for this phase.</span></div>;
+  return (
+    <div className="ea-log" ref={ref}>
+      {shown.map((l, i) => (
+        <div key={i} className={cx("ln", l.level)}><span className="ts">{new Date(l.at).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit", second: "2-digit" })}</span><span className="ph">{l.phase}</span><span className="tx">{l.text}</span></div>
+      ))}
+    </div>
+  );
+}
+const SHOT_COLORS = ["var(--accent)", "var(--info)", "var(--violet)", "var(--high)", "var(--pink)", "var(--low)"];
+export function Shot({ url, title, seed, status }: { url: string; title: string; seed: number; status?: number }) {
+  const c = SHOT_COLORS[seed % SHOT_COLORS.length];
+  const login = /log ?in|sign in|login/i.test(title);
+  return (
+    <div className="ea-shot" title={`${title} — ${url}`}>
+      <div className="bar"><i /><i /><i /><span>{url}</span></div>
+      <div className="body">
+        <div className="hd" style={{ background: c, opacity: 0.75 }} />
+        {login ? (
+          <div className="col" style={{ alignItems: "center", gap: 6, marginTop: 6 }}>
+            <div className="ln" style={{ width: "50%", height: 9 }} /><div className="ln" style={{ width: "50%", height: 9 }} /><div style={{ width: "26%", height: 10, borderRadius: 4, background: c, opacity: 0.6 }} />
+          </div>
+        ) : (<><div className="ln" style={{ width: "80%" }} /><div className="ln" style={{ width: "64%" }} /><div className="box" style={{ background: c }} /></>)}
+        <div className="ttl">{status && status >= 400 ? `${status} · ` : ""}{title}</div>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- portal menu (never clipped by table scroll or card overflow) */
+export interface EaMenuItem { label: ReactNode; icon?: string; onClick?: () => void; danger?: boolean; sep?: boolean; disabled?: boolean }
+export function EaMenu({ items, label, icon = "more", button, width = 220 }: { items: EaMenuItem[]; label?: ReactNode; icon?: string; button?: "btn" | "icon"; width?: number }) {
+  const [open, setOpen] = useState(false);
+  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
+  const tRef = useRef<HTMLButtonElement>(null);
+  const mRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    if (!open || !tRef.current) return;
+    const place = () => {
+      const r = tRef.current!.getBoundingClientRect();
+      const mh = mRef.current?.offsetHeight ?? 200;
+      const below = window.innerHeight - r.bottom;
+      const top = below < mh + 12 && r.top > mh + 12 ? r.top - mh - 6 : r.bottom + 6;
+      const left = Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width));
+      setPos({ top, left });
+    };
+    place();
+    window.addEventListener("resize", place); window.addEventListener("scroll", place, true);
+    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
+  }, [open, width]);
+  useEffect(() => {
+    if (!open) return;
+    const h = (e: MouseEvent) => { if (!mRef.current?.contains(e.target as Node) && !tRef.current?.contains(e.target as Node)) setOpen(false); };
+    const k = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
+    document.addEventListener("mousedown", h); window.addEventListener("keydown", k);
+    return () => { document.removeEventListener("mousedown", h); window.removeEventListener("keydown", k); };
+  }, [open]);
+  return (
+    <>
+      {button === "btn" || label ? (
+        <button ref={tRef} className="btn sm" onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }} aria-haspopup="menu" aria-expanded={open}>{icon && <Icon name={icon} size={14} />}{label}<Icon name="chevronDown" size={13} /></button>
+      ) : (
+        <button ref={tRef} className="icon-btn sm" onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }} aria-label="More actions" aria-haspopup="menu" aria-expanded={open}><Icon name={icon} size={16} /></button>
+      )}
+      {open && typeof document !== "undefined" && document.body && createPortal(
+        <div ref={mRef} className="ea-menu" role="menu" style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, width }} onClick={(e) => e.stopPropagation()}>
+          {items.map((it, i) => it.sep ? <div key={i} className="menu-sep" /> : (
+            <button key={i} role="menuitem" className={cx("menu-item", it.danger && "danger")} disabled={it.disabled} style={it.disabled ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
+              onClick={() => { setOpen(false); it.onClick?.(); }}>{it.icon && <Icon name={it.icon} size={15} />}<span className="grow ellipsis">{it.label}</span></button>
+          ))}
+        </div>, document.body)}
+    </>
+  );
+}
+/** Copy as CSV / JSON (downloads are blocked in the hosted viewer). */
+export function CopyMenu({ rows, what }: { rows: () => Record<string, unknown>[]; what: string }) {
+  const toast = useToast();
+  const go = async (kind: "csv" | "json") => {
+    const data = rows();
+    const ok = await copyText(kind === "csv" ? toCsv(data) : JSON.stringify(data, null, 2));
+    toast(ok ? `Copied ${data.length} ${what} as ${kind.toUpperCase()}` : "The browser blocked clipboard access", ok ? "copy" : "alert");
+  };
+  return <EaMenu button="btn" icon="copy" label="Copy" width={190} items={[{ label: "Copy as CSV", icon: "table", onClick: () => void go("csv") }, { label: "Copy as JSON", icon: "code", onClick: () => void go("json") }]} />;
+}
+
+/* ---------------------------------------------------------------- misc helpers */
+export function hostLob(h: EaHost, tmap: Map<string, EaTarget>) { return h.lob ?? tmap.get(h.targetId)?.lob; }
+export function hostOwner(h: EaHost, tmap: Map<string, EaTarget>) { return h.owner ?? tmap.get(h.targetId)?.owner; }
+export function sevCounts(list: { severity: EaSev }[]) {
+  const c: Record<EaSev, number> = { critical: 0, high: 0, medium: 0, low: 0, info: 0 };
+  for (const x of list) c[x.severity]++;
+  return c;
+}
+export function findingRow(f: EaFinding, h?: EaHost, t?: EaTarget) {
+  return { id: f.id, vuln_id: f.vulnId, name: f.name, severity: f.severity, cvss: f.cvss, epss: f.epss, kev: f.kev ? "yes" : "no", category: f.category, ip: f.ip, port: f.port ?? "", hostname: h?.hostname ?? "", seed: t?.label ?? "", lob: lobName(h?.lob ?? t?.lob), status: f.status, engines: f.engines.join(" "), first_seen: f.firstSeen, last_seen: f.lastSeen, remediation: f.remediation };
+}
+export function ChipX({ label, onClear }: { label: ReactNode; onClear: () => void }) {
+  return <span className="ea-chipx">{label}<button onClick={onClear} aria-label="Remove filter"><Icon name="x" size={12} /></button></span>;
+}
+
+/* category slugs keep query strings to letters, digits and hyphens */
+export const CAT_SLUG: Record<Category, string> = { "Outdated software": "outdated", "Weak cryptography": "crypto", "Security headers": "headers", "Information disclosure": "disclosure", "Misconfiguration": "misconfig", "Exposed service/interface": "exposed", "Subdomain takeover": "takeover" };
+export const catFromSlug = (s: string | null) => CATEGORIES.find((c) => CAT_SLUG[c] === s);

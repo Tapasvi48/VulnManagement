@@ -68,7 +68,13 @@ def engine():
 def db(engine) -> Generator[Session, None, None]:
     connection = engine.connect()
     transaction = connection.begin()
-    session = sessionmaker(bind=connection, autoflush=False, autocommit=False)()
+    # create_savepoint: the code under test commits and rolls back (a failed sync rolls back
+    # before recording its state). Without savepoints a rollback() there would end the outer
+    # transaction, and everything the test committed afterwards would persist into the test
+    # database and leak into later tests.
+    session = sessionmaker(
+        bind=connection, autoflush=False, autocommit=False, join_transaction_mode="create_savepoint"
+    )()
     try:
         yield session
     finally:

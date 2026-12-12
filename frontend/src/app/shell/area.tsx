@@ -24,13 +24,13 @@ export interface SubnavGroup { label?: string; items: SubnavItem[] }
 export function SubnavPanel({ title, groups, headerAction }: { title: string; groups: SubnavGroup[]; headerAction?: ReactElement }) {
   return (
     <nav className="subnav" aria-label={title}>
-      <div className="subnav-head"><span className="grow">{title}</span>{headerAction}</div>
+      <div className="subnav-head"><span className="grow" title={title}>{title}</span>{headerAction}</div>
       <div className="subnav-body">
         {groups.map((g, i) => (
           <div key={i} className="col" style={{ gap: 2 }}>
             {g.label && <div className="subnav-group">{g.label}</div>}
             {g.items.map((it) => (
-              <NavLink key={it.to} to={it.to} end={it.end ?? true} className={({ isActive }) => cx("subnav-link", isActive && "active")}>
+              <NavLink key={it.to} to={it.to} end={it.end ?? true} title={it.label} className={({ isActive }) => cx("subnav-link", isActive && "active")}>
                 {it.icon && <Icon name={it.icon} size={16} />}
                 <span className="ellipsis">{it.label}</span>
                 {it.count !== undefined && <span className="count">{it.count}</span>}

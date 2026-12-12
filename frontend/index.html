@@ -4,6 +4,17 @@
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>TelecomSec · Unified vulnerability management</title>
+    <meta name="color-scheme" content="light dark" />
+    <meta name="theme-color" content="#f7f7f5" />
+    <!-- Apply the saved light/dark mode before the first paint, so native controls (selects,
+         date pickers, scrollbars) and the page background never flash the wrong palette. -->
+    <script>
+      try {
+        var m = JSON.parse(localStorage.getItem("tsuvm.ui.mode") || '"light"') === "dark" ? "dark" : "light";
+        document.documentElement.setAttribute("data-mode", m);
+        document.documentElement.style.colorScheme = m;
+      } catch (e) {}
+    </script>
     <meta name="claude:search" content="Vulnerability management console: risk-prioritized vulnerabilities, remediation cases, Jira tickets, assets, compliance, AI attack surface, settings" />
     <!-- Inter for UI copy, JetBrains Mono for technical data: the two families the
          "Precision Enterprise Console" design system is built on. Both degrade to a local

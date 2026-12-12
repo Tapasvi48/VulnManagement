@@ -28,23 +28,23 @@ export function PageHeader({ title, crumbs, actions, back }: { title: ReactNode;
     <>
       {back && (
         <>
-          <a className="btn sm pill" href={toHref(back.to)} onClick={(e) => { e.preventDefault(); navigateTo(back.to); }}>
-            <Icon name="arrowLeft" size={14} /> {back.label}
+          <a className="btn sm pill topbar-back" href={toHref(back.to)} title={back.label} onClick={(e) => { e.preventDefault(); navigateTo(back.to); }}>
+            <Icon name="arrowLeft" size={14} /> <span className="ellipsis">{back.label}</span>
           </a>
-          <span style={{ width: 1, height: 22, background: "var(--line)" }} />
+          <span className="topbar-div" />
         </>
       )}
       <div className="crumbs">
         {crumbs?.map((c, i) => (
-          <span key={i} className="row" style={{ gap: 6 }}>
-            {c.to ? <a href={toHref(c.to)} onClick={(e) => { e.preventDefault(); navigateTo(c.to!); }}>{c.label}</a> : <span className="muted">{c.label}</span>}
+          <span key={i} className="crumb">
+            {c.to ? <a className="ellipsis" title={c.label} href={toHref(c.to)} onClick={(e) => { e.preventDefault(); navigateTo(c.to!); }}>{c.label}</a> : <span className="muted ellipsis" title={c.label}>{c.label}</span>}
             <span className="sep">/</span>
           </span>
         ))}
-        <span className="ellipsis">{title}</span>
+        <span className="ellipsis crumb-title" title={typeof title === "string" ? title : undefined}>{title}</span>
       </div>
       <div className="spacer" />
-      {actions}
+      {actions && <div className="topbar-actions">{actions}</div>}
     </>,
     host
   );
@@ -115,17 +115,18 @@ export function SeverityBadge({ severity }: { severity: Severity | string }) {
   );
 }
 export function cvssColor(score: number) {
-  return score >= 9 ? "var(--crit)" : score >= 7 ? "var(--high)" : score >= 4 ? "#d4a106" : "var(--low)";
+  return score >= 9 ? "var(--crit)" : score >= 7 ? "var(--high)" : score >= 4 ? "var(--med-strong)" : "var(--low)";
 }
 export function CvssPill({ score }: { score: number }) {
   return <span className="cvss" style={{ background: cvssColor(score) }}>{score.toFixed(1)}</span>;
 }
 export function RiskBar({ value, width = 70 }: { value: number; width?: number }) {
-  const c = value >= 0.8 ? "var(--crit)" : value >= 0.6 ? "var(--high)" : value >= 0.4 ? "#d4a106" : "var(--low)";
+  const pct = Math.round(Math.max(0, Math.min(1, value)) * 100);
+  const c = pct >= 80 ? "var(--crit)" : pct >= 60 ? "var(--high)" : pct >= 40 ? "var(--med)" : "var(--low)";
   return (
-    <span className="row" style={{ gap: 8 }}>
-      <span className="progress" style={{ width }}><div style={{ width: `${Math.round(value * 100)}%`, background: c }} /></span>
-      <span className="mono small num" style={{ minWidth: 30 }}>{value.toFixed(2)}</span>
+    <span className="row" style={{ gap: 8 }} title={`Risk ${pct} out of 100`}>
+      <span className="progress" style={{ width, flex: "none" }}><div style={{ width: `${pct}%`, background: c }} /></span>
+      <span className="mono small num" style={{ minWidth: 24 }}>{pct}</span>
     </span>
   );
 }
@@ -141,7 +142,7 @@ export function StatusDot({ color }: { color: string }) { return <span className
 export function Avatar({ name, size }: { name: string; size?: "sm" }) {
   const ini = name.split(/[\s.@]+/).filter(Boolean).slice(0, 2).map((s) => s[0]!.toUpperCase()).join("");
   const hue = [...name].reduce((h, ch) => (h * 31 + ch.charCodeAt(0)) % 360, 7);
-  return <span className={cx("avatar", size)} title={name} style={{ background: `hsl(${hue} 60% 92%)`, color: `hsl(${hue} 45% 32%)` }}>{ini}</span>;
+  return <span className={cx("avatar", "hued", size)} title={name} style={{ ["--av-h" as string]: hue } as CSSProperties}>{ini}</span>;
 }
 
 export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label?: string }) {
@@ -190,16 +191,17 @@ export function Field({ label, hint, children, info }: { label?: ReactNode; hint
 
 export function SearchInput({ value, onChange, placeholder = "Search", style, autoFocus }: { value: string; onChange: (v: string) => void; placeholder?: string; style?: CSSProperties; autoFocus?: boolean }) {
   return (
-    <div className="search" style={{ width: 260, ...style }}>
+    <div className="search" style={{ width: 260, maxWidth: "100%", ...style }}>
       <Icon name="search" size={16} />
       <input className="input" value={value} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} autoFocus={autoFocus} />
     </div>
   );
 }
 
-export function Select<T extends string>({ value, onChange, options, placeholder, className, style, disabled, size }: { value: T | ""; onChange: (v: T) => void; options: ({ value: T; label: string } | T)[]; placeholder?: string; className?: string; style?: CSSProperties; disabled?: boolean; size?: "sm" | "lg" }) {
+export function Select<T extends string>({ value, onChange, options, placeholder, className, style, disabled, size, ariaLabel }: { value: T | ""; onChange: (v: T) => void; options: ({ value: T; label: string } | T)[]; placeholder?: string; className?: string; style?: CSSProperties; disabled?: boolean; size?: "sm" | "lg"; ariaLabel?: string }) {
+  const cur = options.map((o) => (typeof o === "string" ? { value: o, label: o } : o)).find((o) => o.value === value);
   return (
-    <select className={cx("select", size, className)} style={style} value={value} disabled={disabled} onChange={(e) => onChange(e.target.value as T)}>
+    <select className={cx("select", size, !value && placeholder !== undefined && "placeholder", className)} style={style} value={value} disabled={disabled} title={cur?.label ?? placeholder} aria-label={ariaLabel ?? placeholder} onChange={(e) => onChange(e.target.value as T)}>
       {placeholder !== undefined && <option value="">{placeholder}</option>}
       {options.map((o) => {
         const opt = typeof o === "string" ? { value: o, label: o } : o;
@@ -238,20 +240,58 @@ export function Callout({ tone = "info", title, children, onClose, icon }: { ton
 }
 
 /* ------------------------------------------------------------------ overlays */
-function useEscape(onClose: () => void, active = true) {
-  useEffect(() => {
+/**
+ * Layer stack shared by every overlay (popover, drawer, modal, palette). Each open layer gets a
+ * z-index above the ones opened before it, so a drawer opened from a drawer, a modal opened from
+ * a drawer, or a popover opened inside a modal always sits on top. Escape closes the top layer
+ * only.
+ */
+const useIsoLayoutEffect = typeof document !== "undefined" && typeof document.createElement === "function" ? useLayoutEffect : useEffect;
+type LayerKind = "popover" | "drawer" | "modal" | "palette";
+interface Layer { id: number; kind: LayerKind; close: () => void }
+const LAYERS: Layer[] = [];
+const Z_BASE = 90, Z_STEP = 4;
+let layerSeq = 0;
+let zSeq = 0;
+let escInstalled = false;
+function installEscape() {
+  if (escInstalled || typeof window === "undefined") return;
+  escInstalled = true;
+  window.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape" || e.defaultPrevented || !LAYERS.length) return;
+    // A page-local floating menu (not managed here) closes itself first.
+    if (document.querySelector(".popover:not([data-layer])")) return;
+    const top = LAYERS[LAYERS.length - 1];
+    e.preventDefault();
+    top.close();
+  });
+}
+/** Registers an open overlay; returns its z-index and how many dialogs sit beneath it. */
+export function useOverlayLayer(active: boolean, onClose: () => void, kind: LayerKind = "modal") {
+  const [state, setState] = useState<{ z: number; depth: number }>({ z: 0, depth: 0 });
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useIsoLayoutEffect(() => {
     if (!active) return;
-    const h = (e: KeyboardEvent) => { if (e.key === "Escape") onClose(); };
-    window.addEventListener("keydown", h);
-    return () => window.removeEventListener("keydown", h);
-  }, [onClose, active]);
+    installEscape();
+    if (!LAYERS.length) zSeq = 0;
+    const layer: Layer = { id: ++layerSeq, kind, close: () => closeRef.current() };
+    const depth = LAYERS.filter((l) => l.kind === "drawer" || l.kind === "modal").length;
+    LAYERS.push(layer);
+    setState({ z: Z_BASE + Z_STEP * zSeq++, depth });
+    return () => {
+      const i = LAYERS.findIndex((l) => l.id === layer.id);
+      if (i >= 0) LAYERS.splice(i, 1);
+    };
+  }, [active, kind]);
+  return state;
 }
 
 export function Modal({ open, onClose, title, children, footer, size, headerExtra }: { open: boolean; onClose: () => void; title: ReactNode; children: ReactNode; footer?: ReactNode; size?: "wide" | "small"; headerExtra?: ReactNode }) {
-  useEscape(onClose, open);
+  const { z } = useOverlayLayer(open, onClose, "modal");
   if (!open) return null;
   return createPortal(
-    <div className="overlay" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
+    <div className="overlay" style={z ? { zIndex: z } : undefined} onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
       <div className={cx("modal", size)} role="dialog" aria-modal="true">
         <div className="modal-head">
           <h2 className="grow">{title}</h2>
@@ -267,18 +307,18 @@ export function Modal({ open, onClose, title, children, footer, size, headerExtr
 }
 
 export function Drawer({ open, onClose, title, sub, children, actions, wide }: { open: boolean; onClose: () => void; title: ReactNode; sub?: ReactNode; children: ReactNode; actions?: ReactNode; wide?: boolean }) {
-  useEscape(onClose, open);
+  const { z, depth } = useOverlayLayer(open, onClose, "drawer");
   if (!open) return null;
   return createPortal(
     <>
-      <div className="drawer-wrap" onClick={onClose} />
-      <aside className={cx("drawer", wide && "wide")} role="dialog" aria-modal="true">
+      <div className={cx("drawer-wrap", depth > 0 && "stacked")} style={z ? { zIndex: z } : undefined} onClick={onClose} />
+      <aside className={cx("drawer", wide && "wide", depth > 0 && "stacked")} style={z ? { zIndex: z + 1 } : undefined} role="dialog" aria-modal="true">
         <div className="drawer-head">
           <div className="grow" style={{ minWidth: 0 }}>
-            <h2 style={{ fontSize: 18 }}>{title}</h2>
-            {sub && <div className="muted small" style={{ marginTop: 4 }}>{sub}</div>}
+            <h2 className="drawer-title">{title}</h2>
+            {sub && <div className="muted small drawer-sub">{sub}</div>}
           </div>
-          {actions}
+          {actions && <div className="drawer-actions">{actions}</div>}
           <button className="icon-btn" onClick={onClose} aria-label="Close"><Icon name="x" /></button>
         </div>
         <div className="drawer-body">{children}</div>
@@ -297,26 +337,80 @@ export function ConfirmDialog({ open, title, body, confirmLabel = "Confirm", dan
   );
 }
 
-/** Popover anchored under a trigger. Closes on outside click and Escape. */
-export function Popover({ trigger, children, align = "left", width, open: controlled, onOpenChange }: { trigger: (p: { open: boolean; toggle: () => void }) => ReactNode; children: ReactNode | ((close: () => void) => ReactNode); align?: "left" | "right"; width?: number; open?: boolean; onOpenChange?: (o: boolean) => void }) {
+/**
+ * Popover anchored to a trigger. The panel renders into document.body with fixed positioning,
+ * so no scrolling table, card or drawer can clip it; it flips above / to the left near the
+ * viewport edges, follows scroll and resize, and closes on outside click and Escape.
+ * `placement="right"` opens beside the trigger (used by the icon rail).
+ */
+export function Popover({ trigger, children, align = "left", width, open: controlled, onOpenChange, placement = "bottom" }: { trigger: (p: { open: boolean; toggle: () => void }) => ReactNode; children: ReactNode | ((close: () => void) => ReactNode); align?: "left" | "right"; width?: number; open?: boolean; onOpenChange?: (o: boolean) => void; placement?: "bottom" | "right" }) {
   const [inner, setInner] = useState(false);
   const open = controlled ?? inner;
   const setOpen = useCallback((o: boolean) => { setInner(o); onOpenChange?.(o); }, [onOpenChange]);
-  const ref = useRef<HTMLDivElement>(null);
+  const close = useCallback(() => setOpen(false), [setOpen]);
+  const anchor = useRef<HTMLDivElement>(null);
+  const panel = useRef<HTMLDivElement>(null);
+  const inside = useRef(false);
+  const [pos, setPos] = useState<{ top: number; left: number; maxH: number } | null>(null);
+  const { z } = useOverlayLayer(open, close, "popover");
+
+  const place = useCallback(() => {
+    const a = anchor.current, p = panel.current;
+    if (!a || !p) return;
+    const r = a.getBoundingClientRect();
+    const vw = window.innerWidth, vh = window.innerHeight, gap = 6, m = 8;
+    if (r.bottom < 0 || r.top > vh || r.right < 0 || r.left > vw) { setOpen(false); return; }
+    const w = p.offsetWidth, natural = p.scrollHeight;
+    let top: number, left: number, maxH: number;
+    if (placement === "right") {
+      maxH = Math.max(160, vh - 2 * m);
+      const h = Math.min(natural, maxH);
+      left = r.right + 8 + w > vw - m ? Math.max(m, r.left - 8 - w) : r.right + 8;
+      top = Math.max(m, Math.min(r.top, vh - m - h));
+    } else {
+      const below = vh - r.bottom - gap - m, above = r.top - gap - m;
+      const up = natural > below && above > below;
+      maxH = Math.max(120, Math.min(480, up ? above : below));
+      const h = Math.min(natural, maxH);
+      left = align === "right" ? r.right - w : r.left;
+      left = Math.max(m, Math.min(left, vw - w - m));
+      top = up ? r.top - gap - h : r.bottom + gap;
+    }
+    setPos((o) => (o && o.top === top && o.left === left && o.maxH === maxH ? o : { top, left, maxH }));
+  }, [align, placement, setOpen]);
+
+  useIsoLayoutEffect(() => { if (open) place(); else setPos(null); }, [open, place]);
   useEffect(() => {
     if (!open) return;
-    const h = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("mousedown", h); window.addEventListener("keydown", k);
-    return () => { document.removeEventListener("mousedown", h); window.removeEventListener("keydown", k); };
-  }, [open, setOpen]);
+    inside.current = false;
+    const down = () => { if (inside.current) { inside.current = false; return; } setOpen(false); };
+    const reflow = () => place();
+    document.addEventListener("mousedown", down);
+    window.addEventListener("resize", reflow);
+    window.addEventListener("scroll", reflow, true);
+    const ro = typeof ResizeObserver !== "undefined" ? new ResizeObserver(reflow) : null;
+    if (ro && panel.current) ro.observe(panel.current);
+    if (ro && anchor.current) ro.observe(anchor.current);
+    return () => {
+      document.removeEventListener("mousedown", down);
+      window.removeEventListener("resize", reflow);
+      window.removeEventListener("scroll", reflow, true);
+      ro?.disconnect();
+    };
+  }, [open, place, setOpen]);
+
+  // React events bubble through portals, so a mousedown anywhere in this popover's React tree
+  // (including nested popovers and dialogs it opened) marks the click as inside.
+  const mark = () => { inside.current = true; };
   return (
-    <div ref={ref} style={{ position: "relative", display: "inline-flex" }}>
+    <div ref={anchor} className="pop-anchor" onMouseDown={mark}>
       {trigger({ open, toggle: () => setOpen(!open) })}
-      {open && (
-        <div className="popover" style={{ top: "calc(100% + 6px)", [align]: 0, width }}>
-          {typeof children === "function" ? children(() => setOpen(false)) : children}
-        </div>
+      {open && createPortal(
+        <div ref={panel} className="popover" data-layer="" onMouseDown={mark}
+          style={{ position: "fixed", top: pos?.top ?? -9999, left: pos?.left ?? -9999, width, maxHeight: pos?.maxH, zIndex: z || undefined }}>
+          {typeof children === "function" ? children(close) : children}
+        </div>,
+        document.body
       )}
     </div>
   );
@@ -325,14 +419,14 @@ export function Popover({ trigger, children, align = "left", width, open: contro
 export interface MenuItem { label: ReactNode; icon?: string; onClick?: () => void; danger?: boolean; sep?: boolean; disabled?: boolean }
 export function Menu({ items, trigger, align = "right" }: { items: MenuItem[]; trigger?: ReactNode; align?: "left" | "right" }) {
   return (
-    <Popover align={align} trigger={({ toggle }) => (
-      <button className="icon-btn" onClick={(e) => { e.stopPropagation(); toggle(); }} aria-label="More actions">{trigger ?? <Icon name="more" />}</button>
+    <Popover align={align} trigger={({ toggle, open }) => (
+      <button className={cx("icon-btn", open && "on")} onClick={(e) => { e.stopPropagation(); toggle(); }} aria-label="More actions" aria-haspopup="menu" aria-expanded={open}>{trigger ?? <Icon name="more" />}</button>
     )}>
-      {(close) => items.map((it, i) => it.sep ? <div key={i} className="menu-sep" /> : (
-        <button key={i} className={cx("menu-item", it.danger && "danger")} disabled={it.disabled} onClick={(e) => { e.stopPropagation(); close(); it.onClick?.(); }}>
-          {it.icon && <Icon name={it.icon} size={16} />} {it.label}
+      {(close) => <div role="menu" className="menu-list">{items.map((it, i) => it.sep ? <div key={i} className="menu-sep" /> : (
+        <button key={i} role="menuitem" className={cx("menu-item", it.danger && "danger")} disabled={it.disabled} onClick={(e) => { e.stopPropagation(); close(); it.onClick?.(); }}>
+          {it.icon && <Icon name={it.icon} size={16} />} <span className="grow ellipsis">{it.label}</span>
         </button>
-      ))}
+      ))}</div>}
     </Popover>
   );
 }
@@ -344,8 +438,8 @@ export function FilterChip({ label, options, selected, onChange, single, searcha
   const shown = q ? opts.filter((o) => o.label.toLowerCase().includes(q.toLowerCase())) : opts;
   return (
     <Popover width={240} trigger={({ toggle }) => (
-      <button className={cx("fchip", selected.length > 0 && "active")} onClick={toggle}>
-        {label}
+      <button className={cx("fchip", selected.length > 0 && "active")} onClick={toggle} title={label}>
+        <span className="ellipsis fchip-label">{label}</span>
         {selected.length > 0 && <span className="chip-count">{selected.length}</span>}
         <Icon name="chevronDown" size={14} />
       </button>
@@ -417,7 +511,7 @@ export function DataTable<T>({
   const sel = new Set(selected ?? []);
   const allOnPage = view.length > 0 && view.every((r) => sel.has(rowKey(r)));
   return (
-    <div className="card flat" style={{ overflow: "hidden" }}>
+    <div className="card flat dtable">
       {toolbar && <div className="tbl-toolbar">{toolbar}</div>}
       <div className="tbl-wrap" style={{ maxHeight }}>
         <table className="tbl" style={dense ? { fontSize: 12.5 } : undefined}>
@@ -450,7 +544,7 @@ export function DataTable<T>({
                       <input type="checkbox" className="checkbox" aria-label="Select row" checked={sel.has(k)} onChange={() => onSelectedChange?.(sel.has(k) ? (selected ?? []).filter((s) => s !== k) : [...(selected ?? []), k])} />
                     </td>
                   )}
-                  {cols.map((c) => <td key={c.key} style={{ textAlign: c.align, padding: dense ? "7px 12px" : undefined }}>{c.render(r)}</td>)}
+                  {cols.map((c) => { const v = c.render(r); return <td key={c.key} title={typeof v === "string" || typeof v === "number" ? String(v) : undefined} style={{ textAlign: c.align, padding: dense ? "7px 12px" : undefined }}>{v}</td>; })}
                 </tr>
               );
             })}
@@ -481,12 +575,19 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   const push = useCallback((text: ReactNode, icon = "checkCircle") => {
     const id = Date.now() + Math.random();
     setItems((l) => [...l, { id, text, icon }]);
-    setTimeout(() => setItems((l) => l.filter((t) => t.id !== id)), 3200);
+    setItems((l) => l.slice(-3));
+    setTimeout(() => setItems((l) => l.filter((t) => t.id !== id)), 3600);
   }, []);
   return (
     <ToastCtx.Provider value={push}>
       {children}
-      {createPortal(<div className="toasts">{items.map((t) => <div key={t.id} className="toast">{t.icon && <Icon name={t.icon} size={16} />}{t.text}</div>)}</div>, document.body)}
+      {createPortal(<div className="toasts" role="status" aria-live="polite">{items.map((t) => (
+        <div key={t.id} className="toast">
+          {t.icon && <Icon name={t.icon} size={16} style={{ flex: "none" }} />}
+          <span className="grow">{t.text}</span>
+          <button className="toast-x" aria-label="Dismiss" onClick={() => setItems((l) => l.filter((x) => x.id !== t.id))}><Icon name="x" size={13} /></button>
+        </div>
+      ))}</div>, document.body)}
     </ToastCtx.Provider>
   );
 }
@@ -505,7 +606,7 @@ export function useLocalState<T>(key: string, initial: T): [T, (v: T) => void] {
 /** Element rect that follows resizes - used by the product tour. */
 export function useRect(el: Element | null) {
   const [rect, setRect] = useState<DOMRect | null>(null);
-  useLayoutEffect(() => {
+  useIsoLayoutEffect(() => {
     if (!el) { setRect(null); return; }
     const update = () => setRect(el.getBoundingClientRect());
     update();

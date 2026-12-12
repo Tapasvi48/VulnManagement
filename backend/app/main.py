@@ -1,7 +1,8 @@
+import inspect
 import logging
 import os
 import threading
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 
 from fastapi import FastAPI
@@ -54,12 +55,11 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 
-def _fail_interrupted_jobs() -> None:
+def _fail_interrupted_jobs(db) -> None:
     """Background jobs (test runs, global reprioritize) die silently when the process
     restarts, but their DB-tracked status would stay "running" forever - blocking new runs
     behind the one-at-a-time 409 guard and showing a progress bar that never moves. On
     startup, mark any such orphan as failed so the UI tells the truth and a new run can start."""
-    db = SessionLocal()
     try:
         now = datetime.now(timezone.utc).isoformat()
         reprio = get_reprioritize_progress(db)
@@ -111,8 +111,7 @@ def _fail_interrupted_jobs() -> None:
     except Exception:
         # Never block startup on cleanup - worst case the stale status stays visible.
         logger.exception("Startup cleanup of interrupted jobs failed")
-    finally:
-        db.close()
+        db.rollback()
 
 
 _GROUPING_RULE_KEY = "grouping_rule_version"
@@ -165,10 +164,9 @@ def _startup_scoring() -> None:
         db.close()
 
 
-def _clear_ai_state() -> None:
+def _clear_ai_state(db) -> None:
     """AI scoring was removed; drop the stored model-error and AI test-run state so no stale
     "model call failed" notice or AI run lingers."""
-    db = SessionLocal()
     try:
         from app.models.app_setting import AppSetting
 
@@ -180,14 +178,11 @@ def _clear_ai_state() -> None:
     except Exception:  # noqa: BLE001
         logger.exception("Clearing AI state failed")
         db.rollback()
-    finally:
-        db.close()
 
 
-def _backfill_scan_history() -> None:
+def _backfill_scan_history(db) -> None:
     """Hosts imported before scan history existed get a last-scanned date from their newest
     scan, so the Assets page is not blank for them. Runs once per host; cheap when done."""
-    db = SessionLocal()
     try:
         from sqlalchemy import text
 
@@ -208,13 +203,13 @@ def _backfill_scan_history() -> None:
             if lob_name not in built:
                 refresh_lob(db, lob_name)
                 logger.info("Built per-host vulnerability state for LOB %s", lob_name)
+        db.commit()
+    except Exception:  # noqa: BLE001 - never block startup; retried on the next start
+        logger.exception("Backfilling scan history failed")
         db.rollback()
-    finally:
-        db.close()
 
 
-def _load_public_ssl_setting() -> None:
-    db = SessionLocal()
+def _load_public_ssl_setting(db) -> None:
     try:
         from app import net_guard
         from app.models.app_setting import AppSetting
@@ -225,16 +220,34 @@ def _load_public_ssl_setting() -> None:
         net_guard.set_public_verify(bool(verify))
     except Exception:  # noqa: BLE001
         logger.exception("Could not load the public SSL setting")
+        db.rollback()
+
+
+@contextmanager
+def _startup_session(application: FastAPI):
+    """A session from the same provider the routes use (app.api.deps.get_db, honouring
+    dependency overrides). Startup maintenance must run against the database the app is
+    serving - opening SessionLocal directly here made the test client's startup read and
+    write the real database instead of the test one."""
+    from app.api.deps import get_db
+
+    provided = application.dependency_overrides.get(get_db, get_db)()
+    gen = provided if inspect.isgenerator(provided) else None
+    db = next(gen) if gen is not None else provided
+    try:
+        yield db
     finally:
-        db.close()
+        if gen is not None:
+            gen.close()
 
 
 @asynccontextmanager
-async def lifespan(_: FastAPI):
-    _fail_interrupted_jobs()
-    _load_public_ssl_setting()
-    _backfill_scan_history()
-    _clear_ai_state()
+async def lifespan(application: FastAPI):
+    with _startup_session(application) as db:
+        _fail_interrupted_jobs(db)
+        _load_public_ssl_setting(db)
+        _backfill_scan_history(db)
+        _clear_ai_state(db)
     background = os.environ.get("DISABLE_BACKGROUND_JOBS", "").lower() not in ("1", "true", "yes")
     if background:  # tests turn these off: they would run against the real DB and network
         threading.Thread(target=_startup_scoring, name="startup-scoring", daemon=True).start()
