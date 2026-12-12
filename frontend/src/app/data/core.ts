@@ -1,0 +1,704 @@
+/**
+ * Core domain: vulnerabilities, raw findings, assets, remediation cases, tickets, ownership,
+ * risk configuration and users. Seeded deterministically; edits persist in the browser.
+ */
+import { createSlice, uid } from "./store";
+import { mulberry32, pick, int, chance, sample, daysAgo, daysFromNow, DAY, NOW } from "./rng";
+
+/* ============================== types ============================== */
+export type Severity = "Critical" | "High" | "Medium" | "Low";
+export type Source = "CrowdStrike" | "Qualys" | "SentinelOne" | "Tenable.io" | "Wiz" | "Tenable.sc";
+export const SOURCES: Source[] = ["CrowdStrike", "Qualys", "SentinelOne", "Tenable.io", "Wiz", "Tenable.sc"];
+export type VulnStatus = "open" | "in_progress" | "resolved";
+export type VulnResolution = "patched" | "risk_accepted" | "not_exploitable" | "false_positive" | "mitigated";
+export type SolutionStatus = "solution_available" | "solution_not_available" | "resolved";
+
+export interface Vulnerability {
+  id: string;            // "uv-0001"
+  cve: string;           // CVE id, or a scanner plugin id when there is no CVE
+  title: string;
+  description: string;
+  vendor: string;
+  product: string;
+  cvss: number;          // base score 0-10
+  impact: number;        // CVSS impact subscore 0-6
+  epss: number;          // 0-1 probability
+  kev: boolean;          // CISA KEV listed
+  exploitMaturity: "Weaponized" | "PoC" | "Unproven";
+  cwe: string;
+  severity: Severity;
+  sources: Source[];
+  assetIds: string[];
+  findingsCount: number;
+  firstSeen: string;
+  lastSeen: string;
+  status: VulnStatus;
+  resolution?: VulnResolution;
+  solutionStatus: SolutionStatus;
+  fix: string;           // remediation guidance
+  caseId?: string;
+  ticketIds: string[];
+  assignee?: string;
+  lob: string;
+  tags: string[];
+}
+
+export interface Finding {
+  id: string;
+  vulnId: string;
+  assetId: string;
+  source: Source;
+  pluginId: string;
+  port?: number;
+  detectedAt: string;
+  state: "open" | "fixed";
+}
+
+export type AssetClass = "UnifiedDevice" | "UnifiedIdentity" | "UnifiedVulnerability" | "SBOM";
+export interface Asset {
+  id: string;
+  displayName: string;
+  class: "UnifiedDevice" | "UnifiedIdentity";
+  type: string;              // "unified_entity" in the table, plus kind
+  kind: string;              // server, workstation, container, network-element, user, service_account, ...
+  sources: Source[] | string[];
+  os?: string;
+  osVersion?: string;
+  hostname?: string;
+  ip?: string;
+  mac?: string;
+  deviceId?: string;
+  encrypted: "Encrypted" | "Not encrypted" | "Unknown";
+  protected: "Protected" | "Unprotected";
+  managed: "Managed" | "Unmanaged";
+  public: boolean;           // internet exposed
+  criticality: 1 | 2 | 3 | 4 | 5;
+  lob: string;
+  ou: string;                // org unit id
+  owner?: string;
+  region: string;
+  environment: "prod" | "uat" | "dev";
+  nodeType?: string;
+  oem?: string;
+  /** EDR agent on the device (CrowdStrike Falcon, SentinelOne, Defender). Identities leave it undefined. */
+  edrInstalled?: boolean;
+  edrProduct?: string;
+  /** How the device runs: a VM and the KVM host under it can share one management IP. */
+  hostType?: "Virtual machine" | "KVM host" | "Bare metal" | "Container host" | "Cloud instance" | "Endpoint";
+  hypervisorId?: string;     // asset id of the KVM host for a VM
+  /** Key the platform unifies on: LOB + stable device id (agent id, serial, cloud instance id). Never the IP,
+   *  because telco LOBs reuse private ranges and a VM can share its host's management IP. */
+  identityKey?: string;
+  lastSeen: string;
+  tags: string[];
+  // identity fields
+  email?: string;
+  mfa?: boolean;
+  privileged?: boolean;
+  nhi?: boolean;
+  nhiType?: string;
+  aiPlatform?: string;
+}
+
+export type CasePriority = "Critical" | "High" | "Medium" | "Low";
+export type CaseStatus = "open" | "awaiting_verification" | "resolved";
+export type ClosureReason = "patched" | "compensating_control" | "accepted_risk" | "false_positive";
+export interface RemediationCase {
+  id: string;              // "CASE-1001"
+  title: string;           // "Patch Spring Framework (Spring4Shell)"
+  product: string;
+  vulnIds: string[];
+  assetIds: string[];
+  priority: CasePriority;
+  riskReduction: number;   // 0-100 points of portfolio risk removed if closed
+  status: CaseStatus;
+  closureReason?: ClosureReason;
+  ou: string;
+  owner?: string;
+  ticketId?: string;
+  createdAt: string;
+  dueDate: string;
+  steps: string[];
+}
+
+export type TicketStatus = "To Do" | "In Progress" | "Waiting on vendor" | "In Review" | "Done";
+export interface TicketComment { id: string; author: string; at: string; body: string }
+export interface TicketEvent { id: string; at: string; actor: string; text: string }
+export interface Ticket {
+  id: string;              // "VMT-142"
+  title: string;
+  descriptionHtml: string;
+  workflowId: string;
+  status: TicketStatus;
+  resolution?: string;     // Jira resolution name when Done
+  priority: "Highest" | "High" | "Medium" | "Low";
+  assignee?: string;
+  reporter: string;
+  caseId?: string;
+  vulnIds: string[];
+  assetIds: string[];
+  lob: string;
+  organization?: string;   // OEM / MSP partner the ticket is assigned to
+  createdAt: string;
+  updatedAt: string;
+  dueDate?: string;
+  comments: TicketComment[];
+  events: TicketEvent[];
+}
+
+export interface TicketWorkflow {
+  id: string;
+  name: string;            // "UVM Test"
+  system: "Jira" | "ServiceNow" | "Internal";
+  project: string;         // "VMT"
+  issueType: string;       // "Task"
+  defaultAssignee?: string;
+  createdAt: string;
+}
+
+export interface OrgUnit {
+  id: string;
+  name: string;
+  type: "Team" | "Integration" | "Account" | "Business unit";
+  assetCount: number;
+  ownerEmail?: string;
+  additionalOwners: string[];
+  workflowId?: string;
+}
+
+export interface RiskConfig {
+  impactWeight: number;          // 0-1, likelihood weight = 1 - impactWeight
+  kevEnabled: boolean;
+  kevFloor: number;              // 0-1
+  exposedMultiplier: number;     // 1.0-1.5
+  criticalityMultipliers: Record<string, number>; // "1".."5"
+  controlDiscount: number;       // 0-0.5 per passing control (single)
+  contextCap: number;            // 1.5
+  threshold: number;             // 0-1 prioritization threshold
+  planThresholds: { critical: number; high: number; medium: number }; // SD
+  ownershipNamespace: OrgUnit["type"];
+}
+
+export type Role = "admin" | "analyst" | "viewer" | "oem" | "msp";
+export interface User {
+  id: string;
+  name: string;
+  email: string;
+  role: Role;
+  organization?: string;
+  lobScope: string[];
+  authSource: "local" | "ldap" | "sso";
+  active: boolean;
+  lastLogin?: string;
+}
+
+export interface Lob {
+  id: string;
+  name: string;
+  description: string;
+  owner: string;
+  tenableRepository?: string;
+  createdAt: string;
+  color: string;
+}
+
+export interface AppNotification { id: string; title: string; body: string; at: string; read: boolean; link?: string; tone: "crit" | "high" | "info" | "low" }
+export interface ActivityItem { id: string; at: string; actor: string; text: string; link?: string }
+
+/* ============================== catalog ============================== */
+type CveSeed = [cve: string, title: string, vendor: string, product: string, cvss: number, impact: number, epss: number, kev: boolean, cwe: string, fix: string];
+const CVE_CATALOG: CveSeed[] = [
+  ["CVE-2022-22965", "Spring Framework RCE via data binding on JDK 9+ (Spring4Shell)", "VMware", "Spring Framework", 9.8, 5.9, 0.974, true, "CWE-94", "Upgrade Spring Framework to 5.3.18 / 5.2.20 or later"],
+  ["CVE-2024-22243", "Spring Framework open redirect / SSRF via UriComponentsBuilder", "VMware", "Spring Framework", 8.1, 5.2, 0.012, false, "CWE-601", "Upgrade Spring Framework to 6.1.4 / 5.3.33 or later"],
+  ["CVE-2023-34362", "MOVEit Transfer SQL injection allowing unauthenticated access", "Progress", "MOVEit Transfer", 9.8, 5.9, 0.971, true, "CWE-89", "Apply the vendor patch for MOVEit Transfer 2023.0.1+"],
+  ["CVE-2023-46604", "Apache ActiveMQ OpenWire protocol remote code execution", "Apache", "ActiveMQ", 9.8, 5.9, 0.968, true, "CWE-502", "Upgrade Apache ActiveMQ to 5.18.3 or later"],
+  ["CVE-2024-4577", "PHP-CGI argument injection on Windows", "PHP Group", "PHP", 9.8, 5.9, 0.932, true, "CWE-78", "Upgrade PHP to 8.3.8 / 8.2.20 / 8.1.29"],
+  ["CVE-2021-44228", "Apache Log4j2 JNDI remote code execution (Log4Shell)", "Apache", "Log4j", 10.0, 6.0, 0.975, true, "CWE-502", "Upgrade Log4j2 to 2.17.1 or later"],
+  ["CVE-2023-50164", "Apache Struts file upload path traversal leading to RCE", "Apache", "Struts", 9.8, 5.9, 0.884, true, "CWE-552", "Upgrade Struts to 6.3.0.2 or 2.5.33"],
+  ["CVE-2023-38545", "curl SOCKS5 heap buffer overflow", "curl", "libcurl", 9.8, 5.9, 0.416, false, "CWE-787", "Upgrade curl/libcurl to 8.4.0"],
+  ["CVE-2008-4250", "Windows Server service RPC remote code execution (MS08-067)", "Microsoft", "Windows Server", 9.8, 5.9, 0.975, true, "CWE-94", "Apply MS08-067 or decommission legacy host"],
+  ["CVE-2024-21887", "Ivanti Connect Secure command injection", "Ivanti", "Connect Secure", 9.1, 5.9, 0.912, true, "CWE-77", "Apply Ivanti ICS 22.6R2.2 and run integrity checker"],
+  ["CVE-2023-22515", "Confluence Data Center broken access control", "Atlassian", "Confluence", 9.8, 5.9, 0.890, true, "CWE-20", "Upgrade Confluence to 8.3.3 / 8.4.3 / 8.5.2"],
+  ["CVE-2023-22518", "Confluence improper authorization leading to data loss", "Atlassian", "Confluence", 9.1, 5.2, 0.958, true, "CWE-863", "Upgrade Confluence to 7.19.16 / 8.3.4 / 8.4.4"],
+  ["CVE-2024-43461", "Windows MSHTML platform spoofing", "Microsoft", "Windows", 8.8, 5.9, 0.621, true, "CWE-451", "Apply September 2024 cumulative update"],
+  ["CVE-2024-7971", "Chrome V8 type confusion", "Google", "Chrome", 8.8, 5.9, 0.449, true, "CWE-843", "Update Chrome to 128.0.6613.84"],
+  ["CVE-2024-6387", "OpenSSH signal handler race condition (regreSSHion)", "OpenBSD", "OpenSSH", 8.1, 5.9, 0.387, false, "CWE-362", "Upgrade OpenSSH to 9.8p1"],
+  ["CVE-2024-43451", "NTLM hash disclosure spoofing", "Microsoft", "Windows", 6.5, 3.6, 0.543, true, "CWE-73", "Apply November 2024 cumulative update"],
+  ["CVE-2024-3400", "PAN-OS GlobalProtect command injection", "Palo Alto Networks", "PAN-OS", 10.0, 6.0, 0.957, true, "CWE-77", "Upgrade PAN-OS to a fixed hotfix release"],
+  ["CVE-2023-4966", "Citrix NetScaler session token leak (Citrix Bleed)", "Citrix", "NetScaler ADC", 9.4, 5.8, 0.968, true, "CWE-119", "Upgrade NetScaler and kill active sessions"],
+  ["CVE-2023-20198", "Cisco IOS XE web UI privilege escalation", "Cisco", "IOS XE", 10.0, 6.0, 0.942, true, "CWE-269", "Upgrade IOS XE and disable HTTP server"],
+  ["CVE-2024-20399", "Cisco NX-OS CLI command injection", "Cisco", "NX-OS", 6.7, 5.9, 0.021, true, "CWE-78", "Upgrade NX-OS to a fixed release"],
+  ["CVE-2023-44487", "HTTP/2 rapid reset denial of service", "Multiple", "HTTP/2 servers", 7.5, 3.6, 0.818, true, "CWE-400", "Apply vendor patches and rate limit RST_STREAM"],
+  ["CVE-2024-21762", "FortiOS SSL VPN out-of-bounds write", "Fortinet", "FortiOS", 9.8, 5.9, 0.927, true, "CWE-787", "Upgrade FortiOS to 7.4.3 or later"],
+  ["CVE-2024-1709", "ConnectWise ScreenConnect authentication bypass", "ConnectWise", "ScreenConnect", 10.0, 6.0, 0.958, true, "CWE-288", "Upgrade ScreenConnect to 23.9.8"],
+  ["CVE-2023-27997", "FortiOS SSL-VPN heap overflow (XORtigate)", "Fortinet", "FortiOS", 9.8, 5.9, 0.901, true, "CWE-122", "Upgrade FortiOS to a fixed release"],
+  ["CVE-2024-23897", "Jenkins CLI arbitrary file read", "Jenkins", "Jenkins", 9.8, 5.9, 0.973, true, "CWE-27", "Upgrade Jenkins to 2.442 / LTS 2.426.3"],
+  ["CVE-2024-27198", "TeamCity authentication bypass", "JetBrains", "TeamCity", 9.8, 5.9, 0.970, true, "CWE-288", "Upgrade TeamCity to 2023.11.4"],
+  ["CVE-2023-36884", "Office and Windows HTML remote code execution", "Microsoft", "Office", 8.8, 5.9, 0.935, true, "CWE-362", "Apply July 2023 Office updates"],
+  ["CVE-2025-21298", "Windows OLE remote code execution", "Microsoft", "Windows", 9.8, 5.9, 0.112, false, "CWE-416", "Apply January 2025 cumulative update"],
+  ["CVE-2025-24813", "Apache Tomcat partial PUT remote code execution", "Apache", "Tomcat", 9.8, 5.9, 0.921, true, "CWE-502", "Upgrade Tomcat to 11.0.3 / 10.1.35 / 9.0.99"],
+  ["CVE-2025-21418", ".NET and Visual Studio remote code execution", "Microsoft", ".NET", 7.5, 5.9, 0.062, false, "CWE-122", "Update .NET runtime to the February 2025 release"],
+  ["CVE-2023-4863", "libwebp heap buffer overflow", "Google", "libwebp", 8.8, 5.9, 0.502, true, "CWE-787", "Update libwebp to 1.3.2 and dependent browsers"],
+  ["CVE-2023-38831", "WinRAR code execution when opening archive", "RARLAB", "WinRAR", 7.8, 5.9, 0.938, true, "CWE-351", "Upgrade WinRAR to 6.23"],
+  ["CVE-2024-38063", "Windows TCP/IP IPv6 remote code execution", "Microsoft", "Windows", 9.8, 5.9, 0.083, false, "CWE-191", "Apply August 2024 cumulative update"],
+  ["CVE-2024-49113", "Windows LDAP denial of service (LDAPNightmare)", "Microsoft", "Windows Server", 7.5, 3.6, 0.210, false, "CWE-190", "Apply December 2024 cumulative update"],
+  ["CVE-2022-1388", "F5 BIG-IP iControl REST authentication bypass", "F5", "BIG-IP", 9.8, 5.9, 0.975, true, "CWE-306", "Upgrade BIG-IP and restrict iControl REST"],
+  ["CVE-2021-26855", "Exchange Server SSRF (ProxyLogon)", "Microsoft", "Exchange Server", 9.8, 5.9, 0.975, true, "CWE-918", "Apply the March 2021 Exchange security update"],
+  ["CVE-2022-41040", "Exchange Server SSRF (ProxyNotShell)", "Microsoft", "Exchange Server", 8.8, 5.9, 0.970, true, "CWE-918", "Apply the November 2022 Exchange SU"],
+  ["CVE-2023-48795", "SSH prefix truncation attack (Terrapin)", "Multiple", "SSH implementations", 5.9, 3.6, 0.512, false, "CWE-354", "Upgrade SSH server and client libraries"],
+  ["CVE-2022-0778", "OpenSSL infinite loop in BN_mod_sqrt", "OpenSSL", "OpenSSL", 7.5, 3.6, 0.034, false, "CWE-835", "Upgrade OpenSSL to 1.1.1n / 3.0.2"],
+  ["CVE-2023-0286", "OpenSSL X.400 address type confusion", "OpenSSL", "OpenSSL", 7.4, 5.2, 0.006, false, "CWE-843", "Upgrade OpenSSL to 3.0.8 / 1.1.1t"],
+  ["CVE-2024-3094", "XZ Utils backdoor in liblzma", "Tukaani", "xz-utils", 10.0, 6.0, 0.844, false, "CWE-506", "Downgrade xz-utils to 5.4.6"],
+  ["CVE-2023-32233", "Linux kernel netfilter use-after-free", "Linux", "Kernel", 7.8, 5.9, 0.012, false, "CWE-416", "Upgrade the kernel package and reboot"],
+  ["CVE-2024-1086", "Linux kernel nf_tables use-after-free privilege escalation", "Linux", "Kernel", 7.8, 5.9, 0.124, true, "CWE-416", "Upgrade the kernel to a fixed build"],
+  ["CVE-2022-2068", "OpenSSL c_rehash command injection", "OpenSSL", "OpenSSL", 9.8, 5.9, 0.020, false, "CWE-78", "Upgrade OpenSSL to 1.1.1p / 3.0.4"],
+  ["CVE-2023-25690", "Apache HTTP Server request smuggling", "Apache", "HTTP Server", 9.8, 5.9, 0.205, false, "CWE-444", "Upgrade httpd to 2.4.56"],
+  ["CVE-2024-38475", "Apache HTTP Server mod_rewrite escaping flaw", "Apache", "HTTP Server", 9.1, 5.2, 0.920, true, "CWE-116", "Upgrade httpd to 2.4.60"],
+  ["CVE-2022-42889", "Apache Commons Text interpolation RCE (Text4Shell)", "Apache", "Commons Text", 9.8, 5.9, 0.970, false, "CWE-94", "Upgrade commons-text to 1.10.0"],
+  ["CVE-2023-24329", "Python urllib.parse URL blocklist bypass", "Python", "CPython", 7.5, 3.6, 0.009, false, "CWE-20", "Upgrade Python to 3.11.4"],
+  ["CVE-2024-45337", "golang.org/x/crypto ssh authorization bypass", "Go", "x/crypto", 9.1, 5.2, 0.034, false, "CWE-863", "Upgrade golang.org/x/crypto to 0.31.0"],
+  ["CVE-2023-44981", "Apache ZooKeeper SASL authorization bypass", "Apache", "ZooKeeper", 9.1, 5.2, 0.062, false, "CWE-639", "Upgrade ZooKeeper to 3.9.1"],
+  ["CVE-2024-36401", "GeoServer OGC filter remote code execution", "OSGeo", "GeoServer", 9.8, 5.9, 0.965, true, "CWE-95", "Upgrade GeoServer to 2.25.2"],
+  ["CVE-2023-3519", "NetScaler ADC unauthenticated remote code execution", "Citrix", "NetScaler ADC", 9.8, 5.9, 0.913, true, "CWE-94", "Upgrade NetScaler to 13.1-49.13"],
+  ["CVE-2022-26134", "Confluence OGNL injection remote code execution", "Atlassian", "Confluence", 9.8, 5.9, 0.975, true, "CWE-917", "Upgrade Confluence to 7.18.1"],
+  ["CVE-2023-29357", "SharePoint Server elevation of privilege", "Microsoft", "SharePoint", 9.8, 5.9, 0.884, true, "CWE-303", "Apply June 2023 SharePoint security update"],
+  ["CVE-2024-30088", "Windows kernel elevation of privilege", "Microsoft", "Windows", 7.0, 5.9, 0.051, true, "CWE-367", "Apply June 2024 cumulative update"],
+  ["CVE-2022-47966", "ManageEngine unauthenticated RCE via SAML", "Zoho", "ManageEngine", 9.8, 5.9, 0.974, true, "CWE-20", "Upgrade ManageEngine products to fixed builds"],
+  ["CVE-2023-35078", "Ivanti EPMM authentication bypass", "Ivanti", "EPMM", 9.8, 5.9, 0.960, true, "CWE-287", "Upgrade EPMM to 11.10.0.2"],
+  ["CVE-2024-0012", "PAN-OS management interface authentication bypass", "Palo Alto Networks", "PAN-OS", 9.3, 5.9, 0.944, true, "CWE-306", "Restrict management interface; upgrade PAN-OS"],
+  ["CVE-2024-47575", "FortiManager missing authentication (FortiJump)", "Fortinet", "FortiManager", 9.8, 5.9, 0.630, true, "CWE-306", "Upgrade FortiManager to 7.4.5"],
+  ["CVE-2024-5910", "Expedition missing authentication", "Palo Alto Networks", "Expedition", 9.3, 5.9, 0.410, true, "CWE-306", "Upgrade Expedition to 1.2.92"],
+];
+const GENERIC: [title: string, vendor: string, product: string, cvss: number, cwe: string, fix: string][] = [
+  ["TLS server supports weak cipher suites", "Multiple", "TLS", 5.3, "CWE-326", "Disable CBC and 3DES suites; prefer TLS 1.3"],
+  ["SSL certificate expired", "Multiple", "TLS", 5.3, "CWE-298", "Renew the certificate"],
+  ["SMB signing not required", "Microsoft", "Windows", 5.3, "CWE-347", "Require SMB signing via Group Policy"],
+  ["SNMP agent default community name (public)", "Multiple", "SNMP", 7.5, "CWE-1188", "Change community strings or move to SNMPv3"],
+  ["Telnet server enabled", "Multiple", "Telnet", 6.5, "CWE-319", "Disable Telnet; use SSH"],
+  ["NTP mode 6 query amplification", "Multiple", "NTP", 5.3, "CWE-406", "Restrict NTP mode 6 queries"],
+  ["Unsupported operating system", "Multiple", "OS", 10.0, "CWE-1104", "Upgrade or isolate end-of-life host"],
+  ["HTTP TRACE method enabled", "Multiple", "Web server", 5.3, "CWE-693", "Disable the TRACE method"],
+  ["jQuery < 3.5.0 cross-site scripting", "OpenJS", "jQuery", 6.1, "CWE-79", "Upgrade jQuery to 3.5.0+"],
+  ["SSH weak MAC algorithms enabled", "Multiple", "SSH", 2.6, "CWE-327", "Disable MD5 and 96-bit MACs"],
+  ["DNS server recursive query cache poisoning", "Multiple", "DNS", 5.0, "CWE-350", "Disable recursion for external clients"],
+  ["IPMI v2.0 password hash disclosure", "Multiple", "IPMI", 7.5, "CWE-200", "Restrict IPMI to management VLAN"],
+  ["Diameter interface exposed without IPsec", "Multiple", "Diameter", 7.4, "CWE-319", "Enforce IPsec on S6a/Gx interfaces"],
+  ["GTP-C endpoint accepts unauthenticated Create Session", "Multiple", "GTP", 8.2, "CWE-306", "Deploy GTP firewall rules on S5/S8"],
+  ["SS7 MAP SendRoutingInfo exposed", "Multiple", "SS7", 7.1, "CWE-284", "Filter MAP SRI-SM at the STP"],
+];
+
+export const LOBS_SEED: Lob[] = [
+  { id: "lob-core", name: "Core Network", description: "Packet core, IMS and signalling elements", owner: "priya.nair@telecomsec.io", tenableRepository: "core-repo", createdAt: daysAgo(300), color: "#0f766e" },
+  { id: "lob-ran", name: "Radio Access", description: "RAN controllers, baseband and OSS", owner: "dan.okafor@telecomsec.io", tenableRepository: "ran-repo", createdAt: daysAgo(280), color: "#6d5ce7" },
+  { id: "lob-it", name: "Enterprise IT", description: "Corporate endpoints, identity and collaboration", owner: "maria.lopez@telecomsec.io", tenableRepository: "it-repo", createdAt: daysAgo(250), color: "#2563eb" },
+  { id: "lob-cloud", name: "Cloud Platform", description: "AWS and Kubernetes workloads", owner: "sam.chen@telecomsec.io", createdAt: daysAgo(200), color: "#ea580c" },
+  { id: "lob-bss", name: "Billing & BSS", description: "Charging, billing and customer care systems", owner: "lena.hoffmann@telecomsec.io", createdAt: daysAgo(180), color: "#db2777" },
+  { id: "lob-cm", name: "Capital Markets", description: "Trading, settlement and market data", owner: "raj.torres@telecomsec.io", createdAt: daysAgo(150), color: "#16a34a" },
+];
+
+export const PEOPLE = [
+  ["Tapasvi Arora", "tapasvi@telecomsec.io"], ["Priya Nair", "priya.nair@telecomsec.io"], ["Dan Okafor", "dan.okafor@telecomsec.io"],
+  ["Maria Lopez", "maria.lopez@telecomsec.io"], ["Sam Chen", "sam.chen@telecomsec.io"], ["Lena Hoffmann", "lena.hoffmann@telecomsec.io"],
+  ["Raj Torres", "raj.torres@telecomsec.io"], ["Ava Brooks", "ava.brooks@telecomsec.io"], ["Kenji Watanabe", "kenji.watanabe@telecomsec.io"],
+  ["Noah Fischer", "noah.fischer@telecomsec.io"], ["Zara Ahmed", "zara.ahmed@telecomsec.io"], ["Leo Martins", "leo.martins@telecomsec.io"],
+] as const;
+export const personName = (email?: string) => PEOPLE.find((p) => p[1] === email)?.[0] ?? email ?? "Unassigned";
+export const initials = (name: string) => name.split(/[\s.@]+/).filter(Boolean).slice(0, 2).map((s) => s[0]!.toUpperCase()).join("");
+
+const OU_SEED: Omit<OrgUnit, "assetCount">[] = [
+  { id: "ou-packet-core", name: "Packet Core Ops", type: "Team", ownerEmail: "priya.nair@telecomsec.io", additionalOwners: ["kenji.watanabe@telecomsec.io"], workflowId: "wf-uvm" },
+  { id: "ou-ran-eng", name: "RAN Engineering", type: "Team", ownerEmail: "dan.okafor@telecomsec.io", additionalOwners: [], workflowId: "wf-uvm" },
+  { id: "ou-workplace", name: "Workplace IT", type: "Team", ownerEmail: "maria.lopez@telecomsec.io", additionalOwners: ["zara.ahmed@telecomsec.io"], workflowId: "wf-snow" },
+  { id: "ou-platform", name: "Platform SRE", type: "Team", ownerEmail: "sam.chen@telecomsec.io", additionalOwners: [], workflowId: "wf-uvm" },
+  { id: "ou-bss-apps", name: "BSS Applications", type: "Team", ownerEmail: "lena.hoffmann@telecomsec.io", additionalOwners: [], workflowId: "wf-bss" },
+  { id: "ou-trading", name: "Trading Technology", type: "Team", ownerEmail: "raj.torres@telecomsec.io", additionalOwners: ["leo.martins@telecomsec.io"], workflowId: "wf-uvm" },
+  { id: "ou-netsec", name: "Network Security", type: "Team", additionalOwners: [] },
+  { id: "ou-int-crowdstrike", name: "CrowdStrike", type: "Integration", additionalOwners: [] },
+  { id: "ou-int-wiz", name: "Wiz", type: "Integration", ownerEmail: "sam.chen@telecomsec.io", additionalOwners: [], workflowId: "wf-uvm" },
+  { id: "ou-int-tenable", name: "Tenable.io", type: "Integration", additionalOwners: [] },
+  { id: "ou-aws-prod", name: "aws-prod (412938…)", type: "Account", ownerEmail: "sam.chen@telecomsec.io", additionalOwners: [], workflowId: "wf-uvm" },
+  { id: "ou-aws-uat", name: "aws-uat (998214…)", type: "Account", additionalOwners: [] },
+  { id: "ou-bu-network", name: "Network", type: "Business unit", ownerEmail: "priya.nair@telecomsec.io", additionalOwners: [], workflowId: "wf-uvm" },
+  { id: "ou-bu-corporate", name: "Corporate", type: "Business unit", ownerEmail: "maria.lopez@telecomsec.io", additionalOwners: [], workflowId: "wf-snow" },
+];
+const LOB_OU: Record<string, string> = { "lob-core": "ou-packet-core", "lob-ran": "ou-ran-eng", "lob-it": "ou-workplace", "lob-cloud": "ou-platform", "lob-bss": "ou-bss-apps", "lob-cm": "ou-trading" };
+
+/* ============================== generation ============================== */
+interface World {
+  assets: Asset[]; vulns: Vulnerability[]; findings: Finding[]; cases: RemediationCase[]; tickets: Ticket[]; ous: OrgUnit[];
+}
+
+function hex(r: () => number, n: number) { let s = ""; for (let i = 0; i < n; i++) s += Math.floor(r() * 16).toString(16); return s; }
+
+/** Fills node type, OEM, EDR, host type and the unification key for every device, and makes IPs overlap
+ *  the way they do in a telco estate (same private IP in two LOBs; a VM sharing its KVM host's IP). */
+function enrichDevices(r: () => number, out: Asset[]) {
+  const generic: Record<string, { nodeType: string[]; oem: string[] }> = {
+    "lob-it": { nodeType: ["Workstation", "Laptop", "Domain controller", "Mail server", "File server"], oem: ["Dell", "HP", "Lenovo", "Apple"] },
+    "lob-cloud": { nodeType: ["K8s node", "Ingress", "CI runner", "Cloud VM"], oem: ["AWS", "VMware", "Red Hat"] },
+    "lob-bss": { nodeType: ["Billing", "Charging", "CRM", "Mediation"], oem: ["Amdocs", "Oracle", "Netcracker", "Ericsson"] },
+    "lob-cm": { nodeType: ["Trading", "Market data", "Settlement", "Risk engine"], oem: ["Dell", "HPE", "Cisco"] },
+  };
+  const lobId = (name: string) => LOBS_SEED.find((l) => l.name === name)?.id ?? "";
+  const devices = out.filter((a) => a.class === "UnifiedDevice");
+  for (const a of devices) {
+    const g = generic[lobId(a.lob)];
+    if (!a.nodeType && g) a.nodeType = pick(r, g.nodeType);
+    if (!a.oem && g) a.oem = pick(r, g.oem);
+    const srcs = a.sources as string[];
+    const edr = srcs.includes("CrowdStrike") ? "CrowdStrike Falcon" : srcs.includes("SentinelOne") ? "SentinelOne" : chance(r, 0.35) ? "Microsoft Defender" : undefined;
+    a.edrInstalled = !!edr; a.edrProduct = edr;
+    a.protected = edr ? "Protected" : "Unprotected";
+    a.hostType = a.kind === "workstation" ? "Endpoint" : a.deviceId?.startsWith("arn:") ? "Cloud instance" : a.kind === "container-host" ? "Container host"
+      : a.kind === "network-element" ? (chance(r, 0.55) ? "Virtual machine" : chance(r, 0.5) ? "KVM host" : "Bare metal") : chance(r, 0.6) ? "Virtual machine" : "Bare metal";
+  }
+  // VMs on a KVM host in the same LOB share the host's management IP
+  for (const lob of new Set(devices.map((d) => d.lob))) {
+    const hosts = devices.filter((d) => d.lob === lob && d.hostType === "KVM host");
+    if (!hosts.length) continue;
+    for (const vm of devices.filter((d) => d.lob === lob && d.hostType === "Virtual machine")) {
+      const h = pick(r, hosts); vm.hypervisorId = h.id;
+      if (chance(r, 0.35)) vm.ip = h.ip;
+    }
+  }
+  // the same private IP reused in different lines of business
+  for (let i = 0; i < 30; i++) {
+    const a = pick(r, devices), b = pick(r, devices);
+    if (a.lob !== b.lob && !b.deviceId?.startsWith("arn:")) b.ip = a.ip;
+  }
+  for (const a of devices) a.identityKey = `${lobId(a.lob) || a.lob}:${a.deviceId ?? a.hostname ?? a.id}`;
+}
+
+function genAssets(r: () => number): Asset[] {
+  const out: Asset[] = [];
+  const kinds: { lob: string; prefix: string[]; kind: string; os: [string, string][]; nodeType?: string[]; oem?: string[] }[] = [
+    { lob: "lob-core", prefix: ["mme", "sgw", "pgw", "hss", "pcrf", "ims-cscf", "amf", "smf", "upf", "dra"], kind: "network-element", os: [["Linux", "RHEL 8.6"], ["Linux", "SLES 15 SP4"], ["Linux", "Wind River 9"]], nodeType: ["MME", "SGW", "PGW", "HSS", "PCRF", "IMS", "AMF", "SMF", "UPF", "DRA"], oem: ["Ericsson", "Nokia", "Huawei", "Cisco"] },
+    { lob: "lob-ran", prefix: ["enb-ctrl", "gnb-cu", "oss-ran", "son-srv", "bbu-mgr"], kind: "network-element", os: [["Linux", "RHEL 7.9"], ["Linux", "Ubuntu 20.04"]], nodeType: ["eNodeB", "gNodeB CU", "OSS", "SON", "BBU"], oem: ["Ericsson", "Nokia", "Samsung"] },
+    { lob: "lob-it", prefix: ["wks", "lt", "exch", "dc", "sp", "file"], kind: "workstation", os: [["Windows", "Windows 11 23H2"], ["Windows", "Windows 10 22H2"], ["Windows", "Windows Server 2019"], ["macOS", "macOS 14.4"]] },
+    { lob: "lob-cloud", prefix: ["ip-10-42", "eks-node", "k8s-ingress", "ci-runner", "build-agent"], kind: "server", os: [["Linux", "Amazon Linux 2023"], ["Linux", "Ubuntu 22.04"], ["Linux", "Bottlerocket 1.19"]] },
+    { lob: "lob-bss", prefix: ["prod-billing", "prod-charging", "crm-app", "mediation", "uat-billing"], kind: "server", os: [["Linux", "RHEL 8.8"], ["Windows", "Windows Server 2016"], ["Linux", "Oracle Linux 8"]] },
+    { lob: "lob-cm", prefix: ["prod-trade-blotter", "prod-market-data-feed", "uat-settlement", "prod-risk-engine", "prod-wire-validator"], kind: "server", os: [["Linux", "RHEL 9.2"], ["Windows", "Windows Server 2022"]] },
+  ];
+  const regions = ["us-east-1", "us-west-2", "eu-west-1", "ap-south-1", "dc-mumbai", "dc-frankfurt"];
+  let n = 0;
+  for (const k of kinds) {
+    const count = k.lob === "lob-cloud" ? 70 : k.lob === "lob-it" ? 60 : 42;
+    for (let i = 0; i < count; i++) {
+      n++;
+      const p = pick(r, k.prefix);
+      const env = p.startsWith("uat") ? "uat" : chance(r, 0.8) ? "prod" : pick(r, ["uat", "dev"] as const);
+      const name = p === "ip-10-42" ? `ip-10-42-${int(r, 60, 200)}-${int(r, 1, 254)}` : `${p}-${String(int(r, 1, 40)).padStart(2, "0")}${k.kind === "workstation" ? "" : ""}`;
+      const [os, osVersion] = pick(r, k.os);
+      const ip = `10.${int(r, 10, 60)}.${int(r, 0, 255)}.${int(r, 1, 254)}`;
+      const isCloud = k.lob === "lob-cloud";
+      const exposed = chance(r, isCloud ? 0.22 : k.lob === "lob-core" ? 0.08 : 0.12);
+      const crit = (k.lob === "lob-core" || k.lob === "lob-cm" ? int(r, 3, 5) : int(r, 1, 4)) as Asset["criticality"];
+      out.push({
+        id: `as-${String(n).padStart(4, "0")}`,
+        displayName: name,
+        class: "UnifiedDevice",
+        type: "unified_entity",
+        kind: k.kind === "server" && name.startsWith("eks") ? "container-host" : k.kind,
+        sources: sample(r, isCloud ? ["Wiz", "CrowdStrike", "Tenable.io"] : k.lob === "lob-it" ? ["CrowdStrike", "SentinelOne", "Qualys"] : ["Tenable.sc", "Tenable.io", "Qualys", "CrowdStrike"], int(r, 1, 3)) as Source[],
+        os, osVersion,
+        hostname: name,
+        ip,
+        mac: `0e:${hex(r, 2)}:${hex(r, 2)}:${hex(r, 2)}:${hex(r, 2)}:${hex(r, 2)}`,
+        deviceId: isCloud ? `arn:aws:ec2:${pick(r, regions.slice(0, 4))}:412938${int(r, 100000, 999999)}:instance/i-0${hex(r, 16)}` : `dev-${hex(r, 12)}`,
+        encrypted: pick(r, ["Encrypted", "Unknown", "Unknown", "Not encrypted"] as const),
+        protected: chance(r, 0.82) ? "Protected" : "Unprotected",
+        managed: chance(r, 0.88) ? "Managed" : "Unmanaged",
+        public: exposed,
+        criticality: crit,
+        lob: LOBS_SEED.find((l) => l.id === k.lob)!.name,
+        ou: LOB_OU[k.lob],
+        owner: LOBS_SEED.find((l) => l.id === k.lob)!.owner,
+        region: isCloud ? pick(r, regions.slice(0, 4)) : pick(r, regions),
+        environment: env as Asset["environment"],
+        nodeType: k.nodeType ? pick(r, k.nodeType) : undefined,
+        oem: k.oem ? pick(r, k.oem) : undefined,
+        lastSeen: daysAgo(r() * 6),
+        tags: [env, ...(exposed ? ["internet-facing"] : []), ...(crit >= 5 ? ["crown-jewel"] : [])],
+      });
+    }
+  }
+  enrichDevices(r, out);
+  // identities, including non-human identities (NHIs) used by AI-ASM
+  const nhiTypes = ["bot", "bot", "service_account", "service_account", "secret", "service_role", "service_linked_role", "oauth_app", "credential", "other"];
+  const aiPlatforms = ["Anthropic", "AWS SageMaker", "Foqal Agent", "Intercom", "OpenAI", "AWS Bedrock", "Cursor"];
+  for (let i = 0; i < 40; i++) {
+    n++;
+    const [name, email] = PEOPLE[i % PEOPLE.length];
+    const alias = i < PEOPLE.length ? email : `${email.split("@")[0]}.${i}@telecomsec.io`;
+    out.push({
+      id: `as-${String(n).padStart(4, "0")}`, displayName: i < PEOPLE.length ? name : `${name} (${i})`, class: "UnifiedIdentity", type: "unified_entity", kind: "user",
+      sources: sample(r, ["Okta", "Azure AD", "Google Workspace"], int(r, 1, 2)), encrypted: "Unknown", protected: "Protected", managed: "Managed", public: false,
+      criticality: (chance(r, 0.2) ? 5 : int(r, 2, 4)) as Asset["criticality"], lob: pick(r, LOBS_SEED).name, ou: pick(r, Object.values(LOB_OU)), region: "global", environment: "prod",
+      lastSeen: daysAgo(r() * 3), tags: [], email: alias, mfa: chance(r, 0.86), privileged: chance(r, 0.18), nhi: false,
+    });
+  }
+  for (let i = 0; i < 60; i++) {
+    n++;
+    const t = pick(r, nhiTypes);
+    const ai = chance(r, 0.6) ? pick(r, aiPlatforms) : undefined;
+    out.push({
+      id: `as-${String(n).padStart(4, "0")}`, displayName: `${t.replace(/_/g, "-")}-${ai ? ai.toLowerCase().replace(/\s+/g, "-") + "-" : ""}${hex(r, 4)}`, class: "UnifiedIdentity", type: "unified_entity", kind: t,
+      sources: [pick(r, ["AWS IAM", "GitHub", "Okta", "Azure AD"])], encrypted: "Unknown", protected: chance(r, 0.6) ? "Protected" : "Unprotected", managed: chance(r, 0.7) ? "Managed" : "Unmanaged", public: chance(r, 0.1),
+      criticality: int(r, 2, 5) as Asset["criticality"], lob: pick(r, LOBS_SEED).name, ou: pick(r, Object.values(LOB_OU)), region: "global", environment: "prod",
+      lastSeen: daysAgo(r() * 10), tags: ai ? ["ai"] : [], nhi: true, nhiType: t, aiPlatform: ai, privileged: chance(r, 0.35), mfa: false,
+    });
+  }
+  return out;
+}
+
+function sevFromCvss(c: number): Severity { return c >= 9 ? "Critical" : c >= 7 ? "High" : c >= 4 ? "Medium" : "Low"; }
+
+function genWorld(): World {
+  const r = mulberry32(20261212);
+  const assets = genAssets(r);
+  const devices = assets.filter((a) => a.class === "UnifiedDevice");
+  const vulns: Vulnerability[] = [];
+  const findings: Finding[] = [];
+  let vn = 0, fn = 0;
+  const addVuln = (cve: string, title: string, vendor: string, product: string, cvss: number, impact: number, epss: number, kev: boolean, cwe: string, fix: string, spread: number) => {
+    vn++;
+    const targetLob = pick(r, LOBS_SEED);
+    const pool = chance(r, 0.6) ? devices.filter((d) => d.lob === targetLob.name) : devices;
+    const affected = sample(r, pool, Math.max(1, Math.min(pool.length, spread)));
+    const sources = new Set<Source>();
+    const first = int(r, 3, 240);
+    for (const a of affected) {
+      const srcs = sample(r, a.sources as Source[], int(r, 1, Math.min(2, a.sources.length)));
+      for (const s of srcs) {
+        sources.add(s);
+        fn++;
+        findings.push({ id: `fd-${fn}`, vulnId: `uv-${String(vn).padStart(4, "0")}`, assetId: a.id, source: s, pluginId: String(int(r, 10000, 210000)), port: chance(r, 0.6) ? pick(r, [22, 80, 443, 445, 3389, 8080, 8443, 2123, 3868, 161]) : undefined, detectedAt: daysAgo(int(r, 0, first)), state: "open" });
+      }
+    }
+    const statusRoll = r();
+    const status: VulnStatus = statusRoll < 0.12 ? "resolved" : statusRoll < 0.3 ? "in_progress" : "open";
+    vulns.push({
+      id: `uv-${String(vn).padStart(4, "0")}`, cve, title, vendor, product, cvss, impact, epss, kev, cwe, fix,
+      description: `${title}. ${vendor} ${product} is affected. An attacker who can reach the vulnerable service may ${cvss >= 9 ? "execute arbitrary code or take full control of the host" : cvss >= 7 ? "gain elevated access or read sensitive data" : "degrade the confidentiality or integrity of the service"}.`,
+      exploitMaturity: kev ? "Weaponized" : epss > 0.3 ? "PoC" : "Unproven",
+      severity: sevFromCvss(cvss), sources: [...sources], assetIds: affected.map((a) => a.id),
+      findingsCount: findings.filter((f) => f.vulnId === `uv-${String(vn).padStart(4, "0")}`).length,
+      firstSeen: daysAgo(first), lastSeen: daysAgo(r() * 3),
+      status, resolution: status === "resolved" ? pick(r, ["patched", "patched", "mitigated", "risk_accepted", "false_positive"] as const) : undefined,
+      solutionStatus: status === "resolved" ? "resolved" : chance(r, 0.78) ? "solution_available" : "solution_not_available",
+      ticketIds: [], lob: affected[0]?.lob ?? targetLob.name, tags: [],
+      assignee: chance(r, 0.4) ? pick(r, PEOPLE)[1] : undefined,
+    });
+  };
+  for (const c of CVE_CATALOG) addVuln(c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9], int(r, 2, c[4] >= 9 ? 26 : 14));
+  for (let i = 0; i < 70; i++) {
+    const g = pick(r, GENERIC);
+    const cvss = Math.max(1.5, Math.min(10, +(g[3] + (r() - 0.5) * 1.4).toFixed(1)));
+    const hasCve = chance(r, 0.55);
+    const cve = hasCve ? `CVE-${pick(r, [2019, 2020, 2021, 2022, 2023, 2024])}-${int(r, 1000, 49999)}` : `PLUGIN-${int(r, 10000, 199999)}`;
+    addVuln(cve, g[0], g[1], g[2], cvss, +(cvss * 0.6).toFixed(1), +(r() * (cvss > 7 ? 0.2 : 0.05)).toFixed(3), false, g[4], g[5], int(r, 1, 18));
+  }
+
+  // remediation cases: one per product that has open, prioritized-looking vulns
+  const byProduct = new Map<string, Vulnerability[]>();
+  for (const v of vulns) if (v.status !== "resolved") { const k = `${v.vendor}|${v.product}`; byProduct.set(k, [...(byProduct.get(k) ?? []), v]); }
+  const cases: RemediationCase[] = [];
+  let cn = 1000;
+  for (const [key, list] of byProduct) {
+    const maxCvss = Math.max(...list.map((v) => v.cvss));
+    if (maxCvss < 6.5 && chance(r, 0.6)) continue;
+    cn++;
+    const [, product] = key.split("|");
+    const assetIds = [...new Set(list.flatMap((v) => v.assetIds))];
+    const lob = list[0].lob;
+    const ouId = LOB_OU[LOBS_SEED.find((l) => l.name === lob)!.id];
+    const status: CaseStatus = chance(r, 0.15) ? "awaiting_verification" : chance(r, 0.1) ? "resolved" : "open";
+    const cves = list.filter((v) => v.cve.startsWith("CVE")).map((v) => v.cve);
+    const c: RemediationCase = {
+      id: `CASE-${cn}`,
+      title: `${list[0].fix.split(/ to | and |;/)[0].replace(/^Apply/, "Patch").replace(/^Upgrade/, "Upgrade")} ${cves.length > 1 ? `(${cves.slice(0, 2).join(" + ")})` : cves[0] ? `(${cves[0]})` : ""}`.trim(),
+      product, vulnIds: list.map((v) => v.id), assetIds,
+      priority: maxCvss >= 9.5 ? "Critical" : maxCvss >= 8.5 ? "High" : maxCvss >= 6 ? "Medium" : "Low",
+      riskReduction: Math.round(assetIds.length * maxCvss * (list.some((v) => v.kev) ? 1.6 : 1) * 10) / 10,
+      status, closureReason: status === "resolved" ? pick(r, ["patched", "compensating_control", "accepted_risk"] as const) : undefined,
+      ou: ouId, owner: OU_SEED.find((o) => o.id === ouId)?.ownerEmail,
+      createdAt: daysAgo(int(r, 2, 90)), dueDate: daysFromNow(int(r, -10, 45)),
+      steps: [list[0].fix, `Validate the fix on one ${lob} host in UAT`, `Roll out to the ${assetIds.length} affected assets`, "Rescan to confirm the vulnerability is closed"],
+    };
+    cases.push(c);
+    list.forEach((v) => { v.caseId = c.id; });
+  }
+  cases.sort((a, b) => b.riskReduction - a.riskReduction);
+
+  // tickets for a share of cases
+  const tickets: Ticket[] = [];
+  let tn = 120;
+  const statuses: TicketStatus[] = ["To Do", "In Progress", "In Progress", "Waiting on vendor", "In Review", "Done"];
+  for (const c of cases.slice(0, 26)) {
+    tn++;
+    const st = c.status === "resolved" ? "Done" : c.status === "awaiting_verification" ? "In Review" : pick(r, statuses.slice(0, 5));
+    const assignee = chance(r, 0.8) ? pick(r, PEOPLE)[1] : undefined;
+    const created = daysAgo(int(r, 1, 60));
+    const affected = c.assetIds.map((id) => assets.find((a) => a.id === id)!.displayName);
+    const t: Ticket = {
+      id: `VMT-${tn}`, title: `${c.title} — ${c.product.toLowerCase().replace(/\s+/g, "-")}`,
+      descriptionHtml: `<p><strong>Affected assets (${affected.length})</strong></p><ul>${affected.slice(0, 40).map((a) => `<li><p>${a}</p></li>`).join("")}</ul><p><strong>Remediation</strong></p><ol>${c.steps.map((s) => `<li><p>${s}</p></li>`).join("")}</ol>`,
+      workflowId: pick(r, ["wf-uvm", "wf-uvm", "wf-snow", "wf-bss"]), status: st, resolution: st === "Done" ? pick(r, ["Fixed", "Patched", "Mitigated"]) : undefined,
+      priority: c.priority === "Critical" ? "Highest" : (c.priority as Ticket["priority"]), assignee, reporter: "tapasvi@telecomsec.io", caseId: c.id,
+      vulnIds: c.vulnIds, assetIds: c.assetIds, lob: assets.find((a) => a.id === c.assetIds[0])?.lob ?? "Core Network",
+      organization: chance(r, 0.25) ? pick(r, ["Ericsson (OEM)", "Nokia (OEM)", "Accenture (MSP)"]) : undefined,
+      createdAt: created, updatedAt: daysAgo(int(r, 0, 5)), dueDate: c.dueDate,
+      comments: chance(r, 0.6) ? [{ id: uid("c"), author: assignee ?? "priya.nair@telecomsec.io", at: daysAgo(int(r, 0, 4)), body: pick(r, ["Patch staged in UAT, rollout planned for the next change window.", "Vendor confirmed the hotfix; waiting on the build.", "Two hosts are decommissioned, removing them from scope.", "Change request CHG-4471 approved."]) }] : [],
+      events: [
+        { id: uid("e"), at: created, actor: "tapasvi@telecomsec.io", text: "created the ticket from the remediation case" },
+        ...(assignee ? [{ id: uid("e"), at: created, actor: "system", text: `assigned to ${personName(assignee)}` }] : []),
+        ...(st !== "To Do" ? [{ id: uid("e"), at: daysAgo(int(r, 0, 10)), actor: assignee ?? "system", text: `moved to ${st}` }] : []),
+      ],
+    };
+    tickets.push(t);
+    c.ticketId = t.id;
+    c.vulnIds.forEach((id) => vulns.find((v) => v.id === id)!.ticketIds.push(t.id));
+  }
+
+  const ous: OrgUnit[] = OU_SEED.map((o) => ({
+    ...o,
+    assetCount: o.type === "Team" ? assets.filter((a) => a.ou === o.id).length : o.type === "Integration" ? assets.filter((a) => (a.sources as string[]).some((s) => o.name.startsWith(s.split(".")[0]))).length : int(r, 40, 180),
+  }));
+  return { assets, vulns, findings, cases, tickets, ous };
+}
+
+let world: World | undefined;
+const W = () => (world ??= genWorld());
+
+/* ============================== slices ============================== */
+export const assetsSlice = createSlice<Asset[]>("assets", () => W().assets, { persist: false });
+export const findingsSlice = createSlice<Finding[]>("findings", () => W().findings, { persist: false });
+export const vulnsSlice = createSlice<Vulnerability[]>("vulns", () => W().vulns);
+export const casesSlice = createSlice<RemediationCase[]>("cases", () => W().cases);
+export const ticketsSlice = createSlice<Ticket[]>("tickets", () => W().tickets);
+export const ousSlice = createSlice<OrgUnit[]>("ous", () => W().ous);
+export const lobsSlice = createSlice<Lob[]>("lobs", () => LOBS_SEED);
+
+export const workflowsSlice = createSlice<TicketWorkflow[]>("workflows", () => [
+  { id: "wf-uvm", name: "UVM Test", system: "Jira", project: "VMT", issueType: "Task", createdAt: daysAgo(120) },
+  { id: "wf-snow", name: "Workplace IT incidents", system: "ServiceNow", project: "VULN", issueType: "Incident", createdAt: daysAgo(90) },
+  { id: "wf-bss", name: "BSS change requests", system: "Jira", project: "BSSCR", issueType: "Change", createdAt: daysAgo(40) },
+  { id: "wf-internal", name: "Internal tracker", system: "Internal", project: "INT", issueType: "Ticket", createdAt: daysAgo(300) },
+]);
+
+export const DEFAULT_RISK: RiskConfig = {
+  impactWeight: 0.4, kevEnabled: true, kevFloor: 0.9, exposedMultiplier: 1.2,
+  criticalityMultipliers: { "1": 0.8, "2": 0.9, "3": 1.0, "4": 1.1, "5": 1.25 },
+  controlDiscount: 0.1, contextCap: 1.5, threshold: 0.4,
+  planThresholds: { critical: 1.5, high: 0.5, medium: -0.5 }, ownershipNamespace: "Team",
+};
+export const riskSlice = createSlice<RiskConfig>("risk", () => DEFAULT_RISK);
+
+export const usersSlice = createSlice<User[]>("users", () => [
+  ...PEOPLE.map(([name, email], i) => ({ id: `u-${i + 1}`, name, email, role: (i === 0 ? "admin" : i < 4 ? "analyst" : i < 9 ? "analyst" : "viewer") as Role, lobScope: i > 3 && i < 9 ? [LOBS_SEED[(i - 3) % 6].name] : [], authSource: (i % 3 === 0 ? "sso" : i % 3 === 1 ? "ldap" : "local") as User["authSource"], active: i !== 11, lastLogin: daysAgo(i * 0.7) })),
+  { id: "u-oem-1", name: "Ericsson PSIRT", email: "psirt@ericsson.example", role: "oem", organization: "Ericsson (OEM)", lobScope: [], authSource: "local", active: true, lastLogin: daysAgo(2) },
+  { id: "u-oem-2", name: "Nokia Support", email: "support@nokia.example", role: "oem", organization: "Nokia (OEM)", lobScope: [], authSource: "local", active: true, lastLogin: daysAgo(6) },
+  { id: "u-msp-1", name: "Accenture SOC", email: "soc@accenture.example", role: "msp", organization: "Accenture (MSP)", lobScope: [], authSource: "local", active: true, lastLogin: daysAgo(1) },
+]);
+
+export const notificationsSlice = createSlice<AppNotification[]>("notifications", () => [
+  { id: "n1", title: "New KEV entry matches 14 assets", body: "CVE-2025-24813 (Apache Tomcat) was added to the CISA KEV catalog.", at: daysAgo(0.05), read: false, link: "/vulnerabilities", tone: "crit" },
+  { id: "n2", title: "VMT-124 moved to In Review", body: "Priya Nair marked the FortiOS upgrade ready for verification.", at: daysAgo(0.3), read: false, link: "/remediation/tickets", tone: "info" },
+  { id: "n3", title: "Wiz sync finished", body: "1,412 findings ingested, 38 new unique vulnerabilities.", at: daysAgo(0.8), read: false, link: "/integrations", tone: "low" },
+  { id: "n4", title: "3 cases are past their due date", body: "Packet Core Ops owns 2 of them.", at: daysAgo(1.2), read: true, link: "/remediation", tone: "high" },
+  { id: "n5", title: "Alert rule fired: Internet-exposed critical", body: "6 new matches since yesterday.", at: daysAgo(1.9), read: true, link: "/alerts", tone: "crit" },
+]);
+export const activitySlice = createSlice<ActivityItem[]>("activity", () => [
+  { id: "a1", at: daysAgo(0.02), actor: "system", text: "Rescored 132 vulnerabilities after the EPSS daily update" },
+  { id: "a2", at: daysAgo(0.2), actor: "priya.nair@telecomsec.io", text: "moved VMT-124 to In Review" },
+  { id: "a3", at: daysAgo(0.6), actor: "system", text: "Wiz sync finished: 1,412 findings" },
+  { id: "a4", at: daysAgo(1.1), actor: "tapasvi@telecomsec.io", text: "raised the KEV floor to 0.90" },
+  { id: "a5", at: daysAgo(1.6), actor: "sam.chen@telecomsec.io", text: "accepted risk on SSH weak MAC algorithms (12 assets)" },
+]);
+export function logActivity(text: string, actor = "tapasvi@telecomsec.io", link?: string) {
+  activitySlice.set((l) => [{ id: uid("a"), at: new Date().toISOString(), actor, text, link }, ...l].slice(0, 200));
+}
+
+/** The signed-in demo user and the role they are viewing as (admin by default). */
+export const sessionSlice = createSlice<{ userEmail: string; viewAs: Role; organization?: string }>("session", () => ({ userEmail: "tapasvi@telecomsec.io", viewAs: "admin" }));
+
+/* ============================== risk ============================== */
+export interface RiskBreakdown {
+  threat: number; context: number; controls: number; risk: number; prioritized: boolean;
+  criticality: number; exposed: boolean; kevFloorApplied: boolean; passingControls: number;
+}
+/** Three-layer risk: threat (impact vs likelihood, KEV floor) × asset context × compensating controls. */
+export function scoreVuln(v: Vulnerability, assetsById: Map<string, Asset>, cfg: RiskConfig): RiskBreakdown {
+  const impactNorm = Math.min(1, v.impact / 6);
+  let threat = cfg.impactWeight * impactNorm + (1 - cfg.impactWeight) * v.epss;
+  let kevFloorApplied = false;
+  if (cfg.kevEnabled && v.kev && threat < cfg.kevFloor) { threat = cfg.kevFloor; kevFloorApplied = true; }
+  let maxCrit = 1; let exposed = false; let protectedAll = true;
+  for (const id of v.assetIds) {
+    const a = assetsById.get(id); if (!a) continue;
+    if (a.criticality > maxCrit) maxCrit = a.criticality;
+    if (a.public) exposed = true;
+    if (a.protected !== "Protected") protectedAll = false;
+  }
+  const critMult = cfg.criticalityMultipliers[String(maxCrit)] ?? 1;
+  const context = Math.min(cfg.contextCap, critMult * (exposed ? cfg.exposedMultiplier : 1));
+  const passingControls = protectedAll && v.assetIds.length ? 1 : 0;
+  const controls = 1 - cfg.controlDiscount * passingControls;
+  const risk = Math.min(1, threat * context * controls);
+  return { threat, context, controls, risk, prioritized: risk >= cfg.threshold, criticality: maxCrit, exposed, kevFloorApplied, passingControls };
+}
+
+export type ScoredVuln = Vulnerability & { score: RiskBreakdown };
+let scoredCache: { v: unknown; a: unknown; c: unknown; out: ScoredVuln[] } | undefined;
+export function scoreAll(vulns: Vulnerability[], assets: Asset[], cfg: RiskConfig): ScoredVuln[] {
+  if (scoredCache && scoredCache.v === vulns && scoredCache.a === assets && scoredCache.c === cfg) return scoredCache.out;
+  const byId = new Map(assets.map((a) => [a.id, a]));
+  const out = vulns.map((v) => ({ ...v, score: scoreVuln(v, byId, cfg) }));
+  scoredCache = { v: vulns, a: assets, c: cfg, out };
+  return out;
+}
+/** Hook: every vulnerability with its live risk score under the current configuration. */
+export function useScoredVulns(): ScoredVuln[] {
+  const v = vulnsSlice.use(); const a = assetsSlice.use(); const c = riskSlice.use();
+  return scoreAll(v, a, c);
+}
+export function useAssetMap(): Map<string, Asset> {
+  const a = assetsSlice.use();
+  return assetMapFor(a);
+}
+let amCache: { a: Asset[]; m: Map<string, Asset> } | undefined;
+function assetMapFor(a: Asset[]) { if (amCache?.a === a) return amCache.m; const m = new Map(a.map((x) => [x.id, x])); amCache = { a, m }; return m; }
+
+/** Overall portfolio risk 0-10: weighted mean of the top-decile open risk scores. */
+export function portfolioRisk(scored: ScoredVuln[]) {
+  const open = scored.filter((v) => v.status !== "resolved").map((v) => v.score.risk).sort((a, b) => b - a);
+  if (!open.length) return 0;
+  const top = open.slice(0, Math.max(5, Math.ceil(open.length * 0.1)));
+  return Math.round((top.reduce((s, x) => s + x, 0) / top.length) * 100) / 10;
+}
+
+/* ============================== formatting ============================== */
+export function ago(iso?: string) {
+  if (!iso) return "—";
+  const d = (NOW - new Date(iso).getTime()) / DAY;
+  const abs = Math.abs(d);
+  const fut = d < 0;
+  const s = abs < 1 / 24 ? `${Math.max(1, Math.round(abs * 1440))} min` : abs < 1 ? `${Math.round(abs * 24)} hours` : abs < 30 ? `${Math.round(abs)} day${Math.round(abs) === 1 ? "" : "s"}` : abs < 365 ? `${Math.round(abs / 30)} month${Math.round(abs / 30) === 1 ? "" : "s"}` : `${Math.round(abs / 365)} year${Math.round(abs / 365) === 1 ? "" : "s"}`;
+  return fut ? `in ${s}` : `${s} ago`;
+}
+export function fmtDate(iso?: string) {
+  if (!iso) return "—";
+  return new Date(iso).toLocaleDateString(undefined, { day: "numeric", month: "short", year: "numeric" });
+}
+export function compact(n: number) {
+  return n >= 1000 ? `${(n / 1000).toFixed(n >= 10000 ? 0 : 1).replace(/\.0$/, "")}K` : String(n);
+}
+export const SEV_ORDER: Record<Severity, number> = { Critical: 4, High: 3, Medium: 2, Low: 1 };
+export const RESOLUTION_LABEL: Record<VulnResolution, string> = { patched: "Patched", risk_accepted: "Risk accepted", not_exploitable: "Not exploitable", false_positive: "False positive", mitigated: "Mitigated" };
+export const STATUS_LABEL: Record<VulnStatus, string> = { open: "Open", in_progress: "In progress", resolved: "Resolved" };
+export const CASE_STATUS_LABEL: Record<CaseStatus, string> = { open: "Open", awaiting_verification: "Awaiting verification", resolved: "Resolved" };
+export const CLOSURE_LABEL: Record<ClosureReason, string> = { patched: "Patched", compensating_control: "Compensating control in place", accepted_risk: "Accepted risk", false_positive: "False positive" };
+
+/** Risk is kept as 0–1 internally; every screen shows it as a score out of 100. */
+export function riskPct(r: number): number { return Math.round(Math.max(0, Math.min(1, r)) * 100); }
+export function fmtRisk(r: number): string { return String(riskPct(r)); }

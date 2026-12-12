@@ -1,0 +1,124 @@
+import { useMemo, useState } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import {
+  casesSlice, ousSlice, vulnsSlice, lobsSlice, CASE_STATUS_LABEL, personName, compact,
+  type RemediationCase, type CaseStatus,
+} from "../../data/core";
+import { daysLeft, updateCase } from "../../data/remediation";
+import {
+  Avatar, DataTable, FilterChip, Kpi, Modal, PageHeader, SearchInput, copyText, toCsv, useToast, type Column,
+} from "../../ui/kit";
+import { Icon } from "../../ui/icons";
+import { CaseStatusBadge, Due, Priority, PRIO_RANK, TicketLink } from "./shared";
+
+export function useCaseLob() {
+  const vulns = vulnsSlice.use();
+  return useMemo(() => {
+    const m = new Map(vulns.map((v) => [v.id, v.lob]));
+    return (c: RemediationCase) => m.get(c.vulnIds[0]) ?? "—";
+  }, [vulns]);
+}
+
+export function CasesPage() {
+  const nav = useNavigate();
+  const toast = useToast();
+  const [params] = useSearchParams();
+  const cases = casesSlice.use();
+  const ous = ousSlice.use();
+  const lobs = lobsSlice.use();
+  const lobOf = useCaseLob();
+  const [q, setQ] = useState("");
+  const [status, setStatus] = useState<string[]>(params.get("status") ? [params.get("status")!] : ["open", "awaiting_verification"]);
+  const [prio, setPrio] = useState<string[]>([]);
+  const [ou, setOu] = useState<string[]>([]);
+  const [lob, setLob] = useState<string[]>([]);
+  const [overdueOnly, setOverdueOnly] = useState(params.get("overdue") === "1");
+  const [sel, setSel] = useState<string[]>([]);
+  const [reassign, setReassign] = useState(false);
+  const [targetOu, setTargetOu] = useState("");
+
+  const ouName = (id: string) => ous.find((o) => o.id === id)?.name ?? id;
+  const active = cases.filter((c) => c.status !== "resolved");
+  const overdue = active.filter((c) => daysLeft(c.dueDate) < 0);
+  const kpis = {
+    open: cases.filter((c) => c.status === "open").length,
+    awaiting: cases.filter((c) => c.status === "awaiting_verification").length,
+    overdue: overdue.length,
+    rr: active.reduce((s, c) => s + c.riskReduction, 0),
+  };
+
+  const rows = useMemo(() => {
+    const s = q.trim().toLowerCase();
+    return cases.filter((c) =>
+      (!status.length || status.includes(c.status)) && (!prio.length || prio.includes(c.priority)) && (!ou.length || ou.includes(c.ou)) &&
+      (!lob.length || lob.includes(lobOf(c))) && (!overdueOnly || (c.status !== "resolved" && daysLeft(c.dueDate) < 0)) &&
+      (!s || c.id.toLowerCase().includes(s) || c.title.toLowerCase().includes(s) || c.product.toLowerCase().includes(s) || (c.ticketId ?? "").toLowerCase().includes(s)));
+  }, [cases, q, status, prio, ou, lob, overdueOnly, lobOf]);
+
+  const count = (pred: (c: RemediationCase) => boolean) => cases.filter(pred).length;
+  const cols: Column<RemediationCase>[] = [
+    { key: "id", header: "Case", width: 100, render: (c) => <span className="mono small">{c.id}</span>, sort: (c) => c.id },
+    { key: "title", header: "Title", render: (c) => <div className="col" style={{ gap: 0, maxWidth: 380 }}><span className="strong ellipsis">{c.title}</span><span className="faint xs ellipsis">{c.product} · {lobOf(c)}</span></div>, sort: (c) => c.title },
+    { key: "priority", header: "Priority", render: (c) => <Priority value={c.priority} />, sort: (c) => PRIO_RANK[c.priority] },
+    { key: "vulns", header: "Vulns", align: "right", render: (c) => <span className="num">{c.vulnIds.length}</span>, sort: (c) => c.vulnIds.length },
+    { key: "assets", header: "Assets", align: "right", render: (c) => <span className="num">{c.assetIds.length}</span>, sort: (c) => c.assetIds.length },
+    { key: "rr", header: "Risk reduction", align: "right", render: (c) => <span className="mono num strong">{c.riskReduction.toFixed(1)}</span>, sort: (c) => c.riskReduction },
+    { key: "owner", header: "Owner", render: (c) => <span className="row" style={{ gap: 8 }}>{c.owner ? <Avatar name={personName(c.owner)} size="sm" /> : <span className="avatar sm" style={{ background: "var(--surface-3)", color: "var(--ink-4)" }}>?</span>}<span className="col" style={{ gap: 0 }}><span className="small">{ouName(c.ou)}</span><span className="faint xs">{c.owner ? personName(c.owner) : "No owner"}</span></span></span>, sort: (c) => ouName(c.ou) },
+    { key: "due", header: "Due date", render: (c) => <Due iso={c.dueDate} done={c.status === "resolved"} />, sort: (c) => c.dueDate },
+    { key: "status", header: "Status", render: (c) => <CaseStatusBadge status={c.status} />, sort: (c) => c.status },
+    { key: "ticket", header: "Ticket", render: (c) => <TicketLink id={c.ticketId} />, sort: (c) => c.ticketId ?? "" },
+  ];
+
+  const csv = () => copyText(toCsv(rows.map((c) => ({ id: c.id, title: c.title, priority: c.priority, vulns: c.vulnIds.length, assets: c.assetIds.length, riskReduction: c.riskReduction, ownerOU: ouName(c.ou), owner: c.owner ?? "", due: c.dueDate.slice(0, 10), status: CASE_STATUS_LABEL[c.status], ticket: c.ticketId ?? "" })))).then((ok) => toast(ok ? `Copied ${rows.length} cases as CSV` : "Clipboard is blocked in this frame", ok ? "copy" : "alert"));
+
+  return (
+    <div className="page">
+      <PageHeader title="Cases" crumbs={[{ label: "Remediation" }]} actions={<button className="btn sm" onClick={csv}><Icon name="copy" size={14} /> Copy as CSV</button>} />
+      <div className="grid g4">
+        <Kpi value={kpis.open} label="Open cases" icon="folderOpen" tone="info" onClick={() => { setStatus(["open"]); setOverdueOnly(false); }} meta="Fix plans grouped by product" />
+        <Kpi value={kpis.awaiting} label="Awaiting verification" icon="refresh" tone="violet" onClick={() => { setStatus(["awaiting_verification"]); setOverdueOnly(false); }} meta="Fix deployed, waiting for rescan" />
+        <Kpi value={kpis.overdue} label="Overdue" icon="clock" tone="crit" onClick={() => { setStatus([]); setOverdueOnly(true); }} meta="Past their due date" />
+        <Kpi value={compact(Math.round(kpis.rr))} label="Total risk reduction available" icon="trending" tone="low" meta={`Across ${active.length} unresolved cases`} />
+      </div>
+      <DataTable
+        rows={rows} columns={cols} rowKey={(c) => c.id} onRowClick={(c) => nav(`/remediation/cases/${c.id}`)}
+        selectable selected={sel} onSelectedChange={setSel} initialSort={{ key: "rr", dir: "desc" }}
+        toolbar={
+          <>
+            <SearchInput value={q} onChange={setQ} placeholder="Search cases, products, tickets" />
+            <FilterChip label="Status" selected={status} onChange={setStatus} options={(Object.keys(CASE_STATUS_LABEL) as CaseStatus[]).map((s) => ({ value: s, label: CASE_STATUS_LABEL[s], count: count((c) => c.status === s) }))} />
+            <FilterChip label="Priority" selected={prio} onChange={setPrio} options={["Critical", "High", "Medium", "Low"].map((p) => ({ value: p, label: p, count: count((c) => c.priority === p) }))} />
+            <FilterChip label="Owner org unit" selected={ou} onChange={setOu} options={ous.filter((o) => cases.some((c) => c.ou === o.id)).map((o) => ({ value: o.id, label: o.name, count: count((c) => c.ou === o.id) }))} />
+            <FilterChip label="Line of business" selected={lob} onChange={setLob} options={lobs.map((l) => ({ value: l.name, label: l.name, count: count((c) => lobOf(c) === l.name) }))} />
+            <button className={`fchip ${overdueOnly ? "active" : ""}`} onClick={() => setOverdueOnly(!overdueOnly)}><Icon name="clock" size={14} /> Overdue only</button>
+            {(status.length > 0 || prio.length > 0 || ou.length > 0 || lob.length > 0 || overdueOnly || q) && <button className="btn ghost sm" onClick={() => { setStatus([]); setPrio([]); setOu([]); setLob([]); setOverdueOnly(false); setQ(""); }}>Clear all</button>}
+            <div className="spacer" />
+            {sel.length > 0 && (
+              <div className="row">
+                <span className="small muted">{sel.length} selected</span>
+                <button className="btn sm" onClick={() => { setTargetOu(""); setReassign(true); }}><Icon name="users" size={14} /> Reassign</button>
+                <button className="btn sm" onClick={() => { sel.forEach((id) => { const c = cases.find((x) => x.id === id); if (c?.status === "open") updateCase(id, { status: "awaiting_verification" }, "marked the fix as deployed"); }); toast(`${sel.length} cases moved to awaiting verification`); setSel([]); }}><Icon name="refresh" size={14} /> Mark fix deployed</button>
+              </div>
+            )}
+          </>
+        }
+        empty={<div className="empty"><div className="ico"><Icon name="checkCircle" size={22} /></div><div className="strong" style={{ color: "var(--ink)" }}>No cases match</div><div>Remove a filter or search for something else.</div></div>}
+      />
+      <Modal open={reassign} onClose={() => setReassign(false)} title={`Reassign ${sel.length} case${sel.length === 1 ? "" : "s"}`} size="small"
+        footer={<><div className="spacer" /><button className="btn" onClick={() => setReassign(false)}>Cancel</button><button className="btn primary" disabled={!targetOu} onClick={() => {
+          const o = ous.find((x) => x.id === targetOu)!;
+          sel.forEach((id) => updateCase(id, { ou: o.id, owner: o.ownerEmail }, `reassigned to ${o.name}`));
+          toast(`${sel.length} cases reassigned to ${o.name}`); setSel([]); setReassign(false);
+        }}>Reassign</button></>}>
+        <div className="field">
+          <label>Owner org unit</label>
+          <select className="select" value={targetOu} onChange={(e) => setTargetOu(e.target.value)}>
+            <option value="">Select an org unit…</option>
+            {ous.map((o) => <option key={o.id} value={o.id}>{o.name} · {o.type}{o.ownerEmail ? ` · ${personName(o.ownerEmail)}` : " · no owner"}</option>)}
+          </select>
+        </div>
+        <div className="muted small">The case owner becomes the org unit's owner. Set org unit owners in Settings → Case ownership.</div>
+      </Modal>
+    </div>
+  );
+}

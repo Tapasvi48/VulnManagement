@@ -1,0 +1,103 @@
+/**
+ * OWNER: remediation area. Create ticket modal (workflow, title, rich-text description
+ * listing affected assets, assignee).
+ */
+import { useEffect, useMemo, useState } from "react";
+import type { Ticket } from "../data/core";
+import { assetsSlice, casesSlice, ousSlice, usersSlice, vulnsSlice, workflowsSlice } from "../data/core";
+import { createTicket } from "../data/remediation";
+import { Modal, useToast } from "../ui/kit";
+import { RichTextEditor } from "../pages/remediation/RichText";
+
+export interface CreateTicketProps {
+  open: boolean;
+  onClose: () => void;
+  /** Prefill from a remediation case. */
+  caseId?: string;
+  /** Or from a set of vulnerabilities (bulk action). */
+  vulnIds?: string[];
+  assetIds?: string[];
+  defaultTitle?: string;
+  onCreated?: (t: Ticket) => void;
+}
+
+const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+
+function buildPrefill(p: CreateTicketProps) {
+  const c = p.caseId ? casesSlice.get().find((x) => x.id === p.caseId) : undefined;
+  const vulnIds = p.vulnIds?.length ? p.vulnIds : c?.vulnIds ?? [];
+  const vulns = vulnsSlice.get().filter((v) => vulnIds.includes(v.id));
+  const assetIds = p.assetIds?.length ? p.assetIds : c?.assetIds ?? [...new Set(vulns.flatMap((v) => v.assetIds))];
+  const byId = new Map(assetsSlice.get().map((a) => [a.id, a]));
+  const names = assetIds.map((id) => byId.get(id)?.displayName ?? id);
+  let title = p.defaultTitle ?? "";
+  if (!title && c) title = `${c.title} — ${c.product.toLowerCase().replace(/\s+/g, "-")}`;
+  if (!title && vulns.length === 1) title = `Remediate ${vulns[0].cve} — ${vulns[0].title}`;
+  if (!title && vulns.length > 1) {
+    const cves = [...new Set(vulns.map((v) => v.cve).filter((x) => x.startsWith("CVE")))];
+    title = `Remediate ${vulns.length} vulnerabilities${cves.length ? ` (${cves.slice(0, 2).join(" + ")}${cves.length > 2 ? ` +${cves.length - 2}` : ""})` : ""}`;
+  }
+  let html = "";
+  if (names.length) html += `<p><strong>Affected assets (${names.length})</strong></p><ul>${names.map((n) => `<li><p>${esc(n)}</p></li>`).join("")}</ul>`;
+  if (vulns.length) html += `<p><strong>Vulnerabilities (${vulns.length})</strong></p><ul>${vulns.slice(0, 60).map((v) => `<li><p><code>${esc(v.cve)}</code> ${esc(v.title)} — CVSS ${v.cvss.toFixed(1)}${v.kev ? " · CISA KEV" : ""}</p></li>`).join("")}</ul>`;
+  const steps = c?.steps ?? (vulns.length ? [...new Set(vulns.map((v) => v.fix))].slice(0, 6) : []);
+  if (steps.length) html += `<p><strong>Remediation</strong></p><ol>${steps.map((s) => `<li><p>${esc(s)}</p></li>`).join("")}</ol>`;
+  const ou = c ? ousSlice.get().find((o) => o.id === c.ou) : undefined;
+  const workflowId = ou?.workflowId ?? workflowsSlice.get()[0]?.id ?? "wf-uvm";
+  return { title, html, workflowId, caseId: c?.id, vulnIds, assetIds };
+}
+
+export function CreateTicketModal(p: CreateTicketProps) {
+  const { open, onClose, onCreated } = p;
+  const toast = useToast();
+  const workflows = workflowsSlice.use();
+  const users = usersSlice.use();
+  const [workflowId, setWorkflowId] = useState("");
+  const [title, setTitle] = useState("");
+  const [html, setHtml] = useState("");
+  const [assignee, setAssignee] = useState("");
+  const [seedKey, setSeedKey] = useState(0);
+  const prefill = useMemo(() => (open ? buildPrefill(p) : null), // eslint-disable-next-line react-hooks/exhaustive-deps
+    [open, p.caseId, (p.vulnIds ?? []).join(","), (p.assetIds ?? []).join(","), p.defaultTitle]);
+
+  useEffect(() => {
+    if (!open || !prefill) return;
+    setWorkflowId(prefill.workflowId); setTitle(prefill.title); setHtml(prefill.html); setAssignee(""); setSeedKey((k) => k + 1);
+  }, [open, prefill]);
+
+  if (!open || !prefill) return null;
+  const people = users.filter((u) => u.active && u.role !== "oem" && u.role !== "msp");
+  const submit = () => {
+    if (!title.trim()) return;
+    const t = createTicket({ workflowId, title, descriptionHtml: html, assignee: assignee || undefined, caseId: prefill.caseId, vulnIds: prefill.vulnIds, assetIds: prefill.assetIds });
+    toast(`${t.id} created in ${workflows.find((w) => w.id === workflowId)?.name ?? "the workflow"}`, "ticket");
+    onCreated?.(t);
+    onClose();
+  };
+  return (
+    <Modal open={open} onClose={onClose} title="Create ticket"
+      footer={<><button className="btn lg" onClick={onClose}>Cancel</button><div className="spacer" /><button className="btn primary lg" disabled={!title.trim() || !workflowId} onClick={submit}>Create ticket</button></>}>
+      <div className="field">
+        <label htmlFor="ct-wf">Workflow</label>
+        <select id="ct-wf" className="select lg" value={workflowId} onChange={(e) => setWorkflowId(e.target.value)}>
+          {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+        </select>
+      </div>
+      <div className="field">
+        <label htmlFor="ct-title">Title</label>
+        <input id="ct-title" className="input lg" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What needs to be fixed?" />
+      </div>
+      <div className="field">
+        <label>Description (optional)</label>
+        <RichTextEditor key={seedKey} value={html} onChange={setHtml} maxHeight={380} />
+      </div>
+      <div className="field">
+        <label htmlFor="ct-assignee">Assignee (optional)</label>
+        <select id="ct-assignee" className="select lg" value={assignee} onChange={(e) => setAssignee(e.target.value)} style={{ color: assignee ? undefined : "var(--ink-3)" }}>
+          <option value="">Select assignee...</option>
+          {people.map((u) => <option key={u.id} value={u.email}>{u.name}</option>)}
+        </select>
+      </div>
+    </Modal>
+  );
+}

@@ -1,0 +1,422 @@
+/**
+ * /vulnerabilities — KPIs, the funnel + Sankey, and four tabs (raw findings, unified,
+ * prioritized, remediation plans) with filters, bulk actions and the VulnDrawer.
+ */
+import { useCallback, useMemo, useState } from "react";
+import { useLocation, useNavigate } from "react-router-dom";
+import {
+  assetsSlice, casesSlice, findingsSlice, lobsSlice, riskSlice, useScoredVulns, useAssetMap, portfolioRisk,
+  ago, compact, personName, PEOPLE, SOURCES, SEV_ORDER, STATUS_LABEL, CASE_STATUS_LABEL, RESOLUTION_LABEL,
+  type Asset, type Finding, type Lob, type RemediationCase, type ScoredVuln, type Severity, type VulnStatus,
+} from "../../data/core";
+import { linkTicket } from "../../data/vulns";
+import { completeStep } from "../../shell/onboarding";
+import { Icon } from "../../ui/icons";
+import {
+  PageHeader, Kpi, Tabs, SearchInput, FilterChip, DataTable, CvssPill, SeverityBadge, RiskBar, Popover, Badge,
+  copyText, toCsv, cx, useToast, useLocalState, type Column,
+} from "../../ui/kit";
+import { VulnDrawer } from "../../components/VulnDrawer";
+import { CreateTicketModal } from "../../components/CreateTicketModal";
+import { CreateExceptionModal } from "../../components/CreateExceptionModal";
+import { Sankey, type SankeyData } from "./Sankey";
+import { AssignPopover, Person, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
+
+type Tab = "vulnerabilities" | "unified" | "prioritized" | "remediation";
+const TABS: Tab[] = ["vulnerabilities", "unified", "prioritized", "remediation"];
+
+interface Filters {
+  search: string; source: string[]; cvss: string[]; severity: string[]; status: string[]; kev: string[]; lob: string[]; assignee: string[];
+  // remediation tab
+  priority: string[]; caseStatus: string[]; owner: string[];
+}
+const EMPTY: Filters = { search: "", source: [], cvss: [], severity: [], status: [], kev: [], lob: [], assignee: [], priority: [], caseStatus: [], owner: [] };
+const CVSS_BUCKETS = [
+  { value: "9", label: "9.0 – 10.0", lo: 9, hi: 10 },
+  { value: "7", label: "7.0 – 8.9", lo: 7, hi: 8.95 },
+  { value: "4", label: "4.0 – 6.9", lo: 4, hi: 6.95 },
+  { value: "0", label: "0.1 – 3.9", lo: 0, hi: 3.95 },
+];
+const UNRESOLVED: VulnStatus[] = ["open", "in_progress"];
+
+interface FRow { id: string; f: Finding; v: ScoredVuln; a?: Asset }
+
+function parseParams(search: string, lobs: Lob[]): { tab?: Tab; filters: Filters } | null {
+  const p = new URLSearchParams(search);
+  if (![...p.keys()].length) return null;
+  const t = p.get("tab");
+  const list = (k: string) => (p.get(k) ?? "").split(",").map((s) => s.trim()).filter(Boolean);
+  return {
+    tab: t && TABS.includes(t as Tab) ? (t as Tab) : undefined,
+    filters: {
+      ...EMPTY,
+      search: p.get("search") ?? p.get("q") ?? "",
+      kev: p.get("kev") === "1" || p.get("kev") === "true" ? ["kev"] : p.get("kev") === "0" ? ["nokev"] : [],
+      severity: list("severity").map(cap),
+      status: list("status").flatMap((s) => (s === "unresolved" ? UNRESOLVED : [s.replace("-", "_")])),
+      lob: list("lob").map((x) => lobs.find((l) => l.id === x || l.name.toLowerCase() === x.toLowerCase())?.name ?? x),
+      source: list("source"),
+      assignee: list("assignee"),
+      priority: list("priority").map(cap),
+    },
+  };
+}
+
+function cap(s: string) { return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : s; }
+
+export function VulnsPage() {
+  const toast = useToast();
+  const nav = useNavigate();
+  const loc = useLocation();
+  const scored = useScoredVulns();
+  const findings = findingsSlice.use();
+  const cases = casesSlice.use();
+  const lobs = lobsSlice.use();
+  const cfg = riskSlice.use();
+  const assetMap = useAssetMap();
+  assetsSlice.use();
+
+  const initial = useMemo(() => parseParams(loc.search, lobs), []); // eslint-disable-line react-hooks/exhaustive-deps
+  const [tab, setTab] = useState<Tab>(initial?.tab ?? "vulnerabilities");
+  const [f, setF] = useState<Filters>(initial?.filters ?? EMPTY);
+  const [selected, setSelected] = useState<string[]>([]);
+  const [drawer, setDrawer] = useState<string | null>(null);
+  const [sankeyOpen, setSankeyOpen] = useLocalState("vx.sankeyOpen", true);
+  const [hiddenCols, setHiddenCols] = useLocalState<string[]>("vx.hiddenCols", []);
+  const [statusOpen, setStatusOpen] = useState(false);
+  const [ticket, setTicket] = useState<{ vulnIds?: string[]; assetIds?: string[]; caseId?: string; title?: string } | null>(null);
+  const [excOpen, setExcOpen] = useState(false);
+
+  /* ---------- query params: tab, kev=1, severity, search, lob, status ---------- */
+  const [appliedSearch, setAppliedSearch] = useState(loc.search);
+  if (appliedSearch !== loc.search) {
+    // a new link into this page while it is mounted: apply its params (render-phase update)
+    setAppliedSearch(loc.search);
+    const p = parseParams(loc.search, lobs);
+    if (p) { if (p.tab) setTab(p.tab); setF(p.filters); setSelected([]); }
+  }
+
+  /* ---------- derived ---------- */
+  const vulnById = useMemo(() => new Map(scored.map((v) => [v.id, v])), [scored]);
+  const caseById = useMemo(() => new Map(cases.map((c) => [c.id, c])), [cases]);
+  const unresolved = useMemo(() => scored.filter((v) => v.status !== "resolved"), [scored]);
+  const prioritizedAll = useMemo(() => unresolved.filter((v) => v.score.prioritized).sort((a, b) => b.score.risk - a.score.risk), [unresolved]);
+  const activeCases = useMemo(() => cases.filter((c) => c.status !== "resolved"), [cases]);
+  const openFindings = useMemo(() => findings.filter((x) => x.state === "open"), [findings]);
+
+  const stats = useMemo(() => {
+    const prioSet = new Set(prioritizedAll.map((v) => v.id));
+    const inst = new Set<string>(); const prioInst = new Set<string>();
+    const bySource = new Map<string, number>();
+    let crit = 0, critPrio = 0, critNoPlan = 0;
+    for (const x of openFindings) {
+      const key = `${x.vulnId}|${x.assetId}`;
+      inst.add(key); if (prioSet.has(x.vulnId)) prioInst.add(key);
+      bySource.set(x.source, (bySource.get(x.source) ?? 0) + 1);
+      const v = vulnById.get(x.vulnId);
+      if (v && v.severity === "Critical" && v.status !== "resolved") {
+        crit++; if (v.score.prioritized) critPrio++; if (!v.caseId || caseById.get(v.caseId)?.status === "resolved") critNoPlan++;
+      }
+    }
+    const sankey: SankeyData = {
+      sources: SOURCES.map((s) => ({ name: s, findings: bySource.get(s) ?? 0 })),
+      instances: inst.size, unified: scored.length, prioritizedInstances: prioInst.size, prioritized: prioritizedAll.length, plans: activeCases.length,
+    };
+    return { crit, critPrio, critNoPlan, sankey, bySource };
+  }, [openFindings, prioritizedAll, vulnById, caseById, scored.length, activeCases.length]);
+
+  const risk = useMemo(() => portfolioRisk(scored), [scored]);
+
+  /* ---------- filtering ---------- */
+  const matchVuln = useCallback((v: ScoredVuln, opts: { skipSource?: boolean; extraText?: string } = {}) => {
+    if (f.search) {
+      const q = f.search.toLowerCase();
+      const hay = `${v.title} ${v.cve} ${v.vendor} ${v.product} ${v.cwe} ${opts.extraText ?? ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    if (!opts.skipSource && f.source.length && !v.sources.some((s) => f.source.includes(s))) return false;
+    if (f.cvss.length && !f.cvss.some((b) => { const k = CVSS_BUCKETS.find((x) => x.value === b)!; return v.cvss >= k.lo && v.cvss <= k.hi; })) return false;
+    if (f.severity.length && !f.severity.includes(v.severity)) return false;
+    if (f.status.length && !f.status.includes(v.status)) return false;
+    if (f.kev.length && !((f.kev.includes("kev") && v.kev) || (f.kev.includes("nokev") && !v.kev))) return false;
+    if (f.lob.length && !f.lob.includes(v.lob)) return false;
+    if (f.assignee.length && !f.assignee.includes(v.assignee ?? "__none")) return false;
+    return true;
+  }, [f]);
+
+  const findingRows = useMemo<FRow[]>(() => {
+    if (tab !== "vulnerabilities") return [];
+    const out: FRow[] = [];
+    for (const x of openFindings) {
+      const v = vulnById.get(x.vulnId); if (!v) continue;
+      if (f.source.length && !f.source.includes(x.source)) continue;
+      const a = assetMap.get(x.assetId);
+      if (!matchVuln(v, { skipSource: true, extraText: a?.displayName })) continue;
+      out.push({ id: x.id, f: x, v, a });
+    }
+    return out;
+  }, [tab, openFindings, vulnById, assetMap, matchVuln, f.source]);
+
+  const vulnRows = useMemo(() => {
+    if (tab === "unified") return scored.filter((v) => matchVuln(v));
+    if (tab === "prioritized") return prioritizedAll.filter((v) => matchVuln(v));
+    return [];
+  }, [tab, scored, prioritizedAll, matchVuln]);
+
+  const caseRows = useMemo(() => {
+    if (tab !== "remediation") return [];
+    const q = f.search.toLowerCase();
+    return cases.filter((c) => {
+      if (q && !`${c.title} ${c.product} ${c.id} ${c.ticketId ?? ""}`.toLowerCase().includes(q)) return false;
+      if (f.priority.length && !f.priority.includes(c.priority)) return false;
+      if (f.caseStatus.length ? !f.caseStatus.includes(c.status) : c.status === "resolved") return false;
+      if (f.owner.length && !f.owner.includes(c.owner ?? "__none")) return false;
+      return true;
+    });
+  }, [tab, cases, f]);
+
+  /* ---------- selection → vulns / assets ---------- */
+  const selection = useMemo(() => {
+    if (tab === "vulnerabilities") {
+      const fs = selected.map((id) => findings.find((x) => x.id === id)).filter(Boolean) as Finding[];
+      return { vulnIds: [...new Set(fs.map((x) => x.vulnId))], assetIds: [...new Set(fs.map((x) => x.assetId))] };
+    }
+    const vs = selected.map((id) => vulnById.get(id)).filter(Boolean) as ScoredVuln[];
+    return { vulnIds: vs.map((v) => v.id), assetIds: [...new Set(vs.flatMap((v) => v.assetIds))] };
+  }, [tab, selected, findings, vulnById]);
+
+  const changeTab = (t: Tab) => { setTab(t); setSelected([]); };
+  const applyKpi = (t: Tab, patchF: Partial<Filters>) => { setTab(t); setSelected([]); setF({ ...EMPTY, ...patchF }); };
+  const filtersActive = JSON.stringify({ ...f }) !== JSON.stringify(EMPTY);
+
+  /* ---------- columns ---------- */
+  const vulnCell = (v: ScoredVuln) => (
+    <span className="row" style={{ gap: 8, maxWidth: 340 }}><VulnIcon v={v} /><span className="ellipsis strong-ish" title={v.title}>{v.title}</span></span>
+  );
+  const common = (get: (r: any) => ScoredVuln): Column<any>[] => [
+    { key: "cve", header: "CVE", render: (r) => <span className="mono small">{get(r).cve}</span>, sort: (r) => get(r).cve, width: 150 },
+    { key: "cvss", header: "CVSS", render: (r) => <CvssPill score={get(r).cvss} />, sort: (r) => get(r).cvss, width: 80 },
+    { key: "severity", header: "Severity", render: (r) => <SeverityBadge severity={get(r).severity} />, sort: (r) => SEV_ORDER[get(r).severity as Severity], width: 100 },
+    { key: "risk", header: "Risk", render: (r) => <RiskBar value={get(r).score.risk} width={56} />, sort: (r) => get(r).score.risk, width: 120 },
+    { key: "epss", header: "EPSS", render: (r) => <span className="mono small">{(get(r).epss * 100).toFixed(1)}%</span>, sort: (r) => get(r).epss, width: 80 },
+    { key: "kev", header: "KEV", render: (r) => (get(r).kev ? <Badge tone="pink">KEV</Badge> : <span className="faint">—</span>), sort: (r) => (get(r).kev ? 1 : 0), width: 70 },
+  ];
+  const tail = (get: (r: any) => ScoredVuln, ageOf: (r: any) => string): Column<any>[] => [
+    { key: "age", header: "Age", render: (r) => <span className="muted">{ago(ageOf(r))}</span>, sort: (r) => -new Date(ageOf(r)).getTime(), width: 120 },
+    { key: "remediation", header: "Remediation", render: (r) => { const c = get(r).caseId ? caseById.get(get(r).caseId!) : undefined; return c ? <span className="ellipsis" style={{ display: "inline-block", maxWidth: 220 }} title={c.title}>{c.title}</span> : <span className="faint">—</span>; }, sort: (r) => (get(r).caseId ? caseById.get(get(r).caseId!)?.title ?? "" : "~"), width: 220 },
+    { key: "status", header: "Status", render: (r) => <StatusBadge v={get(r)} />, sort: (r) => get(r).status, width: 120 },
+    { key: "assignee", header: "Assignee", render: (r) => <Person email={get(r).assignee} empty="—" />, sort: (r) => personName(get(r).assignee) ?? "~", width: 160 },
+    { key: "lob", header: "Line of business", render: (r) => <span className="muted">{get(r).lob}</span>, sort: (r) => get(r).lob, width: 150 },
+  ];
+
+  const findingCols: Column<FRow>[] = [
+    { key: "title", header: "Vulnerability", render: (r) => vulnCell(r.v), sort: (r) => r.v.title, width: 340 },
+    common((r: FRow) => r.v)[0],
+    { key: "asset", header: "Asset", render: (r) => <span className="row" style={{ gap: 6 }}><Icon name="server" size={14} style={{ color: "var(--ink-4)" }} /><span className="ellipsis">{r.a?.displayName ?? r.f.assetId}</span>{r.a?.public && <span title="Internet-exposed" style={{ color: "var(--high)", display: "inline-flex" }}><Icon name="globe" size={13} /></span>}</span>, sort: (r) => r.a?.displayName ?? "", width: 190 },
+    { key: "sources", header: "Sources", render: (r) => <SourceTag source={r.f.source} />, sort: (r) => r.f.source, width: 130 },
+    ...common((r: FRow) => r.v).slice(1),
+    ...tail((r: FRow) => r.v, (r: FRow) => r.f.detectedAt),
+  ];
+  const vulnCols: Column<ScoredVuln>[] = [
+    { key: "title", header: "Vulnerability", render: (v) => vulnCell(v), sort: (v) => v.title, width: 340 },
+    common((v: ScoredVuln) => v)[0],
+    { key: "sources", header: "Sources", render: (v) => <SourceList sources={v.sources} />, sort: (v) => v.sources.length, width: 200 },
+    { key: "assets", header: "Assets", render: (v) => <span className="num">{v.assetIds.length}</span>, sort: (v) => v.assetIds.length, width: 70, align: "right" },
+    ...common((v: ScoredVuln) => v).slice(1),
+    ...tail((v: ScoredVuln) => v, (v: ScoredVuln) => v.firstSeen),
+  ];
+  const OPTIONAL = ["epss", "kev", "lob", "assets", "asset"];
+  const DEFAULT_HIDDEN = ["epss", "kev", "lob"];
+  const isHidden = (k: string) => (hiddenCols.length ? hiddenCols.includes(k) : DEFAULT_HIDDEN.includes(k));
+  const withHidden = <T,>(cols: Column<T>[]) => cols.map((c) => ({ ...c, hidden: c.key !== "title" && isHidden(c.key) }));
+  const allColDefs = tab === "vulnerabilities" ? findingCols : vulnCols;
+
+  const caseCols: Column<RemediationCase>[] = [
+    { key: "title", header: "Remediation plan", render: (c) => <div style={{ minWidth: 0 }}><div className="ellipsis" style={{ fontWeight: 550, maxWidth: 360 }}>{c.title}</div><div className="faint xs">{c.id} · {c.product}</div></div>, sort: (c) => c.title, width: 360 },
+    { key: "priority", header: "Priority", render: (c) => <SeverityBadge severity={c.priority} />, sort: (c) => SEV_ORDER[c.priority], width: 100 },
+    { key: "vulns", header: "Vulns", render: (c) => <span className="num">{c.vulnIds.length}</span>, sort: (c) => c.vulnIds.length, align: "right", width: 70 },
+    { key: "assets", header: "Assets", render: (c) => <span className="num">{c.assetIds.length}</span>, sort: (c) => c.assetIds.length, align: "right", width: 70 },
+    { key: "rr", header: "Risk reduction", render: (c) => <span className="row" style={{ gap: 8 }}><span className="progress" style={{ width: 60 }}><div style={{ width: `${Math.min(100, (c.riskReduction / Math.max(1, cases[0]?.riskReduction ?? 1)) * 100)}%`, background: "var(--pink)" }} /></span><span className="mono small">{c.riskReduction.toFixed(1)}</span></span>, sort: (c) => c.riskReduction, width: 150 },
+    { key: "owner", header: "Owner", render: (c) => <Person email={c.owner} />, sort: (c) => personName(c.owner), width: 160 },
+    { key: "status", header: "Status", render: (c) => <span className={cx("badge", c.status === "resolved" ? "tone-low" : c.status === "awaiting_verification" ? "tone-violet" : "tone-info")}>{CASE_STATUS_LABEL[c.status]}</span>, sort: (c) => c.status, width: 170 },
+    { key: "due", header: "Due", render: (c) => { const over = c.status !== "resolved" && new Date(c.dueDate).getTime() < Date.now(); return <span className={over ? "" : "muted"} style={over ? { color: "var(--crit)", fontWeight: 600 } : undefined}>{over ? `Overdue ${ago(c.dueDate).replace(" ago", "")}` : ago(c.dueDate)}</span>; }, sort: (c) => new Date(c.dueDate).getTime(), width: 130 },
+    { key: "ticket", header: "Ticket", render: (c) => c.ticketId
+        ? <button className="link mono small" onClick={(e) => { e.stopPropagation(); nav(`/remediation/tickets/${c.ticketId}`); }}>{c.ticketId}</button>
+        : c.status === "resolved" ? <span className="faint">—</span>
+        : <button className="btn sm" onClick={(e) => { e.stopPropagation(); setTicket({ caseId: c.id, vulnIds: c.vulnIds, assetIds: c.assetIds, title: c.title }); }}><Icon name="ticket" size={13} />Create ticket</button>,
+      sort: (c) => c.ticketId ?? "~", width: 140 },
+  ];
+
+  /* ---------- CSV ---------- */
+  const csvRows = (): Record<string, unknown>[] => {
+    if (tab === "remediation") return caseRows.map((c) => ({ id: c.id, title: c.title, priority: c.priority, vulnerabilities: c.vulnIds.length, assets: c.assetIds.length, risk_reduction: c.riskReduction, owner: c.owner ?? "", status: CASE_STATUS_LABEL[c.status], ticket: c.ticketId ?? "", due: c.dueDate.slice(0, 10) }));
+    const vrow = (v: ScoredVuln) => ({ cve: v.cve, title: v.title, cvss: v.cvss, severity: v.severity, risk: v.score.risk.toFixed(2), epss: v.epss, kev: v.kev ? "yes" : "no", status: v.status === "resolved" && v.resolution ? `Resolved (${RESOLUTION_LABEL[v.resolution]})` : STATUS_LABEL[v.status], assignee: v.assignee ?? "", lob: v.lob, remediation: v.caseId ? caseById.get(v.caseId)?.title ?? "" : "" });
+    if (tab === "vulnerabilities") {
+      const rows = selected.length ? findingRows.filter((r) => selected.includes(r.id)) : findingRows;
+      return rows.map((r) => ({ finding: r.f.id, asset: r.a?.displayName ?? r.f.assetId, source: r.f.source, detected: r.f.detectedAt.slice(0, 10), ...vrow(r.v) }));
+    }
+    const rows = selected.length ? vulnRows.filter((v) => selected.includes(v.id)) : vulnRows;
+    return rows.map((v) => ({ ...vrow(v), sources: v.sources.join("; "), assets: v.assetIds.length, first_seen: v.firstSeen.slice(0, 10) }));
+  };
+  const copyCsv = async () => {
+    const rows = csvRows();
+    if (!rows.length) { toast("Nothing to copy", "info"); return; }
+    const ok = await copyText(toCsv(rows));
+    toast(ok ? `Copied ${rows.length.toLocaleString()} rows as CSV` : "Clipboard is blocked in this frame", ok ? "copy" : "info");
+  };
+
+  /* ---------- filter options ---------- */
+  const sourceOpts = SOURCES.map((s) => ({ value: s, label: s, count: stats.bySource.get(s) ?? 0 }));
+  const lobOpts = lobs.map((l) => ({ value: l.name, label: l.name, count: scored.filter((v) => v.lob === l.name).length }));
+  const assigneeOpts = [{ value: "__none", label: "Unassigned" }, ...PEOPLE.map(([n, e]) => ({ value: e, label: n }))];
+  const setFilter = (k: keyof Filters) => (v: string[]) => { setF({ ...f, [k]: v }); setSelected([]); };
+
+  const tabCounts = { vulnerabilities: openFindings.length, unified: scored.length, prioritized: prioritizedAll.length, remediation: activeCases.length };
+  const rowsShown = tab === "vulnerabilities" ? findingRows.length : tab === "remediation" ? caseRows.length : vulnRows.length;
+
+  return (
+    <div className="page vx-page">
+      <PageHeader title="Vulnerabilities" actions={<>
+        <button className="btn" onClick={copyCsv}><Icon name="copy" size={15} />Copy as CSV</button>
+        <button className="btn" onClick={() => nav("/configure/risk")}><Icon name="sliders" size={15} />Risk settings</button>
+      </>} />
+
+      <div className="grid g4" data-tour="kpis">
+        <Kpi value={risk.toFixed(1)} label="Overall risk score" icon="hash" tone="neutral" editable onEdit={() => nav("/configure/risk")}
+          meta={<>Top-decile risk · threshold {cfg.threshold.toFixed(2)}</>} onClick={() => applyKpi("prioritized", {})} />
+        <Kpi value={unresolved.length.toLocaleString()} label="Unresolved vulnerabilities" icon="bell" tone="crit"
+          meta={<>{unresolved.filter((v) => v.kev).length} KEV-listed · {unresolved.filter((v) => !v.assignee).length} unassigned</>}
+          onClick={() => applyKpi("unified", { status: UNRESOLVED })} />
+        <Kpi value={stats.crit.toLocaleString()} label="Critical findings" icon="binoculars" tone="high"
+          meta={<>{stats.critPrio.toLocaleString()} prioritized · {stats.critNoPlan.toLocaleString()} without a plan</>}
+          onClick={() => applyKpi("vulnerabilities", { severity: ["Critical"], status: UNRESOLVED })} />
+        <Kpi value={activeCases.length.toLocaleString()} label="Active remediation cases" icon="folderOpen" tone="low"
+          meta={<>{activeCases.filter((c) => !c.ticketId).length} without a ticket · {activeCases.filter((c) => new Date(c.dueDate).getTime() < Date.now()).length} overdue</>}
+          onClick={() => applyKpi("remediation", { caseStatus: ["open", "awaiting_verification"] })} />
+      </div>
+
+      <section className="card vx-flow" data-tour="sankey">
+        <div className="vx-funnel-row" data-tour="funnel">
+          <div className="funnel">
+            <button className="vx-fstep" onClick={() => applyKpi("vulnerabilities", {})}><b>{compact(openFindings.length)}</b> raw findings</button>
+            <Icon name="chevronRight" size={14} className="chev" />
+            <button className="vx-fstep" onClick={() => applyKpi("unified", {})}><b>{compact(stats.sankey.instances)}</b> deduplicated <span className="faint">({compact(scored.length)} unique)</span></button>
+            <Icon name="chevronRight" size={14} className="chev" />
+            <button className="vx-fstep" onClick={() => applyKpi("prioritized", {})}><b>{compact(prioritizedAll.length)}</b> prioritized (risk ≥ {cfg.threshold.toFixed(2)})</button>
+            <Icon name="chevronRight" size={14} className="chev" />
+            <button className="vx-fstep" onClick={() => applyKpi("remediation", {})}><b>{activeCases.length}</b> remediation plans</button>
+          </div>
+          <div className="spacer" />
+          <button className="icon-btn sm" onClick={() => setSankeyOpen(!sankeyOpen)} aria-label={sankeyOpen ? "Hide chart" : "Show chart"} title={sankeyOpen ? "Hide chart" : "Show chart"}>
+            <Icon name={sankeyOpen ? "chevronUp" : "chevronDown"} size={16} />
+          </button>
+        </div>
+        {sankeyOpen && (
+          <div className="vx-flow-body">
+            <Sankey data={stats.sankey}
+              onSource={(s) => applyKpi("vulnerabilities", { source: [s] })}
+              onUnified={() => applyKpi("unified", {})}
+              onPrioritized={() => applyKpi("prioritized", {})}
+              onPlans={() => applyKpi("remediation", {})} />
+          </div>
+        )}
+      </section>
+
+      <div className="col" style={{ gap: 12 }}>
+        <div data-tour="tabs">
+          <Tabs value={tab} onChange={changeTab} tabs={[
+            { value: "vulnerabilities", label: "Vulnerabilities", count: compact(tabCounts.vulnerabilities) },
+            { value: "unified", label: "Unified", count: compact(tabCounts.unified) },
+            { value: "prioritized", label: "Prioritized", count: compact(tabCounts.prioritized) },
+            { value: "remediation", label: "Remediation", count: compact(tabCounts.remediation) },
+          ]} />
+        </div>
+
+        <div className="row wrap" data-tour="filters" style={{ gap: 8 }}>
+          <SearchInput value={f.search} onChange={(s) => setF({ ...f, search: s })} placeholder={tab === "remediation" ? "Search plans, products, tickets" : "Search CVE, title, product…"} />
+          {tab !== "remediation" ? (
+            <>
+              <FilterChip label="Source" options={sourceOpts} selected={f.source} onChange={setFilter("source")} />
+              <FilterChip label="CVSS" options={CVSS_BUCKETS} selected={f.cvss} onChange={setFilter("cvss")} />
+              <FilterChip label="Severity" options={["Critical", "High", "Medium", "Low"]} selected={f.severity} onChange={setFilter("severity")} />
+              <FilterChip label="Status" options={(Object.keys(STATUS_LABEL) as VulnStatus[]).map((s) => ({ value: s, label: STATUS_LABEL[s] }))} selected={f.status} onChange={setFilter("status")} />
+              <FilterChip label="KEV" single options={[{ value: "kev", label: "KEV listed" }, { value: "nokev", label: "Not KEV listed" }]} selected={f.kev} onChange={setFilter("kev")} />
+              <FilterChip label="Line of business" options={lobOpts} selected={f.lob} onChange={setFilter("lob")} />
+              <FilterChip label="Assignee" options={assigneeOpts} selected={f.assignee} onChange={setFilter("assignee")} searchable />
+            </>
+          ) : (
+            <>
+              <FilterChip label="Priority" options={["Critical", "High", "Medium", "Low"]} selected={f.priority} onChange={setFilter("priority")} />
+              <FilterChip label="Status" options={Object.entries(CASE_STATUS_LABEL).map(([value, label]) => ({ value, label }))} selected={f.caseStatus} onChange={setFilter("caseStatus")} />
+              <FilterChip label="Owner" options={[{ value: "__none", label: "No owner" }, ...PEOPLE.map(([n, e]) => ({ value: e, label: n }))]} selected={f.owner} onChange={setFilter("owner")} searchable />
+            </>
+          )}
+          {filtersActive && <button className="btn ghost" onClick={() => { setF(EMPTY); setSelected([]); }}><Icon name="x" size={14} />Clear filters</button>}
+          <div className="spacer" />
+          <span className="muted small">{rowsShown.toLocaleString()} {tab === "remediation" ? `plans${f.caseStatus.length ? "" : " · resolved hidden"}` : tab === "vulnerabilities" ? "findings" : "vulnerabilities"}</span>
+          {tab !== "remediation" && (
+            <Popover align="right" width={220} trigger={({ toggle }) => <button className="btn" onClick={toggle}><Icon name="columns" size={15} />Columns</button>}>
+              {allColDefs.filter((c) => c.key !== "title").map((c) => {
+                const on = !isHidden(c.key);
+                return (
+                  <button key={c.key} className="menu-item" onClick={() => {
+                    const base = hiddenCols.length ? hiddenCols : DEFAULT_HIDDEN;
+                    const next = on ? [...base, c.key] : base.filter((k) => k !== c.key);
+                    setHiddenCols(next.length ? next : ["__none"]);
+                  }}>
+                    <input type="checkbox" className="checkbox" readOnly checked={on} tabIndex={-1} />
+                    <span className="grow">{c.header}</span>
+                    {OPTIONAL.includes(c.key) && <span className="faint xs">extra</span>}
+                  </button>
+                );
+              })}
+            </Popover>
+          )}
+        </div>
+
+        {selected.length > 0 && tab !== "remediation" && (
+          <div className="bulkbar vx-bulk">
+            <span className="strong">{selected.length} selected</span>
+            <span style={{ opacity: 0.7 }} className="small">· {selection.vulnIds.length} vulnerabilit{selection.vulnIds.length === 1 ? "y" : "ies"} on {selection.assetIds.length} asset{selection.assetIds.length === 1 ? "" : "s"}</span>
+            <div className="spacer" />
+            <AssignPopover ids={selection.vulnIds} align="right" onDone={() => setSelected([])}>
+              {(toggle) => <button className="btn sm" onClick={toggle}><Icon name="user" size={14} />Assign</button>}
+            </AssignPopover>
+            <button className="btn sm" onClick={() => setStatusOpen(true)}><Icon name="refresh" size={14} />Change status</button>
+            <button className="btn sm" onClick={() => setTicket({ vulnIds: selection.vulnIds, assetIds: selection.assetIds })}><Icon name="ticket" size={14} />Create ticket</button>
+            <button className="btn sm" onClick={() => setExcOpen(true)}><Icon name="shieldCheck" size={14} />Request exception</button>
+            <button className="btn sm" onClick={copyCsv}><Icon name="copy" size={14} />Copy as CSV</button>
+            <button className="icon-btn sm" style={{ color: "inherit" }} onClick={() => setSelected([])} aria-label="Clear selection"><Icon name="x" size={14} /></button>
+          </div>
+        )}
+
+        <div data-tour="table">
+          {tab === "vulnerabilities" && (
+            <DataTable key="f" rows={findingRows} columns={withHidden(findingCols)} rowKey={(r) => r.id} onRowClick={(r) => setDrawer(r.v.id)}
+              selectable selected={selected} onSelectedChange={setSelected} initialSort={{ key: "risk", dir: "desc" }} pageSize={25} />
+          )}
+          {(tab === "unified" || tab === "prioritized") && (
+            <DataTable key={tab} rows={vulnRows} columns={withHidden(vulnCols)} rowKey={(v) => v.id} onRowClick={(v) => setDrawer(v.id)}
+              selectable selected={selected} onSelectedChange={setSelected} initialSort={{ key: "risk", dir: "desc" }} pageSize={25}
+              empty={tab === "prioritized" && !filtersActive ? <div className="empty"><div className="strong" style={{ color: "var(--ink)" }}>Nothing above the threshold</div><div>No unresolved vulnerability scores at or above {cfg.threshold.toFixed(2)}.</div></div> : undefined} />
+          )}
+          {tab === "remediation" && (
+            <DataTable key="r" rows={caseRows} columns={caseCols} rowKey={(c) => c.id} onRowClick={(c) => nav(`/remediation/cases/${c.id}`)}
+              initialSort={{ key: "rr", dir: "desc" }} pageSize={25} />
+          )}
+        </div>
+      </div>
+
+      <VulnDrawer vulnId={drawer} onClose={() => setDrawer(null)} />
+      <StatusModal open={statusOpen} onClose={() => setStatusOpen(false)} ids={selection.vulnIds} onDone={() => setSelected([])} />
+      <CreateExceptionModal open={excOpen} onClose={() => setExcOpen(false)} vulnIds={selection.vulnIds} onCreated={() => { toast("Exception requested", "shieldCheck"); setSelected([]); }} />
+      <CreateTicketModal open={!!ticket} onClose={() => setTicket(null)} caseId={ticket?.caseId} vulnIds={ticket?.vulnIds} assetIds={ticket?.assetIds}
+        defaultTitle={ticket?.title ?? (ticket?.vulnIds && ticket.vulnIds.length === 1 ? `Remediate ${vulnById.get(ticket.vulnIds[0])?.cve}` : ticket?.vulnIds ? `Remediate ${ticket.vulnIds.length} vulnerabilities` : undefined)}
+        onCreated={(t) => {
+          if (ticket?.vulnIds) linkTicket(t.id, ticket.vulnIds);
+          if (ticket?.caseId) casesSlice.set((l) => l.map((c) => (c.id === ticket.caseId && !c.ticketId ? { ...c, ticketId: t.id } : c)));
+          completeStep("ticket"); toast(`Ticket ${t.id} created`, "ticket"); setSelected([]);
+        }} />
+    </div>
+  );
+}
