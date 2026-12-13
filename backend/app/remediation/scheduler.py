@@ -1,4 +1,5 @@
-"""Background loops: the hourly deadline sweep and pulls, the integrations loop, and two loops
+"""Background loops: the hourly deadline sweep and pulls, the integrations loop, the
+threat-intel refresh loop, and two loops
 for the email channel (poll the reply mailbox, sweep overdue tickets) that are no-ops unless
 the email channel is active. Plain threading, no new dependency; each loop owns its DB
 session and never lets one bad iteration kill the loop."""
@@ -72,6 +73,24 @@ def _integrations(db) -> None:
             db.rollback()
 
 
+# How often the threat-intel loop wakes to check whether the refresh is due. The refresh
+# itself runs every intel_refresh_interval_hours (Exploitability settings, default 24 h).
+INTEL_TICK_SECONDS = 600
+
+
+def _intel_refresh(db) -> None:
+    """Scheduled threat-intel refresh (CISA KEV, EPSS, NVD CVSS) and a rescore of the open
+    vulnerabilities whose intel moved - see app/prioritization/intel_refresh.py. Its own loop:
+    a run can take several minutes (NVD's rate limit) and must not hold up the hourly or the
+    integrations steps. Does nothing while PUBLIC_INTEL_OFFLINE is set."""
+    from app import net_guard
+    from app.prioritization.intel_refresh import refresh_if_due
+
+    if net_guard.offline():
+        return
+    refresh_if_due(db, session_factory=SessionLocal)
+
+
 def _when_email_channel(work):
     """Wraps an email-channel loop body so it only runs while the effective remediation
     channel is "email". The channel is a runtime setting (Jira settings page, DB value over
@@ -97,6 +116,7 @@ def start_scheduler() -> None:
     specs = [
         (settings.remediation_sweep_interval_seconds, _periodic),
         (INTEGRATIONS_TICK_SECONDS, _integrations),
+        (INTEL_TICK_SECONDS, _intel_refresh),
         (settings.remediation_ingest_interval_seconds,
          _when_email_channel(lambda db: run_ingest(db, get_mailbox_reader()))),
         (settings.remediation_sweep_interval_seconds, _when_email_channel(lambda db: sweep_reminders(db))),

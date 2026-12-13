@@ -23,8 +23,9 @@ def _run(monkeypatch, channel: str) -> int:
 def test_every_loop_starts_whatever_the_env_channel(monkeypatch):
     # The channel is a runtime setting (DB over env), so the two email loops always start and
     # decide on each tick whether to work - see test_email_loops_follow_the_runtime_channel.
-    assert _run(monkeypatch, "jira") == 4
-    assert _run(monkeypatch, "email") == 4
+    # Five: hourly sweep, integrations, threat-intel refresh, and the two email loops.
+    assert _run(monkeypatch, "jira") == 5
+    assert _run(monkeypatch, "email") == 5
 
 
 def test_email_loops_follow_the_runtime_channel(db):

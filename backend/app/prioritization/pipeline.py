@@ -831,6 +831,14 @@ def score_dedup_key(
     is_kev = is_kev or cs.is_cisa_kev
     if max_cvss_v3 is None and cs.base_score is not None:
         max_cvss_v3 = cs.base_score
+    # Neither the scanner nor CrowdStrike gave a CVSS: NVD's base score (cached; the scheduled
+    # intel refresh fetches it for CVEs still missing one) is the next best thing - better
+    # than falling back to the scanner's severity word.
+    if max_cvss_v3 is None:
+        max_cvss_v3 = max(
+            (e.cvss_v3_score for e in enrichment.values() if e.cvss_v3_score is not None),
+            default=None,
+        )
     if cs.has_data and (cs.exploit_status or 0) >= EXPLOIT_AVAILABLE or cs_telecom_actors:
         evidence_cve_count = max(evidence_cve_count, 1)
 
@@ -1258,6 +1266,7 @@ def _score_one_key(
     tiers: dict,
     scoring_config: dict,
     criticality_rules: dict,
+    open_only: bool = False,
 ) -> bool:
     """Score one dedup_key on this worker's OWN session, and commit it.
 
@@ -1267,11 +1276,7 @@ def _score_one_key(
     """
     db = session_factory()
     try:
-        groups = (
-            db.query(VulnerabilityGroup)
-            .filter(VulnerabilityGroup.dedup_key == dedup_key)
-            .all()
-        )
+        groups = _groups_for_key(db, dedup_key, open_only)
         if not groups:
             return True
         result = score_dedup_key(
@@ -1295,6 +1300,17 @@ def _score_one_key(
         return False
     finally:
         db.close()
+
+
+def _groups_for_key(db: Session, dedup_key: str, open_only: bool) -> list[VulnerabilityGroup]:
+    """The groups sharing a dedup_key; with open_only, resolved ones are left out, so a
+    rescore triggered by new threat intel never rewrites the record of a closed finding."""
+    query = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.dedup_key == dedup_key)
+    if open_only:
+        from app.models.solution_status import RESOLVED
+
+        query = query.filter(VulnerabilityGroup.solution_status != RESOLVED)
+    return query.all()
 
 
 SCORING_PROGRESS_KEY = "scoring_progress"
@@ -1346,6 +1362,7 @@ def prioritize_dedup_keys(
     max_workers: int | None = None,
     label: str = "Scoring vulnerabilities",
     enrich: bool = True,
+    open_only: bool = False,
 ) -> bool:
     """Scores every VulnerabilityGroup sharing each dedup_key, writing the same
     priority/tags onto all of them (they represent one vulnerability across LOBs/owners).
@@ -1358,6 +1375,9 @@ def prioritize_dedup_keys(
     once per dedup_key so a long run can be stopped from the UI - see
     app/api/routes/vulnerability_groups.py's /reprioritize/stop. Returns False if stopped
     early, True if it ran to completion.
+
+    open_only=True scores and writes only the groups that are not resolved (the threat-intel
+    refresh: new KEV/EPSS/CVSS facts change the priority of open work, not of closed history).
     """
     ai_config: dict = {}  # no model is consulted; kept for the worker signatures
     tiers = get_prioritization_tiers(db)
@@ -1375,7 +1395,8 @@ def prioritize_dedup_keys(
     # sequential. Callers inside a request (rebuild-groups, scan upload) take this path.
     if session_factory is None or workers == 1:
         return _prioritize_sequentially(
-            db, dedup_keys, ai_config, tiers, scoring_config, criticality_rules, progress_cb
+            db, dedup_keys, ai_config, tiers, scoring_config, criticality_rules, progress_cb,
+            open_only=open_only,
         )
 
     writer = _ProgressWriter(session_factory, label, total)
@@ -1403,6 +1424,7 @@ def prioritize_dedup_keys(
                     tiers,
                     scoring_config,
                     criticality_rules,
+                    open_only,
                 )
             ] = dedup_key
 
@@ -1436,6 +1458,7 @@ def _prioritize_sequentially(
     scoring_config: dict,
     criticality_rules: dict,
     progress_cb: Callable[[int, int], None] | None,
+    open_only: bool = False,
 ) -> bool:
     """The original one-at-a-time path, kept for in-request callers that have no session
     factory to hand and for `ai_scoring_workers = 1`."""
@@ -1445,11 +1468,7 @@ def _prioritize_sequentially(
             logger.info("Prioritization cancelled after %d/%d dedup_key(s)", done - 1, total)
             return False
 
-        groups = (
-            db.query(VulnerabilityGroup)
-            .filter(VulnerabilityGroup.dedup_key == dedup_key)
-            .all()
-        )
+        groups = _groups_for_key(db, dedup_key, open_only)
         if groups:
             result = score_dedup_key(
                 db,
@@ -1601,18 +1620,34 @@ def score_unscored(db: Session, session_factory: Callable[[], Session] | None = 
     return len(keys)
 
 
-def rescore_for_cves(db: Session, cve_ids: set[str], session_factory: Callable[[], Session] | None = None) -> int:
+def rescore_for_cves(
+    db: Session,
+    cve_ids: set[str],
+    session_factory: Callable[[], Session] | None = None,
+    *,
+    open_only: bool = False,
+    label: str = "Rescoring after CrowdStrike sync",
+    enrich: bool = True,
+) -> int:
     """Rescores the vulnerabilities carrying any of these CVEs - after a CrowdStrike sync
-    brought new ratings for them. Returns how many dedup keys were rescored."""
+    brought new ratings for them, or a threat-intel refresh moved their KEV status / EPSS /
+    CVSS (open_only=True: resolved vulnerabilities are left as they are). Returns how many
+    dedup keys were rescored."""
     wanted = {c.upper() for c in cve_ids}
     if not wanted:
         return 0
+    query = db.query(VulnerabilityGroup.dedup_key, VulnerabilityGroup.cve_list)
+    if open_only:
+        from app.models.solution_status import RESOLVED
+
+        query = query.filter(VulnerabilityGroup.solution_status != RESOLVED)
     keys = {
-        key for key, cves in db.query(VulnerabilityGroup.dedup_key, VulnerabilityGroup.cve_list).all()
+        key for key, cves in query.all()
         if any((c or "").upper() in wanted for c in (cves or []))
     }
     if keys:
-        prioritize_dedup_keys(db, keys, session_factory=session_factory, label="Rescoring after CrowdStrike sync")
+        prioritize_dedup_keys(db, keys, session_factory=session_factory, label=label,
+                              enrich=enrich, open_only=open_only)
     return len(keys)
 
 

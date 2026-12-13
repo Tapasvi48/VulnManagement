@@ -79,7 +79,8 @@ def _fail_interrupted_jobs(db) -> None:
             set_setting(db, REPRIORITIZE_PROGRESS_KEY, reprio)
             logger.warning("Marked interrupted reprioritize-all run as failed")
 
-        for key in ("tenable_sc_sync_state", "servicenow_sync_state", "crowdstrike_ingest_state"):
+        for key in ("tenable_sc_sync_state", "servicenow_sync_state", "crowdstrike_ingest_state",
+                    "intel_refresh_progress"):
             row = db.get(AppSetting, key)
             if row is not None and row.value and row.value.get("status") == "running":
                 row.value = {**row.value, "status": "failed", "finished_at": now,
@@ -363,6 +364,8 @@ app.include_router(cves.router)
 app.include_router(jira_settings.router)
 app.include_router(servicenow.router)
 app.include_router(teams.router)
+from app.api.routes import intel as _intel_routes  # noqa: E402
+app.include_router(_intel_routes.router)
 
 
 from fastapi import Depends  # noqa: E402

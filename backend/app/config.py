@@ -45,6 +45,11 @@ class Settings(BaseSettings):
         "https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json"
     )
     kev_cache_ttl_hours: float = 24.0
+    # Scheduled threat-intel refresh (app/prioritization/intel_refresh.py): every N hours pull
+    # CISA KEV, EPSS for every CVE on an open vulnerability and missing NVD CVSS, then rescore
+    # the open vulnerabilities whose KEV status / EPSS / CVSS moved. 0 turns the schedule off
+    # (a manual refresh from the console still works).
+    intel_refresh_interval_hours: float = 24.0
     osv_api_base: str = "https://api.osv.dev/v1/vulns"
 
     # --- Exploit intelligence feeds ---------------------------------------

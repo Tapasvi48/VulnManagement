@@ -9,7 +9,7 @@ export const SETTINGS_PAGES: Record<string, string> = {
   risk: "Risk configuration", jira: "Jira status mapping", sla: "SLA policy", "sop-rules": "SOP rules", "unified-rules": "Unified rules",
   "node-types": "Node types", ownership: "Org units & alert workflows", contacts: "Contacts", "contact-types": "Contact types",
   "email-templates": "Email templates", "email-log": "Sent mail log", "template-fields": "Template fields", users: "Users & roles", notifications: "Notifications",
-  "notification-center": "Notification center",
+  "notification-center": "Notification center", "intel-feeds": "Threat intel feeds",
 };
 
 /**

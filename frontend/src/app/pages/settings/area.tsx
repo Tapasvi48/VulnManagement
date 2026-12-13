@@ -16,6 +16,7 @@ import { UnifiedRulesPage } from "./UnifiedRulesPage";
 import { NotificationCenterPage } from "./NotificationCenterPage";
 import { EmailLogPage } from "./EmailLogPage";
 import { NodeTypesPage } from "./NodeTypesPage";
+import { IntelFeedsPage } from "./IntelFeedsPage";
 import { isLive, liveDataSlice } from "../../live/sync";
 import { LiveJiraPage, LiveNodeTypesPage, LiveRiskPage, LiveSlaPage, LiveSopPage, LiveUsersPage } from "../../live/SettingsPages";
 import type { ReactElement } from "react";
@@ -59,6 +60,7 @@ function SettingsSubnav() {
         { label: "SOP rules", to: "/configure/sop-rules", icon: "list", count: sop },
         { label: "Unified rules", to: "/configure/unified-rules", icon: "layers" },
         { label: "Node types", to: "/configure/node-types", icon: "server", count: newTypes ? `${newTypes} ${isLive() ? "unmatched" : "new"}` : undefined },
+        { label: "Threat intel feeds", to: "/configure/intel-feeds", icon: "shield" },
       ] },
       { label: "Ownership", items: [
         { label: "Org units & alert workflows", to: "/configure/ownership", icon: "building", count: unowned ? `${unowned} unowned` : undefined },
@@ -98,6 +100,7 @@ export const area: Area = {
       <Route path="/configure/notification-center" element={<NotificationCenterPage />} />
       <Route path="/configure/email-log" element={<EmailLogPage />} />
       <Route path="/configure/node-types" element={<Pick live={<LiveNodeTypesPage />} demo={<NodeTypesPage />} />} />
+      <Route path="/configure/intel-feeds" element={<IntelFeedsPage />} />
       <Route path="/configure/template-fields" element={<TemplateFieldsPage />} />
       <Route path="/configure/contacts" element={<ContactsPage />} />
       <Route path="/configure/contact-types" element={<ContactTypesPage />} />

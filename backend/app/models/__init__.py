@@ -15,6 +15,7 @@ from app.models.threat_intel import (
     EpssCache,
     ExploitRef,
     GreyNoiseCache,
+    IntelFeedStatus,
     IntelLookup,
     KevEntry,
 )
@@ -48,6 +49,7 @@ __all__ = [
     "ExploitRef",
     "GreyNoiseCache",
     "IntelLookup",
+    "IntelFeedStatus",
     "NotificationLog",
     "LineOfBusiness",
     "InventoryImport",

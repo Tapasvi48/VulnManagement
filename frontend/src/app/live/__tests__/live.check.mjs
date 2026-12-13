@@ -528,6 +528,19 @@ check("Jira status mapping: save round-trips (no token sent)", async () => {
   eq(saved.token.configured, j.token.configured, "token untouched");
 });
 
+/* ================================================================ threat-intel feeds */
+check("threat intel feeds: status shape, job poll, refresh interval round-trips", async () => {
+  const s = await api.intel.status();
+  eq(s.feeds.map((f) => f.feed).join(","), "cisa_kev,epss,nvd", "feeds");
+  assert(s.feeds.every((f) => typeof f.cached_count === "number" && typeof f.ok === "boolean"), "feed fields");
+  assert(["idle", "running", "complete", "failed"].includes(s.job.status), `job status ${s.job.status}`);
+  eq((await api.intel.refreshStatus()).status, s.job.status, "refresh/status = status.job");
+  const before = s.interval_hours;
+  eq((await api.intel.setInterval(before === 12 ? 6 : 12)).intel_refresh_interval_hours, before === 12 ? 6 : 12, "interval saved");
+  await api.intel.setInterval(before);
+  eq((await api.intel.status()).interval_hours, before, "interval restored");
+});
+
 /* ================================================================ dashboard */
 check("dashboard and trend numbers", async () => {
   const d = sync.liveDataSlice.get();
@@ -581,7 +594,7 @@ function routePaths() {
     `/assets/smart-classes/${first(assetsData, "smartClassesSlice")}`,
     "/lobs", ...["overview", "vulnerabilities", "assets", "contacts", "uploads", "mapping"].map((tb) => `/lobs/${lob.id}?tab=${tb}`), "/lobs/unknown",
     ...["", "/risk", "/sla", "/sop-rules", "/node-types", "/node-criticality", "/jira", "/users", "/contacts", "/contact-types", "/email-log", "/email-templates",
-      "/notification-center", "/notifications", "/ownership", "/template-fields", "/unified-rules"].map((x) => `/configure${x}`),
+      "/notification-center", "/notifications", "/ownership", "/template-fields", "/unified-rules", "/intel-feeds"].map((x) => `/configure${x}`),
     "/integrations", `/integrations/${first(platformData, "integrationsSlice")}`, "/compliance", `/compliance/${first(platformData, "frameworksSlice")}`,
     "/attack-surface", "/alerts", "/alerts/rules", "/ai-asm", "/onboarding",
     "/insights", `/insights/${first(insightsData, "dashboardsSlice")}`,

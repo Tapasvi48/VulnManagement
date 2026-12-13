@@ -39,6 +39,7 @@ _DEFAULTS = {
     "circl_cache_ttl_hours": "circl_cache_ttl_hours",
     "epss_cache_ttl_hours": "epss_cache_ttl_hours",
     "kev_cache_ttl_hours": "kev_cache_ttl_hours",
+    "intel_refresh_interval_hours": "intel_refresh_interval_hours",
     "exploit_ref_cache_ttl_hours": "exploit_ref_cache_ttl_hours",
     "greynoise_cache_ttl_hours": "greynoise_cache_ttl_hours",
     "github_poc_cache_ttl_hours": "github_poc_cache_ttl_hours",
@@ -367,6 +368,9 @@ EXPLOIT_INTEL_TTL_KEYS = (
     "poc_ref_cache_ttl_hours",
     "nvd_cache_ttl_hours",
     "circl_cache_ttl_hours",
+    # Not a cache TTL, but the same kind of value (hours, >= 0, float) on the same page: how
+    # often the scheduled threat-intel refresh runs. 0 = off.
+    "intel_refresh_interval_hours",
 )
 EXPLOIT_INTEL_SECRET_KEYS = (
     "vulncheck_api_key",

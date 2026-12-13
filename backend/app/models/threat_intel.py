@@ -1,6 +1,6 @@
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Float, String, func
+from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -99,6 +99,9 @@ class CveEnrichment(Base):
     cve_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     cvss_v3_score: Mapped[float | None] = mapped_column(Float, nullable=True)
     cvss_v3_vector: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    # Which CVSS version cvss_v3_score/cvss_v3_vector hold: "3.1", "3.0", or "2.0" when NVD
+    # only has a v2 metric (older CVEs). Null when NVD has no metric at all yet.
+    cvss_version: Mapped[str | None] = mapped_column(String(8), nullable=True)
     # e.g. ["CWE-89", "CWE-20"] - the weakness classes NVD assigns. Empty when NVD lists none
     # (some CVEs carry only NVD-CWE-noinfo).
     cwe_ids: Mapped[list] = mapped_column(JSONB, default=list)
@@ -215,3 +218,25 @@ class CrowdStrikeLookup(Base):
     cve_id: Mapped[str] = mapped_column(String(32), primary_key=True)
     checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), index=True)
     found: Mapped[bool] = mapped_column(Boolean, default=False)
+
+
+class IntelFeedStatus(Base):
+    """One row per public threat-intel feed the scheduled intel refresh pulls (CISA KEV,
+    FIRST EPSS, NVD CVSS): when it was last tried, when it last worked, the error of the last
+    failed try, how many items the feed returned, and what the refresh changed (CVEs whose
+    KEV status / EPSS / CVSS moved and the open vulnerabilities rescored because of them).
+    Written by app/prioritization/intel_refresh.py, read by GET /api/intel/status."""
+
+    __tablename__ = "intel_feed_status"
+
+    feed: Mapped[str] = mapped_column(String(32), primary_key=True)
+    last_attempt_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_success_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Error text of the most recent attempt; null when that attempt worked.
+    last_error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Items the feed returned on the last successful pull (KEV catalog size, EPSS scores
+    # received, NVD records fetched).
+    item_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cves_changed: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    vulns_rescored: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)

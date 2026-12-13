@@ -11,19 +11,23 @@ each gap gets a reply under it.
 >
 > **2026-12-13:** migration 0044 (ticket `organization`) - run `alembic upgrade head` (already
 > applied to `vuln_platform`) and restart any API started before it to get `organization`.
+>
+> **2026-12-13:** migration 0045 (`intel_feed_status`, `cve_enrichment.cvss_version`) for the
+> scheduled threat-intel refresh - already applied to `vuln_platform`; restart the API to get
+> `/api/intel/*` (see **Threat intel** below).
 
 ## Running it
 
 ```bash
 cd backend
 export DATABASE_URL="postgresql+psycopg://vuln:vuln@127.0.0.1:5432/vuln_platform"
-alembic upgrade head                      # head is 0044
+alembic upgrade head                      # head is 0045
 export PUBLIC_INTEL_OFFLINE=1             # no NVD/EPSS/KEV/CIRCL calls - cached intel only
 DEMO_ADMIN_PASSWORD='choose-one' python scripts/seed_demo.py
 uvicorn app.main:app --port 8000
 ```
 
-Tests (`backend/`): `DATABASE_URL=... python -m pytest -q` - 411 passing on 2026-12-13. They run on
+Tests (`backend/`): `DATABASE_URL=... python -m pytest -q` - 438 passing on 2026-12-13. They run on
 their own `vuln_platform_test` database (or `TEST_DATABASE_URL`), never on the one above. The
 seed -> score -> prioritized list -> exception -> ticket -> dashboard path is
 `tests/test_console_backend.py::test_demo_seed_to_dashboard_end_to_end`.
@@ -159,6 +163,68 @@ several LOBs (`lob` null) are hidden from scoped users. (`app/db/lob_scope.py`)
   0.08 s (`test_console_gaps.py`).
 - Partner portal could only see tickets whose assignee was the organization name; tickets now
   have an `organization` (migration 0044), so the assignee can stay the internal owner.
+
+## Threat intel
+
+The public feeds behind the score - CISA KEV, FIRST EPSS, NVD CVSS (and CIRCL references) - are
+cached locally (`kev_entry`, `epss_cache`, `cve_enrichment`, `circl_cache`). Until now they were
+only refreshed when a vulnerability was scored, so an existing open vulnerability did not move
+when CISA listed its CVE or its EPSS jumped. Now (`app/prioritization/intel_refresh.py`):
+
+**Scheduled refresh** - its own scheduler loop (`app/remediation/scheduler.py`, wakes every
+10 min, runs when due), every `intel_refresh_interval_hours` (default 24, 0 = off; editable on
+`PUT /api/exploit-intel/settings` and in the console). One run:
+
+1. CISA KEV - whole catalog, TTL ignored; mirror synced (adds, and drops delisted CVEs; a
+   download with < 90 % of the cached count is rejected as truncated and the cache kept).
+2. EPSS - every CVE on an open (not resolved) vulnerability, 100 per request, following the
+   API's `total`/`offset` pages.
+3. NVD - CVEs on open vulnerabilities that still have no CVSS (no row, or a "no metric yet"
+   row older than `nvd_cache_ttl_hours`); v3.1 (Primary first) > v3.0 > v2 (stored with
+   `cvss_version`). Paced to NVD's limit: 50 CVEs/run keyless, 500 with `nvd_api_key`; 403/429/503
+   or three connection failures stop the step, the rest waits for the next run.
+4. Rescore **only open vulnerabilities** carrying a CVE whose KEV status changed, whose EPSS
+   moved >= 0.05 or crossed `EPSS_HIGH` (0.10), or whose NVD CVSS changed
+   (`rescore_for_cves(..., open_only=True)`; resolved groups sharing the dedup key are not
+   rewritten).
+5. Teams watch runs at once (forced), so a vulnerability newly KEV-listed is announced now.
+
+A failing feed keeps its cache, records the error and does not stop the other feeds.
+`PUBLIC_INTEL_OFFLINE=1`: the refresh does nothing (no request, no status row, no rescore) and
+`POST /api/intel/refresh` answers 409.
+
+Scoring change: when neither the scanner nor CrowdStrike gives a CVSS, the cached NVD base score
+is used (before falling back to the scanner's severity word). The scoring path's own KEV pull
+now keys its 24 h TTL on the last *successful* pull (it re-downloaded on every call once CISA
+had added nothing for a day) and waits 15 min after a failed one.
+
+**API**
+
+| What | Where |
+|---|---|
+| Per feed (`cisa_kev`, `epss`, `nvd`): `last_attempt_at`, `last_success_at`, `age_hours`, `ok`, `last_error`, `item_count`, `cached_count`, `cves_changed`, `vulns_rescored`, `duration_seconds`; plus `offline`, `interval_hours`, `next_run_at`, `job` | `GET /api/intel/status` |
+| Start a refresh in the background (admin; 409 while one runs or offline); returns the job, 202 | `POST /api/intel/refresh` |
+| Poll the job: `status` idle/running/complete/failed, `phase`, `trigger`, `summary` (`kev_changed`, `epss_changed`, `nvd_changed`, `cves_changed`, `vulns_rescored`) | `GET /api/intel/refresh/status` |
+| `intel_refresh_interval_hours` (0-168), `nvd_cache_ttl_hours` | `GET/PUT /api/exploit-intel/settings` |
+
+Errors are stored without URLs or keys (`HTTP 503 server error from www.cisa.gov`,
+`ConnectError: cannot reach api.first.org`). A partial run (some EPSS batches failed, NVD
+throttled) counts as a success with a note in `last_error`. On this sandbox the three hosts are
+blocked by the proxy, so `vuln_platform` currently shows each feed's last pull as failed with
+`ProxyError`; the cached seed intel is unchanged.
+
+**Console:** Settings -> Vulnerability management -> **Threat intel feeds**
+(`/configure/intel-feeds`, `frontend/src/app/pages/settings/IntelFeedsPage.tsx`, adapters
+`api.intel.*` in `frontend/src/app/live/api.ts`): per-feed status, age, items, changes, errors,
+"Refresh now" with step progress (polls every 2 s while running, 30 s otherwise), and the
+interval. Demo mode shows sample status and simulates a refresh.
+
+**Tests:** `backend/tests/test_intel_feeds.py` (26) - real-shaped KEV / EPSS (paged, batched) /
+NVD 2.0 (v3.1, v3.0, v2, missing metrics) / CIRCL payloads through `httpx.MockTransport`;
+429/5xx/connection errors keep the cache and record the error; the refresh rescores exactly the
+affected open vulnerabilities (newly KEV-listed -> Critical on a 9/10 node; unaffected and
+resolved ones untouched); EPSS jump / threshold crossing and new NVD CVSS trigger a rescore;
+Teams announces the new KEV match; offline does nothing; schedule, API and admin check.
 
 ## Gaps found by the console
 

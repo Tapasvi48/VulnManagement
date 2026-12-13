@@ -223,3 +223,52 @@ export const portal = {
 };
 
 export type ApiFindingT = ApiFinding;
+
+/* ------------------------------------------------------------------ threat-intel feeds */
+/** One public feed the scheduled intel refresh pulls (GET /api/intel/status). */
+export interface IntelFeedStatus {
+  feed: "cisa_kev" | "epss" | "nvd" | string;
+  label: string;
+  description: string;
+  last_attempt_at: string | null;
+  last_success_at: string | null;
+  /** Hours since the last successful pull; null when it never worked. */
+  age_hours: number | null;
+  last_error: string | null;
+  /** The latest attempt worked (it may still carry a partial-failure note in last_error). */
+  ok: boolean;
+  /** Items the feed returned on its last successful pull. */
+  item_count: number;
+  /** Rows held in the local cache behind the feed. */
+  cached_count: number;
+  cves_changed: number;
+  vulns_rescored: number;
+  duration_seconds: number | null;
+}
+/** The refresh job, polled like the reprioritize job. status: idle (never ran) | running | complete | failed. */
+export interface IntelRefreshJob {
+  status: "idle" | "running" | "complete" | "failed" | string;
+  trigger: "manual" | "scheduled" | null;
+  phase: string | null;
+  started_at: string | null;
+  finished_at: string | null;
+  updated_at: string | null;
+  error: string | null;
+  open_cves: number | null;
+  summary: { open_cves?: number; kev_changed?: string[]; epss_changed?: number; nvd_changed?: number; cves_changed?: number; vulns_rescored?: number } | null;
+}
+export interface IntelStatus {
+  offline: boolean;
+  interval_hours: number;
+  next_run_at: string | null;
+  job: IntelRefreshJob;
+  feeds: IntelFeedStatus[];
+}
+export const intel = {
+  status: () => get<IntelStatus>("/api/intel/status"),
+  /** Admin only. Starts a refresh in the background; 409 while one runs or when public intel is offline. */
+  refresh: () => call<IntelRefreshJob>("POST", "/api/intel/refresh"),
+  refreshStatus: () => get<IntelRefreshJob>("/api/intel/refresh/status"),
+  /** Hours between scheduled refreshes (0 = off); stored with the exploit-intel feed settings. */
+  setInterval: (hours: number) => call<{ intel_refresh_interval_hours: number }>("PUT", "/api/exploit-intel/settings", { body: { intel_refresh_interval_hours: hours } }),
+};
