@@ -5,7 +5,8 @@ import { Icon } from "../../ui/icons";
 import { LOBS_SEED } from "../../data/core";
 import { useColl, telcoClassify, TELCO, lobName, isOpen, type EaPort, type TelcoRule } from "../../data/easm";
 import { EaFrame } from "./frame";
-import { RiskMeter, LobTag, Cell, ESelect, CopyMenu, ChipX, agoShort, openHost, hostLob, fmtN, IpLink, Sev, BarList } from "./common";
+import { BrandIcon } from "../../ui/brands";
+import { RiskMeter, LobTag, Cell, ESelect, CopyMenu, ChipX, agoShort, openHost, hostLob, fmtN, IpLink, Sev, BarList, Brand, vendorOf } from "./common";
 
 type Tab = "all" | "telecom" | "ports";
 
@@ -44,7 +45,7 @@ export function ServicesPage() {
   const cols: Column<EaPort>[] = [
     { key: "ip", header: "Host", sort: (p) => p.ip, width: 200, render: (p) => <Cell sub={hmap.get(p.hostId)?.hostname || undefined}><IpLink host={p.hostId} ip={p.ip} /></Cell> },
     { key: "port", header: "Port", sort: (p) => p.port, render: (p) => <span className="mono">{p.port}<span className="faint">/{p.proto}</span></span> },
-    { key: "svc", header: "Service", sort: (p) => p.service, width: 260, render: (p) => { const t = telcoClassify(p.port, p.proto, p.service, p.product, p.title); return <Cell sub={p.banner || p.title} title={`${p.service} ${p.product} ${p.version}`}><span className="row" style={{ gap: 6 }}>{t && <span className="ea-pill bad" style={{ height: 18 }} title={t.risk}><Icon name="wifi" size={11} />{t.short}</span>}<b>{p.service}</b><span className="small">{p.product} <span className="mono">{p.version}</span></span>{p.tls && <Icon name="lock" size={12} style={{ color: "var(--ink-3)" }} />}</span></Cell>; } },
+    { key: "svc", header: "Service", sort: (p) => p.service, width: 260, render: (p) => { const t = telcoClassify(p.port, p.proto, p.service, p.product, p.title); return <Cell sub={p.banner || p.title} title={`${p.service} ${p.product} ${p.version}`}><span className="row" style={{ gap: 6 }}>{t && <span className="ea-pill bad" style={{ height: 18 }} title={t.risk}><Icon name="wifi" size={11} />{t.short}</span>}<b>{p.service}</b><span className="small row" style={{ gap: 4, minWidth: 0 }}>{vendorOf(p.product, p.title) && <BrandIcon name={vendorOf(p.product, p.title)!} size={13} />}<span className="ellipsis">{p.product} <span className="mono">{p.version}</span></span></span>{p.tls && <Icon name="lock" size={12} style={{ color: "var(--ink-3)" }} />}</span></Cell>; } },
     { key: "risk", header: "Risk", sort: (p) => p.risk, render: (p) => <RiskMeter v={p.risk} /> },
     { key: "find", header: "Findings", align: "right", sort: (p) => fcount.get(`${p.hostId}|${p.port}`) ?? 0, render: (p) => { const n = fcount.get(`${p.hostId}|${p.port}`) ?? 0; return n ? <span className="mono" style={{ color: "var(--high)" }}>{n}</span> : <span className="faint">—</span>; } },
     { key: "lob", header: "LOB", sort: (p) => lobName(lobOf(p)), render: (p) => <LobTag id={lobOf(p)} /> },
@@ -118,7 +119,7 @@ function ByPort({ ports, onPick }: { ports: EaPort[]; onPick: (port: number) => 
           <tr key={`${x.port}/${x.proto}`} style={{ cursor: "pointer" }} onClick={() => onPick(x.port)}><td><span className="mono">{x.port}<span className="faint">/{x.proto}</span></span>{t && <span className="ea-pill bad" style={{ height: 18, marginLeft: 6 }}>{t.short}</span>}</td><td className="mono" style={{ textAlign: "right" }}>{x.n}</td>
             <td className="small ellipsis" style={{ maxWidth: 320 }}>{[...x.svc.entries()].sort((a, b) => b[1] - a[1]).slice(0, 3).map(([k, v]) => `${k} (${v})`).join(", ")}</td><td style={{ textAlign: "right" }}><RiskMeter v={x.max} /></td></tr>); })}</tbody></table></div>
       <Card title="Products seen">
-        <BarList rows={prods.map(([k, v]) => ({ label: k, value: v, color: "var(--accent)" }))} />
+        <BarList rows={prods.map(([k, v]) => ({ label: <Brand name={vendorOf(k)}>{k}</Brand>, title: k, value: v, color: "var(--accent)" }))} />
       </Card>
     </div>
   );

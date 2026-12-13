@@ -133,31 +133,49 @@ export const unifiedRulesSlice = createSlice<UnifiedRule[]>("unifiedRules", () =
   { id: "ur-3", name: "Per host (no collapse)", description: "Keep one row per plugin per asset. Useful for audits.", scope: "all", keys: ["plugin", "asset"], enabled: false, order: 3, updatedAt: iso(90) },
 ]);
 
-/* ---------------------------------------------------------------- node criticality */
-export type CritField = "nodeType" | "oem" | "lob" | "kind" | "environment" | "region";
-export const CRIT_FIELDS: { value: CritField; label: string }[] = [
-  { value: "nodeType", label: "Node type" }, { value: "oem", label: "OEM" }, { value: "lob", label: "Line of business" },
-  { value: "kind", label: "Asset kind" }, { value: "environment", label: "Environment" }, { value: "region", label: "Region" },
+/* ---------------------------------------------------------------- vendor & site adjustments
+ * Part of the node type business-impact model: a few cross-cutting adjustments that multiply the node
+ * type's weight for every asset of one vendor, at one site or on one platform. They replace the former
+ * free-form "advanced weight rules" (the enabled ones were carried over unchanged, so scores stay the same).
+ */
+export type AdjustmentKind = "vendor" | "site" | "platform";
+export const ADJUSTMENT_KINDS: { value: AdjustmentKind; label: string; field: "oem" | "region" | "kind"; hint: string }[] = [
+  { value: "vendor", label: "Vendor (OEM)", field: "oem", hint: "Supply-chain programmes, e.g. a high-risk vendor under the 5G security toolbox, or concentration on one vendor" },
+  { value: "site", label: "Site / region", field: "region", hint: "Data-residency or physical-site obligations, e.g. EU subscriber data held in one data centre" },
+  { value: "platform", label: "Platform", field: "kind", hint: "How the asset runs, e.g. immutable container hosts rebuilt on every deploy" },
 ];
-export interface NodeCriticalityRule { id: string; field: CritField; value: string; weight: number; note: string; enabled: boolean; updatedAt: string }
-// Advanced weight rules refine the node type's business weight for one inventory value. Levels and
-// per-node-type weights live in the node type registry below; these seeds only cover cross-cutting values.
-export const nodeCriticalitySlice = createSlice<NodeCriticalityRule[]>("nodeCriticality.v3", () => [
-  { id: "nc-1", field: "oem", value: "Huawei", weight: 1.15, note: "Restricted-vendor monitoring programme", enabled: true, updatedAt: iso(25) },
-  { id: "nc-2", field: "oem", value: "Ericsson", weight: 1.05, note: "Largest share of the packet core: one advisory hits many nodes", enabled: true, updatedAt: iso(25) },
-  { id: "nc-3", field: "region", value: "dc-frankfurt", weight: 1.05, note: "EU subscriber data residency (GDPR)", enabled: true, updatedAt: iso(32) },
-  { id: "nc-4", field: "kind", value: "container-host", weight: 0.9, note: "Immutable nodes, replaced on every deploy", enabled: true, updatedAt: iso(18) },
-  { id: "nc-5", field: "nodeType", value: "SON", weight: 0.9, note: "Draft: now covered by the SON node type (level 2, ×0.90)", enabled: false, updatedAt: iso(5) },
-]);
-/** Combined criticality weight for an asset (product of enabled matching rules). */
-export function nodeWeight(a: Asset, rules: NodeCriticalityRule[]): number {
+export interface CritAdjustment { id: string; kind: AdjustmentKind; match: string; weight: number; reason: string; enabled: boolean; updatedAt: string }
+const ADJ_FROM_RULES: Record<string, AdjustmentKind> = { oem: "vendor", region: "site", kind: "platform" };
+export const critAdjustmentsSlice = createSlice<CritAdjustment[]>("critAdjustments", () => {
+  // Carry over enabled vendor / region / kind rules saved under the old weight-rules key.
+  try {
+    const raw = window.localStorage.getItem("tsuvm.v2.nodeCriticality.v3");
+    const old = raw ? (JSON.parse(raw) as { id: string; field: string; value: string; weight: number; note: string; enabled: boolean; updatedAt: string }[]) : undefined;
+    if (old?.length) {
+      const kept = old.filter((r) => ADJ_FROM_RULES[r.field]).map((r) => ({ id: r.id, kind: ADJ_FROM_RULES[r.field], match: r.value, weight: r.weight, reason: r.note, enabled: r.enabled, updatedAt: r.updatedAt }));
+      if (kept.length) return kept;
+    }
+  } catch { /* no storage */ }
+  return [
+    { id: "adj-1", kind: "vendor", match: "Huawei", weight: 1.15, reason: "High-risk vendor programme (5G security toolbox): extra assurance on every box", enabled: true, updatedAt: iso(25) },
+    { id: "adj-2", kind: "vendor", match: "Ericsson", weight: 1.05, reason: "Concentration risk: largest share of the packet core, one advisory hits many nodes", enabled: true, updatedAt: iso(25) },
+    { id: "adj-3", kind: "site", match: "dc-frankfurt", weight: 1.05, reason: "EU subscriber data residency (GDPR)", enabled: true, updatedAt: iso(32) },
+    { id: "adj-4", kind: "platform", match: "container-host", weight: 0.9, reason: "Immutable nodes, replaced on every deploy", enabled: true, updatedAt: iso(18) },
+  ];
+});
+/** Combined vendor & site adjustment for an asset (product of the enabled matching adjustments). */
+export function adjustmentWeight(a: Asset, list: CritAdjustment[]): number {
   let w = 1;
-  for (const r of rules) {
+  for (const r of list) {
     if (!r.enabled) continue;
-    const v = (a as unknown as Record<string, unknown>)[r.field];
-    if (typeof v === "string" && v.toLowerCase() === r.value.toLowerCase()) w *= r.weight;
+    const field = ADJUSTMENT_KINDS.find((k) => k.value === r.kind)?.field;
+    const v = field ? a[field] : undefined;
+    if (typeof v === "string" && v.toLowerCase() === r.match.trim().toLowerCase()) w *= r.weight;
   }
   return Math.round(w * 100) / 100;
+}
+export function adjustmentsFor(a: Asset, list: CritAdjustment[]): CritAdjustment[] {
+  return list.filter((r) => { if (!r.enabled) return false; const f = ADJUSTMENT_KINDS.find((k) => k.value === r.kind)?.field; const v = f ? a[f] : undefined; return typeof v === "string" && v.toLowerCase() === r.match.trim().toLowerCase(); });
 }
 
 /* ---------------------------------------------------------------- template fields */
@@ -178,50 +196,185 @@ export const templateFieldsSlice = createSlice<TemplateField[]>("templateFields"
 ]);
 
 /* ---------------------------------------------------------------- email templates */
-export const MERGE_FIELDS: { key: string; label: string; sample: string }[] = [
-  { key: "cve", label: "CVE", sample: "CVE-2024-3400" },
-  { key: "title", label: "Vulnerability title", sample: "PAN-OS GlobalProtect command injection" },
-  { key: "severity", label: "Severity", sample: "Critical" },
-  { key: "risk_score", label: "Risk score (out of 100)", sample: "94" },
-  { key: "asset", label: "Asset", sample: "pgw-07" },
-  { key: "asset_count", label: "Affected assets", sample: "14" },
-  { key: "lob", label: "Line of business", sample: "Core Network" },
-  { key: "owner", label: "Owner", sample: "Priya Nair" },
-  { key: "due_date", label: "Due date", sample: "15 Jan 2027" },
-  { key: "days_overdue", label: "Days overdue", sample: "3" },
-  { key: "case_id", label: "Case", sample: "CASE-1042" },
-  { key: "ticket_id", label: "Ticket", sample: "VMT-142" },
-  { key: "fix", label: "Remediation", sample: "Upgrade PAN-OS to a fixed hotfix release" },
-  { key: "link", label: "Console link", sample: "https://console.telecomsec.io/vulnerabilities/uv-0017" },
+/** Kinds of record an email can be about (the SendEmailModal context kinds). */
+export type RecordKind = "vuln" | "case" | "ticket" | "asset" | "lob" | "node" | "exception" | "alert";
+export const RECORD_KINDS: { value: RecordKind; label: string; plural: string; icon: string }[] = [
+  { value: "vuln", label: "Vulnerability", plural: "Vulnerabilities", icon: "bug" },
+  { value: "case", label: "Remediation case", plural: "Cases", icon: "wrench" },
+  { value: "ticket", label: "Ticket", plural: "Tickets", icon: "ticket" },
+  { value: "asset", label: "Asset", plural: "Assets", icon: "server" },
+  { value: "node", label: "Network node", plural: "Network nodes", icon: "cpu" },
+  { value: "lob", label: "Line of business", plural: "Lines of business", icon: "building" },
+  { value: "exception", label: "Risk exception", plural: "Exceptions", icon: "shield" },
+  { value: "alert", label: "Alert", plural: "Alerts", icon: "bell" },
 ];
-export type EmailEvent = "case_created" | "sla_reminder" | "sla_breach" | "ticket_created" | "exception_expiring" | "weekly_digest" | "oem_advisory";
-export const EMAIL_EVENTS: { value: EmailEvent; label: string }[] = [
-  { value: "case_created", label: "Case assigned" }, { value: "ticket_created", label: "Ticket created" },
-  { value: "sla_reminder", label: "SLA reminder" }, { value: "sla_breach", label: "SLA breached" },
-  { value: "exception_expiring", label: "Exception expiring" }, { value: "oem_advisory", label: "OEM advisory request" },
-  { value: "weekly_digest", label: "Weekly digest" },
+export const kindLabel = (k: RecordKind) => RECORD_KINDS.find((x) => x.value === k)?.label ?? k;
+
+export interface MergeField { key: string; label: string; sample: string; group: RecordKind | "general"; desc: string; list?: boolean }
+/**
+ * Merge fields by record type. Every field is filled from the record the email is about; fields of a
+ * related record (e.g. the case's top vulnerability) are filled when the relation exists.
+ */
+export const MERGE_FIELDS: MergeField[] = [
+  // general
+  { key: "recipient_name", group: "general", label: "Recipient name", sample: "Priya", desc: "First name of the first To recipient" },
+  { key: "sender_name", group: "general", label: "Sender name", sample: "Tapasvi Arora", desc: "The signed-in user who sends the email" },
+  { key: "today", group: "general", label: "Today", sample: "12 Dec 2026", desc: "Date the email is sent" },
+  { key: "owner", group: "general", label: "Owner", sample: "Priya Nair", desc: "Owner of the record (case or ticket owner, asset owner, LOB owner…)" },
+  { key: "owner_email", group: "general", label: "Owner email", sample: "priya.nair@telecomsec.io", desc: "Email address of the owner" },
+  { key: "lob", group: "general", label: "Line of business", sample: "Core Network", desc: "Line of business of the record" },
+  { key: "link", group: "general", label: "Console link", sample: "https://console.telecomsec.io/vulnerabilities/uv-0017", desc: "Plain-text link that opens the record in the console" },
+  // vulnerability
+  { key: "cve", group: "vuln", label: "CVE", sample: "CVE-2024-3400", desc: "CVE id, or the scanner plugin id when there is no CVE" },
+  { key: "title", group: "vuln", label: "Vulnerability title", sample: "PAN-OS GlobalProtect command injection", desc: "Short title of the vulnerability" },
+  { key: "severity", group: "vuln", label: "Severity", sample: "Critical", desc: "Critical, High, Medium or Low" },
+  { key: "cvss", group: "vuln", label: "CVSS", sample: "10.0", desc: "CVSS base score, 0–10" },
+  { key: "epss", group: "vuln", label: "EPSS", sample: "96%", desc: "Probability of exploitation in the next 30 days" },
+  { key: "kev", group: "vuln", label: "KEV listed", sample: "Yes", desc: "Whether CISA lists it as known exploited" },
+  { key: "risk_score", group: "vuln", label: "Risk score (out of 100)", sample: "94", desc: "Live risk score under the current risk configuration" },
+  { key: "asset_count", group: "vuln", label: "Affected asset count", sample: "14", desc: "Number of affected assets" },
+  { key: "asset", group: "vuln", label: "First affected asset", sample: "pgw-07", desc: "Name of the highest-context affected asset" },
+  { key: "affected_assets", group: "vuln", label: "Affected assets (list)", sample: "- pgw-07 (10.20.1.7)\n- pgw-08 (10.20.1.8)", desc: "Bulleted list of up to 15 affected assets", list: true },
+  { key: "fix", group: "vuln", label: "Remediation", sample: "Upgrade PAN-OS to a fixed hotfix release", desc: "Recommended fix" },
+  { key: "first_seen", group: "vuln", label: "First seen", sample: "2 Nov 2026", desc: "When the vulnerability was first detected" },
+  // case
+  { key: "case_id", group: "case", label: "Case id", sample: "CASE-1042", desc: "Remediation case id" },
+  { key: "case_title", group: "case", label: "Case title", sample: "Patch PAN-OS GlobalProtect", desc: "Title of the remediation case" },
+  { key: "priority", group: "case", label: "Priority", sample: "Critical", desc: "Case priority" },
+  { key: "case_status", group: "case", label: "Case status", sample: "Open", desc: "Open, awaiting verification or resolved" },
+  { key: "due_date", group: "case", label: "Due date", sample: "15 Jan 2027", desc: "SLA due date of the case or ticket" },
+  { key: "days_left", group: "case", label: "Days left", sample: "3", desc: "Days until the due date (0 when overdue)" },
+  { key: "days_overdue", group: "case", label: "Days overdue", sample: "0", desc: "Days past the due date (0 when not overdue)" },
+  { key: "cves", group: "case", label: "CVEs (list)", sample: "- CVE-2024-3400\n- CVE-2024-0012", desc: "Bulleted list of the CVEs in the case", list: true },
+  { key: "steps", group: "case", label: "Remediation steps (list)", sample: "1. Download the hotfix\n2. Apply during the change window", desc: "Numbered remediation steps", list: true },
+  { key: "risk_reduction", group: "case", label: "Risk reduction", sample: "38", desc: "Portfolio risk points removed when the case closes" },
+  // ticket
+  { key: "ticket_id", group: "ticket", label: "Ticket id", sample: "VMT-142", desc: "Jira, ServiceNow or internal ticket key" },
+  { key: "ticket_title", group: "ticket", label: "Ticket title", sample: "[Critical] Patch PAN-OS GlobalProtect", desc: "Ticket summary" },
+  { key: "ticket_status", group: "ticket", label: "Ticket status", sample: "In Review", desc: "Current ticket status" },
+  { key: "ticket_system", group: "ticket", label: "Ticketing system", sample: "Jira", desc: "Jira, ServiceNow or Internal" },
+  { key: "assignee", group: "ticket", label: "Assignee", sample: "Dan Okafor", desc: "Ticket assignee" },
+  { key: "partner", group: "ticket", label: "Partner organisation", sample: "Ericsson (OEM)", desc: "OEM or MSP the ticket is assigned to" },
+  { key: "last_comment", group: "ticket", label: "Last comment", sample: "Hotfix scheduled for Saturday.", desc: "Most recent ticket comment" },
+  // asset
+  { key: "asset_name", group: "asset", label: "Asset name", sample: "pgw-07", desc: "Display name of the asset" },
+  { key: "ip", group: "asset", label: "IP address", sample: "10.20.1.7", desc: "Primary IP address" },
+  { key: "node_type", group: "asset", label: "Node type", sample: "PGW", desc: "Node type of the asset or node" },
+  { key: "oem", group: "asset", label: "OEM", sample: "Nokia", desc: "Equipment manufacturer" },
+  { key: "criticality", group: "asset", label: "Criticality", sample: "5 · Crown jewel", desc: "Effective criticality level" },
+  { key: "environment", group: "asset", label: "Environment", sample: "prod", desc: "prod, uat or dev" },
+  { key: "open_vulns", group: "asset", label: "Open vulnerabilities", sample: "7", desc: "Open vulnerabilities on the asset, node or LOB" },
+  { key: "top_vulns", group: "asset", label: "Top vulnerabilities (list)", sample: "- CVE-2024-3400 · risk 94\n- CVE-2023-4966 · risk 88", desc: "Up to 5 highest-risk open vulnerabilities", list: true },
+  // node
+  { key: "node_name", group: "node", label: "Node name", sample: "MUMNM-MME-01", desc: "Inventory name of the network node" },
+  { key: "site", group: "node", label: "Site", sample: "Mumbai NM", desc: "Site and data centre" },
+  { key: "sw_release", group: "node", label: "Software release", sample: "21.Q3", desc: "Running software release" },
+  { key: "recommended_release", group: "node", label: "Recommended release", sample: "22.Q1", desc: "Vendor-recommended release, when known" },
+  // lob
+  { key: "lob_owner", group: "lob", label: "LOB owner", sample: "Priya Nair", desc: "Owner of the line of business" },
+  { key: "prioritized_count", group: "lob", label: "Prioritized count", sample: "12", desc: "Open vulnerabilities at or above the prioritization threshold" },
+  { key: "critical_count", group: "lob", label: "Critical count", sample: "5", desc: "Open critical vulnerabilities" },
+  { key: "overdue_cases", group: "lob", label: "Overdue cases", sample: "2", desc: "Open cases past their due date" },
+  // exception
+  { key: "exception_id", group: "exception", label: "Exception id", sample: "EXC-2004", desc: "Risk exception id" },
+  { key: "exception_title", group: "exception", label: "Exception title", sample: "Defer OpenSSH upgrade on lab hosts", desc: "Title of the exception" },
+  { key: "exception_status", group: "exception", label: "Exception status", sample: "Requested", desc: "Requested, approved, rejected or expired" },
+  { key: "justification", group: "exception", label: "Justification", sample: "Vendor fix ships in Q1.", desc: "Why the exception was requested" },
+  { key: "compensating_control", group: "exception", label: "Compensating control", sample: "Management VLAN only", desc: "Control in place meanwhile" },
+  { key: "requester", group: "exception", label: "Requested by", sample: "Sam Chen", desc: "Who asked for the exception" },
+  { key: "approver", group: "exception", label: "Approver", sample: "Priya Nair", desc: "Who decides" },
+  { key: "expires", group: "exception", label: "Expires", sample: "31 Mar 2027", desc: "Expiry date" },
+  { key: "decision_note", group: "exception", label: "Decision note", sample: "Approved until the Q1 window.", desc: "Approver's note" },
+  // alert
+  { key: "alert_title", group: "alert", label: "Alert title", sample: "Internet-exposed critical", desc: "Alert title" },
+  { key: "alert_severity", group: "alert", label: "Alert severity", sample: "Critical", desc: "Alert severity" },
+  { key: "alert_matches", group: "alert", label: "Matches", sample: "6", desc: "Assets and vulnerabilities matched" },
 ];
+export const MERGE_KEYS = new Set(MERGE_FIELDS.map((f) => f.key));
+export const mergeTokens = (t: string) => [...t.matchAll(/\{\{\s*([a-z_]+)\s*\}\}/g)].map((m) => m[1]);
+
+export type EmailEvent =
+  | "kev_match" | "case_created" | "sla_reminder" | "sla_breach" | "ticket_status" | "exception_request" | "exception_decision"
+  | "partner_update" | "weekly_digest" | "manual"
+  // older events, still accepted on saved templates
+  | "ticket_created" | "exception_expiring" | "oem_advisory";
+export const EMAIL_EVENTS: { value: EmailEvent; label: string; kind: RecordKind; desc: string }[] = [
+  { value: "kev_match", label: "New KEV match", kind: "vuln", desc: "A vulnerability on your assets is added to the CISA KEV catalog" },
+  { value: "case_created", label: "Case assigned", kind: "case", desc: "A remediation case is assigned to an org unit owner" },
+  { value: "sla_reminder", label: "SLA reminder", kind: "case", desc: "A case is approaching its due date" },
+  { value: "sla_breach", label: "SLA breach", kind: "case", desc: "A case passed its due date" },
+  { value: "ticket_status", label: "Ticket status change", kind: "ticket", desc: "A linked ticket changes status" },
+  { value: "exception_request", label: "Exception approval request", kind: "exception", desc: "Someone asks to accept a risk" },
+  { value: "exception_decision", label: "Exception decision", kind: "exception", desc: "An exception is approved or rejected" },
+  { value: "partner_update", label: "Partner update request", kind: "ticket", desc: "Ask an OEM or MSP for a fix date or status" },
+  { value: "weekly_digest", label: "Weekly digest", kind: "lob", desc: "Weekly summary per line of business" },
+  { value: "manual", label: "Manual email", kind: "vuln", desc: "Only sent by hand from a record" },
+  { value: "ticket_created", label: "Ticket created", kind: "ticket", desc: "A ticket is raised" },
+  { value: "exception_expiring", label: "Exception expiring", kind: "exception", desc: "An exception ends within 7 days" },
+  { value: "oem_advisory", label: "OEM advisory request", kind: "vuln", desc: "Ask a vendor PSIRT about a fix" },
+];
+export const eventKind = (e: EmailEvent): RecordKind => EMAIL_EVENTS.find((x) => x.value === e)?.kind ?? "vuln";
 export interface EmailTemplate {
   id: string; name: string; event: EmailEvent; subject: string; body: string; enabled: boolean;
   contactTypeIds: string[]; lobs: string[]; updatedAt: string; lastSentAt?: string;
+  /** Record kind the template is written for; defaults to the event's kind. */
+  kind?: RecordKind;
+  /** Send to the record's owner (and the org unit's additional owners in CC). */
+  toOwner?: boolean;
 }
-export const emailTemplatesSlice = createSlice<EmailTemplate[]>("emailTemplates", () => [
-  { id: "et-1", name: "Case assigned to owner", event: "case_created", enabled: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(9), lastSentAt: iso(0.4),
-    subject: "[{{severity}}] {{case_id}}: {{title}} on {{asset_count}} assets",
-    body: "Hi {{owner}},\n\nA remediation case has been assigned to your team.\n\nVulnerability: {{cve}} — {{title}}\nRisk score: {{risk_score}}/100\nAffected assets: {{asset_count}} (e.g. {{asset}})\nLine of business: {{lob}}\nDue date: {{due_date}}\n\nRecommended fix: {{fix}}\n\nOpen the case: {{link}}\n\n— TelecomSec vulnerability management" },
-  { id: "et-2", name: "SLA reminder", event: "sla_reminder", enabled: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(30), lastSentAt: iso(1),
-    subject: "Reminder: {{cve}} is due on {{due_date}}",
-    body: "Hi {{owner}},\n\n{{cve}} ({{title}}) on {{asset}} is due on {{due_date}}.\nIf the fix needs a maintenance window, raise the change now so it lands before the deadline.\n\n{{link}}" },
-  { id: "et-3", name: "SLA breach escalation", event: "sla_breach", enabled: true, contactTypeIds: ["ct-esc", "ct-owner"], lobs: [], updatedAt: iso(30), lastSentAt: iso(2),
+export const templateKind = (t: Pick<EmailTemplate, "kind" | "event">): RecordKind => t.kind ?? eventKind(t.event);
+const SIGN = "\n\n— TelecomSec vulnerability management";
+// v2 key: the richer seed below, plus any templates the user created under the old key.
+function keepOldTemplates(seed: EmailTemplate[]): EmailTemplate[] {
+  try {
+    const raw = window.localStorage.getItem("tsuvm.v2.emailTemplates");
+    const old = raw ? (JSON.parse(raw) as EmailTemplate[]) : [];
+    const ids = new Set(["et-1", "et-2", "et-3", "et-4", "et-5", ...seed.map((t) => t.id)]);
+    return [...seed, ...old.filter((t) => !ids.has(t.id))];
+  } catch { return seed; }
+}
+export const emailTemplatesSlice = createSlice<EmailTemplate[]>("emailTemplates.v2", () => keepOldTemplates([
+  { id: "et-kev", name: "New KEV match", event: "kev_match", kind: "vuln", enabled: true, toOwner: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(6), lastSentAt: iso(0.05),
+    subject: "[KEV] {{cve}} is actively exploited and affects {{asset_count}} of your assets",
+    body: "Hi {{recipient_name}},\n\nCISA added {{cve}} ({{title}}) to the Known Exploited Vulnerabilities catalog. It affects {{asset_count}} assets in {{lob}}:\n\n{{affected_assets}}\n\nRisk score: {{risk_score}}/100 · CVSS {{cvss}} · EPSS {{epss}}\nRecommended fix: {{fix}}\n\nOpen it in the console: {{link}}" + SIGN },
+  { id: "et-1", name: "Case assigned to owner", event: "case_created", kind: "case", enabled: true, toOwner: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(9), lastSentAt: iso(0.4),
+    subject: "[{{priority}}] {{case_id}}: {{case_title}} on {{asset_count}} assets",
+    body: "Hi {{recipient_name}},\n\nA remediation case has been assigned to your team.\n\nCase: {{case_id}} — {{case_title}}\nPriority: {{priority}} · due {{due_date}} ({{days_left}} days left)\nVulnerabilities:\n{{cves}}\nAffected assets ({{asset_count}}):\n{{affected_assets}}\n\nSteps:\n{{steps}}\n\nOpen the case: {{link}}" + SIGN },
+  { id: "et-2", name: "SLA reminder", event: "sla_reminder", kind: "case", enabled: true, toOwner: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(30), lastSentAt: iso(1),
+    subject: "Reminder: {{case_id}} is due on {{due_date}}",
+    body: "Hi {{recipient_name}},\n\n{{case_id}} ({{case_title}}) is due on {{due_date}} — {{days_left}} days left.\nIt covers {{asset_count}} assets in {{lob}}, highest risk {{risk_score}}/100.\nIf the fix needs a maintenance window, raise the change now so it lands before the deadline.\n\n{{link}}" + SIGN },
+  { id: "et-3", name: "SLA breach escalation", event: "sla_breach", kind: "case", enabled: true, toOwner: true, contactTypeIds: ["ct-esc", "ct-owner"], lobs: [], updatedAt: iso(30), lastSentAt: iso(2),
     subject: "Escalation: {{case_id}} is {{days_overdue}} days overdue",
-    body: "Hello,\n\n{{case_id}} for {{cve}} in {{lob}} passed its due date ({{due_date}}) and is now {{days_overdue}} days overdue.\nOwner: {{owner}}\n\nPlease agree a recovery date or record an exception.\n\n{{link}}" },
-  { id: "et-4", name: "OEM advisory request", event: "oem_advisory", enabled: true, contactTypeIds: ["ct-oem"], lobs: ["Core Network", "Radio Access"], updatedAt: iso(50),
+    body: "Hello,\n\n{{case_id}} ({{case_title}}) in {{lob}} passed its due date ({{due_date}}) and is now {{days_overdue}} days overdue.\nOwner: {{owner}} · priority {{priority}} · risk {{risk_score}}/100\n\nPlease agree a recovery date or record an exception.\n\n{{link}}" + SIGN },
+  { id: "et-ticket", name: "Ticket status change", event: "ticket_status", kind: "ticket", enabled: true, toOwner: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(14), lastSentAt: iso(0.3),
+    subject: "{{ticket_id}} moved to {{ticket_status}}",
+    body: "Hi {{recipient_name}},\n\n{{ticket_id}} ({{ticket_title}}) in {{ticket_system}} is now {{ticket_status}}.\nAssignee: {{assignee}} · due {{due_date}}\nLast comment: {{last_comment}}\n\n{{link}}" + SIGN },
+  { id: "et-exc-req", name: "Exception approval request", event: "exception_request", kind: "exception", enabled: true, toOwner: false, contactTypeIds: [], lobs: [], updatedAt: iso(21), lastSentAt: iso(3),
+    subject: "Approval needed: {{exception_id}} {{exception_title}}",
+    body: "Hi {{recipient_name}},\n\n{{requester}} asks to accept the risk below until {{expires}}.\n\nException: {{exception_id}} — {{exception_title}}\nJustification: {{justification}}\nCompensating control: {{compensating_control}}\nAffected assets ({{asset_count}}):\n{{affected_assets}}\n\nApprove or reject it in the console: {{link}}" + SIGN },
+  { id: "et-exc-dec", name: "Exception decision", event: "exception_decision", kind: "exception", enabled: true, toOwner: false, contactTypeIds: [], lobs: [], updatedAt: iso(21),
+    subject: "{{exception_id}} was {{exception_status}}",
+    body: "Hi {{recipient_name}},\n\n{{approver}} {{exception_status}} {{exception_id}} ({{exception_title}}).\nNote: {{decision_note}}\nValid until: {{expires}}\n\n{{link}}" + SIGN },
+  { id: "et-4", name: "Partner update request", event: "partner_update", kind: "ticket", enabled: true, toOwner: false, contactTypeIds: ["ct-oem", "ct-msp"], lobs: ["Core Network", "Radio Access"], updatedAt: iso(50),
+    subject: "Status request: {{ticket_id}} {{ticket_title}}",
+    body: "Dear {{partner}} team,\n\nWe are tracking {{ticket_id}} ({{ticket_title}}) with you, due {{due_date}}. It affects {{asset_count}} of your network elements:\n\n{{affected_assets}}\n\nPlease confirm whether a fixed software release or a mitigation is available, and the planned date.\n\nKind regards,\n{{sender_name}}" + SIGN },
+  { id: "et-oem", name: "OEM advisory request", event: "oem_advisory", kind: "vuln", enabled: true, toOwner: false, contactTypeIds: ["ct-oem"], lobs: ["Core Network", "Radio Access"], updatedAt: iso(50),
     subject: "Request for fix availability: {{cve}}",
-    body: "Dear PSIRT team,\n\nOur scanners report {{cve}} ({{title}}) on {{asset_count}} of your network elements, e.g. {{asset}}.\nPlease confirm whether a fixed software release or a mitigation is available, and the planned date.\n\nKind regards,\nTelecomSec vulnerability management" },
-  { id: "et-5", name: "Weekly digest", event: "weekly_digest", enabled: false, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(70),
-    subject: "Your weekly vulnerability digest — {{lob}}",
-    body: "Hi {{owner}},\n\nHere is this week's summary for {{lob}}. The highest-risk open item is {{cve}} (risk {{risk_score}}/100).\n\n{{link}}" },
-]);
+    body: "Dear PSIRT team,\n\nOur scanners report {{cve}} ({{title}}) on {{asset_count}} of your network elements, for example:\n\n{{affected_assets}}\n\nPlease confirm whether a fixed software release or a mitigation is available, and the planned date.\n\nKind regards,\n{{sender_name}}" + SIGN },
+  { id: "et-5", name: "Weekly digest", event: "weekly_digest", kind: "lob", enabled: false, toOwner: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(70),
+    subject: "Weekly vulnerability digest — {{lob}}",
+    body: "Hi {{recipient_name}},\n\nThis week in {{lob}}: {{open_vulns}} open vulnerabilities, {{prioritized_count}} prioritized, {{critical_count}} critical, {{overdue_cases}} overdue cases.\n\nHighest risk right now:\n{{top_vulns}}\n\n{{link}}" + SIGN },
+  { id: "et-node", name: "Node patch request", event: "manual", kind: "node", enabled: true, toOwner: true, contactTypeIds: ["ct-oem"], lobs: [], updatedAt: iso(12),
+    subject: "Patch request for {{node_name}} ({{node_type}}, {{oem}})",
+    body: "Hello,\n\n{{node_name}} at {{site}} runs {{sw_release}}; the recommended release is {{recommended_release}}.\nIt has {{open_vulns}} open vulnerabilities, the worst being:\n{{top_vulns}}\n\nPlease propose a maintenance window.\n\n{{link}}" + SIGN },
+  { id: "et-asset", name: "Asset owner heads-up", event: "manual", kind: "asset", enabled: true, toOwner: true, contactTypeIds: [], lobs: [], updatedAt: iso(15),
+    subject: "{{asset_name}} has {{open_vulns}} open vulnerabilities",
+    body: "Hi {{recipient_name}},\n\n{{asset_name}} ({{ip}}, {{node_type}}, criticality {{criticality}}) has {{open_vulns}} open vulnerabilities:\n{{top_vulns}}\n\n{{link}}" + SIGN },
+  { id: "et-alert", name: "Alert forwarded", event: "manual", kind: "alert", enabled: true, toOwner: false, contactTypeIds: [], lobs: [], updatedAt: iso(11),
+    subject: "[{{alert_severity}}] {{alert_title}} — {{alert_matches}} matches",
+    body: "Hi {{recipient_name}},\n\nThe alert \"{{alert_title}}\" has {{alert_matches}} matches. Affected assets:\n{{affected_assets}}\n\n{{link}}" + SIGN },
+]));
+/** Replace merge fields; unknown fields stay as written. */
 export function renderMerge(text: string, values: Record<string, string> = Object.fromEntries(MERGE_FIELDS.map((f) => [f.key, f.sample]))) {
   return text.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (m, k: string) => values[k] ?? m);
 }
@@ -235,18 +388,23 @@ export const slaOverridesSlice = createSlice<SlaOverride[]>("slaOverrides", () =
 ]);
 
 /* ======================================================================================
- * Node type registry (settings area): how a node type's criticality is marked.
+ * Node type registry (settings area): how critical each kind of network element or host is.
+ *
+ * Each node type is assessed on seven business-impact factors (subscribers affected, service impact,
+ * data sensitivity, regulatory exposure, network exposure, resilience, revenue). A weighted sum gives
+ * a 0–100 business-impact score; the score sets the criticality level (1–5) and the business-impact
+ * weight used by risk scoring. A manual level override (with a reason) can replace the computed level.
  *
  * Effective asset criticality (read by risk scoring) is resolved in this order:
  *   1. the asset's own criticality, when it was explicitly set — pinned on the Node types page,
  *      or changed on the asset itself (asset drawer, bulk edit, inventory import);
  *   2. the node type's per-OEM override for the asset's OEM;
- *   3. the node type's level in the registry;
+ *   3. the node type's level (computed from its factors, or its manual override);
  *   4. for a node type the registry has never seen ("New — not classified"): the default level of
  *      the asset's line of business, else the fallback level (3);
  *   5. identities and assets without a node type keep their own criticality.
- * The node type's business-impact weight (×1.00 for an unclassified type) is multiplied by any
- * enabled advanced weight rules (nodeCriticalitySlice) to give the asset's business weight.
+ * The node type's weight (×1.00 for an unclassified type) times any matching vendor & site
+ * adjustments gives the asset's business weight.
  * ====================================================================================== */
 export type CritLevel = 1 | 2 | 3 | 4 | 5;
 export const CRIT_LEVELS: { value: CritLevel; label: string; hint: string }[] = [
@@ -258,60 +416,165 @@ export const CRIT_LEVELS: { value: CritLevel; label: string; hint: string }[] = 
 ];
 export const critLabel = (l: number) => CRIT_LEVELS.find((x) => x.value === l)?.label ?? String(l);
 
+/* ---------------------------------------------------------------- business-impact factors */
+export type NodeFactorKey = "subscribers" | "service" | "data" | "regulatory" | "exposure" | "resilience" | "revenue";
+export interface NodeFactorOption { label: string; points: number; short: string }
+export interface NodeFactorDef { key: NodeFactorKey; label: string; question: string; weight: number; options: NodeFactorOption[] }
+/** Weights add up to 100; each option scores 0–100 points. */
+export const NODE_FACTORS: NodeFactorDef[] = [
+  { key: "subscribers", label: "Subscriber impact", weight: 25, question: "How many subscribers or users lose service if one node of this type fails or is compromised?",
+    options: [{ label: "None", short: "no subscribers", points: 0 }, { label: "Fewer than 10K", short: "<10K subscribers", points: 25 }, { label: "10K – 100K", short: "10K–100K subscribers", points: 50 }, { label: "100K – 1M", short: "100K–1M subscribers", points: 75 }, { label: "More than 1M", short: ">1M subscribers", points: 100 }] },
+  { key: "service", label: "Service impact", weight: 25, question: "What happens to customer services when it is down?",
+    options: [{ label: "No customer service", short: "no service impact", points: 0 }, { label: "Internal operations only", short: "internal operations only", points: 30 }, { label: "Degrades a customer service", short: "degrades a customer service", points: 65 }, { label: "Core voice / data / trading outage", short: "core service outage", points: 100 }] },
+  { key: "data", label: "Data sensitivity", weight: 20, question: "What is the most sensitive data it holds or processes?",
+    options: [{ label: "None", short: "no sensitive data", points: 0 }, { label: "Network secrets (configs, device credentials)", short: "network secrets", points: 40 }, { label: "Billing / financial records", short: "billing / financial data", points: 55 }, { label: "Subscriber PII / CPNI", short: "subscriber PII / CPNI", points: 70 }, { label: "Location or call records", short: "location / call records", points: 85 }, { label: "Authentication secrets (Ki/OPc, directory) or lawful intercept", short: "authentication secrets (Ki/OPc) or lawful intercept", points: 100 }] },
+  { key: "regulatory", label: "Regulatory exposure", weight: 10, question: "Which obligations apply if it is breached or down?",
+    options: [{ label: "None", short: "no regulatory exposure", points: 0 }, { label: "Privacy law (DPDP / GDPR)", short: "privacy law (DPDP / GDPR)", points: 50 }, { label: "Sector rules (telecom security, licence, market rules)", short: "telecom security / licence rules", points: 75 }, { label: "Lawful intercept or emergency services", short: "lawful intercept / emergency services", points: 100 }] },
+  { key: "exposure", label: "Network exposure", weight: 10, question: "Who can reach it?",
+    options: [{ label: "Isolated / out-of-band", short: "isolated", points: 0 }, { label: "Internal network", short: "internal only", points: 30 }, { label: "Partner-facing (OEM, MSP access)", short: "partner-facing", points: 60 }, { label: "Internet, interconnect or roaming", short: "internet / interconnect-facing", points: 100 }] },
+  { key: "resilience", label: "Redundancy", weight: 5, question: "How well does the service survive losing this node?",
+    options: [{ label: "Geo-redundant", short: "geo-redundant", points: 0 }, { label: "N+1 in one site", short: "N+1 in one site", points: 50 }, { label: "Single point of failure", short: "single point of failure", points: 100 }] },
+  { key: "revenue", label: "Revenue impact", weight: 5, question: "How directly does an outage cost revenue?",
+    options: [{ label: "None", short: "no revenue impact", points: 0 }, { label: "Indirect", short: "indirect revenue impact", points: 30 }, { label: "Direct revenue loss", short: "direct revenue loss", points: 70 }, { label: "Stops revenue (charging, trading)", short: "stops revenue", points: 100 }] },
+];
+export type NodeFactors = Record<NodeFactorKey, number>; // option index per factor
+/** Score bands for the computed level (on the rounded 0–100 score). */
+export const LEVEL_BANDS: { level: CritLevel; min: number }[] = [{ level: 5, min: 68 }, { level: 4, min: 50 }, { level: 3, min: 38 }, { level: 2, min: 21 }, { level: 1, min: 0 }];
+/** Business-impact weight = ×0.60 + score × 0.0085, rounded to 0.05 (×0.60 at 0, ×1.45 at 100). */
+export const WEIGHT_BASE = 0.6, WEIGHT_PER_POINT = 0.0085;
+export const weightForScore = (score: number) => Math.round((WEIGHT_BASE + WEIGHT_PER_POINT * score) * 20) / 20;
+export interface FactorContribution { key: NodeFactorKey; label: string; option: string; short: string; points: number; weight: number; contribution: number }
+export interface NodeAssessment { score: number; scoreExact: number; computedLevel: CritLevel; level: CritLevel; weight: number; floor?: string; overridden: boolean; contributions: FactorContribution[]; why: string }
+const clampIdx = (f: NodeFactorDef, i: number | undefined) => Math.max(0, Math.min(f.options.length - 1, Math.round(i ?? 0)));
+/** Turn factor answers into a business-impact score, level and weight (pure; shown on the page). */
+export function assessNode(factors: NodeFactors, override?: { level: CritLevel; reason: string }): NodeAssessment {
+  const contributions = NODE_FACTORS.map((f) => {
+    const o = f.options[clampIdx(f, factors[f.key])];
+    return { key: f.key, label: f.label, option: o.label, short: o.short, points: o.points, weight: f.weight, contribution: (f.weight * o.points) / 100 };
+  });
+  const scoreExact = contributions.reduce((s, c) => s + c.contribution, 0);
+  const score = Math.round(scoreExact);
+  let computedLevel = (LEVEL_BANDS.find((b) => score >= b.min)?.level ?? 1) as CritLevel;
+  let floor: string | undefined;
+  if (clampIdx(NODE_FACTORS[2], factors.data) === NODE_FACTORS[2].options.length - 1 && computedLevel < 5) { computedLevel = 5; floor = "Holds authentication secrets or lawful-intercept data, so it is never below level 5"; }
+  const level = override?.level ?? computedLevel;
+  const top = contributions.filter((c) => c.points >= 65).sort((a, b) => b.contribution - a.contribution).slice(0, 3).map((c) => c.short);
+  const why = override
+    ? `Level ${level} set manually: ${override.reason || "no reason given"} (factors give ${computedLevel})`
+    : `Level ${level} (${critLabel(level)}): ${floor ? `${NODE_FACTORS[2].options[NODE_FACTORS[2].options.length - 1].short}; ` : ""}${top.length ? top.join(", ") : "no high-impact factor"} · score ${score}/100`;
+  return { score, scoreExact, computedLevel, level, weight: weightForScore(scoreExact), floor, overridden: !!override, contributions, why };
+}
+/** Neutral starting answers for a type nobody has assessed. */
+export const DEFAULT_FACTORS: NodeFactors = { subscribers: 1, service: 2, data: 1, regulatory: 1, exposure: 1, resilience: 1, revenue: 1 };
+const fv = (v: [number, number, number, number, number, number, number]): NodeFactors =>
+  ({ subscribers: v[0], service: v[1], data: v[2], regulatory: v[3], exposure: v[4], resilience: v[5], revenue: v[6] });
+
 export interface OemOverride { oem: string; criticality: CritLevel; note?: string }
 export interface NodeTypeDef {
   id: string;
   name: string;               // matched case-insensitively against Asset.nodeType
   lob: string;                // LOB name the type belongs to (grouping)
+  /** Effective level (computed from `factors`, or `override`). Kept in sync by withAssessment(). */
   criticality: CritLevel;
-  impactWeight: number;       // business-impact weight ×0.50 – ×1.50
+  /** Effective business-impact weight from the factor score. Kept in sync by withAssessment(). */
+  impactWeight: number;
   description: string;
   oemOverrides: OemOverride[];
   origin: "catalog" | "manual" | "classified";
   updatedAt: string;
   updatedBy: string;
+  /** Business-impact answers (option index per factor). */
+  factors?: NodeFactors;
+  /** Manual level override with its reason; the weight still follows the factors. */
+  override?: { level: CritLevel; reason: string };
+  /** 0–100 business-impact score (derived). */
+  impactScore?: number;
 }
 export interface NodeTypePolicy {
   lobDefaults: Record<string, CritLevel>; // LOB name -> level for unclassified node types
   fallback: CritLevel;                     // when the LOB has no default
 }
 export const nodeTypeKey = (name?: string) => (name ?? "").trim().toLowerCase();
+/** Recompute the derived level, weight and score of a node type from its factors and override. */
+export function withAssessment(d: NodeTypeDef): NodeTypeDef {
+  if (!d.factors) return d;
+  const a = assessNode(d.factors, d.override);
+  return { ...d, criticality: a.level, impactWeight: a.weight, impactScore: a.score };
+}
 
-const NT_SEED: [lob: string, name: string, level: CritLevel, weight: number, desc: string, overrides?: OemOverride[]][] = [
-  ["Core Network", "HSS", 5, 1.3, "Home subscriber server: subscriber profiles, keys and authentication vectors"],
-  ["Core Network", "MME", 5, 1.25, "Mobility management; an outage drops attach for the whole tracking area"],
-  ["Core Network", "PGW", 5, 1.2, "Packet gateway to the internet and enterprise APNs"],
-  ["Core Network", "DRA", 5, 1.2, "Diameter routing agent at the roaming interconnect edge"],
-  ["Core Network", "SGW", 4, 1.1, "Serving gateway for user-plane traffic"],
-  ["Core Network", "PCRF", 4, 1.05, "Policy and charging rules", [{ oem: "Huawei", criticality: 5, note: "Restricted-vendor monitoring programme" }]],
-  ["Core Network", "IMS", 4, 1.15, "VoLTE and emergency calling; regulator-reportable outages"],
-  ["Radio Access", "gNodeB CU", 4, 1.1, "5G central unit controlling many radio sites"],
-  ["Radio Access", "OSS", 4, 1.05, "Radio operations support; holds credentials to every site"],
-  ["Radio Access", "eNodeB", 3, 1.0, "LTE base station controller", [{ oem: "Samsung", criticality: 2, note: "Pilot cluster only, no live subscribers" }]],
-  ["Radio Access", "BBU", 3, 1.0, "Baseband unit manager"],
-  ["Radio Access", "SON", 2, 0.9, "Self-organising network optimiser; read-mostly"],
-  ["Enterprise IT", "Domain controller", 5, 1.3, "Active Directory; compromise means every Windows host"],
-  ["Enterprise IT", "Mail server", 4, 1.1, "Exchange and mail relays"],
-  ["Enterprise IT", "File server", 3, 1.0, "Departmental shares"],
-  ["Enterprise IT", "Workstation", 2, 0.9, "Staff desktops"],
-  ["Enterprise IT", "Laptop", 2, 0.9, "Staff laptops"],
-  ["Cloud Platform", "Ingress", 4, 1.15, "Public load balancers and Kubernetes ingress"],
-  ["Cloud Platform", "K8s node", 3, 1.0, "EKS worker nodes"],
-  ["Cloud Platform", "Cloud VM", 3, 1.0, "General-purpose EC2 workloads"],
-  ["Billing & BSS", "Charging", 5, 1.25, "Online charging; an outage stops prepaid service"],
-  ["Billing & BSS", "Billing", 4, 1.15, "Invoice runs and rating"],
-  ["Billing & BSS", "CRM", 3, 1.0, "Customer care; personal data"],
-  ["Capital Markets", "Trading", 5, 1.3, "Order entry and blotter; trading-hours SLA"],
-  ["Capital Markets", "Settlement", 5, 1.2, "Settlement and wire validation"],
-  ["Capital Markets", "Market data", 4, 1.1, "Real-time market data feeds"],
-  ["Capital Markets", "Risk engine", 4, 1.1, "Intraday risk calculation"],
+type NtSeed = [lob: string, name: string, factors: NodeFactors, desc: string, overrides?: OemOverride[]];
+// Factor answers per type: [subscribers, service, data, regulatory, exposure, redundancy, revenue]
+const NT_SEED: NtSeed[] = [
+  ["Core Network", "HSS", fv([3, 3, 5, 3, 1, 0, 2]), "Home subscriber server: subscriber profiles, SIM keys (Ki/OPc) and authentication vectors"],
+  ["Core Network", "MME", fv([3, 3, 4, 3, 1, 1, 1]), "Mobility management; an outage drops attach and emergency calls for the whole pool area"],
+  ["Core Network", "PGW", fv([3, 2, 3, 3, 3, 0, 2]), "Packet gateway to the internet and enterprise APNs; lawful-intercept point"],
+  ["Core Network", "DRA", fv([3, 2, 3, 2, 3, 1, 1]), "Diameter routing agent at the roaming interconnect edge"],
+  ["Core Network", "SGW", fv([2, 2, 3, 2, 1, 1, 1]), "Serving gateway for user-plane traffic; sessions move to the pool on failure"],
+  ["Core Network", "PCRF", fv([2, 2, 3, 1, 1, 0, 2]), "Policy and charging rules", [{ oem: "Huawei", criticality: 5, note: "Restricted-vendor monitoring programme" }]],
+  ["Core Network", "IMS", fv([2, 2, 3, 3, 2, 1, 2]), "VoLTE and emergency calling; voice falls back to 2G/3G, outages are regulator-reportable"],
+  ["Radio Access", "gNodeB CU", fv([2, 2, 4, 1, 1, 1, 1]), "5G central unit controlling many radio sites"],
+  ["Radio Access", "OSS", fv([3, 1, 1, 2, 2, 1, 0]), "Radio operations support; holds credentials to every site, OEM remote access"],
+  ["Radio Access", "eNodeB", fv([1, 2, 3, 1, 1, 1, 1]), "LTE base station; neighbouring cells cover most of an outage", [{ oem: "Samsung", criticality: 2, note: "Pilot cluster only, no live subscribers" }]],
+  ["Radio Access", "BBU", fv([1, 2, 1, 2, 1, 1, 1]), "Baseband unit manager"],
+  ["Radio Access", "SON", fv([0, 1, 1, 2, 2, 1, 1]), "Self-organising network optimiser; read-mostly, vendor-hosted"],
+  ["Enterprise IT", "Domain controller", fv([2, 3, 5, 2, 2, 2, 2]), "Active Directory; compromise means every Windows host and admin account"],
+  ["Enterprise IT", "Mail server", fv([2, 2, 3, 1, 3, 0, 1]), "Exchange and mail relays, including customer correspondence"],
+  ["Enterprise IT", "File server", fv([2, 1, 3, 1, 1, 1, 0]), "Departmental shares"],
+  ["Enterprise IT", "Workstation", fv([1, 1, 1, 1, 2, 1, 0]), "Staff desktops"],
+  ["Enterprise IT", "Laptop", fv([1, 1, 1, 0, 3, 1, 0]), "Staff laptops"],
+  ["Cloud Platform", "Ingress", fv([3, 2, 3, 1, 3, 0, 1]), "Public load balancers and Kubernetes ingress"],
+  ["Cloud Platform", "K8s node", fv([2, 2, 1, 1, 1, 0, 1]), "EKS worker nodes"],
+  ["Cloud Platform", "Cloud VM", fv([2, 2, 1, 1, 1, 1, 1]), "General-purpose EC2 workloads"],
+  ["Billing & BSS", "Charging", fv([4, 3, 2, 2, 1, 0, 3]), "Online charging; an outage stops prepaid service"],
+  ["Billing & BSS", "Billing", fv([4, 1, 3, 2, 1, 1, 3]), "Invoice runs and rating"],
+  ["Billing & BSS", "CRM", fv([2, 1, 3, 1, 2, 1, 1]), "Customer care; personal data"],
+  ["Capital Markets", "Trading", fv([3, 3, 2, 2, 3, 1, 3]), "Order entry and blotter; trading-hours SLA"],
+  ["Capital Markets", "Settlement", fv([3, 3, 2, 2, 1, 0, 3]), "Settlement and wire validation"],
+  ["Capital Markets", "Market data", fv([2, 2, 1, 2, 3, 0, 2]), "Real-time market data feeds"],
+  ["Capital Markets", "Risk engine", fv([1, 3, 2, 2, 1, 1, 1]), "Intraday risk calculation; trading halts without it"],
 ];
+/** Suggested answers for node types the registry does not hold yet (5G SA core, IMS edge, IT tooling). */
+export const NODE_PRESETS: Record<string, { factors: NodeFactors; description: string }> = {
+  amf: { factors: fv([3, 3, 4, 3, 1, 1, 1]), description: "5G access and mobility management; attach and emergency registration" },
+  smf: { factors: fv([3, 2, 3, 3, 1, 1, 2]), description: "5G session management; lawful-intercept control point" },
+  upf: { factors: fv([3, 3, 3, 3, 3, 0, 2]), description: "5G user-plane function towards the internet" },
+  udm: { factors: fv([4, 3, 5, 3, 1, 0, 2]), description: "Unified data management: subscriber data and SIM credentials" },
+  ausf: { factors: fv([4, 3, 5, 2, 1, 0, 1]), description: "Authentication server function: 5G AKA with SIM keys" },
+  nrf: { factors: fv([3, 3, 1, 2, 1, 0, 1]), description: "NF repository; every 5G core function discovers peers through it" },
+  pcf: { factors: fv([2, 2, 3, 1, 1, 0, 2]), description: "5G policy control" },
+  smsc: { factors: fv([3, 2, 4, 2, 3, 1, 2]), description: "SMS centre; one-time passwords and message content" },
+  stp: { factors: fv([4, 3, 4, 2, 3, 0, 1]), description: "SS7 signalling transfer point at the interconnect" },
+  sbc: { factors: fv([3, 2, 3, 3, 3, 0, 2]), description: "Session border controller for SIP interconnect" },
+  "li mediation": { factors: fv([1, 1, 5, 3, 1, 1, 0]), description: "Lawful-intercept mediation function" },
+  mediation: { factors: fv([3, 1, 4, 2, 1, 1, 2]), description: "Usage mediation: call and data records into billing" },
+  "ci runner": { factors: fv([0, 1, 1, 0, 2, 1, 0]), description: "Build runners; hold deployment credentials" },
+};
+export function presetFor(name: string) { return NODE_PRESETS[nodeTypeKey(name)]; }
+
 // AMF, SMF, UPF (new 5G standalone core), CI runner and Mediation are deliberately not in the seed:
-// they show up as "New — not classified" until someone classifies them.
-export const nodeTypesSlice = createSlice<NodeTypeDef[]>("nodeTypes", () => NT_SEED.map(([lob, name, criticality, impactWeight, description, oemOverrides], i) => ({
-  id: `nt-${i + 1}`, name, lob, criticality, impactWeight, description, oemOverrides: oemOverrides ?? [], origin: "catalog",
-  updatedAt: iso(40 + (i % 9) * 6), updatedBy: i % 3 === 0 ? "priya.nair@telecomsec.io" : "tapasvi@telecomsec.io",
-})));
+// they show up as "New — not classified" until someone classifies them (with a suggested preset).
+function seedNodeTypes(): NodeTypeDef[] {
+  return NT_SEED.map(([lob, name, factors, description, oemOverrides], i) => withAssessment({
+    id: `nt-${i + 1}`, name, lob, criticality: 3, impactWeight: 1, description, oemOverrides: oemOverrides ?? [], origin: "catalog", factors,
+    updatedAt: iso(40 + (i % 9) * 6), updatedBy: i % 3 === 0 ? "priya.nair@telecomsec.io" : "tapasvi@telecomsec.io",
+  }));
+}
+// v2 key: types saved under the old key (bare level and weight) are migrated: catalog types get their
+// factors, and a level that differs from what the factors give is kept as a manual override.
+export const nodeTypesSlice = createSlice<NodeTypeDef[]>("nodeTypes.v2", () => {
+  const seed = seedNodeTypes();
+  let old: NodeTypeDef[] | undefined;
+  try { const raw = window.localStorage.getItem("tsuvm.v2.nodeTypes"); old = raw ? JSON.parse(raw) : undefined; } catch { /* no storage */ }
+  if (!old?.length) return seed;
+  const byName = new Map(seed.map((t) => [nodeTypeKey(t.name), t]));
+  return old.map((t) => {
+    const cat = byName.get(nodeTypeKey(t.name));
+    const factors = t.factors ?? cat?.factors ?? presetFor(t.name)?.factors ?? { ...DEFAULT_FACTORS };
+    const computed = assessNode(factors).level;
+    const override = t.override ?? (computed !== t.criticality ? { level: t.criticality, reason: "Level kept from the previous registry" } : undefined);
+    return withAssessment({ ...t, factors, override });
+  });
+});
 export const DEFAULT_NODE_POLICY: NodeTypePolicy = {
   lobDefaults: { "Core Network": 4, "Radio Access": 3, "Enterprise IT": 2, "Cloud Platform": 3, "Billing & BSS": 3, "Capital Markets": 4 },
   fallback: 3,

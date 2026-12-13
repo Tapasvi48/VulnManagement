@@ -166,3 +166,29 @@
 .as-ws-head { display: flex; align-items: center; gap: 14px; padding: 16px 20px; border-top: 4px solid; flex-wrap: wrap; min-width: 0; }
 .as-ws-sev { display: flex; gap: 22px; flex: none; }
 .as-ws-sev > div { text-align: right; }
+
+/* ---------- round 4: brand marks, EDR, soft LOB colors, drawer tabs ---------- */
+.as-edr-ok { display: inline-flex; align-items: center; gap: 6px; white-space: nowrap; font-size: 12.5px; font-weight: 500; color: var(--ink-2); min-width: 0; max-width: 100%; vertical-align: middle; }
+.as-edr-none { display: inline-flex; align-items: center; gap: 4px; height: 22px; padding: 0 8px; border-radius: 999px; white-space: nowrap; font-size: 12px; font-weight: 500; color: var(--crit); background: color-mix(in srgb, var(--crit) 6%, transparent); border: 1px solid color-mix(in srgb, var(--crit) 40%, transparent); vertical-align: middle; flex: none; }
+.as-brand { display: inline-flex; align-items: center; gap: 6px; min-width: 0; vertical-align: middle; white-space: nowrap; }
+.as-srcs { display: inline-flex; align-items: center; gap: 4px; min-width: 0; max-width: 220px; vertical-align: middle; white-space: nowrap; }
+.tag .as-brand, .tag.as-brand { gap: 5px; }
+
+/* sticky tab bar inside the asset drawer: always reachable, whatever the tab's length */
+.as-dtabs { position: sticky; top: -18px; z-index: 4; background: var(--surface); flex: none; margin: -6px -20px 0; padding: 6px 20px 0; }
+.as-dtabs .tabs { flex-shrink: 0; }
+
+/* lines of business: muted tints of the LOB color with a thin accent line */
+.as-lob-card { overflow: hidden; }
+.as-lob-band.soft { --lob: var(--ink-4); color: var(--ink); background: color-mix(in srgb, var(--lob) 9%, var(--surface)); border-top: 3px solid color-mix(in srgb, var(--lob) 75%, var(--surface)); border-bottom: 1px solid color-mix(in srgb, var(--lob) 14%, var(--line)); border-radius: 0; }
+.as-lob-band.soft .as-lob-ico { background: color-mix(in srgb, var(--lob) 16%, var(--surface)); color: color-mix(in srgb, var(--lob) 85%, var(--ink)); }
+.as-lob-band.soft .as-lob-name { color: var(--ink); }
+.as-lob-band.soft .as-lob-desc { color: var(--ink-3); }
+.as-lob-band.soft .as-lob-risk { background: var(--surface); border-color: var(--line); }
+.as-lob-band.soft .as-lob-risk .mono { color: var(--ink); }
+.as-lob-band.soft .as-lob-risk-of, .as-lob-band.soft .as-lob-risk-lbl { color: var(--ink-3); }
+.as-lob-band.soft .as-lob-menu > div > .icon-btn { color: var(--ink-3); }
+.as-lob-band.soft .as-lob-menu > div > .icon-btn:hover { background: color-mix(in srgb, var(--lob) 14%, var(--surface)); color: var(--ink); }
+.as-lob-dot { width: 8px; height: 8px; border-radius: 50%; flex: none; display: inline-block; background: color-mix(in srgb, var(--lob, var(--ink-4)) 70%, var(--surface)); }
+.as-ws-head.soft { --lob: var(--ink-4); border-top: 3px solid color-mix(in srgb, var(--lob) 70%, var(--surface)); background: linear-gradient(180deg, color-mix(in srgb, var(--lob) 6%, var(--surface)), var(--surface) 70%); }
+.as-ws-ico { width: 48px; height: 48px; border-radius: 14px; display: grid; place-items: center; flex: none; background: color-mix(in srgb, var(--lob) 14%, var(--surface)); color: color-mix(in srgb, var(--lob) 85%, var(--ink)); }

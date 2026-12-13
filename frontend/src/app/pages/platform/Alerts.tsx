@@ -8,6 +8,8 @@ import { Icon } from "../../ui/icons";
 import { ago, fmtDate, personName, useAssetMap, useScoredVulns, riskPct } from "../../data/core";
 import { alertsSlice, alertRulesSlice, addAlertEvent, evaluateRule, ALERT_SEVERITIES, type Alert } from "../../data/platform";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
+import { SendEmailModal } from "../../components/SendEmailModal";
+import { BrandIcon } from "../../ui/brands";
 import { DropButton, QueryText, RiskPill, RowMenu, SEV_COLOR } from "./common";
 
 type View = "open" | "snoozed" | "acknowledged" | "dismissed" | "all";
@@ -177,6 +179,7 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
   const toast = useToast();
   const [ticketOpen, setTicketOpen] = useState(false);
   const [confirmDismiss, setConfirmDismiss] = useState(false);
+  const [emailOpen, setEmailOpen] = useState(false);
   const [showAll, setShowAll] = useState<{ assets: boolean; vulns: boolean }>({ assets: false, vulns: false });
   const assets = a.assetIds.map((id) => assetMap.get(id)).filter(Boolean) as NonNullable<ReturnType<typeof assetMap.get>>[];
   const vl = (a.vulnIds.map((id) => vulns.find((v) => v.id === id)).filter(Boolean) as typeof vulns).sort((x, y) => y.score.risk - x.score.risk);
@@ -200,6 +203,7 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
           const r = evaluateRule(rule.id);
           toast(r.ok ? `Re-evaluated: ${r.count} matches` : `Could not run: ${r.error}`, r.ok ? "refresh" : "info");
         }}><Icon name="refresh" size={16} /> Re-run rule</button>}
+        <button className="btn" onClick={() => setEmailOpen(true)}><Icon name="mail" size={16} /> Send email</button>
         <div className="spacer" />
         {a.status === "dismissed"
           ? <button className="btn" onClick={() => { setAlertStatus([a.id], "open", "reopened the alert"); toast(`${a.id} reopened`); }}><Icon name="refresh" size={16} /> Reopen</button>
@@ -211,7 +215,7 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
         <dt>First seen</dt><dd>{fmtDate(a.firstSeen)} <span className="muted">({ago(a.firstSeen)})</span></dd>
         <dt>Last seen</dt><dd>{fmtDate(a.lastSeen)} <span className="muted">({ago(a.lastSeen)})</span></dd>
         {a.snoozedUntil && v === "snoozed" && <><dt>Snoozed until</dt><dd>{fmtDate(a.snoozedUntil)}</dd></>}
-        {rule && <><dt>Notifies</dt><dd className="row wrap" style={{ gap: 6 }}>{rule.actions.emails.map((e) => <Tag key={e}><Icon name="mail" size={12} /> {e}</Tag>)}{rule.actions.slackChannel && <Tag><Icon name="message" size={12} /> {rule.actions.slackChannel}</Tag>}{!rule.actions.emails.length && !rule.actions.slackChannel && <span className="muted">Nobody</span>}</dd></>}
+        {rule && <><dt>Notifies</dt><dd className="row wrap" style={{ gap: 6 }}>{rule.actions.emails.map((e) => <Tag key={e}><Icon name="mail" size={12} /> {e}</Tag>)}{rule.actions.slackChannel && <Tag><BrandIcon name="Slack" size={12} /> {rule.actions.slackChannel}</Tag>}{!rule.actions.emails.length && !rule.actions.slackChannel && <span className="muted">Nobody</span>}</dd></>}
       </dl>
       {rule && <div className="col" style={{ gap: 6 }}><div className="section-label">Query</div><QueryText q={rule.query} /></div>}
 
@@ -273,6 +277,7 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
           addAlertEvent(a.id, `created ticket ${t.id}`);
           toast(`Ticket ${t.id} created`, "ticket");
         }} />
+      <SendEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} context={{ kind: "alert", id: a.id }} defaultTo={rule?.actions.emails ?? []} />
       <ConfirmDialog open={confirmDismiss} onClose={() => setConfirmDismiss(false)} title="Dismiss this alert?" confirmLabel="Dismiss" danger
         body={<>The alert moves to Dismissed. If the rule matches again on a later run, a new alert is raised.</>}
         onConfirm={() => { setAlertStatus([a.id], "dismissed", "dismissed the alert"); toast(`${a.id} dismissed`); }} />

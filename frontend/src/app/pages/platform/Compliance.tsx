@@ -14,7 +14,7 @@ import {
 import { QueryText, ReqStatusPill, RiskPill } from "./common";
 
 const ME = "tapasvi@telecomsec.io";
-const STATUS_COLOR: Record<ReqStatus, string> = { pass: "var(--low)", fail: "var(--crit)", unknown: "#eab308", na: "var(--line-2)" };
+const STATUS_COLOR: Record<ReqStatus, string> = { pass: "var(--low)", fail: "var(--crit)", unknown: "var(--med)", na: "var(--line-2)" };
 
 function patchReq(fwId: string, reqId: string, changes: Partial<Requirement>) {
   frameworksSlice.set((l) => l.map((f) => f.id !== fwId ? f : { ...f, requirements: f.requirements.map((r) => (r.id === reqId ? { ...r, ...changes } : r)) }));

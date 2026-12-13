@@ -13,7 +13,8 @@ import { SlaPage } from "./SlaPage";
 import { NotificationsPage } from "./NotificationsPage";
 import { SopRulesPage } from "./SopRulesPage";
 import { UnifiedRulesPage } from "./UnifiedRulesPage";
-import { NodeCriticalityPage } from "./NodeCriticalityPage";
+import { NotificationCenterPage } from "./NotificationCenterPage";
+import { EmailLogPage } from "./EmailLogPage";
 import { NodeTypesPage } from "./NodeTypesPage";
 
 // Approved, unexpired risk exceptions discount the risk score (core reads them through this source).
@@ -48,20 +49,21 @@ function SettingsSubnav() {
         { label: "SOP rules", to: "/configure/sop-rules", icon: "list", count: sop },
         { label: "Unified rules", to: "/configure/unified-rules", icon: "layers" },
         { label: "Node types", to: "/configure/node-types", icon: "server", count: newTypes ? `${newTypes} new` : undefined },
-        { label: "Advanced weight rules", to: "/configure/node-criticality", icon: "target" },
       ] },
       { label: "Ownership", items: [
         { label: "Org units & alert workflows", to: "/configure/ownership", icon: "building", count: unowned ? `${unowned} unowned` : undefined },
         { label: "Contacts", to: "/configure/contacts", icon: "users", count: contacts },
         { label: "Contact types", to: "/configure/contact-types", icon: "bookmark" },
         { label: "Email templates", to: "/configure/email-templates", icon: "mail", count: tpl },
+        { label: "Sent mail", to: "/configure/email-log", icon: "send" },
       ] },
       { label: "Data", items: [
         { label: "Template fields", to: "/configure/template-fields", icon: "table" },
       ] },
       { label: "Access", items: [
         { label: "Users & roles", to: "/configure/users", icon: "user", count: users },
-        { label: "Notifications", to: "/configure/notifications", icon: "bell" },
+        { label: "Notification rules", to: "/configure/notifications", icon: "bell" },
+        { label: "Notification center", to: "/configure/notification-center", icon: "message" },
       ] },
     ]} />
   );
@@ -82,7 +84,9 @@ export const area: Area = {
       <Route path="/configure/notifications" element={<NotificationsPage />} />
       <Route path="/configure/sop-rules" element={<SopRulesPage />} />
       <Route path="/configure/unified-rules" element={<UnifiedRulesPage />} />
-      <Route path="/configure/node-criticality" element={<NodeCriticalityPage />} />
+      <Route path="/configure/node-criticality" element={<Navigate to="/configure/node-types" replace />} />
+      <Route path="/configure/notification-center" element={<NotificationCenterPage />} />
+      <Route path="/configure/email-log" element={<EmailLogPage />} />
       <Route path="/configure/node-types" element={<NodeTypesPage />} />
       <Route path="/configure/template-fields" element={<TemplateFieldsPage />} />
       <Route path="/configure/contacts" element={<ContactsPage />} />

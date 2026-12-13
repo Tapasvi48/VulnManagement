@@ -11,6 +11,8 @@ import {
 import { Icon } from "../../ui/icons";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
+import { SendEmailModal } from "../../components/SendEmailModal";
+import { BrandIcon } from "../../ui/brands";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { CaseStatusBadge, Due, Priority, ProgressMini, RiskScore, ScoreBar, Section, TicketStatusBadge, Timeline } from "./shared";
@@ -61,6 +63,7 @@ export function CaseDetail() {
   const c = cases.find((x) => x.id === caseId);
   const [ticketOpen, setTicketOpen] = useState(false);
   const [excOpen, setExcOpen] = useState(false);
+  const [emailOpen, setEmailOpen] = useState(false);
   const [closeOpen, setCloseOpen] = useState(false);
   const [reason, setReason] = useState<ClosureReason>("patched");
   const [note, setNote] = useState("");
@@ -122,7 +125,7 @@ export function CaseDetail() {
   const acols: Column<Asset>[] = [
     { key: "name", header: "Asset", render: (a) => <div className="col" style={{ gap: 0, maxWidth: 300 }}><span className="strong small ellipsis" title={a.displayName}>{a.displayName}</span><span className="faint xs">{a.os ? `${a.os} · ${a.osVersion ?? ""}` : a.kind}</span></div>, sort: (a) => a.displayName },
     { key: "kind", header: "Type", render: (a) => <Tag>{a.nodeType ?? a.kind}</Tag>, sort: (a) => a.nodeType ?? a.kind },
-    { key: "oem", header: "OEM", render: (a) => <span className="small">{a.oem ?? "—"}</span>, sort: (a) => a.oem ?? "" },
+    { key: "oem", header: "OEM", render: (a) => (a.oem ? <span className="row small" style={{ gap: 6, flexWrap: "nowrap" }}><BrandIcon name={a.oem} size={16} /><span className="ellipsis">{a.oem}</span></span> : <span className="faint">—</span>), sort: (a) => a.oem ?? "" },
     { key: "env", header: "Env", render: (a) => <span className="small">{a.environment}</span>, sort: (a) => a.environment },
     { key: "crit", header: "Criticality", render: (a) => <span className="mono small">{a.criticality}/5</span>, sort: (a) => a.criticality },
     { key: "exp", header: "Exposure", render: (a) => (a.public ? <Tag tone="high">Internet-facing</Tag> : <span className="faint small">Internal</span>), sort: (a) => (a.public ? 1 : 0) },
@@ -136,6 +139,7 @@ export function CaseDetail() {
         actions={<>
           {ticket ? <button className="btn sm" onClick={() => nav(`/remediation/tickets/${ticket.id}`)}><Icon name="ticket" size={14} /> {ticket.id}</button>
             : <button className="btn sm primary" onClick={() => setTicketOpen(true)}><Icon name="ticket" size={14} /> Create ticket</button>}
+          <button className="btn sm" onClick={() => setEmailOpen(true)}><Icon name="mail" size={14} /> Send email</button>
           <Menu items={[
             { label: "Mark fix deployed", icon: "refresh", disabled: c.status !== "open", onClick: () => { setCaseStatus(c.id, "awaiting_verification"); toast(`${c.id} is awaiting verification`); } },
             { label: "Close case…", icon: "checkCircle", disabled: c.status === "resolved", onClick: () => { setReason("patched"); setNote(""); setCloseOpen(true); } },
@@ -288,6 +292,7 @@ export function CaseDetail() {
       </Modal>
       <CreateTicketModal open={ticketOpen} onClose={() => setTicketOpen(false)} caseId={c.id} />
       <CreateExceptionModal open={excOpen} onClose={() => setExcOpen(false)} vulnIds={c.vulnIds.filter((id) => vulns.find((v) => v.id === id)?.status !== "resolved")} />
+      <SendEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} context={{ kind: "case", id: c.id }} defaultTo={[c.owner, ou?.ownerEmail].filter((x, i, l): x is string => !!x && l.indexOf(x) === i)} />
       <VulnDrawer vulnId={vulnId} onClose={() => setVulnId(null)} />
       <AssetDrawer assetId={assetId} onClose={() => setAssetId(null)} />
     </div>

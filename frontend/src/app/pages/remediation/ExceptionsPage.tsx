@@ -12,6 +12,8 @@ import { CreateExceptionModal } from "../../components/CreateExceptionModal";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { Timeline } from "./shared";
+import { SendEmailModal } from "../../components/SendEmailModal";
+import { BrandIcon } from "../../ui/brands";
 
 type Tab = "all" | ExceptionStatus;
 
@@ -30,6 +32,7 @@ export function ExceptionsPage() {
   const [syncing, setSyncing] = useState(false);
   const [vulnId, setVulnId] = useState<string | null>(null);
   const [assetId, setAssetId] = useState<string | null>(null);
+  const [emailFor, setEmailFor] = useState<(RiskException & { eff: ExceptionStatus }) | null>(null);
 
   const withStatus = useMemo(() => exceptions.map((e) => ({ ...e, eff: exceptionStatus(e) })), [exceptions]);
   const counts = (s: ExceptionStatus) => withStatus.filter((e) => e.eff === s).length;
@@ -58,6 +61,7 @@ export function ExceptionsPage() {
         <button className={`btn ${small ? "sm" : ""} danger`} onClick={() => setRevoke(e.id)}>Revoke</button>
       </>}
       {e.eff === "expired" && <button className={`btn ${small ? "sm" : ""}`} onClick={() => { extendException(e.id, 30); toast(`${e.id} renewed for 30 days`); }}>Renew 30d</button>}
+      <button className="icon-btn sm" title={e.eff === "requested" ? `Email ${personName(e.approver)} an approval request` : `Email ${personName(e.requester)} about ${e.id}`} aria-label={`Email about ${e.id}`} onClick={() => setEmailFor(e)}><Icon name="mail" size={15} /></button>
     </span>
   );
 
@@ -70,7 +74,7 @@ export function ExceptionsPage() {
     { key: "appr", header: "Approver", render: (e) => <span className="small">{personName(e.approver)}</span>, sort: (e) => personName(e.approver) },
     { key: "exp", header: "Expiry", render: (e) => { const d = daysLeft(e.expiresAt); return <span className="col" style={{ gap: 0 }}><span className="small">{fmtDate(e.expiresAt)}</span><span className={`xs ${e.eff === "approved" && d <= 14 ? "rm-soon" : "faint"}`}>{d < 0 ? `${-d}d ago` : `in ${d}d`}</span></span>; }, sort: (e) => e.expiresAt },
     { key: "status", header: "Status", render: (e) => <Badge tone={EXC_TONE[e.eff]}>{EXC_STATUS_LABEL[e.eff]}</Badge>, sort: (e) => e.eff },
-    { key: "snow", header: "ServiceNow", render: (e) => (e.snowId ? <span className="mono xs">{e.snowId}</span> : <span className="faint xs">Not synced</span>), sort: (e) => e.snowId ?? "" },
+    { key: "snow", header: <span className="row" style={{ gap: 5 }}><BrandIcon name="ServiceNow" size={13} />ServiceNow</span>, render: (e) => (e.snowId ? <span className="mono xs">{e.snowId}</span> : <span className="faint xs">Not synced</span>), sort: (e) => e.snowId ?? "" },
     { key: "actions", header: "", render: (e) => actions(e) },
   ];
 
@@ -78,7 +82,7 @@ export function ExceptionsPage() {
     <div className="page rm-page">
       <PageHeader title="Exceptions" crumbs={[{ label: "Remediation", to: "/remediation" }]} actions={<>
         <button className="btn sm" onClick={() => copyText(toCsv(rows.map((e) => ({ id: e.id, scope: e.title, vulns: e.vulnIds.length, assets: e.assetIds.length, status: EXC_STATUS_LABEL[e.eff], requester: e.requester, approver: e.approver, expires: e.expiresAt.slice(0, 10), servicenow: e.snowId ?? "", justification: e.justification, control: e.compensatingControl })))).then((ok) => toast(ok ? `Copied ${rows.length} exceptions as CSV` : "Clipboard is blocked in this frame"))}><Icon name="copy" size={14} /> Copy as CSV</button>
-        <button className="btn sm" onClick={doSync} disabled={syncing}><Icon name="refresh" size={14} style={syncing ? { animation: "spin 1s linear infinite" } : undefined} /> {syncing ? "Syncing…" : "Sync with ServiceNow"}</button>
+        <button className="btn sm" onClick={doSync} disabled={syncing}>{syncing ? <Icon name="refresh" size={14} style={{ animation: "spin 1s linear infinite" }} /> : <BrandIcon name="ServiceNow" size={14} />} {syncing ? "Syncing…" : "Sync with ServiceNow"}</button>
         <button className="btn sm primary" onClick={() => setCreating(true)}><Icon name="plus" size={14} /> Request exception</button>
       </>} />
       <style>{"@keyframes spin { to { transform: rotate(360deg); } }"}</style>
@@ -112,11 +116,14 @@ export function ExceptionsPage() {
               <dt>Requester</dt><dd>{personName(sel.requester)} · {fmtDate(sel.createdAt)}</dd>
               <dt>Approver</dt><dd>{personName(sel.approver)}{sel.decidedAt && ` · decided ${fmtDate(sel.decidedAt)}`}</dd>
               <dt>Expires</dt><dd>{fmtDate(sel.expiresAt)}</dd>
-              <dt>ServiceNow</dt><dd>{sel.snowId ? <><span className="mono">{sel.snowId}</span> <span className="faint small">· synced {ago(sel.syncedAt)}</span></> : <span className="faint">Not synced yet</span>}</dd>
+              <dt><span className="row" style={{ gap: 5 }}><BrandIcon name="ServiceNow" size={13} />ServiceNow</span></dt><dd>{sel.snowId ? <><span className="mono">{sel.snowId}</span> <span className="faint small">· synced {ago(sel.syncedAt)}</span></> : <span className="faint">Not synced yet</span>}</dd>
               {sel.decisionNote && <><dt>Decision note</dt><dd>{sel.decisionNote}</dd></>}
             </dl>
             <div className="col" style={{ gap: 6 }}><div className="section-label">Justification</div><div>{sel.justification}</div></div>
             <div className="col" style={{ gap: 6 }}><div className="section-label">Compensating control</div><div>{sel.compensatingControl || <span className="faint">None recorded</span>}</div></div>
+            <div className="row wrap" style={{ gap: 8 }}>
+              <button className="btn sm" onClick={() => setEmailFor(sel)}><Icon name="mail" size={14} /> {sel.eff === "requested" ? `Email approval request to ${personName(sel.approver)}` : `Email ${personName(sel.requester)}`}</button>
+            </div>
             {sel.requester === ME && sel.eff === "requested" && <Callout tone="info" icon="info">You requested this exception. Segregation of duties means {personName(sel.approver)} approves it; admins can still decide in this demo.</Callout>}
             <div className="col" style={{ gap: 6 }}>
               <div className="section-label">Vulnerabilities ({sel.vulnIds.length})</div>
@@ -144,6 +151,8 @@ export function ExceptionsPage() {
       <ConfirmDialog open={!!revoke} onClose={() => setRevoke(null)} title={`Revoke ${revoke ?? ""}?`} danger confirmLabel="Revoke"
         body="The exception ends now and its vulnerabilities return to the open queue." onConfirm={() => { decideException(revoke!, "revoked"); toast(`${revoke} revoked`); }} />
       <CreateExceptionModal open={creating} onClose={() => setCreating(false)} vulnIds={[]} />
+      <SendEmailModal open={!!emailFor} onClose={() => setEmailFor(null)} context={emailFor ? { kind: "exception", id: emailFor.id } : undefined}
+        defaultTo={emailFor ? (emailFor.eff === "requested" ? [emailFor.approver] : [emailFor.requester]) : undefined} />
       <VulnDrawer vulnId={vulnId} onClose={() => setVulnId(null)} />
       <AssetDrawer assetId={assetId} onClose={() => setAssetId(null)} />
     </div>

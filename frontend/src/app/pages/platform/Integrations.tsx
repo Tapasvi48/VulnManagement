@@ -367,7 +367,7 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
               <Card title="Recent sync jobs" actions={<button className="btn sm ghost" onClick={() => setTab("jobs")}>All jobs <Icon name="arrowRight" size={14} /></button>}>
                 {jobs.slice(0, 6).map((j) => (
                   <div key={j.id} className="row small" style={{ padding: "8px 0", borderBottom: "1px solid var(--line)", gap: 10 }}>
-                    <StatusDot color={j.status === "success" ? "var(--low)" : j.status === "partial" ? "#eab308" : "var(--crit)"} />
+                    <StatusDot color={j.status === "success" ? "var(--low)" : j.status === "partial" ? "var(--med)" : "var(--crit)"} />
                     <span className="grow ellipsis">{instName(j.instanceId)}</span>
                     <span className="muted num">+{j.created} · ~{j.updated} · −{j.deleted}</span>
                     <span className="faint" style={{ minWidth: 90, textAlign: "right" }}>{ago(j.startedAt)}</span>

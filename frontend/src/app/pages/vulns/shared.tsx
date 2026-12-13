@@ -1,16 +1,18 @@
 /**
  * Building blocks shared by the vulnerability list, the detail page and the VulnDrawer.
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { Fragment, useMemo, useState, type ReactNode } from "react";
 import {
   PEOPLE, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL, riskSlice, ago,
   type RiskConfig, type ScoredVuln, type Source, type Vulnerability, type VulnResolution, type VulnStatus,
 } from "../../data/core";
 import { slaSlice } from "../../data/governance";
-import { addVulnNote, assignVulns, linkTicket, setVulnStatus, SOURCE_COLOR } from "../../data/vulns";
+import { addVulnNote, assignVulns, linkTicket, setVulnStatus } from "../../data/vulns";
+import { BrandIcon } from "../../ui/brands";
+import { SendEmailModal } from "../../components/SendEmailModal";
 import { completeStep } from "../../shell/onboarding";
 import { Icon } from "../../ui/icons";
-import { Avatar, ConfirmDialog, Field, Menu, Modal, Popover, Seg, Select, copyText, cx, navigateTo, useToast } from "../../ui/kit";
+import { Avatar, ConfirmDialog, Field, Menu, Modal, Seg, Select, copyText, cx, navigateTo, useToast } from "../../ui/kit";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
 
@@ -21,7 +23,7 @@ export function VulnIcon({ v }: { v: Pick<Vulnerability, "kev" | "cve" | "severi
 }
 
 export function SourceTag({ source }: { source: Source | string }) {
-  return <span className="vx-src"><span className="dot" style={{ background: SOURCE_COLOR[source as Source] ?? "var(--ink-4)" }} />{source}</span>;
+  return <span className="vx-src" title={source}><BrandIcon name={source} size={14} />{source}</span>;
 }
 export function SourceList({ sources, max = 2 }: { sources: (Source | string)[]; max?: number }) {
   const shown = sources.slice(0, max);
@@ -93,10 +95,15 @@ function fmtFactor(x: unknown): string {
 }
 
 /* ------------------------------------------------------------------ score breakdown */
-/** The "How this risk is scored" block, computed from the live risk configuration. All scores out of 100. */
+/**
+ * The "How this risk is scored" block, computed from the live risk configuration. All scores out of 100.
+ * Compact: one equation line, a meter with the threshold, contributing factors as small chips, and the
+ * long explanation behind a Details toggle.
+ */
 export function ScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskConfig; compact?: boolean }) {
   const live = riskSlice.use();
   const c = cfg ?? live;
+  const [details, setDetails] = useState(false);
   const s = v.score;
   const critMult = c.criticalityMultipliers[String(s.criticality)] ?? 1;
   const expMult = s.exposed ? c.exposedMultiplier : 1;
@@ -105,55 +112,74 @@ export function ScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskC
   const thr = riskPct(c.threshold);
   const impactPts = Math.round(Math.min(1, v.impact / 6) * 100);
   const epssPts = Math.round(v.epss * 100);
-  const threatNote = (() => {
-    const base = <>{impactW}% × impact {impactPts} + {100 - impactW}% × EPSS {epssPts}</>;
-    if (s.kevFloorApplied) return <>{base}, raised to the KEV floor ({riskPct(c.kevFloor)})</>;
-    if (v.kev && c.kevEnabled) return <>{base}, above the KEV floor ({riskPct(c.kevFloor)})</>;
-    if (v.kev && !c.kevEnabled) return <>{base} (KEV floor disabled)</>;
-    return base;
-  })();
-  const afterContext = Math.min(1, s.threat * s.context);
-  const lines: { op: string; label: string; val: ReactNode; note: ReactNode; total?: boolean }[] = [
-    { op: "", label: "Threat", val: <>{riskPct(s.threat)}<span className="of">/100</span></>, note: threatNote },
-    { op: "×", label: "Context", val: <>×{s.context.toFixed(2)}</>, note: <>criticality {s.criticality} ×{critMult.toFixed(2)} · {s.exposed ? <>internet-exposed ×{expMult.toFixed(2)}</> : "internal ×1.00"}{capped && <> · capped at ×{c.contextCap.toFixed(2)}</>} → {riskPct(afterContext)}/100</> },
-    { op: "×", label: "Controls", val: <>×{s.controls.toFixed(2)}</>, note: s.passingControls ? <>{s.passingControls} passing compensating control · −{Math.round(c.controlDiscount * 100)}%</> : "no passing compensating control · no discount" },
-    { op: "=", label: "Risk score", val: <>{riskPct(s.risk)}<span className="of">/100</span></>, note: s.prioritized ? <>risk ≥ {thr} — <b>prioritized</b></> : <>below risk ≥ {thr} — not prioritized</>, total: true },
-  ];
+  const time = (s as { time?: unknown }).time;
+  const hasTime = typeof time === "number" && Math.abs(time - 1) > 0.001;
   const factors = factorsOf(s);
-  // when the scoring model explains itself, describe each layer with its own factors
-  if (factors.length) {
-    const byLayer = (layer: string) => factors.filter((f) => f.layer === layer).map((f) => `${fmtFactor(f.label)}${f.value !== undefined && f.value !== "" ? ` ${fmtFactor(f.value)}` : ""}`).join(" · ");
-    const map: Record<string, string> = { Threat: "threat", Context: "context", Controls: "controls" };
-    lines.forEach((l) => { const t = map[l.label] && byLayer(map[l.label]); if (t) l.note = l.label === "Threat" && s.kevFloorApplied ? <>{t} · raised to the KEV floor ({riskPct(c.kevFloor)})</> : t; });
-    const time = (s as { time?: unknown }).time;
-    if (typeof time === "number" && Math.abs(time - 1) > 0.001) {
-      lines.splice(3, 0, { op: "×", label: "Time", val: <>×{time.toFixed(2)}</>, note: byLayer("time") || "SLA breach boost" });
-    }
-  }
+  const byLayer = (layer: string) => factors.filter((f) => f.layer === layer).map((f) => `${fmtFactor(f.label)}${f.value !== undefined && f.value !== "" ? ` ${fmtFactor(f.value)}` : ""}`).join(" · ");
+  const kevNote = s.kevFloorApplied ? ` · raised to the KEV floor (${riskPct(c.kevFloor)})` : "";
+  const notes: [string, ReactNode][] = [
+    ["Threat", byLayer("threat") ? <>{byLayer("threat")}{kevNote}</> : <>{impactW}% × impact {impactPts} + {100 - impactW}% × EPSS {epssPts}{kevNote}{v.kev && !c.kevEnabled ? " (KEV floor disabled)" : ""}</>],
+    ["Context", byLayer("context") || <>criticality {s.criticality} ×{critMult.toFixed(2)} · {s.exposed ? <>internet-exposed ×{expMult.toFixed(2)}</> : "internal ×1.00"}{capped && <> · capped at ×{c.contextCap.toFixed(2)}</>}</>],
+    ["Controls", byLayer("controls") || (s.passingControls ? <>{s.passingControls} passing compensating control · −{Math.round(c.controlDiscount * 100)}%</> : "no passing compensating control · no discount")],
+    ...(hasTime ? [["Time", byLayer("time") || "SLA breach boost"] as [string, ReactNode]] : []),
+  ];
+  const chips = factors.filter((f) => typeof f.effect !== "number" || Math.abs(f.effect) >= 0.5)
+    .sort((x, y) => Math.abs(Number(y.effect) || 0) - Math.abs(Number(x.effect) || 0));
+  const quiet = factors.length - chips.length;
+  const pct = riskPct(s.risk);
   return (
-    <div className={cx("vx-score", compact && "compact")}>
-      <div className="vx-score-ex">
-        CVSS {v.cvss.toFixed(1)} (impact {v.impact.toFixed(1)}/6) · EPSS {fmtPct(v.epss)}{v.kev ? " · KEV-listed" : ""}, on {s.exposed ? "an internet-exposed" : "an internal"} asset at criticality {s.criticality}
+    <div className={cx("vx-sc", compact && "compact")}>
+      <div className="vx-sc-eq" title="Risk = threat × context × controls, out of 100">
+        <span className="vx-sc-term"><span className="lbl">Threat</span><b className="mono">{riskPct(s.threat)}</b></span>
+        <span className="op">×</span>
+        <span className="vx-sc-term"><span className="lbl">Context</span><b className="mono">{s.context.toFixed(2)}</b></span>
+        <span className="op">×</span>
+        <span className="vx-sc-term"><span className="lbl">Controls</span><b className="mono">{s.controls.toFixed(2)}</b></span>
+        {hasTime && <><span className="op">×</span><span className="vx-sc-term"><span className="lbl">Time</span><b className="mono">{(time as number).toFixed(2)}</b></span></>}
+        <span className="op">=</span>
+        <span className={cx("vx-sc-total mono", s.prioritized && "hot")}>{pct}<span className="of">/100</span></span>
+        {Math.abs(riskPct(Math.min(1, s.threat * s.context * s.controls * (hasTime ? (time as number) : 1))) - pct) >= 2 && (
+          <span className="faint xs" title="The product is kept on the 0–100 scale by the soft ceiling and the other factors listed below">after ceiling</span>
+        )}
       </div>
-      {lines.map((l) => (
-        <div key={l.label} className={cx("vx-score-line", l.total && "total")}>
-          <span className="op">{l.op}</span>
-          <span className="lbl">{l.label}</span>
-          <span className={cx("val", l.total && s.prioritized && "hot")}>{l.val}</span>
-          <span className="note">{l.note}</span>
+      <div className="vx-sc-meter-row">
+        <div className="vx-score-meter"><span style={{ width: `${pct}%`, background: riskTone(s.risk) }} /><i style={{ left: `${thr}%` }} title={`Threshold: risk ≥ ${thr}`} /></div>
+        <span className={cx("vx-sc-verdict", s.prioritized && "hot")}>{s.prioritized ? `Prioritized · ≥ ${thr}` : `Below ${thr}`}</span>
+      </div>
+      {chips.length > 0 && (
+        <div className="vx-sc-chips" aria-label="Contributing factors, points out of 100">
+          {chips.slice(0, details ? chips.length : 10).map((x, i) => {
+            const e = typeof x.effect === "number" ? x.effect : 0;
+            return (
+              <span key={i} className={cx("vx-sc-chip", e > 0.5 ? "up" : e < -0.5 ? "down" : "")} title={`${fmtFactor(x.label)}${x.value !== undefined && x.value !== "" ? `: ${fmtFactor(x.value)}` : ""}`}>
+                <b className="mono">{fmtEffect(x.effect)}</b><span className="ellipsis">{fmtFactor(x.label)}</span>
+              </span>
+            );
+          })}
+          {!details && chips.length > 10 && <span className="faint xs">+{chips.length - 10} more</span>}
         </div>
-      ))}
-      <div className="vx-score-meter"><span style={{ width: `${riskPct(s.risk)}%`, background: riskTone(s.risk) }} /><i style={{ left: `${thr}%` }} title={`Threshold: risk ≥ ${thr}`} /></div>
-      {factors.length > 0 && (
-        <div className="vx-score-factors">
-          <div className="vx-score-ftitle">Contributing factors <span className="faint">· points added or removed, out of 100</span></div>
-          {factors.map((x, i) => (
-            <div key={i} className="vx-score-factor">
-              <span className="lbl ellipsis" title={fmtFactor(x.label)}>{fmtFactor(x.label)}</span>
-              <span className="val ellipsis" title={fmtFactor(x.value)}>{fmtFactor(x.value)}</span>
-              <span className={cx("eff", typeof x.effect === "number" && (x.effect > 0.5 ? "up" : x.effect < -0.5 ? "down" : ""))}>{fmtEffect(x.effect)}</span>
+      )}
+      <button type="button" className="vx-sc-toggle" onClick={() => setDetails(!details)} aria-expanded={details}>
+        <Icon name={details ? "chevronUp" : "chevronDown"} size={13} />{details ? "Hide details" : "Details"}
+      </button>
+      {details && (
+        <div className="vx-sc-details">
+          <div className="vx-sc-ex">CVSS {v.cvss.toFixed(1)} (impact {v.impact.toFixed(1)}/6) · EPSS {fmtPct(v.epss)}{v.kev ? " · KEV-listed" : ""}, on {s.exposed ? "an internet-exposed" : "an internal"} asset at criticality {s.criticality}. Risk {pct} {s.prioritized ? "≥" : "<"} threshold {thr}.</div>
+          <div className="vx-sc-notes">
+            {notes.map(([k, n]) => <Fragment key={k}><span className="lbl">{k}</span><span className="note">{n}</span></Fragment>)}
+          </div>
+          {factors.length > 0 && (
+            <div className="vx-sc-ftable">
+              {factors.map((x, i) => (
+                <Fragment key={i}>
+                  <span className="ellipsis" title={fmtFactor(x.label)}>{fmtFactor(x.label)}</span>
+                  <span className="ellipsis faint" title={fmtFactor(x.value)}>{fmtFactor(x.value)}</span>
+                  <b className={cx("mono eff", typeof x.effect === "number" && (x.effect > 0.5 ? "up" : x.effect < -0.5 ? "down" : ""))}>{fmtEffect(x.effect)}</b>
+                </Fragment>
+              ))}
             </div>
-          ))}
+          )}
+          {quiet > 0 && <div className="faint xs">{quiet} factor{quiet === 1 ? "" : "s"} changed nothing for this vulnerability.</div>}
         </div>
       )}
     </div>
@@ -161,31 +187,46 @@ export function ScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskC
 }
 
 /* ------------------------------------------------------------------ assign */
-export function AssignPopover({ ids, current, children, onDone, align = "left" }: { ids: string[]; current?: string; children: (toggle: () => void) => ReactNode; onDone?: () => void; align?: "left" | "right" }) {
+/**
+ * Assign one or more vulnerabilities. Opens a small dialog (kit Modal, portaled and stacked above any
+ * drawer or sticky bar), so it can never be clipped or hidden. `children` renders the trigger.
+ */
+export function AssignPopover({ ids, current, children, onDone }: { ids: string[]; current?: string; children: (toggle: () => void) => ReactNode; onDone?: () => void; align?: "left" | "right" }) {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      {children(() => setOpen((o) => !o))}
+      <AssignModal open={open} onClose={() => setOpen(false)} ids={ids} current={current} onDone={onDone} />
+    </>
+  );
+}
+
+export function AssignModal({ open, onClose, ids, current, onDone }: { open: boolean; onClose: () => void; ids: string[]; current?: string; onDone?: () => void }) {
   const toast = useToast();
   const [q, setQ] = useState("");
   const people = PEOPLE.filter(([n, e]) => !q || n.toLowerCase().includes(q.toLowerCase()) || e.includes(q.toLowerCase()));
+  const close = () => { setQ(""); onClose(); };
+  const pick = (email: string | undefined, name?: string) => {
+    assignVulns(ids, email);
+    toast(email ? `Assigned ${ids.length === 1 ? "" : `${ids.length} vulnerabilities `}to ${name}` : ids.length === 1 ? "Unassigned" : `${ids.length} vulnerabilities unassigned`);
+    close(); onDone?.();
+  };
   return (
-    <Popover width={260} align={align} trigger={({ toggle }) => children(toggle)}>
-      {(close) => (
-        <>
-          <div style={{ padding: 4 }}><input className="input sm" placeholder="Find a person…" value={q} onChange={(e) => setQ(e.target.value)} autoFocus /></div>
-          {people.map(([name, email]) => (
-            <button key={email} className="menu-item" onClick={() => {
-              assignVulns(ids, email); toast(`Assigned ${ids.length === 1 ? "" : `${ids.length} vulnerabilities `}to ${name}`); close(); onDone?.();
-            }}>
-              <Avatar name={name} size="sm" /><span className="grow ellipsis">{name}</span>
-              {current === email && <Icon name="check" size={14} />}
-            </button>
-          ))}
-          {people.length === 0 && <div className="muted small" style={{ padding: 10 }}>No one matches</div>}
-          <div className="menu-sep" />
-          <button className="menu-item muted" onClick={() => { assignVulns(ids, undefined); toast("Unassigned"); close(); onDone?.(); }}>
-            <Icon name="x" size={14} /> Unassign
+    <Modal open={open} onClose={close} size="small" title={ids.length === 1 ? "Assign vulnerability" : `Assign ${ids.length} vulnerabilities`}
+      footer={<>{current && <button className="btn sm ghost" onClick={() => pick(undefined)}><Icon name="x" size={14} />Unassign</button>}<div className="spacer" /><button className="btn" onClick={close}>Cancel</button></>}>
+      <input className="input" placeholder="Find a person by name or email…" value={q} onChange={(e) => setQ(e.target.value)} autoFocus
+        onKeyDown={(e) => { if (e.key === "Enter" && people.length === 1) pick(people[0][1], people[0][0]); }} />
+      <div className="vx-people">
+        {people.map(([name, email]) => (
+          <button key={email} className={cx("menu-item", current === email && "on")} onClick={() => pick(email, name)}>
+            <Avatar name={name} size="sm" />
+            <span className="grow" style={{ minWidth: 0 }}><span className="ellipsis" style={{ display: "block" }}>{name}</span><span className="faint xs ellipsis" style={{ display: "block" }}>{email}</span></span>
+            {current === email && <span className="row faint xs" style={{ gap: 4 }}><Icon name="check" size={14} />Current</span>}
           </button>
-        </>
-      )}
-    </Popover>
+        ))}
+        {people.length === 0 && <div className="muted small" style={{ padding: 10 }}>No one matches “{q}”.</div>}
+      </div>
+    </Modal>
   );
 }
 
@@ -227,12 +268,13 @@ export function StatusModal({ open, onClose, ids, initial, onDone }: { open: boo
 
 /* ------------------------------------------------------------------ action bar */
 /** Assign · Change status · Create ticket · Request exception · more. */
-export function VulnActions({ v, size, primaryTicket = true, onNavigate }: { v: Vulnerability; size?: "sm"; primaryTicket?: boolean; onNavigate?: () => void }) {
+export function VulnActions({ v, size, primaryTicket = true, onNavigate, emailInMenu }: { v: Vulnerability; size?: "sm"; primaryTicket?: boolean; onNavigate?: () => void; emailInMenu?: boolean }) {
   const toast = useToast();
   const [statusOpen, setStatusOpen] = useState(false);
   const [ticketOpen, setTicketOpen] = useState(false);
   const [excOpen, setExcOpen] = useState(false);
   const [fpOpen, setFpOpen] = useState(false);
+  const [emailOpen, setEmailOpen] = useState(false);
   const ids = useMemo(() => [v.id], [v.id]);
   const btn = cx("btn", size);
   return (
@@ -242,8 +284,10 @@ export function VulnActions({ v, size, primaryTicket = true, onNavigate }: { v: 
       </AssignPopover>
       <button className={btn} onClick={() => setStatusOpen(true)}><Icon name="refresh" size={15} />Change status</button>
       <button className={btn} onClick={() => setExcOpen(true)}><Icon name="shieldCheck" size={15} />Request exception</button>
+      {!emailInMenu && <button className={btn} onClick={() => setEmailOpen(true)}><Icon name="mail" size={15} />Send email</button>}
       <button className={cx(btn, primaryTicket && "primary")} onClick={() => setTicketOpen(true)}><Icon name="ticket" size={15} />Create ticket</button>
       <Menu items={[
+        ...(emailInMenu ? [{ label: "Send email", icon: "mail", onClick: () => setEmailOpen(true) }] : []),
         { label: "Mark false positive", icon: "x", onClick: () => setFpOpen(true), disabled: v.status === "resolved" && v.resolution === "false_positive" },
         ...(v.status === "resolved" ? [{ label: "Reopen", icon: "refresh", onClick: () => { setVulnStatus(ids, "open"); toast(`${v.cve} reopened`); } }] : []),
         { sep: true, label: "" },
@@ -255,6 +299,7 @@ export function VulnActions({ v, size, primaryTicket = true, onNavigate }: { v: 
       <CreateTicketModal open={ticketOpen} onClose={() => setTicketOpen(false)} vulnIds={ids} assetIds={v.assetIds}
         defaultTitle={`Remediate ${v.cve} — ${v.title}`}
         onCreated={(t) => { linkTicket(t.id, ids); completeStep("ticket"); toast(`Ticket ${t.id} created`, "ticket"); }} />
+      <SendEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} context={{ kind: "vuln", id: v.id }} defaultTo={v.assignee ? [v.assignee] : undefined} />
       <CreateExceptionModal open={excOpen} onClose={() => setExcOpen(false)} vulnIds={ids} onCreated={() => toast("Exception requested", "shieldCheck")} />
       <ConfirmDialog open={fpOpen} onClose={() => setFpOpen(false)} title="Mark as false positive?" confirmLabel="Mark false positive"
         body={<>{v.cve} will be resolved as a false positive on all {v.assetIds.length} affected assets and drop out of the prioritized list. You can reopen it later.</>}

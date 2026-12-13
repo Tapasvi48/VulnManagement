@@ -7,8 +7,9 @@ import { PEOPLE } from "../../data/core";
 
 export const SETTINGS_PAGES: Record<string, string> = {
   risk: "Risk configuration", jira: "Jira status mapping", sla: "SLA policy", "sop-rules": "SOP rules", "unified-rules": "Unified rules",
-  "node-criticality": "Advanced weight rules", "node-types": "Node types", ownership: "Org units & alert workflows", contacts: "Contacts", "contact-types": "Contact types",
-  "email-templates": "Email templates", "template-fields": "Template fields", users: "Users & roles", notifications: "Notifications",
+  "node-types": "Node types", ownership: "Org units & alert workflows", contacts: "Contacts", "contact-types": "Contact types",
+  "email-templates": "Email templates", "email-log": "Sent mail log", "template-fields": "Template fields", users: "Users & roles", notifications: "Notifications",
+  "notification-center": "Notification center",
 };
 
 /**
@@ -180,5 +181,39 @@ export function Score100({ r, w = 70 }: { r: number; w?: number }) {
     <span className="st-score" title={`Risk ${p} out of 100`}>
       <b>{p}</b><span className="bar" style={{ width: w }}><span style={{ width: `${p}%`, background: tone }} /></span>
     </span>
+  );
+}
+
+/**
+ * Stable row order for editable tables: rows are sorted when the page mounts and when a sort header is
+ * clicked, never when a value in a row changes. New rows go to the end, removed rows drop out.
+ */
+export function useStableSort<T>(rows: T[], id: (r: T) => string, sorters: Record<string, (r: T) => string | number>, initial: { key: string; dir: "asc" | "desc" }) {
+  const sortRows = (list: T[], s: { key: string; dir: "asc" | "desc" }) => {
+    const f = sorters[s.key];
+    if (!f) return list.map(id);
+    return list.slice().sort((a, b) => { const x = f(a), y = f(b); return (x < y ? -1 : x > y ? 1 : 0) * (s.dir === "asc" ? 1 : -1); }).map(id);
+  };
+  const [sort, setSortState] = useState(initial);
+  const [order, setOrder] = useState<string[]>(() => sortRows(rows, initial));
+  const pos = new Map(order.map((k, i) => [k, i]));
+  const indexed = rows.map((r, i) => ({ r, p: pos.get(id(r)) ?? order.length + i }));
+  const sorted = indexed.sort((a, b) => a.p - b.p).map((x) => x.r);
+  const setSort = (key: string) => {
+    const next = { key, dir: (sort.key === key ? (sort.dir === "asc" ? "desc" : "asc") : typeof sorters[key]?.(rows[0]) === "number" ? "desc" : "asc") as "asc" | "desc" };
+    setSortState(next);
+    setOrder(sortRows(rows, next));
+  };
+  const resort = () => setOrder(sortRows(rows, sort));
+  return { rows: sorted, sort, setSort, resort };
+}
+
+/** Clickable column header for useStableSort. */
+export function SortHead({ k, label, sort, onSort, align }: { k: string; label: ReactNode; sort: { key: string; dir: "asc" | "desc" }; onSort: (k: string) => void; align?: "right" }) {
+  const on = sort.key === k;
+  return (
+    <button type="button" className={cx("st-sorth", on && "on")} style={align === "right" ? { justifyContent: "flex-end", width: "100%" } : undefined} onClick={() => onSort(k)} aria-sort={on ? (sort.dir === "asc" ? "ascending" : "descending") : undefined}>
+      {label}<Icon name={on ? (sort.dir === "asc" ? "chevronUp" : "chevronDown") : "sort"} size={12} />
+    </button>
   );
 }

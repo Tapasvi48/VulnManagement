@@ -8,7 +8,7 @@
 /* hover card for node types (portalled to body) */
 .iv-hover { display: inline-flex; align-items: center; outline: none; max-width: 100%; }
 .iv-hover:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; border-radius: 6px; }
-.iv-hovercard { position: fixed; z-index: 400; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-lg); padding: 12px 14px; white-space: normal; font-size: 13px; animation: pop .1s ease-out; pointer-events: auto; }
+.iv-hovercard { position: fixed; z-index: calc(var(--z-palette) - 1); background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: 12px; box-shadow: var(--shadow-lg); padding: 12px 14px; white-space: normal; font-size: 13px; animation: pop .1s ease-out; pointer-events: auto; }
 .iv-type { display: inline-flex; align-items: center; gap: 4px; font-weight: 600; cursor: help; border-bottom: 1px dashed var(--line-2); line-height: 1.3; }
 .iv-type.plain { font-weight: 500; }
 .iv-type svg { color: var(--ink-4); }
@@ -130,3 +130,4 @@
 .iv-kdomain { font-size: 11px; font-weight: 600; color: var(--ink-4); padding: 12px 10px 4px; }
 .iv-ul { margin: 0; padding-left: 18px; display: flex; flex-direction: column; gap: 4px; color: var(--ink-2); }
 .iv-ports td { font-family: var(--mono); white-space: normal; vertical-align: top; }
+.iv-hero-ico.brand { background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-sm); }

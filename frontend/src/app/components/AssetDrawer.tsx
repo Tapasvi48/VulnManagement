@@ -8,7 +8,9 @@ import { Icon } from "../ui/icons";
 import { copyText, cx, Drawer, EmptyState, Menu, Seg, Select, SeverityBadge, Tabs, CvssPill, toCsv, useToast } from "../ui/kit";
 import { VulnDrawer } from "./VulnDrawer";
 import { relationshipGraph, sharedIpReason, useEntities, type Rec } from "../pages/assets/model";
-import { ClassIcon, EdrPill, HostType, RiskScore } from "../pages/assets/cells";
+import { BrandName, ClassIcon, EdrPill, HostType, RiskScore, SourceMarks } from "../pages/assets/cells";
+import { BrandIcon } from "../ui/brands";
+import { SendEmailModal } from "./SendEmailModal";
 import { RelationshipGraph } from "../pages/assets/Graph";
 
 export interface AssetDrawerProps { assetId: string | null; onClose: () => void }
@@ -50,7 +52,8 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
   const toast = useToast();
   const nav = useNavigate();
   const isDev = a.class === "UnifiedDevice";
-  const [tab, setTab] = useState<Tab>(isDev ? "vulns" : "props");
+  const [tabState, setTab] = useState<Tab>(isDev ? "vulns" : "props");
+  const [emailOpen, setEmailOpen] = useState(false);
   const [vulnId, setVulnId] = useState<string | null>(null);
   const [tagDraft, setTagDraft] = useState("");
   const [sevF, setSevF] = useState<Severity[]>([]);
@@ -70,7 +73,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
   const vms = useMemo(() => (isDev && a.hostType === "KVM host" ? g.records.filter((r) => r.hypervisorId === a.id) : []), [g, a, isDev]);
   const sameIp = useMemo(() => (isDev && a.ip && rec ? g.records.filter((r) => r._class === "UnifiedDevice" && r.id !== a.id && r.ip === a.ip) : []), [g, a, rec, isDev]);
   const nameOf = (id: string) => g.byId.get(id)?.displayName ?? id;
-  const graph = useMemo(() => (tab === "rel" && rec ? relationshipGraph([rec, ...owned.slice(0, 6)], g, 28) : { nodes: [], edges: [] }), [tab, rec, owned, g]);
+  const graph = useMemo(() => (tabState === "rel" && rec ? relationshipGraph([rec, ...owned.slice(0, 6)], g, 28) : { nodes: [], edges: [] }), [tabState, rec, owned, g]);
 
   const patchAsset = (changes: Partial<Asset>, msg: string) => {
     assetsSlice.set((l) => l.map((x) => (x.id === a.id ? { ...x, ...changes } : x)));
@@ -89,14 +92,14 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
 
   const props: [string, ReactNode][] = isDev ? [
     ["hostname", a.hostname], ["ipAddress", <span className="mono">{a.ip}</span>], ["macAddress", <span className="mono">{a.mac}</span>], ["deviceId", <span className="mono small">{a.deviceId}</span>],
-    ["identityKey", <span className="mono small">{a.identityKey}</span>], ["nodeType", a.nodeType], ["oem", a.oem], ["hostType", a.hostType], ["hypervisor", host?.displayName],
+    ["identityKey", <span className="mono small">{a.identityKey}</span>], ["nodeType", a.nodeType], ["oem", a.oem ? <BrandName name={a.oem} /> : undefined], ["hostType", a.hostType], ["hypervisor", host?.displayName],
     ["os", a.os], ["osVersion", a.osVersion], ["kind", a.kind], ["environment", a.environment], ["region", a.region],
-    ["public", a.public ? <span className="badge tone-high">Public</span> : "Not Public"], ["edrProduct", a.edrProduct ?? "None"], ["protected", a.protected], ["encrypted", a.encrypted], ["managed", a.managed],
-    ["sources", (a.sources as string[]).join(", ")], ["owner", personName(a.owner)], ["lastSeen", `${ago(a.lastSeen)} · ${fmtDate(a.lastSeen)}`],
+    ["public", a.public ? <span className="badge tone-high">Public</span> : "Not Public"], ["edrProduct", <EdrPill installed={!!a.edrInstalled} product={a.edrProduct} full />], ["protected", a.protected], ["encrypted", a.encrypted], ["managed", a.managed],
+    ["sources", <SourceMarks sources={a.sources as string[]} max={6} />], ["owner", personName(a.owner)], ["lastSeen", `${ago(a.lastSeen)} · ${fmtDate(a.lastSeen)}`],
   ] : [
     ["email", a.email], ["kind", a.kind], ["nhi", a.nhi ? "Non-human identity" : "Human"], ["nhiType", a.nhiType], ["aiPlatform", a.aiPlatform],
     ["mfa", a.mfa ? <span className="badge tone-low">Enabled</span> : <span className="badge tone-crit">Disabled</span>], ["privileged", a.privileged ? <span className="badge tone-high">Privileged</span> : "No"],
-    ["public", a.public ? "Public" : "Not Public"], ["managed", a.managed], ["protected", a.protected], ["sources", (a.sources as string[]).join(", ")], ["lastSeen", `${ago(a.lastSeen)} · ${fmtDate(a.lastSeen)}`],
+    ["public", a.public ? "Public" : "Not Public"], ["managed", a.managed], ["protected", a.protected], ["sources", <SourceMarks sources={a.sources as string[]} max={6} />], ["lastSeen", `${ago(a.lastSeen)} · ${fmtDate(a.lastSeen)}`],
   ];
 
   const relCount = (host ? 1 : 0) + vms.length + sameIp.length;
@@ -110,6 +113,8 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
     ...(owned.length ? [{ value: "owned" as Tab, label: "Owned devices", count: owned.length }] : []),
     { value: "rel", label: "Relationships" },
   ];
+  // a tab that does not exist for this asset (e.g. "Findings" on an identity) falls back to the first one
+  const tab: Tab = tabs.some((t) => t.value === tabState) ? tabState : tabs[0].value;
   const maxRisk = open.length ? Math.max(...open.map((v) => v.score.risk)) : 0;
 
   return (
@@ -118,21 +123,21 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
         title={<span className="row" style={{ gap: 10, minWidth: 0 }}><ClassIcon cls={a.class} size={24} /><span className="ellipsis" title={a.displayName}>{a.displayName}</span></span>}
         sub={<span className="row wrap" style={{ gap: 6 }}>
           <span className="tag class">{a.class}</span>
-          {lob ? <Link to={`/lobs/${lob.id}`} className="tag" onClick={onClose}><span className="status-dot" style={{ background: lob.color }} />{lob.name}</Link> : <span className="tag">{a.lob}</span>}
+          {lob ? <Link to={`/lobs/${lob.id}`} className="tag" onClick={onClose}><span className="as-lob-dot" style={{ ["--lob" as string]: lob.color }} />{lob.name}</Link> : <span className="tag">{a.lob}</span>}
           {isDev && a.nodeType && <span className="tag">{a.nodeType}</span>}
-          {isDev && a.oem && <span className="tag">{a.oem}</span>}
+          {isDev && a.oem && <span className="tag"><BrandName name={a.oem} size={14} max={150} /></span>}
           {isDev && <EdrPill installed={!!a.edrInstalled} product={a.edrProduct} />}
           {isDev && a.hostType && <span className="tag"><HostType value={a.hostType} /></span>}
           {a.tags.includes("crown-jewel") && <span className="badge tone-crit"><Icon name="star" size={12} />Crown jewel</span>}
           {sameIp.length > 0 && <button className="badge outline as-badge-btn" onClick={() => setTab("rel")} title="Other assets report this IP. They are kept separate."><Icon name="link" size={12} />Shared IP, not merged</button>}
         </span>}
-        actions={<Menu items={[
+        actions={<><button className="btn sm" onClick={() => setEmailOpen(true)} title="Email the owner about this asset"><Icon name="mail" size={14} />Send email</button><Menu items={[
           { label: "Copy asset ID", icon: "copy", onClick: async () => toast((await copyText(a.id)) ? "Asset ID copied" : "Clipboard is blocked here") },
           { label: "Copy properties as JSON", icon: "code", onClick: async () => toast((await copyText(JSON.stringify(a, null, 2))) ? "Properties copied as JSON" : "Clipboard is blocked here") },
           { label: "Find similar in query console", icon: "terminal", onClick: () => { onClose(); openInSearch(isDev ? `FIND UnifiedDevice WITH nodeType = '${a.nodeType ?? ""}' AND lob = '${a.lob}'` : `FIND UnifiedIdentity WITH kind = '${a.kind}' AND lob = '${a.lob}'`, nav); } },
           ...(sameIp.length ? [{ label: "All shared IPs in the explorer", icon: "link", onClick: () => { onClose(); nav("/assets/devices?view=shared-ips"); } }] : []),
           ...(lob ? [{ label: `Open ${lob.name} workspace`, icon: "building", onClick: () => { onClose(); nav(`/lobs/${lob.id}`); } }] : []),
-        ]} />}>
+        ]} /></>}>
         {back && <button className="link small as-back" onClick={back.onBack}><Icon name="arrowLeft" size={13} /> Back to {back.label}</button>}
         {isDev && (
           <div className="as-minis">
@@ -143,7 +148,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
             <Mini label="Max risk" value={<>{riskPct(maxRisk)}<span className="faint" style={{ fontSize: 13, fontWeight: 500 }}>/100</span></>} mono />
           </div>
         )}
-        <Tabs value={tab} onChange={setTab} tabs={tabs} />
+        <div className="as-dtabs"><Tabs value={tab} onChange={setTab} tabs={tabs} /></div>
 
         {tab === "vulns" && isDev && (
           <div className="col" style={{ gap: 12 }}>
@@ -239,7 +244,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
               <section className="as-sect">
                 <div className="as-sect-head"><Icon name="shieldCheck" size={16} /><span className="strong grow">EDR & controls</span><EdrPill installed={!!a.edrInstalled} product={a.edrProduct} /></div>
                 <div className="as-ctrl-grid">
-                  <Control label="EDR agent" ok={!!a.edrInstalled} value={a.edrInstalled ? a.edrProduct ?? "Installed" : "Not installed"} hint={a.edrInstalled ? `Last check-in ${ago(a.lastSeen)}` : "No endpoint detection and response agent"} />
+                  <Control label="EDR agent" ok={!!a.edrInstalled} value={a.edrInstalled ? <span className="row" style={{ gap: 6, minWidth: 0 }}>{a.edrProduct && <BrandIcon name={a.edrProduct} size={14} />}<span className="ellipsis">{a.edrProduct ?? "Installed"}</span></span> : "Not installed"} hint={a.edrInstalled ? `Last check-in ${ago(a.lastSeen)}` : "No endpoint detection and response agent"} />
                   <Control label="Protected" ok={a.protected === "Protected"} value={a.protected} />
                   <Control label="Managed" ok={a.managed === "Managed"} value={a.managed} hint={a.managed === "Managed" ? "Configuration management reporting" : "No management agent"} />
                   <Control label="Disk encryption" ok={a.encrypted === "Encrypted"} warn={a.encrypted === "Unknown"} value={a.encrypted} />
@@ -309,7 +314,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
                             <div className="row" style={{ gap: 6, minWidth: 0 }}><span className="strong ellipsis" title={o.displayName}>{o.displayName}</span><span className="badge outline as-nowrap">Shared IP, not merged</span></div>
                             <div className="muted small as-wrap"><b style={{ fontWeight: 600 }}>{why.label}.</b> {why.detail}.</div>
                           </div>
-                          <span className="row small as-nowrap" style={{ gap: 6 }}><span className="status-dot" style={{ background: lobColor(o.lob) }} /><span className="ellipsis" style={{ maxWidth: 120 }}>{String(o.lob)}</span></span>
+                          <span className="row small as-nowrap" style={{ gap: 6 }}><span className="as-lob-dot" style={{ ["--lob" as string]: lobColor(o.lob) }} /><span className="ellipsis" style={{ maxWidth: 120 }}>{String(o.lob)}</span></span>
                           <span className="as-nowrap small"><HostType value={o.hostType as string | undefined} /></span>
                         </div>
                       );
@@ -355,7 +360,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
         {tab === "findings" && (
           findings.length ? [...bySource.entries()].map(([src, list]) => (
             <div key={src} className="card flat">
-              <div className="card-head"><div className="grow"><h3>{src}</h3><div className="sub">{list.length} finding{list.length === 1 ? "" : "s"} · {list.filter((f) => f.state === "open").length} open</div></div></div>
+              <div className="card-head"><BrandIcon name={src} size={20} /><div className="grow"><h3>{src}</h3><div className="sub">{list.length} finding{list.length === 1 ? "" : "s"} · {list.filter((f) => f.state === "open").length} open</div></div></div>
               <div className="card-body" style={{ paddingTop: 8 }}>
                 {list.map((f) => {
                   const v = g.scored.find((x) => x.id === f.vulnId);
@@ -374,6 +379,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
         )}
       </Drawer>
       <VulnDrawer vulnId={vulnId} onClose={() => setVulnId(null)} />
+      <SendEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} context={{ kind: "asset", id: a.id }} defaultTo={[...new Set([a.owner, ous.find((o) => o.id === a.ou)?.ownerEmail].filter((x): x is string => !!x && x.includes("@")))]} />
     </>
   );
 }

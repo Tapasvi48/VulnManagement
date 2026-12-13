@@ -6,7 +6,7 @@ import { createSlice, uid } from "./store";
 import { mulberry32, pick, int, chance, sample, daysAgo, daysFromNow, DAY, NOW } from "./rng";
 import { useSyncExternalStore } from "react";
 import {
-  assetCritPinsSlice, buildCritIndex, noteCritBaseline, nodeCriticalitySlice, nodeTypePolicySlice, nodeTypesSlice, nodeWeight,
+  adjustmentWeight, assetCritPinsSlice, buildCritIndex, critAdjustmentsSlice, noteCritBaseline, nodeTypePolicySlice, nodeTypesSlice,
   resolveCriticality, slaOverridesSlice, slaSlice, CRIT_SOURCE_LABEL, type CritResolution,
 } from "./governance";
 
@@ -186,8 +186,6 @@ export interface RiskConfig {
   maturityBoost: { Weaponized: number; PoC: number; Unproven: number };
   /** Criticality comes from the node type registry (true) or only from the asset's own value (false). */
   useNodeTypes: boolean;
-  /** Multiply the business weight by the enabled advanced weight rules (node criticality rules). */
-  advancedWeightRules: boolean;
   /** More affected assets → more risk: 1 + max × min(1, ln(n) / ln(cap)). */
   blastRadius: { enabled: boolean; max: number; cap: number };
   /** Environment weight of the most production-like affected asset. */
@@ -616,7 +614,7 @@ export const DEFAULT_RISK: RiskConfig = {
   controlDiscount: 0.15, contextCap: 1.5, threshold: 0.6,
   planThresholds: { critical: 1.5, high: 0.5, medium: -0.5 }, ownershipNamespace: "Team",
   maturityBoost: { Weaponized: 0.15, PoC: 0.05, Unproven: -0.1 },
-  useNodeTypes: true, advancedWeightRules: true,
+  useNodeTypes: true,
   blastRadius: { enabled: true, max: 0.15, cap: 40 },
   envWeights: { prod: 1, uat: 0.8, dev: 0.6 },
   lobWeights: {},
@@ -625,7 +623,8 @@ export const DEFAULT_RISK: RiskConfig = {
 };
 /** Saved config merged over the defaults, so configs saved before a field existed keep working. */
 export function withRiskDefaults(saved?: Partial<RiskConfig> | null): RiskConfig {
-  const s = saved ?? {};
+  // "advancedWeightRules" was retired: its rules became the vendor & site adjustments of node types.
+  const { advancedWeightRules: _retired, ...s } = (saved ?? {}) as Partial<RiskConfig> & { advancedWeightRules?: boolean };
   return {
     ...DEFAULT_RISK, ...s,
     criticalityMultipliers: { ...DEFAULT_RISK.criticalityMultipliers, ...(s.criticalityMultipliers ?? {}) },
@@ -689,7 +688,7 @@ export interface RiskBreakdown {
   nodeType?: string;
   /** The affected asset with the highest context (criticality × weight × exposure × environment). */
   dominantAssetId?: string;
-  /** Node type business-impact weight × advanced weight rules, for the dominant asset. */
+  /** Node type business-impact weight × vendor & site adjustments, for the dominant asset. */
   businessWeight: number;
   affectedAssets: number;
   blastFactor: number;
@@ -707,7 +706,7 @@ export interface RiskBreakdown {
   factors: RiskFactor[];
 }
 
-/* ---- inputs that live outside the risk config: node types, weight rules, SLA, exceptions ---- */
+/* ---- inputs that live outside the risk config: node types, adjustments, SLA, exceptions ---- */
 export interface ExceptionLike { vulnIds: string[]; status: string; expiresAt: string }
 interface ExceptionSource { get: () => ExceptionLike[]; subscribe: (fn: () => void) => () => void }
 let excSource: ExceptionSource | undefined;
@@ -720,24 +719,24 @@ const excSubscribe = (fn: () => void) => excSource?.subscribe(fn) ?? (() => {});
 
 export interface ScoreContext {
   crit: ReturnType<typeof buildCritIndex>;
-  rules: ReturnType<typeof nodeCriticalitySlice.get>;
+  adjustments: ReturnType<typeof critAdjustmentsSlice.get>;
   sla: ReturnType<typeof slaSlice.get>;
   slaByLob: Map<string, ReturnType<typeof slaOverridesSlice.get>[number]>;
   exceptions: Set<string>;
-  assetInfo: WeakMap<Asset, { res: CritResolution; adv: number }>;
+  assetInfo: WeakMap<Asset, { res: CritResolution; adj: number }>;
 }
 let ctxCache: { deps: unknown[]; ctx: ScoreContext } | undefined;
 /** Shared scoring inputs, rebuilt only when one of the underlying slices changes. */
 export function getScoreContext(): ScoreContext {
   noteCritBaseline(assetsSlice.get());
-  const deps: unknown[] = [nodeTypesSlice.get(), nodeTypePolicySlice.get(), assetCritPinsSlice.get(), nodeCriticalitySlice.get(), slaSlice.get(), slaOverridesSlice.get(), excSnapshot()];
+  const deps: unknown[] = [nodeTypesSlice.get(), nodeTypePolicySlice.get(), assetCritPinsSlice.get(), critAdjustmentsSlice.get(), slaSlice.get(), slaOverridesSlice.get(), excSnapshot()];
   if (ctxCache && ctxCache.deps.every((d, i) => d === deps[i])) return ctxCache.ctx;
   const now = Date.now();
   const exceptions = new Set<string>();
   for (const e of excSnapshot()) if (e.status === "approved" && new Date(e.expiresAt).getTime() > now) e.vulnIds.forEach((id) => exceptions.add(id));
   const ctx: ScoreContext = {
     crit: buildCritIndex(nodeTypesSlice.get(), nodeTypePolicySlice.get(), assetCritPinsSlice.get()),
-    rules: nodeCriticalitySlice.get(), sla: slaSlice.get(),
+    adjustments: critAdjustmentsSlice.get(), sla: slaSlice.get(),
     slaByLob: new Map(slaOverridesSlice.get().map((o) => [o.lob, o])),
     exceptions, assetInfo: new WeakMap(),
   };
@@ -746,18 +745,19 @@ export function getScoreContext(): ScoreContext {
 }
 function infoOf(a: Asset, ctx: ScoreContext) {
   let i = ctx.assetInfo.get(a);
-  if (!i) { i = { res: resolveCriticality(a, ctx.crit), adv: nodeWeight(a, ctx.rules) }; ctx.assetInfo.set(a, i); }
+  if (!i) { i = { res: resolveCriticality(a, ctx.crit), adj: adjustmentWeight(a, ctx.adjustments) }; ctx.assetInfo.set(a, i); }
   return i;
 }
 /** Effective criticality and business weight of an asset under a risk configuration. */
 export function assetCriticality(a: Asset, cfg: RiskConfig = riskSlice.get(), ctx: ScoreContext = getScoreContext()) {
-  const { res, adv } = infoOf(a, ctx);
+  const { res, adj } = infoOf(a, ctx);
   const useNt = cfg.useNodeTypes !== false;
   const level = useNt ? res.level : a.criticality;
   const typeWeight = useNt ? res.typeWeight : 1;
-  const advWeight = cfg.advancedWeightRules !== false ? adv : 1;
+  /** Vendor & site adjustments (part of the node type business-impact model). */
+  const adjWeight = adj;
   return {
-    level, typeWeight, advWeight, businessWeight: Math.round(typeWeight * advWeight * 100) / 100,
+    level, typeWeight, adjWeight, businessWeight: Math.round(typeWeight * adjWeight * 100) / 100,
     source: useNt ? res.source : "own", sourceLabel: useNt ? CRIT_SOURCE_LABEL[res.source] : "Asset's own value",
     nodeType: res.nodeType, classified: res.classified,
   };
@@ -838,7 +838,7 @@ export function scoreVuln(v: Vulnerability, assetsById: Map<string, Asset>, cfgI
   run *= critMult;
   step("criticality", "Asset criticality", best ? `Level ${criticality}${who} · ${best.ac.sourceLabel}${best.ac.nodeType ? ` (${best.ac.nodeType})` : ""} · ${mult(critMult)}` : "No affected assets found", "context", run);
   run *= businessWeight;
-  step("weight", "Business-impact weight", best ? `${mult(businessWeight)}${best.ac.advWeight !== 1 ? ` (node type ${mult(best.ac.typeWeight)} · weight rules ${mult(best.ac.advWeight)})` : best.ac.classified || !best.ac.nodeType ? "" : " (unclassified node type)"}` : "—", "context", run);
+  step("weight", "Business-impact weight", best ? `${mult(businessWeight)}${best.ac.adjWeight !== 1 ? ` (node type ${mult(best.ac.typeWeight)} · vendor & site ${mult(best.ac.adjWeight)})` : best.ac.classified || !best.ac.nodeType ? "" : " (unclassified node type)"}` : "—", "context", run);
   run *= expMult;
   const otherExposed = exposedCount - (best?.a.public ? 1 : 0);
   step("exposure", "Internet exposure", best?.a.public ? `Exposed · ${mult(expMult)}` : `Not exposed${otherExposed > 0 ? ` (${otherExposed} other affected asset${otherExposed === 1 ? " is" : "s are"})` : ""}`, "context", run);
@@ -897,10 +897,10 @@ export function scoreAll(vulns: Vulnerability[], assets: Asset[], cfg: RiskConfi
   return out;
 }
 /** Hook: every vulnerability with its live risk score under the current configuration. Re-renders when
- *  the risk config, node types, weight rules, SLA policy or exceptions change. */
+ *  the risk config, node types, vendor & site adjustments, SLA policy or exceptions change. */
 export function useScoredVulns(): ScoredVuln[] {
   const v = vulnsSlice.use(); const a = assetsSlice.use(); const c = riskSlice.use();
-  nodeTypesSlice.use(); nodeTypePolicySlice.use(); assetCritPinsSlice.use(); nodeCriticalitySlice.use(); slaSlice.use(); slaOverridesSlice.use();
+  nodeTypesSlice.use(); nodeTypePolicySlice.use(); assetCritPinsSlice.use(); critAdjustmentsSlice.use(); slaSlice.use(); slaOverridesSlice.use();
   useSyncExternalStore(excSubscribe, excSnapshot, excSnapshot);
   return scoreAll(v, a, c);
 }

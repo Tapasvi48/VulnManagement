@@ -16,6 +16,7 @@ import {
   risk100, riskBand, riskTone, DEFAULT_FILTERS, GRANULARITY_LABEL, type DashFilters, type ResolvedRange, type FlowPoint, type SlaDays,
 } from "../../data/insights";
 import { SeverityBadge, Badge, Avatar } from "../../ui/kit";
+import { BrandIcon } from "../../ui/brands";
 import { NOW, DAY } from "../../data/rng";
 import { RiskScore, PartnerProgress } from "./widgets";
 
@@ -127,7 +128,7 @@ export interface HeatCol { name: string; color: string; /** Text color on strong
 export type WData =
   | { kind: "kpi"; value: string; suffix?: string; meta?: string; icon: string; tone: string; delta?: { value: string; dir: "up" | "down"; good: boolean } }
   | { kind: "series"; data: Record<string, string | number | null>[]; xKey: string; series: SeriesDef[]; stacked?: boolean; yMax?: number; unit?: string; tipSuffix?: string; totals?: Record<string, string> }
-  | { kind: "hbar"; items: { name: string; value: number; color?: string; link?: string; display?: string; hint?: string }[]; max?: number; empty?: string }
+  | { kind: "hbar"; items: { name: string; value: number; color?: string; link?: string; display?: string; hint?: string }[]; max?: number; empty?: string; /** show company icons before the names */ brands?: boolean }
   | { kind: "donut"; items: { name: string; value: number; color: string; link?: string }[]; center: { value: string; label: string } }
   | { kind: "table"; columns: { label: string; align?: "left" | "right"; width?: number }[]; rows: TableRow[]; empty?: string }
   | { kind: "heatmap"; cols: HeatCol[]; rows: { name: string; link?: string; cells: number[] }[]; empty?: string }
@@ -389,7 +390,7 @@ export const CATALOG: CatalogEntry[] = [
   },
   {
     id: "bar-source", title: "Findings by source", description: "Raw findings ingested from each scanner or EDR.", category: "Vulnerabilities", visual: "bar", defaultSize: 1, link: "/integrations",
-    compute: (c) => ({ kind: "hbar", items: SOURCES.map((s, i) => ({ name: s, value: c.findings.filter((f) => f.source === s).length, color: PAL[i % PAL.length], link: "/integrations" })).sort((a, b) => b.value - a.value) }),
+    compute: (c) => ({ kind: "hbar", brands: true, items: SOURCES.map((s, i) => ({ name: s, value: c.findings.filter((f) => f.source === s).length, color: PAL[i % PAL.length], link: "/integrations" })).sort((a, b) => b.value - a.value) }),
   },
   {
     id: "heat-lob-sev", title: "Open by LOB × severity", description: "Heatmap of open vulnerabilities per line of business and severity.", category: "Vulnerabilities", visual: "heatmap", defaultSize: 2, link: "/lobs",
@@ -537,7 +538,7 @@ export const CATALOG: CatalogEntry[] = [
           const overdue = ts.filter((t) => t.status !== "Done" && t.dueDate && new Date(t.dueDate).getTime() < NOW).length;
           return {
             key: org, link: "/remediation/portal",
-            cells: [<span className="row" style={{ gap: 8, minWidth: 0 }}><Badge tone={org.includes("MSP") ? "violet" : "info"}>{org.includes("MSP") ? "MSP" : "OEM"}</Badge>{ellip(org.replace(/ \((OEM|MSP)\)$/, ""), 200)}</span>, fmtN(ts.length),
+            cells: [<span className="row" style={{ gap: 8, minWidth: 0 }}><Badge tone={org.includes("MSP") ? "violet" : "info"}>{org.includes("MSP") ? "MSP" : "OEM"}</Badge><BrandIcon name={org.replace(/ \((OEM|MSP)\)$/, "")} size={15} />{ellip(org.replace(/ \((OEM|MSP)\)$/, ""), 200)}</span>, fmtN(ts.length),
               fmtN(ts.filter((t) => t.status === "Waiting on vendor").length), <span style={{ color: overdue ? "var(--crit)" : undefined, fontWeight: overdue ? 600 : undefined }}>{overdue}</span>,
               <PartnerProgress done={done} review={inReview} total={ts.length} />],
             csv: { partner: org, tickets: ts.length, done, inReview, waitingOnVendor: ts.filter((t) => t.status === "Waiting on vendor").length, overdue },
@@ -551,7 +552,7 @@ export const CATALOG: CatalogEntry[] = [
   /* ---------- OEM & vendors ---------- */
   {
     id: "bar-open-oem", title: "Open by OEM", description: "Open vulnerable instances on each OEM's devices.", category: "OEM & vendors", visual: "bar", defaultSize: 2, link: "/assets/devices",
-    compute: (c) => ({ kind: "hbar", empty: "No open instances match the filters.", items: openBy(c, (e) => e.oem).slice(0, 10).map(([n, v], i) => ({ name: n, value: v, color: PAL[i % PAL.length], link: "/assets/devices", hint: `${n}: ${fmtN(v)} open instances` })) }),
+    compute: (c) => ({ kind: "hbar", brands: true, empty: "No open instances match the filters.", items: openBy(c, (e) => e.oem).slice(0, 10).map(([n, v], i) => ({ name: n, value: v, color: PAL[i % PAL.length], link: "/assets/devices", hint: `${n}: ${fmtN(v)} open instances` })) }),
   },
   {
     id: "donut-patch", title: "Patch availability", description: "Open vulnerabilities with and without a vendor fix available.", category: "OEM & vendors", visual: "donut", defaultSize: 1, link: "/vulnerabilities?tab=remediation",
@@ -588,7 +589,7 @@ export const CATALOG: CatalogEntry[] = [
       for (const e of c.exposures) if (e.closedAt !== undefined && e.closedAt >= c.range.from && e.closedAt <= c.range.to) m.set(e.oem, [...(m.get(e.oem) ?? []), e]);
       const items = [...m.entries()].map(([oem, list]) => ({ oem, d: mttrBetween(list, c.range.from, c.range.to), n: list.length })).sort((a, b) => b.d - a.d).slice(0, 10);
       const max = Math.max(1, ...items.map((i) => i.d));
-      return { kind: "hbar", max, empty: "Nothing was closed in this range.", items: items.map((i) => ({ name: i.oem, value: i.d, display: `${i.d.toFixed(1)}d`, color: i.d > 60 ? "var(--crit)" : i.d > 30 ? "var(--high)" : FIXED_COLOR, hint: `${i.oem}: ${i.d.toFixed(1)} days across ${i.n} closed instances` })) };
+      return { kind: "hbar", brands: true, max, empty: "Nothing was closed in this range.", items: items.map((i) => ({ name: i.oem, value: i.d, display: `${i.d.toFixed(1)}d`, color: i.d > 60 ? "var(--crit)" : i.d > 30 ? "var(--high)" : FIXED_COLOR, hint: `${i.oem}: ${i.d.toFixed(1)} days across ${i.n} closed instances` })) };
     },
   },
   {
@@ -603,7 +604,7 @@ export const CATALOG: CatalogEntry[] = [
         kind: "table", columns: [{ label: "OEM" }, { label: "Tickets", align: "right" }, { label: "First response", align: "right" }, { label: "Waiting on vendor", align: "right" }, { label: "Done", align: "right" }],
         rows: rows.map((r) => ({
           key: r.oem, link: "/remediation/tickets",
-          cells: [ellip(r.oem, 200), fmtN(r.ts.length),
+          cells: [<span className="row" style={{ gap: 6, minWidth: 0, flexWrap: "nowrap" }}><BrandIcon name={r.oem} size={15} />{ellip(r.oem, 200)}</span>, fmtN(r.ts.length),
             r.avg === undefined ? <span className="faint">No response yet</span> : <span style={{ color: r.avg > 7 ? "var(--crit)" : r.avg > 3 ? "var(--high)" : "var(--low)", fontWeight: 600 }}>{r.avg.toFixed(1)}d</span>,
             <span style={{ color: r.waiting ? "var(--high)" : undefined }}>{r.waiting}</span>, `${pct(r.done, r.ts.length)}%`],
           csv: { oem: r.oem, tickets: r.ts.length, avgFirstResponseDays: r.avg?.toFixed(1) ?? "", waitingOnVendor: r.waiting, donePct: pct(r.done, r.ts.length), notYetResponded: r.pending },

@@ -5,6 +5,7 @@ import { ago, fmtDate } from "../../data/core";
 import { backendSlice } from "../../data/platform";
 import { NEXT_STATES, STATES, evalGate, inventoryNodesSlice, stateOf, type LifecycleState, type NetworkNode } from "../../data/inventory";
 import { Icon } from "../../ui/icons";
+import { BrandIcon } from "../../ui/brands";
 import { Badge, DataTable, FilterChip, PageHeader, SearchInput, Seg, useToast, type Column } from "../../ui/kit";
 import { StateBadge, TransitionModal, TypeChip, useInvCtx } from "./common";
 
@@ -45,7 +46,7 @@ export function LifecyclePage() {
   const cols = STATES.filter((s) => !(hideArchived && s.value === "archived"));
 
   const tcols: Column<NetworkNode>[] = [
-    { key: "name", header: "Node", sort: (n) => n.name, render: (n) => <div style={{ maxWidth: 220 }}><div className="strong ellipsis" title={n.name}>{n.name}</div><div className="muted xs ellipsis">{n.vendor} · {n.lob}</div></div> },
+    { key: "name", header: "Node", sort: (n) => n.name, render: (n) => <div style={{ maxWidth: 220 }}><div className="strong ellipsis" title={n.name}>{n.name}</div><div className="muted xs row" style={{ gap: 5, flexWrap: "nowrap", minWidth: 0 }}><BrandIcon name={n.vendor} size={12} /><span className="ellipsis">{n.vendor} · {n.lob}</span></div></div> },
     { key: "type", header: "Type", sort: (n) => n.nodeType, render: (n) => <span onClick={(e) => e.stopPropagation()}><TypeChip type={n.nodeType} plain /></span> },
     { key: "state", header: "State", sort: (n) => STATES.findIndex((s) => s.value === n.state), render: (n) => <StateBadge state={n.state} short /> },
     { key: "since", header: "In state", sort: (n) => days(n), render: (n) => <span className="small" title={fmtDate(n.stateSince)}>{days(n)} d</span> },

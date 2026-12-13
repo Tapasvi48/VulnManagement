@@ -121,7 +121,7 @@ function LobCard({ s, onOpen, onUpload, onEdit, onDelete }: { s: LobStats; onOpe
   const slaColor = s.sla >= 85 ? "var(--low)" : s.sla >= 65 ? "#d4a106" : "var(--crit)";
   return (
     <section className="card hover as-lob-card" onClick={onOpen} role="link" tabIndex={0} onKeyDown={(e) => { if (e.key === "Enter") onOpen(); }}>
-      <div className="as-lob-band" style={{ background: `linear-gradient(120deg, ${c}, ${c}d0)` }}>
+      <div className="as-lob-band soft" style={{ ["--lob" as string]: c }}>
         <span className="as-lob-ico"><Icon name="building" size={18} /></span>
         <div className="grow" style={{ minWidth: 0 }}>
           <div className="as-lob-name ellipsis" title={s.lob.name}>{s.lob.name}</div>

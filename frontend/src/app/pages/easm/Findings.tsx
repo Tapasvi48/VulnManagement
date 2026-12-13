@@ -2,10 +2,11 @@ import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { PageHeader, DataTable, Tabs, SearchInput, useToast, Modal, Field, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { LOBS_SEED, PEOPLE, personName } from "../../data/core";
+import { LOBS_SEED, PEOPLE, personName, assetsSlice } from "../../data/core";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
+import { SendEmailModal } from "../../components/SendEmailModal";
 import {
-  useColl, remediationSlice, findingsSlice, CATEGORIES, SEVS, SEV_RANK, isOpen, priorityOf, remediationSig, lobName, isRemote, easmFetch, logEa,
+  useColl, linkAssets, remediationSlice, findingsSlice, CATEGORIES, SEVS, SEV_RANK, isOpen, priorityOf, remediationSig, lobName, isRemote, easmFetch, logEa,
   type EaFinding, type EaSev, type Triage, type RemediationItem,
 } from "../../data/easm";
 import { EaFrame } from "./frame";
@@ -39,6 +40,8 @@ export function FindingsPage() {
   const [sel, setSel] = useState<string[]>([]);
   const [remark, setRemark] = useState<Triage | null>(null);
   const [ticket, setTicket] = useState(false);
+  const [mail, setMail] = useState(false);
+  const assets = assetsSlice.use();
   const setParam = (k: string, v: string) => { const n = new URLSearchParams(sp); if (v) n.set(k, v); else n.delete(k); setSp(n); };
   const lobOf = (f: EaFinding) => { const h = hmap.get(f.hostId); return h ? hostLob(h, tmap) : undefined; };
   const base = findings.filter((f) => (status === "active" ? isOpen(f) : !status || f.status === status)
@@ -63,6 +66,8 @@ export function FindingsPage() {
   const togSev = (s: EaSev) => setSevs((x) => (x.includes(s) ? x.filter((y) => y !== s) : [...x, s]));
   const apply = async (st: Triage, rm?: string) => { const r = await setFindingStatus(sel, st, rm); toast(r.message, r.ok ? "check" : "alert"); if (r.ok) setSel([]); };
   const selF = findings.filter((f) => sel.includes(f.id));
+  // console assets linked by IP within the host's LOB; ambiguous IPs are left out rather than guessed
+  const selAssets = [...new Set(selF.flatMap((f) => { const h = hmap.get(f.hostId); if (!h) return []; const l = linkAssets(h, tmap.get(h.targetId)?.lob, assets); return l.state === "linked" ? l.matches.map((a) => a.id) : []; }))];
   const chips = [cat && ["category", `Category: ${cat}`], kev && ["kev", "KEV only"], cveOnly && ["cve", "CVE-backed"], telco && ["telco", "Telecom"], seed && ["seed", `Seed: ${tmap.get(seed)?.label ?? seed}`]].filter(Boolean) as [string, string][];
   return (
     <EaFrame wide>
@@ -93,6 +98,7 @@ export function FindingsPage() {
             <button className="btn sm" onClick={() => void apply("fixed")}><Icon name="check" size={13} />Fixed</button>
             <button className="btn sm" onClick={() => void apply("open")}><Icon name="reset" size={13} />Reopen</button>
             <button className="btn sm" onClick={() => setTicket(true)}><Icon name="ticket" size={13} />Create ticket</button>
+            <button className="btn sm" onClick={() => setMail(true)}><Icon name="mail" size={13} />Send email</button>
             <span className="spacer" /><button className="btn sm ghost" onClick={() => setSel([])}>Clear</button>
           </div>
         )}
@@ -102,7 +108,8 @@ export function FindingsPage() {
       {tab === "plan" && <Plan findings={findings} />}
       {tab === "categories" && <Categories findings={findings} onPick={(c) => setSp({ category: CAT_SLUG[c] })} />}
       {remark && <RemarkModal title={remark === "accepted" ? `Accept risk on ${sel.length} finding(s)` : `Mark ${sel.length} finding(s) as false positive`} label={remark === "accepted" ? "Why is this risk accepted? (recorded on every finding)" : "Why are these false positives?"} onSubmit={(rm) => void apply(remark, rm)} onClose={() => setRemark(null)} />}
-      <CreateTicketModal open={ticket} onClose={() => setTicket(false)} defaultTitle={selF.length === 1 ? `[EASM] ${selF[0].name} on ${selF[0].ip}` : `[EASM] ${selF.length} external findings: ${[...new Set(selF.map((f) => f.vulnId))].slice(0, 3).join(", ")}`}
+      <SendEmailModal open={mail} onClose={() => setMail(false)} context={selAssets[0] ? { kind: "asset", id: selAssets[0] } : undefined} defaultTo={[...new Set(selF.map((f) => { const h = hmap.get(f.hostId); return h ? h.owner ?? tmap.get(h.targetId)?.owner : undefined; }).filter((x): x is string => !!x))]} />
+      <CreateTicketModal open={ticket} onClose={() => setTicket(false)} assetIds={selAssets} defaultTitle={selF.length === 1 ? `[EASM] ${selF[0].name} on ${selF[0].ip}` : `[EASM] ${selF.length} external findings: ${[...new Set(selF.map((f) => f.vulnId))].slice(0, 3).join(", ")}`}
         onCreated={(tk) => { const ids = new Set(sel); findingsSlice.set((l) => l.map((x) => (ids.has(x.id) ? { ...x, ticketId: tk.id, status: x.status === "open" ? "in-progress" : x.status } : x))); logEa("ticket.create", `${tk.id} for ${ids.size} finding(s)`); toast(`Ticket ${tk.id} created for ${ids.size} finding(s)`, "ticket"); setSel([]); }} />
     </EaFrame>
   );

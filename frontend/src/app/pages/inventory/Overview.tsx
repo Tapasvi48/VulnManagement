@@ -8,6 +8,7 @@ import {
   reconcile, scanObsSlice, scanTargetRows, stateOf,
 } from "../../data/inventory";
 import { Icon } from "../../ui/icons";
+import { BrandIcon } from "../../ui/brands";
 import { Card, EmptyState, Kpi, PageHeader } from "../../ui/kit";
 import { TypeChip, useCopyCsv, useInvCtx } from "./common";
 
@@ -104,7 +105,7 @@ export function OverviewPage() {
               <BarChart data={m.byOem} layout="vertical" margin={{ top: 4, right: 16, left: 0, bottom: 0 }}>
                 <CartesianGrid horizontal={false} />
                 <XAxis type="number" allowDecimals={false} tickLine={false} axisLine={false} />
-                <YAxis type="category" dataKey="vendor" width={84} tickLine={false} axisLine={false} interval={0} />
+                <YAxis type="category" dataKey="vendor" width={110} tickLine={false} axisLine={false} interval={0} tick={OemTick} />
                 <Tooltip cursor={{ fill: "var(--surface-2)" }} contentStyle={{ color: "var(--ink)" }} />
                 <Bar dataKey="count" name="Nodes" fill="var(--violet)" radius={[0, 6, 6, 0]} barSize={14} onClick={(d: { vendor?: string }) => d?.vendor && nav(`/inventory/nodes?oem=${encodeURIComponent(d.vendor)}`)} style={{ cursor: "pointer" }} />
               </BarChart>
@@ -158,5 +159,17 @@ export function OverviewPage() {
         </Card>
       </div>
     </div>
+  );
+}
+
+/** Y-axis tick for the OEM chart: company icon and name. */
+function OemTick({ x, y, payload }: { x?: number; y?: number; payload?: { value: string } }) {
+  const v = payload?.value ?? "";
+  return (
+    <foreignObject x={(x ?? 0) - 106} y={(y ?? 0) - 10} width={102} height={20}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "flex-end", gap: 5, height: 20, fontSize: 12, color: "var(--ink-3)", whiteSpace: "nowrap", overflow: "hidden" }} title={v}>
+        <BrandIcon name={v} size={14} /><span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{v}</span>
+      </div>
+    </foreignObject>
   );
 }

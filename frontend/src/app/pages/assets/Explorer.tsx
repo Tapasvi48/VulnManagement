@@ -413,7 +413,7 @@ function SharedIps({ groups, total, filtered, onOpen, toolbar }: { groups: Share
                   {gr.members.map((m) => (
                     <tr key={m.id} className="clickable" onClick={() => onOpen(m.id)}>
                       <td>{renderCell("displayName", m)}</td>
-                      <td><span className="row" style={{ gap: 6 }}><span className="status-dot" style={{ background: lobColor(m.lob) }} /><span className="ellipsis" style={{ maxWidth: 140 }} title={String(m.lob)}>{String(m.lob)}</span></span></td>
+                      <td><span className="row" style={{ gap: 6 }}><span className="as-lob-dot" style={{ ["--lob" as string]: lobColor(m.lob) }} /><span className="ellipsis" style={{ maxWidth: 140 }} title={String(m.lob)}>{String(m.lob)}</span></span></td>
                       <td><HostType value={m.hostType as string | undefined} /></td>
                       <td>{renderCell("nodeType", m)}</td>
                       <td>{m.hypervisorName ? <span className="ellipsis small" style={{ display: "inline-block", maxWidth: 150, verticalAlign: "middle" }} title={String(m.hypervisorName)}>{String(m.hypervisorName)}</span> : <span className="faint">—</span>}</td>

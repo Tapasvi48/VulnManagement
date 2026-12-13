@@ -7,7 +7,8 @@ import {
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
-import { CaseLink, Due, FloatingMenu, Priority, PRIO_RANK, ProgressMini, ResolveDialog, TICKET_DOT, TicketStatusBadge } from "./shared";
+import { BrandIcon } from "../../ui/brands";
+import { CaseLink, Due, FloatingMenu, orgBrand, Priority, PRIO_RANK, ProgressMini, ResolveDialog, TICKET_DOT, TicketStatusBadge } from "./shared";
 import { VendorBadge } from "./vendor";
 
 function StatusMenu({ t, onMove }: { t: Ticket; onMove: (t: Ticket, s: TicketStatus) => void }) {
@@ -70,17 +71,18 @@ export function TicketsPage() {
     if (msg) toast(msg, "arrowRight");
   };
   const wfName = (id: string) => workflows.find((w) => w.id === id)?.name ?? id;
+  const wfSystem = (id: string) => workflows.find((w) => w.id === id)?.system;
   const open = tickets.filter((t) => t.status !== "Done");
   const count = (pred: (t: Ticket) => boolean) => tickets.filter(pred).length;
   const assignees = [...new Set(tickets.map((t) => t.assignee ?? "none"))];
 
   const cols: Column<Ticket>[] = [
     { key: "id", header: "Key", width: 90, render: (t) => <span className="mono small strong">{t.id}</span>, sort: (t) => Number(t.id.replace(/\D/g, "")) },
-    { key: "title", header: "Summary", render: (t) => <div className="col" style={{ gap: 0, maxWidth: 380 }}><span className="ellipsis strong" title={t.title}>{t.title}</span><span className="faint xs">{wfName(t.workflowId)} · {externalKey(t)}</span></div>, sort: (t) => t.title },
+    { key: "title", header: "Summary", render: (t) => <div className="col" style={{ gap: 0, maxWidth: 380 }}><span className="ellipsis strong" title={t.title}>{t.title}</span><span className="faint xs row" style={{ gap: 5, flexWrap: "nowrap" }}>{wfSystem(t.workflowId) && wfSystem(t.workflowId) !== "Internal" && <BrandIcon name={wfSystem(t.workflowId)!} size={12} />}<span className="ellipsis">{wfName(t.workflowId)} · {externalKey(t)}</span></span></div>, sort: (t) => t.title },
     { key: "status", header: "Status", render: (t) => <span className="row" style={{ gap: 4 }}><TicketStatusBadge status={t.status} />{t.resolution && <span className="faint xs">{t.resolution}</span>}</span>, sort: (t) => TICKET_STATUSES.indexOf(t.status) },
     { key: "priority", header: "Priority", render: (t) => <Priority value={t.priority} />, sort: (t) => PRIO_RANK[t.priority] },
     { key: "assignee", header: "Assignee", render: (t) => (t.assignee ? <span className="row" style={{ gap: 6 }}><Avatar name={personName(t.assignee)} size="sm" /><span className="small">{personName(t.assignee)}</span></span> : <span className="faint small">Unassigned</span>), sort: (t) => personName(t.assignee) },
-    { key: "org", header: "Partner", render: (t) => (t.organization ? <Tag tone={t.organization.includes("MSP") ? "high" : "violet"}>{t.organization}</Tag> : <span className="faint">—</span>), sort: (t) => t.organization ?? "" },
+    { key: "org", header: "Partner", render: (t) => (t.organization ? <Tag tone={t.organization.includes("MSP") ? "high" : "violet"}><span className="row" style={{ gap: 5, flexWrap: "nowrap" }}><BrandIcon name={orgBrand(t.organization)} size={13} />{t.organization}</span></Tag> : <span className="faint">—</span>), sort: (t) => t.organization ?? "" },
     { key: "progress", header: "Progress", render: (t) => (t.organization || progress[t.id] ? <ProgressMini value={pctOf(t) ?? 0} width={110} /> : <span className="faint">—</span>), sort: (t) => pctOf(t) ?? -1 },
     { key: "vendor", header: "Vendor status", render: (t) => (overallOf(t) ? <VendorBadge status={overallOf(t)} /> : <span className="faint">—</span>), sort: (t) => overallMap.get(t.id) ?? "" },
     { key: "case", header: "Case", render: (t) => <CaseLink id={t.caseId} />, sort: (t) => t.caseId ?? "" },
@@ -144,7 +146,7 @@ export function TicketsPage() {
                         <StatusMenu t={t} onMove={move} />
                       </div>
                       <div className="t" title={t.title}>{t.title}</div>
-                      {(t.organization || overallOf(t)) && <div className="rm-meta">{t.organization && <Tag tone={t.organization.includes("MSP") ? "high" : "violet"}>{t.organization}</Tag>}{overallOf(t) && <VendorBadge status={overallOf(t)} />}</div>}
+                      {(t.organization || overallOf(t)) && <div className="rm-meta">{t.organization && <Tag tone={t.organization.includes("MSP") ? "high" : "violet"}><span className="row" style={{ gap: 5, flexWrap: "nowrap" }}><BrandIcon name={orgBrand(t.organization)} size={13} />{t.organization}</span></Tag>}{overallOf(t) && <VendorBadge status={overallOf(t)} />}</div>}
                       {(t.organization || progress[t.id]) && <ProgressMini value={pctOf(t) ?? 0} width="100%" />}
                       <div className="row" style={{ gap: 8 }}>
                         <Priority value={t.priority} />

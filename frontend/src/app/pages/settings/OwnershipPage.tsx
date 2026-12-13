@@ -1,4 +1,4 @@
-/** Org units & alert workflows (/configure/ownership). */
+/** Org units & alert workflows (/configure/ownership): one table of owners and workflows, a three-field edit drawer, workflows in a card. */
 import { useEffect, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { logActivity, ousSlice, personName, riskSlice, ticketsSlice, workflowsSlice, type OrgUnit, type TicketWorkflow } from "../../data/core";
@@ -6,11 +6,11 @@ import { defaultMapping, jiraMappingSlice } from "../../data/settings";
 import { patch, remove, uid, upsert } from "../../data/store";
 import { completeStep } from "../../shell/onboarding";
 import { Icon } from "../../ui/icons";
-import { Avatar, Badge, ConfirmDialog, Drawer, EmptyState, Field, Kpi, Modal, SearchInput, Seg, Select, Tag, cx, useToast } from "../../ui/kit";
-import { EmailPicker, MultiPicker, SettingsFrame, isEmail, peoplePickerOptions } from "./common";
+import { BrandIcon } from "../../ui/brands";
+import { Avatar, Badge, ConfirmDialog, Drawer, EmptyState, Field, Menu, Modal, SearchInput, Seg, Select, cx, useToast } from "../../ui/kit";
+import { EmailPicker, MultiPicker, SettingsFrame, SortHead, isEmail, peoplePickerOptions, useStableSort } from "./common";
 
 const TYPES: OrgUnit["type"][] = ["Team", "Integration", "Account", "Business unit"];
-const SYS_ICON: Record<TicketWorkflow["system"], string> = { Jira: "ticket", ServiceNow: "layers", Internal: "list" };
 
 export function OwnershipPage() {
   const ous = ousSlice.use();
@@ -20,104 +20,114 @@ export function OwnershipPage() {
   const toast = useToast();
   const nav = useNavigate();
   const [q, setQ] = useState("");
-  const [type, setType] = useState<"all" | OrgUnit["type"]>("all");
+  const [type, setType] = useState<"" | OrgUnit["type"]>("");
   const [onlyGaps, setOnlyGaps] = useState(false);
   const [openId, setOpenId] = useState<string | null>(null);
   const [newOu, setNewOu] = useState(false);
   const [wfEdit, setWfEdit] = useState<TicketWorkflow | "new" | null>(null);
   const [wfDelete, setWfDelete] = useState<TicketWorkflow | null>(null);
 
-  const wfName = (id?: string) => workflows.find((w) => w.id === id)?.name;
-  const filtered = ous.filter((o) => (type === "all" || o.type === type) && (!onlyGaps || !o.ownerEmail || !o.workflowId)
-    && (!q || `${o.name} ${o.ownerEmail ?? ""} ${wfName(o.workflowId) ?? ""}`.toLowerCase().includes(q.toLowerCase())));
-  const unowned = ous.filter((o) => !o.ownerEmail).length;
-  const noWf = ous.filter((o) => !o.workflowId).length;
+  const wf = (id?: string) => workflows.find((w) => w.id === id);
+  const needs = (o: OrgUnit) => !o.ownerEmail || !wf(o.workflowId);
+  const sorters = {
+    name: (o: OrgUnit) => o.name.toLowerCase(), type: (o: OrgUnit) => o.type, owner: (o: OrgUnit) => (o.ownerEmail ? personName(o.ownerEmail).toLowerCase() : "~"),
+    wf: (o: OrgUnit) => wf(o.workflowId)?.name.toLowerCase() ?? "~", assets: (o: OrgUnit) => o.assetCount, status: (o: OrgUnit) => (!o.ownerEmail ? 0 : !wf(o.workflowId) ? 1 : 2),
+  };
+  const { rows, sort, setSort } = useStableSort(ous, (o) => o.id, sorters, { key: "status", dir: "asc" });
+  const filtered = rows.filter((o) => (!type || o.type === type) && (!onlyGaps || needs(o))
+    && (!q || `${o.name} ${o.ownerEmail ?? ""} ${o.additionalOwners.join(" ")} ${wf(o.workflowId)?.name ?? ""}`.toLowerCase().includes(q.toLowerCase())));
+  const gaps = ous.filter(needs).length;
   const assetsTotal = ous.reduce((s, o) => s + o.assetCount, 0);
-  const covered = ous.filter((o) => o.ownerEmail && o.workflowId).reduce((s, o) => s + o.assetCount, 0);
+  const covered = ous.filter((o) => !needs(o)).reduce((s, o) => s + o.assetCount, 0);
   const current = ous.find((o) => o.id === openId) ?? null;
 
   return (
-    <SettingsFrame id="ownership" title="Org units & alert workflows" sub="Cases and tickets route to the owner of the matching org unit. Set an owner and a ticketing workflow for each unit."
-      actions={<><button className="btn" onClick={() => setWfEdit("new")}><Icon name="plus" size={15} /> New workflow</button><button className="btn primary" onClick={() => setNewOu(true)}><Icon name="plus" size={15} /> Add org unit</button></>}>
-      <div className="grid g4">
-        <Kpi value={ous.length} label="Org units" icon="building" tone="neutral" />
-        <Kpi value={unowned} label="Without an owner" icon="user" tone={unowned ? "med" : "low"} onClick={() => { setOnlyGaps(true); setType("all"); }} />
-        <Kpi value={noWf} label="Without a ticketing workflow" icon="ticket" tone={noWf ? "high" : "low"} onClick={() => { setOnlyGaps(true); setType("all"); }} />
-        <Kpi value={`${Math.round((covered / Math.max(1, assetsTotal)) * 100)}%`} label="Assets fully routed" meta={`${covered.toLocaleString()} of ${assetsTotal.toLocaleString()} assets`} icon="shieldCheck" tone="accent" />
+    <SettingsFrame id="ownership" wide title="Org units & alert workflows"
+      sub="Cases and tickets for an org unit's assets go to its owner (additional owners in CC) and are raised in its ticketing workflow."
+      actions={<button className="btn primary" onClick={() => setNewOu(true)}><Icon name="plus" size={15} /> Add org unit</button>}>
+      <div className="st-impact">
+        <Icon name="shieldCheck" size={16} />
+        <span className="grow small"><b>{Math.round((covered / Math.max(1, assetsTotal)) * 100)}%</b> of assets are fully routed ({covered.toLocaleString()} of {assetsTotal.toLocaleString()}). {gaps ? <><b>{gaps}</b> org unit{gaps === 1 ? "" : "s"} need an owner or a workflow.</> : "Every org unit has an owner and a workflow."} Cases use the <b>{ns}</b> namespace.</span>
       </div>
 
       <div className="row wrap" style={{ gap: 10 }}>
         <SearchInput value={q} onChange={setQ} placeholder="Search org units, owners, workflows" style={{ width: 300 }} />
-        <Seg size="sm" value={type} onChange={setType} options={[{ value: "all", label: "All" }, ...TYPES.map((t) => ({ value: t, label: t }))]} />
-        <button className={cx("fchip", onlyGaps && "active")} onClick={() => setOnlyGaps(!onlyGaps)}>
-          <input type="checkbox" className="checkbox" readOnly checked={onlyGaps} tabIndex={-1} /> Needs attention
+        <Select size="sm" value={type} onChange={setType} placeholder="All types" options={TYPES} ariaLabel="Type" style={{ width: 150 }} />
+        <button className={cx("fchip", onlyGaps && "active")} onClick={() => setOnlyGaps(!onlyGaps)} aria-pressed={onlyGaps}>
+          <input type="checkbox" className="checkbox" readOnly checked={onlyGaps} tabIndex={-1} /> Needs attention <span className="chip-count">{gaps}</span>
         </button>
         <span className="spacer" />
-        <span className="muted small">Cases use the <b>{ns}</b> namespace</span>
+        <span className="muted small">{filtered.length} of {ous.length}</span>
       </div>
 
       <div className="card flat" style={{ overflow: "hidden" }}>
-        <div className="st-ou head"><span>Org unit</span><span>Owner</span><span>Assets</span><span>Ticketing workflow</span><span /></div>
-        {TYPES.map((t) => {
-          const list = filtered.filter((o) => o.type === t);
-          if (!list.length) return null;
-          return (
-            <div key={t}>
-              <div className="st-group-h">{t}<span className="chip-count">{list.length}</span>{t === ns && <Badge tone="accent">Case namespace</Badge>}</div>
-              {list.map((o) => (
-                <div key={o.id} className="st-ou" role="button" tabIndex={0} onClick={() => setOpenId(o.id)} onKeyDown={(e) => { if (e.key === "Enter") setOpenId(o.id); }}>
-                  <span className="strong ellipsis">{o.name}</span>
-                  <span className="row" style={{ minWidth: 0 }}>
-                    {o.ownerEmail ? <><Avatar size="sm" name={personName(o.ownerEmail)} /><span className="ellipsis">{personName(o.ownerEmail)}</span>{o.additionalOwners.length > 0 && <span className="faint small">+{o.additionalOwners.length}</span>}</>
-                      : <span className="badge st-noowner">No owner</span>}
-                  </span>
-                  <span className="mono num">{o.assetCount.toLocaleString()}</span>
-                  <span className="row" style={{ minWidth: 0 }}>
-                    {o.workflowId && wfName(o.workflowId) ? <><Icon name={SYS_ICON[workflows.find((w) => w.id === o.workflowId)!.system]} size={15} /><span className="ellipsis">{wfName(o.workflowId)}</span></> : <span className="faint">None</span>}
-                  </span>
-                  <Icon name="chevronRight" size={16} style={{ color: "var(--ink-4)" }} />
-                </div>
-              ))}
-            </div>
-          );
-        })}
-        {!filtered.length && <EmptyState icon="building" title="No org units match" body="Clear the search or the Needs attention filter." />}
-      </div>
-
-      <div className="col" style={{ gap: 12, marginTop: 12 }}>
-        <div className="row"><div className="grow"><div className="st-h2">Ticketing workflows</div><div className="st-sub">Where tickets are created for each org unit: a Jira project, a ServiceNow table or the internal tracker</div></div>
-          <button className="btn" onClick={() => setWfEdit("new")}><Icon name="plus" size={15} /> New workflow</button></div>
-        <div className="card flat" style={{ overflow: "hidden" }}>
-          <table className="tbl">
-            <thead><tr><th>Workflow</th><th>System</th><th>Project · issue type</th><th>Default assignee</th><th>Org units</th><th>Tickets</th><th /></tr></thead>
+        <div className="tbl-wrap">
+          <table className="tbl st-outbl">
+            <thead><tr>
+              <th><SortHead k="name" label="Org unit" sort={sort} onSort={setSort} /></th>
+              <th style={{ width: 120 }}><SortHead k="type" label="Type" sort={sort} onSort={setSort} /></th>
+              <th><SortHead k="owner" label="Owner" sort={sort} onSort={setSort} /></th>
+              <th style={{ width: 130 }}>CC</th>
+              <th><SortHead k="wf" label="Ticketing workflow" sort={sort} onSort={setSort} /></th>
+              <th style={{ width: 90, textAlign: "right" }}><SortHead k="assets" label="Assets" sort={sort} onSort={setSort} align="right" /></th>
+              <th style={{ width: 190 }}><SortHead k="status" label="Status" sort={sort} onSort={setSort} /></th>
+              <th style={{ width: 44 }} />
+            </tr></thead>
             <tbody>
-              {workflows.map((w) => {
-                const used = ous.filter((o) => o.workflowId === w.id).length;
+              {filtered.map((o) => {
+                const w = wf(o.workflowId);
                 return (
-                  <tr key={w.id}>
-                    <td className="strong">{w.name}</td>
-                    <td><span className="row" style={{ gap: 6 }}><Icon name={SYS_ICON[w.system]} size={15} />{w.system}</span></td>
-                    <td className="mono small">{w.project} · {w.issueType}</td>
-                    <td>{w.defaultAssignee ? personName(w.defaultAssignee) : <span className="faint">Org unit owner</span>}</td>
-                    <td className="num">{used}</td>
-                    <td className="num">{tickets.filter((t) => t.workflowId === w.id).length}</td>
-                    <td style={{ textAlign: "right" }}>
-                      <span className="row" style={{ gap: 2, justifyContent: "flex-end" }}>
-                        {w.system !== "Internal" && <button className="btn sm ghost" onClick={() => { try { localStorage.setItem("tsuvm.ui.st.jiraWorkflow", JSON.stringify(w.id)); } catch { /* ignore */ } nav("/configure/jira"); }}>Map statuses</button>}
-                        <button className="icon-btn sm" aria-label={`Edit ${w.name}`} onClick={() => setWfEdit(w)}><Icon name="pencil" size={14} /></button>
-                        <button className="icon-btn sm" aria-label={`Delete ${w.name}`} onClick={() => setWfDelete(w)}><Icon name="trash" size={14} /></button>
-                      </span>
-                    </td>
+                  <tr key={o.id} className="clickable" onClick={() => setOpenId(o.id)} tabIndex={0} onKeyDown={(e) => { if (e.key === "Enter") setOpenId(o.id); }}>
+                    <td className="strong"><span className="ellipsis" style={{ display: "block", maxWidth: 260 }} title={o.name}>{o.name}</span></td>
+                    <td className="small muted">{o.type}{o.type === ns && <span className="faint" title="Cases are matched to this namespace"> ·ns</span>}</td>
+                    <td>{o.ownerEmail ? <span className="row" style={{ gap: 8, minWidth: 0 }}><Avatar size="sm" name={personName(o.ownerEmail)} /><span className="ellipsis" title={o.ownerEmail}>{personName(o.ownerEmail)}</span></span> : <span className="faint">—</span>}</td>
+                    <td className="small">{o.additionalOwners.length ? <span className="ellipsis" style={{ display: "block", maxWidth: 130 }} title={o.additionalOwners.join(", ")}>{personName(o.additionalOwners[0]).split(" ")[0]}{o.additionalOwners.length > 1 && <span className="faint"> +{o.additionalOwners.length - 1}</span>}</span> : <span className="faint">—</span>}</td>
+                    <td>{w ? <span className="row" style={{ gap: 8, minWidth: 0 }}><SystemMark system={w.system} /><span className="ellipsis" style={{ maxWidth: 220 }} title={`${w.name} · ${w.project} · ${w.issueType}`}>{w.name}</span></span> : <span className="faint">—</span>}</td>
+                    <td className="num mono" style={{ textAlign: "right" }}>{o.assetCount.toLocaleString()}</td>
+                    <td><span className="row wrap" style={{ gap: 6 }}>
+                      {!o.ownerEmail && <span className="badge st-noowner">No owner</span>}
+                      {!w && <Badge tone="high">No workflow</Badge>}
+                      {!needs(o) && <Badge tone="low">Routed</Badge>}
+                    </span></td>
+                    <td><Icon name="pencil" size={14} style={{ color: "var(--ink-4)" }} /></td>
                   </tr>
                 );
               })}
             </tbody>
           </table>
-          {!workflows.length && <EmptyState icon="ticket" title="No workflows" body="Create one so tickets can be raised for org units." action={<button className="btn primary" onClick={() => setWfEdit("new")}>New workflow</button>} />}
         </div>
+        {!filtered.length && <EmptyState icon="building" title="No org units match" body="Clear the search, the type or the Needs attention filter." />}
       </div>
 
-      {current && <AlertWorkflowsDrawer key={current.id} ou={current} onClose={() => setOpenId(null)} onNewWorkflow={() => setWfEdit("new")} />}
+      <section className="card pad col" style={{ gap: 12 }}>
+        <div className="row" style={{ gap: 10 }}>
+          <div className="grow"><div className="st-sect-title">Ticketing workflows</div><div className="st-sub">Where tickets are raised: a Jira project, a ServiceNow assignment group or the internal tracker.</div></div>
+          <button className="btn" onClick={() => setWfEdit("new")}><Icon name="plus" size={15} /> New workflow</button>
+        </div>
+        <div className="st-wfgrid">
+          {workflows.map((w) => {
+            const used = ous.filter((o) => o.workflowId === w.id).length;
+            return (
+              <div key={w.id} className="st-wf">
+                <SystemMark system={w.system} size={20} />
+                <div className="col grow" style={{ gap: 2, minWidth: 0 }}>
+                  <span className="strong ellipsis" title={w.name}>{w.name}</span>
+                  <span className="muted xs ellipsis">{w.system} · <span className="mono">{w.project}</span> · {w.issueType} · {used} unit{used === 1 ? "" : "s"} · {tickets.filter((t) => t.workflowId === w.id).length} tickets</span>
+                </div>
+                <Menu items={[
+                  { label: "Edit", icon: "pencil", onClick: () => setWfEdit(w) },
+                  ...(w.system !== "Internal" ? [{ label: "Map statuses", icon: "flow", onClick: () => { try { localStorage.setItem("tsuvm.ui.st.jiraWorkflow", JSON.stringify(w.id)); } catch { /* ignore */ } nav("/configure/jira"); } }] : []),
+                  { sep: true, label: "" },
+                  { label: "Delete", icon: "trash", danger: true, onClick: () => setWfDelete(w) },
+                ]} />
+              </div>
+            );
+          })}
+          {!workflows.length && <div className="muted small">No workflows yet — create one so tickets can be raised.</div>}
+        </div>
+      </section>
+
+      {current && <OwnerDrawer key={current.id} ou={current} onClose={() => setOpenId(null)} onNewWorkflow={() => setWfEdit("new")} />}
       <NewOuModal open={newOu} onClose={() => setNewOu(false)} onCreated={(id) => { setNewOu(false); setOpenId(id); }} />
       {wfEdit && <WorkflowModal wf={wfEdit === "new" ? undefined : wfEdit} onClose={() => setWfEdit(null)} onSaved={(w, isNew) => {
         setWfEdit(null);
@@ -138,7 +148,12 @@ export function OwnershipPage() {
   );
 }
 
-function AlertWorkflowsDrawer({ ou, onClose, onNewWorkflow }: { ou: OrgUnit; onClose: () => void; onNewWorkflow: () => void }) {
+function SystemMark({ system, size = 16 }: { system: TicketWorkflow["system"]; size?: number }) {
+  return system === "Internal" ? <Icon name="list" size={size} /> : <BrandIcon name={system} size={size} />;
+}
+
+/** Edit drawer: owner, additional owners (CC) and ticketing workflow. */
+function OwnerDrawer({ ou, onClose, onNewWorkflow }: { ou: OrgUnit; onClose: () => void; onNewWorkflow: () => void }) {
   const workflows = workflowsSlice.use();
   const toast = useToast();
   const [owner, setOwner] = useState<string | undefined>(ou.ownerEmail);
@@ -151,36 +166,33 @@ function AlertWorkflowsDrawer({ ou, onClose, onNewWorkflow }: { ou: OrgUnit; onC
     return () => window.removeEventListener("st-new-workflow", h);
   }, []);
   const dirty = owner !== ou.ownerEmail || wf !== (ou.workflowId ?? "") || JSON.stringify(extra) !== JSON.stringify(ou.additionalOwners);
+  const cur = workflows.find((w) => w.id === wf);
   const save = () => {
     patch(ousSlice, ou.id, { ownerEmail: owner, additionalOwners: extra.filter((e) => e !== owner), workflowId: wf || undefined });
-    logActivity(`updated alert workflow for ${ou.name}: owner ${owner ? personName(owner) : "none"}, workflow ${workflows.find((w) => w.id === wf)?.name ?? "none"}`);
+    logActivity(`updated routing for ${ou.name}: owner ${owner ? personName(owner) : "none"}, workflow ${cur?.name ?? "none"}`);
     if (owner) completeStep("owners");
     toast(`Saved ${ou.name}`);
     onClose();
   };
   return (
-    <Drawer open onClose={onClose} title="Alert Workflows" sub={ou.name}>
-      <div className="row" style={{ gap: 8, color: "var(--ink-2)" }}>
-        <span>{ou.type}</span><span className="faint">·</span><span>{ou.assetCount.toLocaleString()} assets</span><span className="faint">·</span>
-        {owner ? <Tag>{personName(owner)}</Tag> : <span className="badge st-noowner">No owner</span>}
-      </div>
-      <Field label="Owner email" hint="Tickets for this unit's assets are assigned to this person.">
-        <EmailPicker value={owner} onChange={setOwner} extra={ou.ownerEmail ? [ou.ownerEmail] : []} />
-      </Field>
-      <Field label="Additional owners" hint="Additional owners will be CC'd on tickets.">
-        <MultiPicker value={extra} onChange={setExtra} placeholder="Add an owner" allowCustom validate={isEmail}
-          options={peoplePickerOptions().filter((o) => o.value !== owner)} />
-      </Field>
-      <Field label="Ticketing workflow" info="The Jira project, ServiceNow table or internal tracker where tickets for this unit's assets are created."
-        hint={wf ? `New tickets are created in ${workflows.find((w) => w.id === wf)?.project ?? ""} as ${workflows.find((w) => w.id === wf)?.issueType ?? ""}.` : "Tickets can't be created for this unit's assets until a workflow is set."}>
-        <Select size="lg" value={wf} onChange={setWf} placeholder="None" options={workflows.map((w) => ({ value: w.id, label: `${w.name} (${w.project} · ${w.issueType})` }))} />
-      </Field>
-      <button className="st-newwf" onClick={onNewWorkflow}><Icon name="plus" size={16} /> New workflow</button>
-      <div className="row" style={{ marginTop: "auto", paddingTop: 12, borderTop: "1px solid var(--line)" }}>
-        <button className="btn danger" onClick={() => setConfirmDel(true)}><Icon name="trash" size={14} /> Delete org unit</button>
+    <Drawer open onClose={onClose} title={ou.name} sub={`${ou.type} · ${ou.assetCount.toLocaleString()} assets`}
+      actions={<>
+        <button className="btn ghost" onClick={() => setConfirmDel(true)}><Icon name="trash" size={14} /> Delete</button>
         <span className="spacer" />
         <button className="btn" onClick={onClose}>Cancel</button>
         <button className="btn primary" disabled={!dirty} onClick={save}>Save</button>
+      </>}>
+      <div className="col" style={{ gap: 18 }}>
+        <Field label="Owner" hint="Cases and tickets for this unit's assets are assigned to this person.">
+          <EmailPicker value={owner} onChange={setOwner} extra={ou.ownerEmail ? [ou.ownerEmail] : []} />
+        </Field>
+        <Field label="Additional owners" hint="CC'd on cases, tickets and notification emails.">
+          <MultiPicker value={extra} onChange={setExtra} placeholder="Add an owner" allowCustom validate={isEmail} options={peoplePickerOptions().filter((o) => o.value !== owner)} />
+        </Field>
+        <Field label="Ticketing workflow" hint={cur ? `New tickets are raised in ${cur.system} ${cur.project} as ${cur.issueType}.` : "Tickets can't be raised for this unit's assets until a workflow is set."}>
+          <Select size="lg" value={wf} onChange={setWf} placeholder="None" options={workflows.map((w) => ({ value: w.id, label: `${w.name} (${w.system} ${w.project})` }))} />
+        </Field>
+        <button className="st-newwf" onClick={onNewWorkflow}><Icon name="plus" size={16} /> New workflow</button>
       </div>
       <ConfirmDialog open={confirmDel} onClose={() => setConfirmDel(false)} danger confirmLabel="Delete" title={`Delete ${ou.name}?`}
         body="Cases already assigned to this org unit keep their owner. New cases for its assets fall back to the default owner."

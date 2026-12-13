@@ -11,7 +11,8 @@ import {
   buildAttackSurface, coverageBy, coverageTrend, type ExposedAsset, type ExposedService, type TlsCert, type DomainRow, type SvcCategory, type CoverageRow,
 } from "../../data/platform";
 import { AiIdentityTab } from "./AiAsm";
-import { BarList, RiskPill, TT } from "./common";
+import { BarList, RiskPill, TT, VendorName } from "./common";
+import { BrandIcon } from "../../ui/brands";
 
 type Tab = "external" | "edr" | "identity";
 const TABS: { value: Tab; label: string }[] = [
@@ -112,7 +113,7 @@ function ExternalTab() {
     { key: "seen", header: "First seen", sort: (s) => s.firstSeen, render: (s) => <span className="row" style={{ gap: 6 }}><span className="muted" title={fmtDate(s.firstSeen)}>{ago(s.firstSeen)}</span>{Date.parse(s.firstSeen) >= since30 && <Badge tone="accent">New</Badge>}</span> },
   ];
   const critCols: Column<ExposedAsset>[] = [
-    { key: "asset", header: "Asset", sort: (e) => e.asset.displayName, render: (e) => <div style={{ minWidth: 0, maxWidth: 220 }}><div className="strong ellipsis" title={e.asset.displayName}>{e.asset.displayName}</div><div className="xs muted ellipsis">{e.asset.nodeType ?? e.asset.kind} · {e.asset.oem ?? "Unknown OEM"}</div></div> },
+    { key: "asset", header: "Asset", sort: (e) => e.asset.displayName, render: (e) => <div style={{ minWidth: 0, maxWidth: 220 }}><div className="strong ellipsis" title={e.asset.displayName}>{e.asset.displayName}</div><div className="xs muted row" style={{ gap: 5, flexWrap: "nowrap", minWidth: 0 }}>{e.asset.oem && <BrandIcon name={e.asset.oem} size={12} />}<span className="ellipsis">{e.asset.nodeType ?? e.asset.kind} · {e.asset.oem ?? "Unknown OEM"}</span></div></div> },
     { key: "lob", header: "LOB", sort: (e) => e.asset.lob, render: (e) => <span className="ellipsis" style={{ display: "inline-block", maxWidth: 140 }}>{e.asset.lob}</span> },
     { key: "ip", header: "Public IP", render: (e) => <span className="mono small">{e.publicIp}</span> },
     { key: "svc", header: "Open ports", sort: (e) => e.services.length, render: (e) => <span className="row" style={{ gap: 4 }}>{e.services.slice(0, 3).map((s) => <Tag key={s.port} tone={s.risky ? "crit" : undefined}>{s.port}</Tag>)}{e.services.length > 3 && <span className="xs muted">+{e.services.length - 3}</span>}</span> },
@@ -152,7 +153,7 @@ function ExternalTab() {
         <Card title="Internet-exposed assets" sub="Devices reachable from the internet. Open a bar to see them in Assets." actions={
           <Seg size="sm" value={groupBy} onChange={setGroupBy} options={[{ value: "lob", label: "LOB" }, { value: "nodeType", label: "Node type" }, { value: "oem", label: "OEM" }]} />
         }>
-          <BarList rows={groups} color="var(--info)" onPick={(k) => nav(`/assets/devices?${qs({ public: "1", [groupBy]: k })}`)} />
+          <BarList rows={groups} brands={groupBy === "oem"} color="var(--info)" onPick={(k) => nav(`/assets/devices?${qs({ public: "1", [groupBy]: k })}`)} />
         </Card>
         <Card title="Exposed services" sub="Port and protocol seen open on exposed assets">
           <BarList rows={svcCounts} color="var(--ink-3)" max={9} onPick={(k) => { setSvcView("all"); setCats([]); setSvcQ(k.split(" · ")[0]); scrollTo(svcRef); }} />
@@ -246,9 +247,9 @@ function EdrTab() {
     { key: "name", header: "Device", sort: (a) => a.displayName, render: (a) => <div style={{ minWidth: 0, maxWidth: 220 }}><div className="strong ellipsis" title={a.displayName}>{a.displayName}</div><div className="xs muted mono ellipsis">{a.ip ?? a.deviceId ?? ""}</div></div> },
     { key: "lob", header: "LOB", sort: (a) => a.lob, render: (a) => <span className="ellipsis" style={{ display: "inline-block", maxWidth: 140 }}>{a.lob}</span> },
     { key: "nt", header: "Node type", sort: (a) => a.nodeType ?? "", render: (a) => a.nodeType ?? <span className="faint">—</span> },
-    { key: "oem", header: "OEM", sort: (a) => a.oem ?? "", render: (a) => a.oem ?? <span className="faint">—</span> },
+    { key: "oem", header: "OEM", sort: (a) => a.oem ?? "", render: (a) => (a.oem ? <VendorName name={a.oem} size={15} /> : <span className="faint">—</span>) },
     { key: "host", header: "Runs as", sort: (a) => a.hostType ?? "", render: (a) => <span className="muted">{a.hostType ?? "—"}</span> },
-    { key: "edr", header: "EDR", sort: (a) => a.edrProduct ?? "", render: (a) => a.edrInstalled ? <Badge tone="low">{a.edrProduct}</Badge> : <Badge tone="crit">No EDR</Badge> },
+    { key: "edr", header: "EDR", sort: (a) => a.edrProduct ?? "", render: (a) => a.edrInstalled ? <Badge tone="low"><span className="row" style={{ gap: 5, flexWrap: "nowrap" }}>{a.edrProduct && <BrandIcon name={a.edrProduct} size={12} />}{a.edrProduct}</span></Badge> : <Badge tone="crit">No EDR</Badge> },
     { key: "mgd", header: "Managed", sort: (a) => a.managed, render: (a) => a.managed === "Managed" ? <span className="muted">Managed</span> : <Badge tone="high">Unmanaged</Badge> },
     { key: "pub", header: "Internet", sort: (a) => Number(a.public), render: (a) => a.public ? <Badge tone="crit">Exposed</Badge> : <span className="faint">—</span> },
     { key: "crit", header: "Crit/KEV vulns", align: "right", sort: (a) => critByAsset.get(a.id) ?? 0, render: (a) => <span className="num" style={{ color: critByAsset.get(a.id) ? "var(--crit)" : "var(--ink-4)" }}>{critByAsset.get(a.id) ?? 0}</span> },
@@ -283,7 +284,7 @@ function EdrTab() {
           </div>
         </Card>
         <Card title="Sensors by product" sub="Pick one to list its devices below">
-          <BarList rows={products} color="var(--low)" onPick={(k) => { setProduct([k]); setGap(k === "No EDR" ? "noedr" : "all"); scrollGap(); }} />
+          <BarList rows={products} brands color="var(--low)" onPick={(k) => { setProduct([k]); setGap(k === "No EDR" ? "noedr" : "all"); scrollGap(); }} />
           <div className="col" style={{ gap: 10, marginTop: 16 }}>
             <div className="section-label">Other controls</div>
             {[
@@ -295,7 +296,7 @@ function EdrTab() {
               return (
                 <div key={c.label} className="pf-barrow click" onClick={() => nav(c.to)} role="link" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && nav(c.to)} title="Open the gaps in Assets">
                   <span className="lbl ellipsis">{c.label}</span>
-                  <span className="track"><Progress value={p} color={p >= 90 ? "var(--low)" : p >= 75 ? "#eab308" : "var(--crit)"} /></span>
+                  <span className="track"><Progress value={p} color={p >= 90 ? "var(--low)" : p >= 75 ? "var(--med)" : "var(--crit)"} /></span>
                   <span className="val num">{p}%</span>
                   <span className="sub xs muted">{c.total - c.n} gaps</span>
                 </div>
@@ -314,10 +315,10 @@ function EdrTab() {
             <tbody>
               {rows.map((r) => (
                 <tr key={r.key} className="clickable" onClick={() => { if (by === "hostType") { setQ(r.key); setGap("noedr"); setProduct([]); scrollGap(); } else nav(`/assets/devices?${qs(covFilter(r.key))}`); }}>
-                  <td className="strong" style={{ maxWidth: 240 }} title={r.key}>{r.key}</td>
+                  <td className="strong" style={{ maxWidth: 240 }} title={r.key}>{by === "oem" ? <VendorName name={r.key} size={15} /> : <span className="ellipsis" style={{ display: "block" }}>{r.key}</span>}</td>
                   <td className="num" style={{ textAlign: "right" }}>{r.total}</td>
                   <td className="num" style={{ textAlign: "right" }}>{r.covered}</td>
-                  <td><span className="row" style={{ gap: 10 }}><span className="grow"><Progress value={r.pct} color={r.pct >= 90 ? "var(--low)" : r.pct >= 75 ? "#eab308" : "var(--crit)"} /></span><span className="num small strong" style={{ minWidth: 40, textAlign: "right" }}>{r.pct}%</span></span></td>
+                  <td><span className="row" style={{ gap: 10 }}><span className="grow"><Progress value={r.pct} color={r.pct >= 90 ? "var(--low)" : r.pct >= 75 ? "var(--med)" : "var(--crit)"} /></span><span className="num small strong" style={{ minWidth: 40, textAlign: "right" }}>{r.pct}%</span></span></td>
                   <td className="num" style={{ textAlign: "right", color: r.unmanaged ? "var(--high)" : "var(--ink-4)" }}>{r.unmanaged}</td>
                   <td className="num" style={{ textAlign: "right", color: r.exposedNoEdr ? "var(--crit)" : "var(--ink-4)" }}>{r.exposedNoEdr}</td>
                 </tr>

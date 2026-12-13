@@ -4,6 +4,7 @@ import { casesSlice, findingsSlice, useAssetMap, useScoredVulns, ago, riskPct, C
 import { Icon } from "../ui/icons";
 import { Drawer, CvssPill, SeverityBadge, Badge, Tag, navigateTo, cx } from "../ui/kit";
 import { AssetDrawer } from "./AssetDrawer";
+import { BrandIcon, hasBrand } from "../ui/brands";
 import { Person, ScoreBreakdown, SourceTag, StatusBadge, VulnActions, VulnIcon, fmtPct } from "../pages/vulns/shared";
 
 export interface VulnDrawerProps { vulnId: string | null; onClose: () => void }
@@ -79,7 +80,7 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
           <div className="vx-dassets">
             {shown.map(({ a, sources }) => (
               <button key={a!.id} className="list-row" style={{ width: "100%", border: 0, borderBottom: "1px solid var(--line)", background: "none", textAlign: "left" }} onClick={() => setAssetId(a!.id)}>
-                <Icon name="server" size={15} style={{ color: "var(--ink-4)" }} />
+                {a!.oem && hasBrand(a!.oem) ? <BrandIcon name={a!.oem} size={16} /> : <Icon name="server" size={15} style={{ color: "var(--ink-4)" }} />}
                 <span className="grow" style={{ minWidth: 0 }}>
                   <span className="ellipsis strong-ish" style={{ display: "block" }} title={a!.displayName}>{a!.displayName}</span>
                   <span className="faint xs ellipsis" style={{ display: "block" }} title={`${a!.lob} · ${a!.nodeType ?? a!.kind} · ${a!.oem ?? ""}`}>{a!.lob} · {a!.nodeType ?? a!.kind}{a!.oem ? ` · ${a!.oem}` : ""} · {a!.environment} · criticality {a!.criticality}</span>
@@ -97,7 +98,7 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
           <div className="section-label">About</div>
           <p className="muted">{v.description}</p>
           <div className="row wrap" style={{ gap: 6 }}>
-            <Tag>{v.cwe}</Tag><Tag>{v.vendor}</Tag><Tag>{v.product}</Tag><Tag>{v.exploitMaturity}</Tag>
+            <Tag>{v.cwe}</Tag><Tag className="vx-brandtag"><BrandIcon name={v.vendor} size={14} />{v.vendor}</Tag><Tag>{v.product}</Tag><Tag>{v.exploitMaturity}</Tag>
             {v.tags.map((t) => <Tag key={t}>{t}</Tag>)}
           </div>
         </section>

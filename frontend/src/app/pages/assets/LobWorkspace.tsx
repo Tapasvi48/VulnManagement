@@ -13,6 +13,8 @@ import { Avatar, ConfirmDialog, copyText, CvssPill, DataTable, EmptyState, Filte
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
+import { SendEmailModal } from "../../components/SendEmailModal";
+import { BrandIcon, hasBrand } from "../../ui/brands";
 import { useEntities } from "./model";
 import { columnsFor, EdrPill, RiskScore, VulnCounts } from "./cells";
 import { dueDate, LobModal, riskTone, slaDays, useLobStats, type LobStats } from "./Lobs";
@@ -28,6 +30,7 @@ export function LobWorkspace() {
   const [params, setParams] = useSearchParams();
   const nav = useNavigate();
   const [edit, setEdit] = useState(false);
+  const [emailOpen, setEmailOpen] = useState(false);
   const tab = (params.get("tab") as TabKey) || "overview";
   const setTab = (t: TabKey) => setParams(t === "overview" ? {} : { tab: t });
   const uploads = uploadsSlice.use();
@@ -38,10 +41,11 @@ export function LobWorkspace() {
     <div className="page as-page">
       <PageHeader title={s.lob.name} crumbs={[{ label: "Lines of business", to: "/lobs" }]} actions={<>
         <button className="btn sm" onClick={() => setTab("uploads")}><Icon name="upload" size={14} /> Upload</button>
+        <button className="btn sm" onClick={() => setEmailOpen(true)}><Icon name="mail" size={14} /> Send email</button>
         <button className="btn sm" onClick={() => setEdit(true)}><Icon name="pencil" size={14} /> Edit</button>
       </>} />
-      <section className="card as-ws-head" style={{ borderTopColor: s.lob.color }}>
-        <span className="as-sc-ico lg" style={{ background: s.lob.color + "1f", color: s.lob.color }}><Icon name="building" size={24} /></span>
+      <section className="card as-ws-head soft" style={{ ["--lob" as string]: s.lob.color }}>
+        <span className="as-ws-ico"><Icon name="building" size={24} /></span>
         <div className="grow" style={{ minWidth: 0 }}>
           <div className="muted">{s.lob.description || "No description yet."}</div>
           <div className="row small wrap" style={{ gap: 10, marginTop: 6 }}>
@@ -67,6 +71,7 @@ export function LobWorkspace() {
       {tab === "uploads" && <UploadsTab s={s} onMap={(id) => setParams({ tab: "mapping", upload: id })} />}
       {tab === "mapping" && <MappingTab s={s} initialUpload={params.get("upload") ?? undefined} />}
       {edit && <LobModal initial={s.lob} onClose={() => setEdit(false)} />}
+      <SendEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} context={{ kind: "lob", id: s.lob.id }} defaultTo={s.lob.owner ? [s.lob.owner] : undefined} />
     </div>
   );
 }
@@ -95,7 +100,20 @@ function useBreakdown(s: LobStats, prop: "oem" | "nodeType") {
   }, [s, prop]);
 }
 
-function Breakdown({ title, sub, data }: { title: string; sub: string; data: { name: string; Critical: number; High: number; Other: number }[] }) {
+function BrandTick({ x, y, payload }: { x?: number; y?: number; payload?: { value: string } }) {
+  const v = String(payload?.value ?? "");
+  const brand = hasBrand(v);
+  const max = brand ? 12 : 15;
+  return (
+    <g transform={`translate(${x ?? 0},${y ?? 0})`}>
+      <title>{v}</title>
+      <text x={-4} y={0} dy={4} textAnchor="end" fontSize={11.5} style={{ fill: "var(--ink-3)" }}>{v.length > max ? v.slice(0, max - 1) + "…" : v}</text>
+      {brand && <g transform="translate(-112,-7)"><BrandIcon name={v} size={14} /></g>}
+    </g>
+  );
+}
+
+function Breakdown({ title, sub, data, brands }: { title: string; sub: string; data: { name: string; Critical: number; High: number; Other: number }[]; brands?: boolean }) {
   return (
     <section className="card">
       <div className="card-head"><div className="grow"><h3>{title}</h3><div className="sub">{sub}</div></div></div>
@@ -105,7 +123,9 @@ function Breakdown({ title, sub, data }: { title: string; sub: string; data: { n
             <BarChart data={data} layout="vertical" margin={{ top: 0, right: 12, left: 0, bottom: 0 }} barCategoryGap={6}>
               <CartesianGrid horizontal={false} stroke="var(--line)" />
               <XAxis type="number" allowDecimals={false} {...AX} />
-              <YAxis type="category" dataKey="name" width={110} {...AX} tickFormatter={(v: string) => (v.length > 15 ? v.slice(0, 14) + "…" : v)} />
+              {brands
+                ? <YAxis type="category" dataKey="name" width={118} {...AX} tick={<BrandTick />} />
+                : <YAxis type="category" dataKey="name" width={110} {...AX} tickFormatter={(v: string) => (v.length > 15 ? v.slice(0, 14) + "…" : v)} />}
               <Tooltip {...TT} />
               <Bar dataKey="Critical" stackId="s" fill={SEV_FILL.Critical} maxBarSize={18} />
               <Bar dataKey="High" stackId="s" fill={SEV_FILL.High} maxBarSize={18} />
@@ -143,7 +163,7 @@ function Overview({ s, onTab }: { s: LobStats; onTab: (t: TabKey) => void }) {
     { key: "sev", header: "Severity", sort: (h) => (h.v.severity === "Critical" ? 2 : 1), render: (h) => <SeverityBadge severity={h.v.severity} /> },
     { key: "risk", header: "Risk /100", sort: (h) => h.v.score.risk, render: (h) => <RiskScore value={h.v.score.risk} fraction width={36} /> },
     { key: "assets", header: "Assets here", align: "right", sort: (h) => h.here, render: (h) => <span className="mono small">{h.here}</span> },
-    { key: "oem", header: "OEM", sort: (h) => h.oems[0] ?? "", render: (h) => <Multi values={h.oems} /> },
+    { key: "oem", header: "OEM", sort: (h) => h.oems[0] ?? "", render: (h) => <Multi values={h.oems} brand /> },
     { key: "nt", header: "Node type", sort: (h) => h.nts[0] ?? "", render: (h) => <Multi values={h.nts} /> },
     { key: "status", header: "Status", sort: (h) => h.v.status, render: (h) => <span className={`badge tone-${h.v.status === "in_progress" ? "info" : "neutral"}`}>{STATUS_LABEL[h.v.status]}</span> },
     { key: "owner", header: "Owner", sort: (h) => personName(h.v.assignee ?? s.lob.owner), render: (h) => <span className="row" style={{ gap: 6, maxWidth: 160 }}><Avatar name={personName(h.v.assignee ?? s.lob.owner)} size="sm" /><span className={`ellipsis small${h.v.assignee ? "" : " muted"}`} title={h.v.assignee ? personName(h.v.assignee) : `${personName(s.lob.owner)} (line owner)`}>{personName(h.v.assignee ?? s.lob.owner)}</span></span> },
@@ -222,7 +242,7 @@ function Overview({ s, onTab }: { s: LobStats; onTab: (t: TabKey) => void }) {
                 <YAxis allowDecimals={false} {...AX} />
                 <Tooltip {...TT} />
                 <Legend wrapperStyle={{ fontSize: 12, color: "var(--ink-3)" }} iconSize={9} />
-                <Bar dataKey="New" fill={s.lob.color} radius={[4, 4, 0, 0]} maxBarSize={16} />
+                <Bar dataKey="New" fill={s.lob.color} fillOpacity={0.55} radius={[4, 4, 0, 0]} maxBarSize={16} />
                 <Bar dataKey="Closed" fill="#16a34a" radius={[4, 4, 0, 0]} maxBarSize={16} />
                 <Line type="monotone" dataKey="Open" name="Open backlog" stroke="var(--ink-2)" strokeWidth={2} dot={false} />
               </ComposedChart>
@@ -232,7 +252,7 @@ function Overview({ s, onTab }: { s: LobStats; onTab: (t: TabKey) => void }) {
       </div>
 
       <div className="grid g2">
-        <Breakdown title="Open exposures by OEM" sub="Vulnerability × device, split by severity" data={byOem} />
+        <Breakdown title="Open exposures by OEM" sub="Vulnerability × device, split by severity" data={byOem} brands />
         <Breakdown title="Open exposures by node type" sub="Where the critical and high findings sit" data={byNt} />
       </div>
 
@@ -259,7 +279,7 @@ function Overview({ s, onTab }: { s: LobStats; onTab: (t: TabKey) => void }) {
             <Progress value={s.edrCoverage} color={s.edrCoverage >= 80 ? "var(--low)" : s.edrCoverage >= 50 ? "#d4a106" : "var(--crit)"} style={{ height: 10 }} />
             {edr.rows.map(([k, n]) => (
               <div key={k} className="row" style={{ gap: 10 }}>
-                <span className="small row" style={{ width: 170, gap: 6 }}><Icon name={k === "No EDR" ? "alert" : "shieldCheck"} size={14} style={{ color: k === "No EDR" ? "var(--crit)" : "var(--low)" }} />{k}</span>
+                <span className="small row" style={{ width: 190, gap: 6, minWidth: 0 }}>{k === "No EDR" ? <EdrPill installed={false} /> : <><BrandIcon name={k} size={16} /><span className="ellipsis" title={k}>{k}</span></>}</span>
                 <div className="grow"><Progress value={edr.total ? (n / edr.total) * 100 : 0} color={k === "No EDR" ? "var(--crit)" : "var(--low)"} /></div>
                 <span className="mono small" style={{ width: 34, textAlign: "right" }}>{n}</span>
               </div>
@@ -276,9 +296,9 @@ function Overview({ s, onTab }: { s: LobStats; onTab: (t: TabKey) => void }) {
   );
 }
 
-function Multi({ values }: { values: string[] }) {
+function Multi({ values, brand }: { values: string[]; brand?: boolean }) {
   if (!values.length) return <span className="faint">—</span>;
-  return <span className="row" style={{ gap: 4, maxWidth: 160 }} title={values.join(", ")}><span className="ellipsis small">{values[0]}</span>{values.length > 1 && <span className="faint xs as-nowrap">+{values.length - 1}</span>}</span>;
+  return <span className="row" style={{ gap: 4, maxWidth: 160 }} title={values.join(", ")}>{brand && hasBrand(values[0]) && <BrandIcon name={values[0]} size={15} />}<span className="ellipsis small">{values[0]}</span>{values.length > 1 && <span className="faint xs as-nowrap">+{values.length - 1}</span>}</span>;
 }
 
 /* ------------------------------------------------------------------ vulnerabilities */

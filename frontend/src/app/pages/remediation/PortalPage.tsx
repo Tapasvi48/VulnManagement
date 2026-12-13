@@ -15,7 +15,9 @@ import {
 } from "../../data/remediation";
 import { Badge, Callout, Card, CvssPill, EmptyState, Modal, PageHeader, SearchInput, SeverityBadge, Slider, Tabs, Tag, cx, useLocalState, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { Due, Priority, ProgressMini, RiskScore, TicketStatusBadge, Timeline } from "./shared";
+import { Due, Priority, ProgressMini, RiskScore, TicketStatusBadge, Timeline, orgBrand, partnerEmails } from "./shared";
+import { BrandIcon } from "../../ui/brands";
+import { SendEmailModal } from "../../components/SendEmailModal";
 import { RichTextView } from "./RichText";
 import { Attachments, CommentThread, VendorBadge, VendorStatusForm, authorLabel } from "./vendor";
 
@@ -68,7 +70,7 @@ export function PortalPage() {
 
       <Card>
         <div className="rm-phead">
-          <span className="logo"><Icon name="building" size={24} /></span>
+          <span className="logo"><BrandIcon name={orgBrand(org)} size={30} title={org} /></span>
           <div className="grow" style={{ minWidth: 200 }}>
             <div className="row wrap" style={{ gap: 8 }}>
               <span className="strong" style={{ fontSize: 18 }}>{org}</span>
@@ -154,6 +156,8 @@ function PortalDetail({ ticket: t, org, isPartner, vulnById }: { ticket: Ticket;
   const done = t.status === "Done";
   const vulns = t.vulnIds.map((id) => vulnById.get(id)).filter(Boolean) as ScoredVuln[];
   const nFiles = attachments.filter((a) => a.ticketId === t.id).length;
+  const [emailOpen, setEmailOpen] = useState(false);
+  const emailTo = isPartner ? [t.assignee, t.reporter].filter((x, i, l): x is string => !!x && l.indexOf(x) === i) : partnerEmails(org);
 
   return (
     <Card className="rm-pdetail">
@@ -164,6 +168,7 @@ function PortalDetail({ ticket: t, org, isPartner, vulnById }: { ticket: Ticket;
           <Priority value={t.priority} />
           <VendorBadge status={overall?.status} />
           <span className="spacer" />
+          <button className="btn sm" onClick={() => setEmailOpen(true)} title={isPartner ? "Email the TelecomSec security team about this ticket" : `Email ${org} about this ticket`}><Icon name="mail" size={14} /> {isPartner ? "Email TelecomSec" : "Email the partner"}</button>
           {!isPartner && <button className="btn sm ghost" onClick={() => nav(`/remediation/tickets/${t.id}`)}>Internal ticket <Icon name="arrowRight" size={13} /></button>}
         </div>
         <div className="ttl">{t.title}</div>
@@ -194,6 +199,7 @@ function PortalDetail({ ticket: t, org, isPartner, vulnById }: { ticket: Ticket;
         {tab === "files" && <Attachments ticketId={t.id} by={org} />}
         {tab === "activity" && <Timeline events={[...t.events].sort((a, b) => b.at.localeCompare(a.at))} />}
       </div>
+      <SendEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} context={{ kind: "ticket", id: t.id }} defaultTo={emailTo} />
       {!isPartner && tab !== "activity" && <div style={{ padding: "0 20px 16px" }}><span className="faint xs">Admin preview: changes are saved as {org}.</span></div>}
     </Card>
   );

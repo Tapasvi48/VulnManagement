@@ -20,6 +20,7 @@ import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
 import { Sankey, type SankeyData } from "./Sankey";
+import { BrandIcon, hasBrand } from "../../ui/brands";
 import { AssignPopover, Person, RiskMeter, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
 import { Trends } from "./Trends";
 
@@ -221,9 +222,9 @@ export function VulnsPage() {
     }
     return m;
   }, [scored, assetMap]);
-  const multi = (vals: string[] | undefined) => {
+  const multi = (vals: string[] | undefined, brand?: boolean) => {
     if (!vals?.length) return <span className="faint">—</span>;
-    return <span className="vx-cellmulti" title={vals.join(", ")}><span className="ellipsis">{vals[0]}</span>{vals.length > 1 && <span className="chip-count">+{vals.length - 1}</span>}</span>;
+    return <span className="vx-cellmulti" title={vals.join(", ")}>{brand && hasBrand(vals[0]) && <BrandIcon name={vals[0]} size={15} />}<span className="ellipsis">{vals[0]}</span>{vals.length > 1 && <span className="chip-count">+{vals.length - 1}</span>}</span>;
   };
   const vulnCell = (v: ScoredVuln) => (
     <span className="row" style={{ gap: 8, maxWidth: 340 }}><VulnIcon v={v} /><span className="ellipsis strong-ish" title={v.title}>{v.title}</span></span>
@@ -249,7 +250,7 @@ export function VulnsPage() {
     common((r: FRow) => r.v)[0],
     { key: "asset", header: "Asset", render: (r) => <span className="row" style={{ gap: 6 }}><Icon name="server" size={14} style={{ color: "var(--ink-4)" }} /><span className="ellipsis" title={r.a?.displayName ?? r.f.assetId}>{r.a?.displayName ?? r.f.assetId}</span>{r.a?.public && <span title="Internet-exposed" style={{ color: "var(--high)", display: "inline-flex" }}><Icon name="globe" size={13} /></span>}</span>, sort: (r) => r.a?.displayName ?? "", width: 190 },
     { key: "nodeType", header: "Node type", render: (r) => <span className="ellipsis vx-cell" title={assetNode(r.a)}>{assetNode(r.a)}</span>, sort: (r) => assetNode(r.a), width: 130 },
-    { key: "oem", header: "OEM", render: (r) => <span className="ellipsis vx-cell" title={assetOem(r.a)}>{assetOem(r.a)}</span>, sort: (r) => assetOem(r.a), width: 110 },
+    { key: "oem", header: "OEM", render: (r) => <span className="vx-cellmulti" title={assetOem(r.a)}>{hasBrand(assetOem(r.a)) && <BrandIcon name={assetOem(r.a)} size={15} />}<span className="ellipsis">{assetOem(r.a)}</span></span>, sort: (r) => assetOem(r.a), width: 110 },
     { key: "sources", header: "Sources", render: (r) => <SourceTag source={r.f.source} />, sort: (r) => r.f.source, width: 130 },
     ...common((r: FRow) => r.v).slice(1),
     ...tail((r: FRow) => r.v, (r: FRow) => r.f.detectedAt),
@@ -260,7 +261,7 @@ export function VulnsPage() {
     { key: "sources", header: "Sources", render: (v) => <SourceList sources={v.sources} />, sort: (v) => v.sources.length, width: 200 },
     { key: "assets", header: "Assets", render: (v) => <span className="num">{v.assetIds.length}</span>, sort: (v) => v.assetIds.length, width: 70, align: "right" },
     { key: "nodeType", header: "Node type", render: (v) => multi(assetDims.get(v.id)?.node), sort: (v) => assetDims.get(v.id)?.node[0] ?? "~", width: 140 },
-    { key: "oem", header: "OEM", render: (v) => multi(assetDims.get(v.id)?.oem), sort: (v) => assetDims.get(v.id)?.oem[0] ?? "~", width: 120 },
+    { key: "oem", header: "OEM", render: (v) => multi(assetDims.get(v.id)?.oem, true), sort: (v) => assetDims.get(v.id)?.oem[0] ?? "~", width: 120 },
     ...common((v: ScoredVuln) => v).slice(1),
     ...tail((v: ScoredVuln) => v, (v: ScoredVuln) => v.firstSeen),
   ];

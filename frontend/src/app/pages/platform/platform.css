@@ -63,7 +63,7 @@
 .pf-status { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
 .pf-status.pass { background: var(--low-soft); color: var(--low); }
 .pf-status.fail { background: var(--crit-soft); color: var(--crit); }
-.pf-status.unknown { background: var(--med-soft); color: #a16207; }
+.pf-status.unknown { background: var(--med-soft); color: var(--med-strong); }
 .pf-status.na { background: var(--surface-3); color: var(--ink-3); }
 :root[data-mode="dark"] .pf-status.unknown { color: var(--med); }
 .pf-pass-bar { display: flex; height: 8px; border-radius: 999px; overflow: hidden; background: var(--surface-3); }
@@ -106,7 +106,6 @@ select.select:disabled { color: var(--ink-4); background-color: var(--surface-2)
 .pf-page .card-body { min-width: 0; }
 .pf-page .card-head { flex-wrap: wrap; row-gap: 8px; }
 .pf-page .tbl-wrap { max-width: 100%; }
-.pf-float { z-index: 160; overflow: auto; }
 .pf-anchor { scroll-margin-top: calc(var(--top-h) + 12px); min-width: 0; }
 .pf-grid-top { align-items: start; }
 .pf-grid-top > * { min-width: 0; }
@@ -117,7 +116,7 @@ select.select:disabled { color: var(--ink-4); background-color: var(--surface-2)
 .pf-risk span { color: inherit; opacity: .7; font-size: 10.5px; }
 .pf-risk.crit { background: var(--crit-soft); color: var(--crit); }
 .pf-risk.high { background: var(--high-soft); color: var(--high); }
-.pf-risk.med { background: var(--med-soft); color: #a16207; }
+.pf-risk.med { background: var(--med-soft); color: var(--med-strong); }
 .pf-risk.low { background: var(--low-soft); color: var(--low); }
 :root[data-mode="dark"] .pf-risk.med { color: var(--med); }
 .pf-scorebar { display: inline-flex; align-items: center; gap: 8px; justify-content: flex-end; }
@@ -152,7 +151,7 @@ select.select:disabled { color: var(--ink-4); background-color: var(--surface-2)
 .pf-result.ok { border-color: color-mix(in srgb, var(--low) 35%, var(--line)); }
 .pf-result.fail { border-color: color-mix(in srgb, var(--crit) 35%, var(--line)); }
 .pf-mode { display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 10px; border-radius: 999px; font-size: 12px; font-weight: 600; white-space: nowrap; }
-.pf-mode.demo { background: var(--med-soft); color: #a16207; }
+.pf-mode.demo { background: var(--med-soft); color: var(--med-strong); }
 :root[data-mode="dark"] .pf-mode.demo { color: var(--med); }
 .pf-mode.live { background: var(--low-soft); color: var(--low); }
 .pf-choice { display: flex; gap: 12px; align-items: flex-start; padding: 12px 14px; border: 1.5px solid var(--line); border-radius: 12px; cursor: pointer; background: var(--surface); text-align: left; color: var(--ink); min-width: 0; }
@@ -170,3 +169,8 @@ select.select:disabled { color: var(--ink-4); background-color: var(--surface-2)
 .pf-tcard .acts span { border: 1px solid var(--line-2); border-radius: 6px; padding: 3px 10px; font-size: 12px; font-weight: 600; color: var(--ink-2); }
 .pf-eventrow { display: flex; gap: 14px; align-items: flex-start; padding: 12px 0; border-bottom: 1px solid var(--line); }
 .pf-eventrow:last-child { border-bottom: 0; }
+/* ---------- round 4: company icons ---------- */
+.pf-mono.brand { background: var(--surface); border: 1px solid var(--line); box-shadow: var(--shadow-sm); color: var(--ink); }
+.pf-vname { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; vertical-align: middle; }
+.pf-vname > svg, .pf-vname > span:first-child { flex: none; }
+.pf-pmark.brand { background: transparent; width: auto; height: auto; }

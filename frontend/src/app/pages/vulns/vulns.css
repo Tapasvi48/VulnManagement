@@ -20,19 +20,6 @@
 .vx-bulk { position: sticky; top: 8px; z-index: 5; }
 
 /* score breakdown (mono block) */
-.vx-score { background: var(--surface-2); border: 1px solid var(--line); border-radius: 14px; padding: 14px 18px; font-family: var(--mono); font-size: 13px; color: var(--ink-2); }
-.vx-score-ex { color: var(--ink-3); margin-bottom: 10px; line-height: 1.55; }
-.vx-score-line { display: grid; grid-template-columns: 16px 96px 72px minmax(0, 1fr); gap: 4px 10px; align-items: baseline; padding: 4px 0; }
-.vx-score-line .op { color: var(--ink-4); text-align: center; }
-.vx-score-line .lbl { font-weight: 700; color: var(--ink); }
-.vx-score-line .val { font-weight: 700; color: var(--ink); text-align: right; }
-.vx-score-line .note { color: var(--ink-2); }
-.vx-score-line .note b { color: var(--ink); }
-.vx-score-line.total { border-top: 1px solid var(--line-2); margin-top: 6px; padding-top: 10px; }
-.vx-score-line.total .val { font-size: 15px; }
-.vx-score-line .val.hot { color: var(--pink); }
-.vx-score.compact { font-size: 12px; padding: 12px 14px; }
-.vx-score.compact .vx-score-line { grid-template-columns: 14px 78px 64px minmax(0, 1fr); }
 
 /* detail page */
 .vx-hero-ico .vx-vicon { width: 40px; height: 40px; border-radius: 12px; }
@@ -72,17 +59,9 @@
 .vx-dassets .list-row:last-child { border-bottom: 0 !important; }
 
 /* ---------- round 2: risk out of 100 ---------- */
-.vx-score-line .val .of { font-size: 11px; font-weight: 500; color: var(--ink-4); }
-.vx-score-line .note { min-width: 0; overflow-wrap: anywhere; }
 .vx-score-meter { position: relative; height: 6px; border-radius: 999px; background: var(--surface-3); margin: 10px 0 2px; }
 .vx-score-meter span { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 999px; }
 .vx-score-meter i { position: absolute; top: -4px; bottom: -4px; width: 2px; border-radius: 2px; background: var(--ink); transform: translateX(-1px); }
-.vx-score-factors { margin-top: 12px; border-top: 1px dashed var(--line-2); padding-top: 8px; }
-.vx-score-ftitle { font-family: var(--font); font-size: 11px; text-transform: uppercase; letter-spacing: .04em; color: var(--ink-4); margin-bottom: 4px; }
-.vx-score-factor { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, .6fr) minmax(0, 1.4fr); gap: 10px; padding: 3px 0; }
-.vx-score-factor .lbl { color: var(--ink); font-weight: 600; }
-.vx-score-factor .val { text-align: right; color: var(--ink); }
-.vx-score-factor .note { color: var(--ink-3); }
 .vx-kpi-risk .of, .vx-risk-big .of, .vx-risk-mid .of { font-size: .5em; font-weight: 500; color: var(--ink-4); letter-spacing: 0; }
 .vx-riskm .progress { flex: none; }
 
@@ -143,9 +122,44 @@ button.vx-tkpi:hover { border-color: var(--line-2); background: var(--surface-2)
 .vx-page .card-head > .grow { min-width: 220px; }
 .vx-page .card-body { min-width: 0; }
 .vx-dsum > div { min-width: 0; }
-.vx-score-factor { grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) 52px; }
-.vx-score-factor .val { text-align: left; color: var(--ink-2); }
-.vx-score-factor .eff { text-align: right; font-weight: 700; color: var(--ink-3); }
-.vx-score-factor .eff.up { color: var(--crit); }
-.vx-score-factor .eff.down { color: var(--low); }
-.vx-score-ftitle .faint { text-transform: none; letter-spacing: 0; }
+
+/* ---------- round 4: compact "How this risk is scored" ---------- */
+.vx-sc { border: 1px solid var(--line); border-radius: 12px; background: var(--surface-2); padding: 10px 14px; font-size: 13px; color: var(--ink-2); display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.vx-sc-eq { display: flex; align-items: baseline; flex-wrap: wrap; gap: 4px 8px; line-height: 1.4; }
+.vx-sc-term { display: inline-flex; align-items: baseline; gap: 5px; white-space: nowrap; }
+.vx-sc-term .lbl { color: var(--ink-3); }
+.vx-sc-term b { color: var(--ink); font-weight: 650; }
+.vx-sc-eq .op { color: var(--ink-4); }
+.vx-sc-total { font-weight: 700; color: var(--ink); font-size: 14px; white-space: nowrap; }
+.vx-sc-total .of { font-size: 11px; font-weight: 500; color: var(--ink-4); }
+.vx-sc-total.hot { color: var(--pink); }
+.vx-sc-meter-row { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.vx-sc-meter-row .vx-score-meter { flex: 1 1 auto; margin: 0; height: 5px; }
+.vx-sc-verdict { flex: none; font-size: 12px; color: var(--ink-3); white-space: nowrap; }
+.vx-sc-verdict.hot { color: var(--pink); font-weight: 600; }
+.vx-sc-chips { display: flex; flex-wrap: wrap; gap: 4px 5px; min-width: 0; }
+.vx-sc-chip { display: inline-flex; align-items: center; gap: 5px; height: 22px; max-width: 100%; padding: 0 8px; border-radius: 999px; font-size: 12px; background: var(--surface); border: 1px solid var(--line); color: var(--ink-2); min-width: 0; }
+.vx-sc-chip b { font-size: 11.5px; font-weight: 700; color: var(--ink-3); flex: none; }
+.vx-sc-chip.up { border-color: color-mix(in srgb, var(--crit) 28%, var(--line)); }
+.vx-sc-chip.up b { color: var(--crit); }
+.vx-sc-chip.down { border-color: color-mix(in srgb, var(--low) 30%, var(--line)); }
+.vx-sc-chip.down b { color: var(--low); }
+.vx-sc-toggle { align-self: flex-start; display: inline-flex; align-items: center; gap: 4px; border: 0; background: none; padding: 0; font: inherit; font-size: 12px; font-weight: 500; color: var(--ink-3); cursor: pointer; }
+.vx-sc-toggle:hover { color: var(--ink); }
+.vx-sc-details { display: flex; flex-direction: column; gap: 8px; border-top: 1px dashed var(--line-2); padding-top: 8px; font-size: 12.5px; min-width: 0; }
+.vx-sc-ex { color: var(--ink-3); line-height: 1.5; }
+.vx-sc-notes { display: grid; grid-template-columns: 70px minmax(0, 1fr); gap: 4px 10px; }
+.vx-sc-notes .lbl { color: var(--ink); font-weight: 600; }
+.vx-sc-notes .note { color: var(--ink-2); overflow-wrap: anywhere; }
+.vx-sc-ftable { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr) 40px; gap: 2px 10px; }
+.vx-sc-ftable .eff { text-align: right; color: var(--ink-3); font-size: 12px; }
+.vx-sc-ftable .eff.up { color: var(--crit); }
+.vx-sc-ftable .eff.down { color: var(--low); }
+.vx-sc.compact { padding: 9px 12px; }
+
+/* brand marks next to sources and vendors */
+.vx-src .vx-src-ico { flex: none; }
+.vx-src.plain { background: none; border: 0; padding: 0; height: auto; }
+.vx-people { display: flex; flex-direction: column; gap: 1px; max-height: min(360px, 50vh); overflow: auto; margin: 0 -6px; }
+.vx-people .menu-item.on { background: var(--surface-2); }
+.vx-brandtag { gap: 5px; }

@@ -9,7 +9,9 @@ import { Avatar, Badge, Card, CvssPill, EmptyState, Menu, PageHeader, SeverityBa
 import { Icon } from "../../ui/icons";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
-import { CaseStatusBadge, Priority, ProgressMini, ResolveDialog, RiskScore, Section, TICKET_DOT, TicketStatusBadge, Timeline } from "./shared";
+import { CaseStatusBadge, OrgName, Priority, ProgressMini, ResolveDialog, RiskScore, Section, SystemName, TICKET_DOT, TicketStatusBadge, Timeline, partnerEmails } from "./shared";
+import { SendEmailModal } from "../../components/SendEmailModal";
+import { BrandIcon } from "../../ui/brands";
 import { Attachments, VendorBadge, VendorUpdatesPanel } from "./vendor";
 import { RichTextEditor, RichTextView } from "./RichText";
 
@@ -34,6 +36,7 @@ export function TicketDetail() {
   const [vulnId, setVulnId] = useState<string | null>(null);
   const [assetId, setAssetId] = useState<string | null>(null);
   const [showAllAssets, setShowAllAssets] = useState(false);
+  const [email, setEmail] = useState<null | "team" | "partner">(null);
   const vulns = useMemo(() => (t ? scored.filter((v) => t.vulnIds.includes(v.id)) : []), [scored, t]);
 
   if (!t) {
@@ -72,11 +75,13 @@ export function TicketDetail() {
     <div className="page rm-page">
       <PageHeader title={t.id} crumbs={[{ label: "Remediation", to: "/remediation" }, { label: "Tickets", to: "/remediation/tickets" }]}
         actions={<>
-          <span className="btn sm pill" title={`Issue key in ${wf?.system ?? "the tracker"}`} style={{ cursor: "default" }}><Icon name="external" size={14} /> Open in {wf?.system ?? "Jira"}: <span className="mono">{externalKey(t)}</span></span>
+          <span className="btn sm pill" title={`Issue key in ${wf?.system ?? "the tracker"}`} style={{ cursor: "default" }}>{wf?.system && wf.system !== "Internal" ? <BrandIcon name={wf.system} size={14} /> : <Icon name="external" size={14} />} Open in {wf?.system ?? "Jira"}: <span className="mono">{externalKey(t)}</span></span>
+          <button className="btn sm" onClick={() => setEmail("team")}><Icon name="mail" size={14} /> Send email</button>
           <Menu items={[
             { label: "Copy link", icon: "link", onClick: () => copyText(location.origin + location.pathname + toHref(`/remediation/tickets/${t.id}`)).then((ok) => toast(ok ? "Link copied" : "Clipboard is blocked in this frame")) },
             { label: "Copy issue key", icon: "copy", onClick: () => copyText(externalKey(t)).then((ok) => toast(ok ? `Copied ${externalKey(t)}` : "Clipboard is blocked in this frame")) },
             { label: "Edit description", icon: "pencil", onClick: () => { setDraft(t.descriptionHtml); setEditing(true); } },
+            ...(t.organization ? [{ label: `Email ${t.organization.replace(/\s*\((OEM|MSP)\)$/, "")}`, icon: "mail", onClick: () => setEmail("partner") }] : []),
             { sep: true, label: "" },
             { label: t.status === "Done" ? "Reopen ticket" : "Resolve ticket…", icon: t.status === "Done" ? "reset" : "checkCircle", onClick: () => (t.status === "Done" ? move("To Do") : setResolving(true)) },
           ]} />
@@ -198,7 +203,7 @@ export function TicketDetail() {
               <dd><select className="select sm" value={t.organization ?? ""} onChange={(e) => set("organization", e.target.value || undefined, e.target.value ? `shared with ${e.target.value} in the partner portal` : "removed the partner organization", e.target.value ? `Shared with ${e.target.value}` : "Partner removed")}>
                 <option value="">None (internal)</option>{PARTNER_ORGS.map((o) => <option key={o}>{o}</option>)}
               </select></dd>
-              <dt>Workflow</dt><dd className="small">{wf?.name} <span className="faint">· {wf?.system}</span></dd>
+              <dt>Workflow</dt><dd className="small row" style={{ gap: 6, flexWrap: "wrap" }}><span>{wf?.name}</span><span className="faint"><SystemName system={wf?.system} size={13} /></span></dd>
               <dt>{wf?.system ?? "Jira"} key</dt><dd className="mono small">{externalKey(t)}</dd>
               <dt>Reporter</dt><dd className="small">{personName(t.reporter)}</dd>
               <dt>Line of business</dt><dd className="small">{t.lob}</dd>
@@ -208,8 +213,8 @@ export function TicketDetail() {
           </Section>
 
           {t.organization && (
-            <Section title="Partner progress" actions={<Link className="btn sm ghost" to="/remediation/portal">Portal</Link>}>
-              <div className="row small" style={{ marginBottom: 6 }}><span className="grow ellipsis" title={t.organization}>{t.organization}</span><VendorBadge status={latest.get("")?.status} /></div>
+            <Section title="Partner progress" actions={<><button className="btn sm ghost" onClick={() => setEmail("partner")} title={`Email ${t.organization}`}><Icon name="mail" size={13} /> Email</button><Link className="btn sm ghost" to="/remediation/portal">Portal</Link></>}>
+              <div className="row small" style={{ marginBottom: 6 }}><span className="grow" style={{ minWidth: 0 }}><OrgName org={t.organization} /></span><VendorBadge status={latest.get("")?.status} /></div>
               <ProgressMini value={t.status === "Done" ? 100 : pp?.progress ?? 0} width="100%" />
               <div className="faint xs" style={{ marginTop: 6 }}>{pp ? `Updated ${ago(pp.updatedAt)}${pp.eta ? ` · ETA ${fmtDate(pp.eta)}` : ""}` : "No update from the partner yet"}</div>
             </Section>
@@ -242,6 +247,8 @@ export function TicketDetail() {
       </div>
 
       <ResolveDialog ticket={t} open={resolving} onClose={() => setResolving(false)} onConfirm={(res) => { toast(moveTicket(t.id, "Done", res), "checkCircle"); setResolving(false); }} />
+      <SendEmailModal open={email !== null} onClose={() => setEmail(null)} context={{ kind: "ticket", id: t.id }}
+        defaultTo={email === "partner" ? partnerEmails(t.organization) : [t.assignee, c?.owner].filter((x, i, l): x is string => !!x && l.indexOf(x) === i)} />
       <VulnDrawer vulnId={vulnId} onClose={() => setVulnId(null)} />
       <AssetDrawer assetId={assetId} onClose={() => setAssetId(null)} />
     </div>

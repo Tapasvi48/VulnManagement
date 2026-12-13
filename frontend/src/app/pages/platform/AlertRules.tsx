@@ -5,6 +5,7 @@ import {
   useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
+import { BrandIcon } from "../../ui/brands";
 import { ago, fmtDate, personName, workflowsSlice } from "../../data/core";
 import { uid } from "../../data/store";
 import {
@@ -72,8 +73,8 @@ export function AlertRulesPage() {
     { key: "actions", header: "Actions", render: (r) => (
       <span className="row" style={{ gap: 4 }}>
         {r.actions.emails.length > 0 && <Tag><Icon name="mail" size={12} /> {r.actions.emails.length}</Tag>}
-        {r.actions.slackChannel && <Tag><Icon name="message" size={12} /> Slack</Tag>}
-        {r.actions.teams && <Tag><Icon name="message" size={12} /> Teams</Tag>}
+        {r.actions.slackChannel && <Tag><BrandIcon name="Slack" size={12} /> Slack</Tag>}
+        {r.actions.teams && <Tag><BrandIcon name="Microsoft Teams" size={12} /> Teams</Tag>}
         {r.actions.ticketWorkflowId && <Tag><Icon name="ticket" size={12} /> Ticket</Tag>}
       </span>
     ) },
@@ -232,14 +233,14 @@ function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: R
         </div>
       </Field>
       <div className="grid g2">
-        <Field label="Slack channel"><input className="input" value={slack} onChange={(e) => setSlack(e.target.value)} placeholder="#vuln-alerts" /></Field>
+        <Field label={<span className="row" style={{ gap: 6 }}><BrandIcon name="Slack" size={14} />Slack channel</span>}><input className="input" value={slack} onChange={(e) => setSlack(e.target.value)} placeholder="#vuln-alerts" /></Field>
         <Field label="Create ticket in workflow" hint={wf ? "A ticket is raised when a new alert opens." : "No ticket is created."}>
           <Select value={wf} onChange={setWf} placeholder="Don't create tickets" options={workflows.map((w) => ({ value: w.id, label: `${w.name} (${w.system} · ${w.project})` }))} />
         </Field>
       </div>
       <div className="row" style={{ gap: 14, alignItems: "flex-start" }}>
         <div className="grow" style={{ minWidth: 0 }}>
-          <div className="strong small">Post to Microsoft Teams</div>
+          <div className="strong small row" style={{ gap: 6 }}><BrandIcon name="Microsoft Teams" size={14} />Post to Microsoft Teams</div>
           <div className="xs muted">{teamsReady ? <>New alerts are posted to <b>{teamsCfg.channel}</b> as an adaptive card.</> : <>Teams is not set up yet. <a className="link" onClick={() => { onClose(); nav("/integrations/teams"); }}>Configure Microsoft Teams</a></>}</div>
         </div>
         <Toggle on={teams && teamsReady} label="Post to Microsoft Teams" onChange={(v) => { if (!teamsReady) { toast("Set up Microsoft Teams first", "info"); return; } setTeams(v); }} />

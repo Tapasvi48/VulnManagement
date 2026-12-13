@@ -9,7 +9,7 @@ import {
 } from "../../data/inventory";
 import { Icon } from "../../ui/icons";
 import { Badge, Callout, Card, DataTable, EmptyState, Field, PageHeader, Seg, Select, copyText, cx, useToast, type Column } from "../../ui/kit";
-import { PlaneTag, TypeChip, shortName, useMe } from "./common";
+import { PlaneTag, TypeChip, VendorChip, shortName, useMe } from "./common";
 
 /* ================================================================== parsing */
 function parseCsv(text: string): string[][] {
@@ -333,7 +333,7 @@ export function UploadsPage() {
     { key: "st", header: "", render: (p) => p.errors.length ? <span className="badge tone-crit">Error</span> : p.existing ? <span className="badge tone-info">Update</span> : <span className="badge tone-low">New</span> },
     { key: "name", header: "Node", sort: (p) => p.name, render: (p) => <div style={{ maxWidth: 200 }}><div className="strong ellipsis" title={p.name}>{p.name || <span className="iv-issue">missing</span>}</div><div className="muted xs">line {p.line.join(", ")}</div></div> },
     { key: "type", header: "Node type", render: (p) => p.nodeType ? <span className="row" style={{ gap: 4 }}><TypeChip type={p.nodeType} plain />{p.rawType && p.rawType !== p.nodeType && <span className="faint xs">from "{p.rawType}"</span>}</span> : <span className="faint">—</span> },
-    { key: "vendor", header: "Vendor", render: (p) => p.vendor ?? <span className="faint">—</span> },
+    { key: "vendor", header: "Vendor", render: (p) => (p.vendor ? <VendorChip vendor={p.vendor} size={14} /> : <span className="faint">—</span>) },
     { key: "ips", header: "IPs", render: (p) => <span className="row" style={{ gap: 4, maxWidth: 300, overflow: "hidden" }}>{p.ifaces.slice(0, 3).map((i) => <span key={i.ip + i.plane} className="row" style={{ gap: 3 }} title={`${PLANE_LABEL[i.plane]} ${i.label}`}><PlaneTag plane={i.plane} /><span className="mono xs">{i.ip}</span></span>)}{p.ifaces.length > 3 && <span className="faint xs">+{p.ifaces.length - 3}</span>}</span> },
     { key: "diff", header: "Change", render: (p) => p.existing ? <span className="small ellipsis" style={{ maxWidth: 220, display: "inline-block" }} title={[...p.changes, `${p.addIfaces.length} new interfaces`].join("; ")}>{p.changes.length ? p.changes.join("; ") : "no field change"}{p.addIfaces.length ? ` · +${p.addIfaces.length} IP` : ""}</span> : <span className="small">{p.addIfaces.length} interface{p.addIfaces.length === 1 ? "" : "s"}</span> },
     { key: "issues", header: "Validation", render: (p) => (

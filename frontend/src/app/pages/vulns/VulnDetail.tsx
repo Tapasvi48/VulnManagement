@@ -10,6 +10,7 @@ import {
 } from "../../data/core";
 import { addVulnNote, setVulnTags, vulnNotesSlice, SOURCE_COLOR } from "../../data/vulns";
 import { Icon } from "../../ui/icons";
+import { BrandIcon } from "../../ui/brands";
 import { PageHeader, Card, CvssPill, SeverityBadge, Badge, Tag, DataTable, EmptyState, copyText, useToast, cx, type Column } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { AssignPopover, Person, ScoreBreakdown, SourceTag, StatusBadge, VulnActions, VulnIcon, fmtPct, useSla } from "./shared";
@@ -104,7 +105,7 @@ export function VulnDetailPage() {
   return (
     <div className="page vx-page">
       <PageHeader title={v.cve} back={{ label: "Back to Vulnerabilities", to: "/vulnerabilities" }}
-        actions={<div className="row" style={{ gap: 6 }}><VulnActions v={v} size="sm" /></div>} />
+        actions={<div className="row" style={{ gap: 6 }}><VulnActions v={v} size="sm" emailInMenu /></div>} />
 
       <section className="card pad vx-hero">
         <div className="row" style={{ gap: 14, alignItems: "flex-start" }}>
@@ -123,7 +124,7 @@ export function VulnDetailPage() {
               <Badge tone={v.epss >= 0.5 ? "crit" : v.epss >= 0.1 ? "high" : "neutral"}>EPSS {fmtPct(v.epss)}</Badge>
               <Badge tone={v.exploitMaturity === "Weaponized" ? "crit" : v.exploitMaturity === "PoC" ? "high" : "neutral"}>{v.exploitMaturity}</Badge>
               <Tag>{v.cwe}</Tag>
-              <Tag>{v.vendor}</Tag>
+              <Tag className="vx-brandtag"><BrandIcon name={v.vendor} size={14} />{v.vendor}</Tag>
               <Tag>{v.product}</Tag>
               <StatusBadge v={v} />
               {sla && v.status !== "resolved" && <Badge tone={sla.overdue ? "crit" : "neutral"}>{sla.overdue ? `SLA breached ${ago(sla.due).replace(" ago", "")} ago` : `SLA due ${ago(sla.due)}`}</Badge>}
@@ -155,7 +156,7 @@ export function VulnDetailPage() {
               {bySource.map(([src, fs]) => (
                 <div key={src} className="vx-srcbar">
                   <SourceTag source={src} />
-                  <span className="progress grow"><div style={{ width: `${(fs.length / Math.max(1, vf.length)) * 100}%`, background: SOURCE_COLOR[src as keyof typeof SOURCE_COLOR] }} /></span>
+                  <span className="progress grow"><div style={{ width: `${(fs.length / Math.max(1, vf.length)) * 100}%`, background: SOURCE_COLOR[src as keyof typeof SOURCE_COLOR] ?? "var(--ink-3)", opacity: 0.75 }} /></span>
                   <span className="mono small num" style={{ width: 36, textAlign: "right" }}>{fs.length}</span>
                 </div>
               ))}
@@ -248,7 +249,7 @@ export function VulnDetailPage() {
               <dt>Findings</dt><dd>{v.findingsCount}</dd>
               <dt>Exploit maturity</dt><dd>{v.exploitMaturity}</dd>
               <dt>Technical impact</dt><dd className="mono">{v.impact.toFixed(1)} / 6.0</dd>
-              <dt>Vendor / product</dt><dd>{v.vendor} · {v.product}</dd>
+              <dt>Vendor / product</dt><dd><span className="row" style={{ gap: 6, minWidth: 0 }}><BrandIcon name={v.vendor} size={16} /><span>{v.vendor} · {v.product}</span></span></dd>
               <dt>Weakness</dt><dd>{v.cwe}</dd>
               <dt>Tags</dt>
               <dd>

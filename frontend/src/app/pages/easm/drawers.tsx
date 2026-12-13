@@ -3,12 +3,14 @@ import { Drawer, Modal, Field, useToast, copyText, Badge, Tag } from "../../ui/k
 import { Icon } from "../../ui/icons";
 import { assetsSlice, PEOPLE, LOBS_SEED, ago } from "../../data/core";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
+import { SendEmailModal } from "../../components/SendEmailModal";
+import { BrandIcon } from "../../ui/brands";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import {
   useColl, certsSlice, tagLibrarySlice, linkAssets, telcoClassify, lobName, daysLeft, isOpen, findingsSlice, SEV_RANK,
   type EaHost, type EaFinding, type EaTarget, type AssetLink, type Triage, TELCO,
 } from "../../data/easm";
-import { eaUi, openFinding, openHost, openAsset, Sev, Kev, Cvss, Epss, GradeBadge, RiskMeter, TriagePill, LobTag, TelcoTag, Shot, EaMenu, cap, dateShort, agoShort, ESelect, sevCounts, SevStack } from "./common";
+import { eaUi, openFinding, openHost, openAsset, Sev, Kev, Cvss, Epss, GradeBadge, RiskMeter, TriagePill, LobTag, TelcoTag, Shot, EaMenu, Brand, vendorOf, cap, dateShort, agoShort, ESelect, sevCounts, SevStack } from "./common";
 import { setHostWatch, setHostOwner, setHostTags, refreshIntel, startScan, setFindingStatus, setAttribution } from "./actions";
 
 /** Console assets for a host's IP within its LOB. Ambiguity is shown, never resolved by merging. */
@@ -25,8 +27,9 @@ export function AssetContext({ link, compact }: { link: AssetLink; compact?: boo
       {link.matches.map((a) => (
         <div key={a.id} className="ea-asset" onClick={() => openAsset(a.id)} title="Open console asset">
           <Icon name={a.kind === "network-element" ? "cpu" : "server"} size={15} />
-          <span className="grow ellipsis"><span className="strong">{a.displayName}</span> <span className="muted small">{a.hostType ?? a.kind}{a.nodeType ? ` · ${a.nodeType}` : ""}{a.oem ? ` · ${a.oem}` : ""}</span></span>
-          {a.edrInstalled ? <span className="ea-pill live" title={a.edrProduct}>EDR</span> : <span className="ea-pill bad">No EDR</span>}
+          <span className="grow ellipsis"><span className="strong">{a.displayName}</span> <span className="muted small">{a.hostType ?? a.kind}{a.nodeType ? ` · ${a.nodeType}` : ""}</span></span>
+          {a.oem && <span className="tag" title={`OEM ${a.oem}`}><Brand name={a.oem} size={12}>{a.oem}</Brand></span>}
+          {a.edrInstalled ? <span className="ea-pill live" title={a.edrProduct}>{a.edrProduct ? <BrandIcon name={a.edrProduct} size={12} /> : null}EDR</span> : <span className="ea-pill bad">No EDR</span>}
           <span className="ea-pill">C{a.criticality}</span>
         </div>
       ))}
@@ -158,7 +161,7 @@ export function HostDrawer() {
             <div className="card flat ea-tbl-scroll">
               <table className="tbl"><thead><tr><th>Port</th><th>Service</th><th>Product / version</th><th>Seen</th><th /></tr></thead>
                 <tbody>{hp.map((p) => (
-                  <tr key={p.id}><td className="mono">{p.port}/{p.proto}</td><td>{p.service}</td><td><span className="ea-cell" title={`${p.product} ${p.version}`}>{p.product} <span className="muted">{p.version}</span></span></td>
+                  <tr key={p.id}><td className="mono">{p.port}/{p.proto}</td><td>{p.service}</td><td><Brand name={vendorOf(p.product, p.title)} title={`${p.product} ${p.version}`}>{p.product} <span className="muted">{p.version}</span></Brand></td>
                     <td className="small muted">{agoShort(p.lastSeen)}{!p.baselined && <span className="ea-pill info" style={{ marginLeft: 6 }}>new</span>}</td><td><TelcoTag port={p.port} proto={p.proto} service={p.service} product={p.product} title={p.title} /></td></tr>
                 ))}</tbody></table>
             </div>
@@ -173,7 +176,7 @@ export function HostDrawer() {
                 <div className="col grow" style={{ gap: 6, minWidth: 0 }}>
                   <a className="link ellipsis" href={w.url} target="_blank" rel="noreferrer noopener" title={w.url}>{w.url}</a>
                   <div className="small"><span className="mono">{w.status}</span> · {w.title} · <span className="muted">{w.server}</span></div>
-                  <div className="ea-chips">{w.tech.map((x) => <span key={x} className="tag">{x}</span>)}{w.waf && <span className="ea-pill info">WAF {w.waf}</span>}{w.scheme === "https" && <GradeBadge g={w.tlsGrade} />}</div>
+                  <div className="ea-chips">{w.tech.map((x) => <span key={x} className="tag" title={x}><Brand name={vendorOf(x) ?? x.split(/[ :/]/)[0]}>{x}</Brand></span>)}{w.waf && <span className="ea-pill info">WAF {w.waf}</span>}{w.scheme === "https" && <GradeBadge g={w.tlsGrade} />}</div>
                   {w.missingHeaders.length > 0 && <div className="small muted">Missing headers: {w.missingHeaders.join(", ")}</div>}
                   <div><button className="btn sm" onClick={() => setSnap({ url: w.url, title: w.title, server: w.server })}><Icon name="code" size={13} />HTML snapshot</button></div>
                 </div>
@@ -259,6 +262,7 @@ export function FindingDrawer() {
   const assets = assetsSlice.use();
   const [remark, setRemark] = useState<Triage | null>(null);
   const [ticket, setTicket] = useState(false);
+  const [mail, setMail] = useState(false);
   const f = findings.find((x) => x.id === ui.finding);
   const h = f ? hosts.find((x) => x.id === f.hostId) : undefined;
   const t = h ? targets.find((x) => x.id === h.targetId) : undefined;
@@ -275,6 +279,7 @@ export function FindingDrawer() {
     <>
       <Drawer open onClose={close} wide title={f.name} sub={<span className="row wrap" style={{ gap: 6 }}><span className="mono">{f.vulnId}</span>·{h ? <button className="ea-ipl" onClick={() => openHost(h.id)}>{f.ip}{f.port ? `:${f.port}` : ""}</button> : <span className="mono">{f.evidence.matched}</span>}{h?.hostname && <span className="ellipsis" style={{ maxWidth: 260 }}>· {h.hostname}</span>}</span>}
         actions={<>
+          <button className="btn sm" onClick={() => setMail(true)}><Icon name="mail" size={14} />Send email</button>
           <button className="btn sm primary" onClick={() => setTicket(true)} disabled={!!f.ticketId} title={f.ticketId ? `Ticket ${f.ticketId}` : undefined}><Icon name="ticket" size={14} />{f.ticketId ? f.ticketId : "Create ticket"}</button>
           <EaMenu items={[
             { label: "Mark in progress", icon: "clock", onClick: () => set("in-progress"), disabled: f.status === "in-progress" },
@@ -283,6 +288,7 @@ export function FindingDrawer() {
             { label: "Mark fixed", icon: "checkCircle", onClick: () => set("fixed") },
             { label: "Reopen", icon: "reset", onClick: () => set("open"), disabled: f.status === "open" },
             { sep: true, label: "" },
+            { label: "Send email…", icon: "mail", onClick: () => setMail(true) },
             { label: "Copy as text", icon: "copy", onClick: async () => { await copyText(asText()); toast("Copied finding"); } },
           ]} />
         </>}>
@@ -295,6 +301,14 @@ export function FindingDrawer() {
           <div><div className="n"><Epss v={f.epss} /></div><div className="l">EPSS (30-day)</div></div>
           <div><div className="n" style={{ color: f.kev ? "var(--crit)" : undefined }}>{f.kev ? "Yes" : "No"}</div><div className="l">CISA KEV</div></div>
           <div><div className="n" style={{ fontSize: 14, paddingTop: 4 }}>{agoShort(f.firstSeen)}</div><div className="l">First seen · last {agoShort(f.lastSeen)}</div></div>
+        </div>
+        <div className="row wrap" style={{ gap: 6 }}>
+          <span className="small muted">Triage</span>
+          <button className="btn sm" disabled={f.status === "in-progress"} onClick={() => set("in-progress")}><Icon name="clock" size={13} />In progress</button>
+          <button className="btn sm" disabled={f.status === "accepted"} onClick={() => setRemark("accepted")}><Icon name="shieldCheck" size={13} />Accept risk</button>
+          <button className="btn sm" disabled={f.status === "false-positive"} onClick={() => setRemark("false-positive")}><Icon name="x" size={13} />False positive</button>
+          <button className="btn sm" disabled={f.status === "fixed"} onClick={() => set("fixed")}><Icon name="checkCircle" size={13} />Fixed</button>
+          {f.status !== "open" && <button className="btn sm ghost" onClick={() => set("open")}><Icon name="reset" size={13} />Reopen</button>}
         </div>
         {f.remark && <div className="callout info"><Icon name="message" size={16} /><div className="small">{f.remark}</div></div>}
         {telco && (
@@ -324,6 +338,7 @@ export function FindingDrawer() {
         )}
       </Drawer>
       {remark && <RemarkModal title={remark === "accepted" ? "Accept risk" : "Mark as false positive"} label={remark === "accepted" ? "Why is this risk accepted?" : "Why is this a false positive?"} onSubmit={(rm) => set(remark, rm)} onClose={() => setRemark(null)} />}
+      <SendEmailModal open={mail} onClose={() => setMail(false)} context={assetIds[0] ? { kind: "asset", id: assetIds[0] } : undefined} defaultTo={[h?.owner ?? t?.owner].filter((x): x is string => !!x)} />
       <CreateTicketModal open={ticket} onClose={() => setTicket(false)} assetIds={assetIds} defaultTitle={`[EASM] ${f.name} on ${f.ip}${f.port ? ":" + f.port : ""}`}
         onCreated={(tk) => { findingsSlice.set((l) => l.map((x) => (x.id === f.id ? { ...x, ticketId: tk.id, status: x.status === "open" ? "in-progress" : x.status } : x))); toast(`Ticket ${tk.id} created`); }} />
     </>

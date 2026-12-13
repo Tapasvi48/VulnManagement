@@ -140,7 +140,6 @@
 .rm-card .tag, .rm-card .badge { max-width: 100%; overflow: hidden; text-overflow: ellipsis; }
 .rm-card .rm-meta { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
 .rm-col-body { max-height: calc(100vh - 330px); min-height: 360px; overflow-y: auto; }
-.rm-float { z-index: 120; overflow: auto; min-width: 0; }
 .rm-rte { max-width: 100%; min-width: 0; }
 .rm-rte .rm-tools { flex-wrap: wrap; row-gap: 2px; }
 .rm-rte-body { min-width: 0; }
@@ -180,7 +179,7 @@
 
 /* ---------- partner portal ---------- */
 .rm-phead { display: flex; gap: 16px; align-items: center; padding: 18px 20px; flex-wrap: wrap; }
-.rm-phead .logo { width: 48px; height: 48px; border-radius: 14px; display: grid; place-items: center; background: var(--violet-soft); color: var(--violet); flex: none; }
+.rm-phead .logo { width: 48px; height: 48px; border-radius: 14px; display: grid; place-items: center; background: var(--surface-2); border: 1px solid var(--line); color: var(--ink-2); flex: none; }
 .rm-phead .orgsel { width: 240px; max-width: 100%; }
 .rm-pstats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); border-top: 1px solid var(--line); }
 .rm-pstats > div { padding: 14px 20px; border-right: 1px solid var(--line); min-width: 0; }

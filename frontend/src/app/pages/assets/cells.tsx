@@ -2,6 +2,7 @@
 import type { ReactNode } from "react";
 import { ago, personName, riskPct, STATUS_LABEL, type VulnStatus } from "../../data/core";
 import { Icon } from "../../ui/icons";
+import { BrandIcon } from "../../ui/brands";
 import { CvssPill, SeverityBadge, type Column } from "../../ui/kit";
 import { CLASS_COLOR, CLASS_ICON, fmtValue, PROP_BY_KEY, type Rec } from "./model";
 
@@ -33,13 +34,31 @@ export function RiskScore({ value, fraction, width = 48, suffix }: { value: numb
   );
 }
 
-const EDR_SHORT: Record<string, string> = { "CrowdStrike Falcon": "Falcon", "Microsoft Defender": "Defender", SentinelOne: "SentinelOne" };
-/** Green pill with the EDR product, or a red "No EDR" pill. */
-export function EdrPill({ installed, product }: { installed?: boolean; product?: string }) {
+export const EDR_SHORT: Record<string, string> = { "CrowdStrike Falcon": "Falcon", "Microsoft Defender": "Defender", "Microsoft Defender for Endpoint": "Defender", SentinelOne: "SentinelOne" };
+/** EDR product with its company mark (e.g. CrowdStrike mark + "Falcon"), or a subtle red-outline "No EDR" badge. */
+export function EdrPill({ installed, product, full }: { installed?: boolean; product?: string; full?: boolean }) {
   if (installed === undefined) return dash;
-  return installed
-    ? <span className="badge tone-low as-edr" title={product ? `${product} agent reporting` : "EDR agent reporting"}><Icon name="shieldCheck" size={12} />{EDR_SHORT[product ?? ""] ?? product ?? "Installed"}</span>
-    : <span className="badge tone-crit as-edr" title="No EDR agent on this device"><Icon name="alert" size={12} />No EDR</span>;
+  if (!installed) return <span className="as-edr-none" title="No EDR agent on this device"><Icon name="alert" size={12} />No EDR</span>;
+  const p = product ?? "EDR agent";
+  return <span className="as-edr-ok" title={`${p} agent reporting`}><BrandIcon name={p} size={15} /><span className="ellipsis">{full ? p : EDR_SHORT[p] ?? p}</span></span>;
+}
+
+/** Company mark + name for an OEM, vendor or source. */
+export function BrandName({ name, max = 160, size = 15 }: { name?: string; max?: number; size?: number }) {
+  if (!name) return dash;
+  return <span className="as-brand" style={{ maxWidth: max }} title={name}><BrandIcon name={name} size={size} /><span className="ellipsis">{name}</span></span>;
+}
+
+/** Row of source marks (hover shows the names). */
+export function SourceMarks({ sources, max = 4 }: { sources?: string[]; max?: number }) {
+  if (!sources?.length) return dash;
+  return (
+    <span className="as-srcs" title={sources.join(", ")}>
+      {sources.slice(0, max).map((s) => <BrandIcon key={s} name={s} size={16} />)}
+      {sources.length > max && <span className="faint xs">+{sources.length - max}</span>}
+      {sources.length === 1 && <span className="small ellipsis">{sources[0]}</span>}
+    </span>
+  );
 }
 
 export const HOST_ICON: Record<string, string> = { "Virtual machine": "layers", "KVM host": "server", "Bare metal": "cpu", "Container host": "package", "Cloud instance": "cloud", Endpoint: "laptop" };
@@ -77,9 +96,11 @@ export function renderCell(key: string, r: Rec): ReactNode {
       </span>
     ) : dash;
     case "edrInstalled": return <EdrPill installed={v as boolean | undefined} product={r.edrProduct as string | undefined} />;
-    case "edrProduct": return v ? String(v) : <span className="faint">None</span>;
+    case "edrProduct": return v ? <EdrPill installed product={String(v)} full /> : <span className="faint">None</span>;
+    case "sources": return <SourceMarks sources={Array.isArray(v) ? v.map(String) : v ? [String(v)] : []} />;
+    case "oem": return <BrandName name={v ? String(v) : undefined} />;
     case "hostType": return <HostType value={v as string | undefined} />;
-    case "nodeType": case "oem": return v ? <span className="ellipsis" style={{ display: "inline-block", maxWidth: 160, verticalAlign: "middle" }} title={String(v)}>{String(v)}</span> : dash;
+    case "nodeType": return v ? <span className="ellipsis" style={{ display: "inline-block", maxWidth: 160, verticalAlign: "middle" }} title={String(v)}>{String(v)}</span> : dash;
     case "lob": return v ? <span className="ellipsis" style={{ display: "inline-block", maxWidth: 150, verticalAlign: "middle" }} title={String(v)}>{String(v)}</span> : dash;
     case "identityKey": case "hypervisorName": return v ? <span className="ellipsis mono small" style={{ display: "inline-block", maxWidth: 200, verticalAlign: "middle" }} title={String(v)}>{String(v)}</span> : dash;
     case "sharedIpCount": return Number(v ?? 0) > 0 ? <span className="badge outline" title="Other assets with the same IP, kept separate">{String(v)} other</span> : v === undefined ? dash : <span className="faint small">0</span>;

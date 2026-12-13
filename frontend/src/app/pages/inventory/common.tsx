@@ -11,6 +11,8 @@ import {
   type ChangeRequest, type IpSource, type OemRequest, type LifecycleState, type NetworkNode, type NodeCrit, type NodeInterface, type Plane, type VulnLite,
 } from "../../data/inventory";
 import { Icon } from "../../ui/icons";
+import { BrandIcon } from "../../ui/brands";
+import { SendEmailModal } from "../../components/SendEmailModal";
 import { Badge, Callout, Field, Modal, Select, Toggle, copyText, cx, toCsv, useToast } from "../../ui/kit";
 
 export const useMe = () => sessionSlice.useSelect((s) => s.userEmail);
@@ -269,6 +271,7 @@ export function OemRequestModal({ nodes, open, onClose, kind = "ip_correction", 
   const toast = useToast();
   const [note, setNote] = useState("");
   const [lastKey, setLastKey] = useState("");
+  const [emailFor, setEmailFor] = useState<{ nodeId: string; to: string[] } | null>(null);
   const key = `${open}-${nodes.map((n) => n.id).join(",")}-${ip}`;
   const vendors = [...new Set(nodes.map((n) => n.vendor))];
   if (key !== lastKey) {
@@ -278,7 +281,8 @@ export function OemRequestModal({ nodes, open, onClose, kind = "ip_correction", 
       : kind === "missing_oam" ? `Please provide the OAM / management IP for ${nodes.map((n) => n.name).join(", ")}. The declared list only contains signalling addresses, which our VA scanner cannot assess.`
       : `Our VA scanner sees ${nodes.map((n) => n.name).join(", ")} at a different address from the one in your delivery inventory. Please confirm the in-service IP plan for these elements.`));
   }
-  const send = () => {
+  const send = (andEmail = false) => {
+    if (andEmail && nodes.length) setEmailFor({ nodeId: nodes[0].id, to: [...new Set(nodes.map((n) => n.oemEmail).filter(Boolean))] });
     const at = new Date().toISOString();
     oemRequestsSlice.set((l) => [...nodes.map((n) => ({ id: `oem-${n.id}-${Date.now().toString(36)}`, nodeId: n.id, ip, kind, note, to: n.oemEmail, at, by: me, status: "requested" as const })), ...l]);
     for (const n of nodes) patchNode(n.id, (x) => ({ ...x, history: [nodeEvent(`Requested an IP correction from ${x.oemContact}${ip ? ` for ${ip}` : ""}`, "ip", me), ...x.history] }));
@@ -287,11 +291,19 @@ export function OemRequestModal({ nodes, open, onClose, kind = "ip_correction", 
     onClose();
   };
   return (
-    <Modal open={open} onClose={onClose} title="Request OEM correction"
-      footer={<><span className="muted small">Recorded on each node; send it through your OEM support channel.</span><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!note.trim() || !nodes.length} onClick={send}>Record request</button></>}>
-      <div className="kv"><dt>OEM contacts</dt><dd>{[...new Set(nodes.map((n) => `${n.oemContact} <${n.oemEmail}>`))].join(", ")}</dd><dt>Nodes</dt><dd>{nodes.map((n) => n.name).join(", ")}</dd></div>
-      <Field label="Request"><textarea className="textarea" style={{ minHeight: 120 }} value={note} onChange={(e) => setNote(e.target.value)} /></Field>
-    </Modal>
+    <>
+      <Modal open={open} onClose={onClose} title={<span className="row" style={{ gap: 8 }}>{vendors.length === 1 && <BrandIcon name={vendors[0]} size={20} />}Request OEM correction</span>}
+        footer={<><span className="muted small">Recorded on each node. Email the OEM now or send it through your support channel.</span><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn" disabled={!note.trim() || !nodes.length} onClick={() => send(false)}>Record only</button><button className="btn primary" disabled={!note.trim() || !nodes.length} onClick={() => send(true)}><Icon name="mail" size={15} /> Record and email</button></>}>
+        <div className="kv"><dt>OEM contacts</dt><dd>{[...new Set(nodes.map((n) => `${n.oemContact} <${n.oemEmail}>`))].join(", ")}</dd><dt>Nodes</dt><dd style={{ overflowWrap: "anywhere" }}>{nodes.map((n) => n.name).join(", ")}</dd></div>
+        <Field label="Request"><textarea className="textarea" style={{ minHeight: 120 }} value={note} onChange={(e) => setNote(e.target.value)} /></Field>
+      </Modal>
+      <SendEmailModal open={!!emailFor} onClose={() => setEmailFor(null)} context={emailFor ? { kind: "node", id: emailFor.nodeId } : undefined} defaultTo={emailFor?.to} />
+    </>
   );
 }
 export const NO_GATE_KEYS = GATE_ITEMS.length;
+
+/** OEM / vendor name with its company icon. */
+export function VendorChip({ vendor, size = 15 }: { vendor: string; size?: number }) {
+  return <span className="row" style={{ gap: 6, flexWrap: "nowrap", minWidth: 0, display: "inline-flex", maxWidth: "100%" }} title={vendor}><BrandIcon name={vendor} size={size} /><span className="ellipsis">{vendor}</span></span>;
+}

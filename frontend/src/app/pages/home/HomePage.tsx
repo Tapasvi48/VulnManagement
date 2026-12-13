@@ -260,7 +260,7 @@ export function HomePage() {
                       <td className="num" style={{ textAlign: "right" }}>{r.kev}</td>
                       <td>
                         <span className="row" style={{ gap: 8 }}>
-                          <Progress value={r.sla} color={r.sla >= 80 ? "var(--low)" : r.sla >= 60 ? "#eab308" : "var(--crit)"} style={{ flex: 1 }} />
+                          <Progress value={r.sla} color={r.sla >= 80 ? "var(--low)" : r.sla >= 60 ? "var(--med)" : "var(--crit)"} style={{ flex: 1 }} />
                           <span className="num small strong" style={{ width: 44, textAlign: "right" }}>{r.sla.toFixed(0)}%</span>
                         </span>
                       </td>
@@ -300,7 +300,7 @@ export function HomePage() {
 
           <Card title="Coverage by source" sub={`${ctx.findings.length.toLocaleString()} findings across ${m.bySource.filter((s) => s.value > 0).length} sources`}
             actions={<button className="btn sm ghost" onClick={() => nav("/integrations")}>Integrations</button>}>
-            <HBars items={m.bySource.map((s) => ({ ...s, display: compact(s.value) }))} onPick={(to) => nav(to)} compact />
+            <HBars brands items={m.bySource.map((s) => ({ ...s, display: compact(s.value) }))} onPick={(to) => nav(to)} compact />
             <div className="row small muted" style={{ gap: 14, marginTop: 14, paddingTop: 12, borderTop: "1px solid var(--line)" }}>
               <span><b className="num" style={{ color: "var(--ink)" }}>{ctx.devices.length}</b> devices</span>
               <span><b className="num" style={{ color: "var(--ink)" }}>{ctx.identities.length}</b> identities</span>

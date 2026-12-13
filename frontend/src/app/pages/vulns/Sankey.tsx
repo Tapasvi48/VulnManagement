@@ -4,6 +4,7 @@
  */
 import { useLayoutEffect, useRef, useState } from "react";
 import { compact } from "../../data/core";
+import { BrandIcon, hasBrand } from "../../ui/brands";
 
 export interface SankeyData {
   sources: { name: string; findings: number }[];
@@ -85,7 +86,8 @@ export function Sankey({ data, height = 300, onSource, onUnified, onPrioritized,
         {left.map((n) => (
           <g key={n.name} style={{ cursor: onSource ? "pointer" : undefined }} onClick={() => onSource?.(n.name)} onMouseEnter={() => setHover(n.name)} onMouseLeave={() => setHover(null)}>
             <rect x={0} y={n.y} width={nodeW} height={n.h} rx={2} fill={GREEN} />
-            <text x={nodeW + 8} y={n.y + n.h / 2} dy="0.35em" className="vx-sk-label"><tspan className="n">{compact(n.findings)}</tspan> {n.name}</text>
+            {hasBrand(n.name) && <g transform={`translate(${nodeW + 8},${n.y + n.h / 2 - 7})`}><BrandIcon name={n.name} size={14} /></g>}
+            <text x={nodeW + (hasBrand(n.name) ? 27 : 8)} y={n.y + n.h / 2} dy="0.35em" className="vx-sk-label"><tspan className="n">{compact(n.findings)}</tspan> {n.name}</text>
           </g>
         ))}
         <g style={{ cursor: onUnified ? "pointer" : undefined }} onClick={onUnified}>

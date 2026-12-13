@@ -4,6 +4,7 @@ import { useNavigate } from "react-router-dom";
 import { ResponsiveContainer, ComposedChart, Area, Bar, Line, XAxis, YAxis, CartesianGrid, Tooltip, PieChart, Pie, Cell } from "recharts";
 import { Icon } from "../../ui/icons";
 import { EmptyState, cx } from "../../ui/kit";
+import { BrandIcon, hasBrand } from "../../ui/brands";
 import { riskPct } from "../../data/core";
 import type { WData, SeriesDef } from "./catalog";
 
@@ -104,14 +105,14 @@ export function Donut({ items, center, size = 168, onPick }: { items: { name: st
   );
 }
 
-export function HBars({ items, max, onPick, compact, empty }: { items: { name: string; value: number; color?: string; link?: string; display?: string; hint?: string }[]; max?: number; onPick?: (link: string) => void; compact?: boolean; empty?: string }) {
+export function HBars({ items, max, onPick, compact, empty, brands }: { items: { name: string; value: number; color?: string; link?: string; display?: string; hint?: string }[]; max?: number; onPick?: (link: string) => void; compact?: boolean; empty?: string; brands?: boolean }) {
   const m = max ?? Math.max(1, ...items.map((i) => i.value));
   if (!items.length) return <EmptyState icon="kanban" title={empty ?? "No data yet"} />;
   return (
     <div className="col" style={{ gap: compact ? 6 : 8 }}>
       {items.map((i) => (
         <button key={i.name} className={cx("in-hbar", i.link && onPick && "click")} onClick={() => i.link && onPick?.(i.link)} disabled={!i.link || !onPick} title={i.hint ?? `${i.name}: ${i.display ?? i.value.toLocaleString()}`}>
-          <span className="in-hbar-name ellipsis">{i.name}</span>
+          {brands && hasBrand(i.name) ? <span className="in-hbar-name row" style={{ gap: 6, flexWrap: "nowrap" }}><BrandIcon name={i.name} size={14} /><span className="ellipsis">{i.name}</span></span> : <span className="in-hbar-name ellipsis">{i.name}</span>}
           <span className="in-hbar-track"><span style={{ width: `${Math.max(1.5, (i.value / m) * 100)}%`, background: i.color ?? "var(--accent)" }} /></span>
           <span className="in-hbar-val num">{i.display ?? i.value.toLocaleString()}</span>
         </button>
@@ -265,7 +266,7 @@ export function WidgetBody({ d, note, height = 240, onLink }: { d: WData; note?:
   switch (d.kind) {
     case "kpi": return <KpiBody d={d} />;
     case "series": return <SeriesChart data={d.data} xKey={d.xKey} series={d.series} stacked={d.stacked} yMax={d.yMax} unit={d.unit} tipSuffix={d.tipSuffix} totals={d.totals} height={height} />;
-    case "hbar": return <HBars items={d.items} max={d.max} onPick={go} empty={d.empty} />;
+    case "hbar": return <HBars items={d.items} max={d.max} onPick={go} empty={d.empty} brands={d.brands} />;
     case "heatmap": return <Heatmap d={d} onPick={go} />;
     case "donut": return <Donut items={d.items} center={d.center} onPick={go} />;
     case "table": return <TableBody d={d} onPick={go} />;

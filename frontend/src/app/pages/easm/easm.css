@@ -276,3 +276,8 @@ button.ea-li { background: none; border: 0; border-bottom: 1px solid var(--line)
 .ea-diff { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11.5px; margin-top: 3px; max-width: 100%; }
 .ea-diff .b { color: var(--crit); background: var(--crit-soft); padding: 0 5px; border-radius: 4px; text-decoration: line-through; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
 .ea-diff .a { color: var(--low); background: var(--low-soft); padding: 0 5px; border-radius: 4px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 45%; }
+
+/* vendor marks */
+.ea-brand { display: inline-flex; align-items: center; gap: 6px; min-width: 0; max-width: 100%; vertical-align: middle; }
+.ea-brand > :first-child { flex: none; }
+.tag .ea-brand { gap: 4px; }

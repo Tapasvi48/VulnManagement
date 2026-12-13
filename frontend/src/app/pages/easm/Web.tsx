@@ -4,7 +4,7 @@ import { PageHeader, DataTable, Tabs, SearchInput, Card, type Column } from "../
 import { LOBS_SEED } from "../../data/core";
 import { useColl, lobName, type EaWeb } from "../../data/easm";
 import { EaFrame } from "./frame";
-import { GradeBadge, LobTag, Cell, ESelect, CopyMenu, ChipX, agoShort, openHost, hostLob, Shot, BarList, fmtN } from "./common";
+import { GradeBadge, LobTag, Cell, ESelect, CopyMenu, ChipX, agoShort, openHost, hostLob, Shot, BarList, fmtN, Brand, vendorOf } from "./common";
 import { SnapshotModal } from "./drawers";
 
 type Tab = "apps" | "tech" | "shots";
@@ -32,7 +32,7 @@ export function WebPage() {
   const cols: Column<EaWeb>[] = [
     { key: "url", header: "Web service", sort: (w) => w.url, width: 300, render: (w) => <Cell sub={w.title || <span className="faint">no title</span>} title={`${w.url} — ${w.title}`}><span className="mono small">{w.url}</span>{w.api && <span className="tag" style={{ marginLeft: 6 }}>API</span>}</Cell> },
     { key: "status", header: "Status", sort: (w) => w.status, render: (w) => <span className={`ea-pill ${w.status >= 500 ? "bad" : w.status >= 400 ? "demo" : w.status >= 300 ? "info" : "live"}`}>{w.status}</span> },
-    { key: "tech", header: "Technology", render: (w) => <span className="row wrap" style={{ gap: 4, maxWidth: 260 }}>{w.tech.slice(0, 4).map((t) => <span key={t} className="tag" title={t}>{t}</span>)}{w.tech.length > 4 && <span className="small faint">+{w.tech.length - 4}</span>}</span> },
+    { key: "tech", header: "Technology", render: (w) => <span className="row wrap" style={{ gap: 4, maxWidth: 260 }}>{w.tech.slice(0, 4).map((t) => <span key={t} className="tag" title={t}><Brand name={vendorOf(t) ?? t.split(/[ :/]/)[0]}>{t}</Brand></span>)}{w.tech.length > 4 && <span className="small faint">+{w.tech.length - 4}</span>}</span> },
     { key: "edge", header: "Edge", sort: (w) => w.cdn ?? w.waf ?? "", render: (w) => <Cell>{[w.cdn, w.waf && `WAF: ${w.waf}`].filter(Boolean).join(" · ") || <span className="faint">direct</span>}</Cell> },
     { key: "tls", header: "TLS", sort: (w) => w.tlsGrade ?? "Z", render: (w) => (w.scheme === "https" ? <GradeBadge g={w.tlsGrade} /> : <span className="ea-pill bad">HTTP</span>) },
     { key: "hdr", header: "Security headers", sort: (w) => w.missingHeaders.length, render: (w) => <span className="ea-hdrs">{HEADERS.map((h) => <span key={h} className={w.missingHeaders.includes(h) ? "miss" : "ok"} title={`${h}: ${w.missingHeaders.includes(h) ? "missing" : "present"}`}>{HSHORT[h]}</span>)}</span> },
@@ -83,7 +83,7 @@ function Tech({ web, onPick }: { web: EaWeb[]; onPick: (t: string) => void }) {
   return (
     <div className="ea-grid-2-1">
       <div className="card flat"><table className="tbl"><thead><tr><th>Technology</th><th style={{ textAlign: "right" }}>Services</th><th>Versions seen</th></tr></thead>
-        <tbody>{data.map((d) => <tr key={d.name} style={{ cursor: "pointer" }} onClick={() => onPick(d.name)}><td><b>{d.name}</b></td><td className="mono" style={{ textAlign: "right" }}>{d.n}</td><td className="small"><span className="row wrap" style={{ gap: 4 }}>{[...d.versions.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([v, n]) => <span key={v} className="tag mono">{v} · {n}</span>)}</span></td></tr>)}</tbody></table></div>
+        <tbody>{data.map((d) => <tr key={d.name} style={{ cursor: "pointer" }} onClick={() => onPick(d.name)}><td><Brand name={vendorOf(d.name) ?? d.name}><b>{d.name}</b></Brand></td><td className="mono" style={{ textAlign: "right" }}>{d.n}</td><td className="small"><span className="row wrap" style={{ gap: 4 }}>{[...d.versions.entries()].sort((a, b) => b[1] - a[1]).slice(0, 6).map(([v, n]) => <span key={v} className="tag mono">{v} · {n}</span>)}</span></td></tr>)}</tbody></table></div>
       <Card title="Missing security headers" sub={`Across ${web.length} web services`}>
         <BarList rows={hdr.map(({ h, n }) => ({ label: h, value: n, color: n / Math.max(1, web.length) > 0.5 ? "var(--high)" : "var(--med)" }))} max={web.length} />
       </Card>

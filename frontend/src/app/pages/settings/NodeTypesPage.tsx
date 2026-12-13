@@ -2,17 +2,17 @@
  * Node types (/configure/node-types): the registry that marks how critical each kind of network
  * element or host is. Risk scoring reads the effective level of every asset from here.
  */
-import { Fragment, useMemo, useState } from "react";
+import { Fragment, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { assetsSlice, logActivity, lobsSlice, riskSlice, vulnsSlice, sessionSlice, type Asset } from "../../data/core";
 import {
-  CRIT_LEVELS, CRIT_SOURCE_LABEL, assetCritPinsSlice, buildCritIndex, critBaselineOf, critLabel, nodeTypeKey,
+  CRIT_LEVELS, CRIT_SOURCE_LABEL, DEFAULT_FACTORS, NODE_FACTORS, assessNode, presetFor, withAssessment, type NodeFactors, assetCritPinsSlice, buildCritIndex, critBaselineOf, critLabel, nodeTypeKey,
   nodeTypePolicySlice, nodeTypesSlice, noteCritBaseline, resolveCriticality, type AssetCritPin, type CritLevel, type NodeTypeDef, type OemOverride,
 } from "../../data/governance";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
 import {
-  Badge, ConfirmDialog, EmptyState, Field, FilterChip, Kpi, Modal, SearchInput, Seg, Select, Slider, copyText, cx, navigateTo, toCsv, useLocalState, useToast,
+  Badge, ConfirmDialog, EmptyState, Field, FilterChip, Kpi, Modal, SearchInput, Seg, Select, copyText, cx, navigateTo, toCsv, useLocalState, useToast,
 } from "../../ui/kit";
 import { LevelPicker, Section, SettingsFrame, WeightPill } from "./common";
 
@@ -89,10 +89,17 @@ export function NodeTypesPage() {
   const shown = rows.filter((r) => (status === "all" || (status === "new" ? r.isNew : !r.isNew))
     && (!lobF.length || lobF.includes(r.lob))
     && (!q || `${r.name} ${r.lob} ${r.oems.map((o) => o[0]).join(" ")} ${r.def?.description ?? ""}`.toLowerCase().includes(q.toLowerCase())));
+  // Order is fixed when the page opens, so editing a level never moves the row you are working on. It re-sorts on reload.
+  const orderRef = useRef<Map<string, number> | null>(null);
+  if (!orderRef.current && rows.length) {
+    const sorted = [...rows].sort((a, b) => Number(b.isNew) - Number(a.isNew) || (b.def?.criticality ?? 0) - (a.def?.criticality ?? 0) || b.assets - a.assets);
+    orderRef.current = new Map(sorted.map((r, i) => [r.key, i]));
+  }
+  const rank = (k: string) => orderRef.current?.get(k) ?? 1e6;
   const groups = useMemo(() => {
     const m = new Map<string, TypeRow[]>();
     for (const r of shown) { const l = m.get(r.lob) ?? []; l.push(r); m.set(r.lob, l); }
-    for (const l of m.values()) l.sort((a, b) => Number(b.isNew) - Number(a.isNew) || (b.def?.criticality ?? 0) - (a.def?.criticality ?? 0) || b.assets - a.assets);
+    for (const l of m.values()) l.sort((a, b) => rank(a.key) - rank(b.key) || a.name.localeCompare(b.name));
     return [...m].sort((a, b) => lobOrder(lobNames, a[0]) - lobOrder(lobNames, b[0]) || a[0].localeCompare(b[0]));
   }, [shown, lobNames]);
   const newRows = rows.filter((r) => r.isNew);
@@ -106,16 +113,20 @@ export function NodeTypesPage() {
   const setLevel = (r: TypeRow, level: CritLevel) => {
     if (r.def) {
       if (r.def.criticality === level) return;
-      saveDef({ ...r.def, criticality: level, updatedAt: now(), updatedBy: me }, "set");
+      saveDef(applyLevel(r.def, level, "Set in the node type table"), "set");
       toast(`${r.name} set to level ${level} · ${critLabel(level)}`);
     } else {
       saveDef(newDef(r, level), "classified");
       toast(`${r.name} classified as level ${level} · ${critLabel(level)}`);
     }
   };
-  const newDef = (r: TypeRow, level: CritLevel, weight = 1): NodeTypeDef => ({
-    id: uid("nt"), name: r.name, lob: r.lob, criticality: level, impactWeight: weight, description: "", oemOverrides: [], origin: "classified", updatedAt: now(), updatedBy: me,
-  });
+  const newDef = (r: TypeRow, level: CritLevel): NodeTypeDef => {
+    const preset = presetFor(r.name);
+    return applyLevel(withAssessment({
+      id: uid("nt"), name: r.name, lob: r.lob, criticality: level, impactWeight: 1, description: preset?.description ?? "", oemOverrides: [], origin: "classified",
+      factors: { ...(preset?.factors ?? DEFAULT_FACTORS) }, updatedAt: now(), updatedBy: me,
+    }), level, preset ? "Suggested level" : "Line of business default");
+  };
   const acceptSuggested = (list: TypeRow[]) => {
     const add = list.filter((r) => r.isNew).map((r) => newDef(r, r.suggested));
     if (!add.length) return;
@@ -126,7 +137,7 @@ export function NodeTypesPage() {
   const exportCsv = async () => {
     const ok = await copyText(toCsv(rows.map((r) => ({
       node_type: r.name, lob: r.lob, status: r.isNew ? "New - not classified" : "Classified", criticality: r.def?.criticality ?? r.suggested,
-      weight: (r.def?.impactWeight ?? 1).toFixed(2), oems: r.oems.map((o) => o[0]).join(" "), oem_overrides: r.def?.oemOverrides.map((o) => `${o.oem}=${o.criticality}`).join(" ") ?? "",
+      impact_score: r.def?.impactScore ?? "", weight: (r.def?.impactWeight ?? 1).toFixed(2), oems: r.oems.map((o) => o[0]).join(" "), oem_overrides: r.def?.oemOverrides.map((o) => `${o.oem}=${o.criticality}`).join(" ") ?? "",
       assets: r.assets, open_vulnerabilities: r.openVulns,
     }))));
     toast(ok ? `Copied ${rows.length} node types as CSV` : "Copy failed — clipboard unavailable", ok ? "copy" : "alert");
@@ -199,10 +210,9 @@ export function NodeTypesPage() {
           <div className="st-how-body">
             <ol className="st-steps">
               <li><b>Every device carries a node type</b> from its source — scanner, CMDB or the LOB inventory import (for example HSS, MME, Domain controller).</li>
-              <li><b>The registry marks the type.</b> Each node type has a level from 1 (minimal) to 5 (crown jewel) and a business-impact weight (×0.50–×1.50). A per-OEM override can raise or lower the level for one vendor's boxes.</li>
+              <li><b>Seven business-impact factors mark the type:</b> subscriber impact, service impact, data sensitivity (PII/CPNI, call records, Ki/OPc), regulatory exposure, network exposure, redundancy and revenue. They add up to a score out of 100, which sets the level (1 minimal to 5 crown jewel) and the weight (×0.60–×1.45). You can override the level with a reason, and a per-OEM override can change it for one vendor's boxes.</li>
               <li><b>A new node type is flagged “New — not classified”</b> the first time an asset reports it. Until someone classifies it, it is scored with the default level of its line of business{Object.keys(policy.lobDefaults).length ? ` (e.g. ${Object.entries(policy.lobDefaults).slice(0, 2).map(([l, v]) => `${l} ${v}`).join(", ")})` : ""}, or level {policy.fallback} if the LOB has none, with weight ×1.00. Classify it here inline, in bulk, or accept the suggestion.</li>
               <li><b>An explicit asset value wins.</b> If someone pins an asset below, or changes the criticality on the asset itself (asset drawer, bulk edit, inventory import), that value is used instead of the node type.</li>
-              <li><b>Advanced weight rules refine the weight.</b> Enabled rules on <Link className="link" to="/configure/node-criticality">Advanced weight rules</Link> (OEM, region, kind…) multiply the node type's business-impact weight.</li>
               <li><b>Scoring</b> turns the level into a multiplier (<Link className="link" to="/configure/risk">Risk configuration</Link>: level 5 = ×{(cfg.criticalityMultipliers["5"] ?? 1).toFixed(2)}, level 1 = ×{(cfg.criticalityMultipliers["1"] ?? 1).toFixed(2)}) and multiplies it by the weight in the asset-context layer.</li>
             </ol>
             <div className="st-prec" aria-label="Precedence">
@@ -236,7 +246,7 @@ export function NodeTypesPage() {
               <th className="w-check"><input type="checkbox" className="checkbox" aria-label="Select all shown" checked={allSelected}
                 onChange={() => setSel(allSelected ? sel.filter((k) => !shown.some((r) => r.key === k)) : [...new Set([...sel, ...shown.map((r) => r.key)])])} /></th>
               <th>Node type</th><th>OEMs</th><th style={{ textAlign: "right" }}>Assets</th><th style={{ textAlign: "right" }}>Open vulns</th>
-              <th>Criticality</th><th>Weight</th><th>OEM overrides</th><th style={{ width: 120 }} />
+              <th>Criticality</th><th>Business impact</th><th>OEM overrides</th><th style={{ width: 120 }} />
             </tr></thead>
             <tbody>
               {groups.map(([lob, list]) => {
@@ -275,7 +285,7 @@ export function NodeTypesPage() {
                           <td className="mono" style={{ textAlign: "right" }}>{r.assets}</td>
                           <td className="mono" style={{ textAlign: "right" }}>{r.openVulns || <span className="faint">0</span>}</td>
                           <td><LevelPicker value={lvl} suggested={r.isNew ? r.suggested : undefined} label={`${r.name} criticality`} onChange={(l) => setLevel(r, l)} /></td>
-                          <td>{r.def ? <WeightPill w={r.def.impactWeight} /> : <span className="faint mono small">×1.00</span>}</td>
+                          <td style={{ maxWidth: 300 }}>{r.def ? <ImpactCell d={r.def} /> : <span className="faint small">Not assessed · ×1.00</span>}</td>
                           <td className="small">{r.def?.oemOverrides.length ? <span title={r.def.oemOverrides.map((o) => `${o.oem} → ${o.criticality}`).join(", ")}>{r.def.oemOverrides.map((o) => `${o.oem} → ${o.criticality}`).join(", ")}</span> : <span className="faint">—</span>}</td>
                           <td style={{ textAlign: "right" }} onClick={(e) => e.stopPropagation()}>
                             {r.isNew
@@ -353,14 +363,14 @@ export function NodeTypesPage() {
       {edit && <NodeTypeModal row={edit.row} types={types} lobNames={lobNames} devices={devices} me={me} onClose={() => setEdit(null)}
         onDelete={(d) => { setEdit(null); setDel(d); }}
         onSave={(d, isNew) => { saveDef(d, isNew ? (edit.row?.isNew ? "classified" : "added") : "updated"); toast(isNew ? `${d.name} ${edit.row?.isNew ? "classified" : "added"} at level ${d.criticality}` : `${d.name} saved`); setEdit(null); }} />}
-      {bulk && <BulkModal rows={rows.filter((r) => sel.includes(r.key))} onClose={() => setBulk(false)} onApply={(level, weight) => {
+      {bulk && <BulkModal rows={rows.filter((r) => sel.includes(r.key))} onClose={() => setBulk(false)} onApply={(level) => {
         const picked = rows.filter((r) => sel.includes(r.key));
         const t = now();
         nodeTypesSlice.set((l) => {
-          const next = l.map((d) => (picked.some((r) => r.def?.id === d.id) ? { ...d, criticality: level, impactWeight: weight ?? d.impactWeight, updatedAt: t, updatedBy: me } : d));
-          return [...next, ...picked.filter((r) => r.isNew).map((r) => newDef(r, level, weight ?? 1))];
+          const next = l.map((d) => (picked.some((r) => r.def?.id === d.id) ? { ...applyLevel(d, level, "Bulk classification"), updatedAt: t, updatedBy: me } : d));
+          return [...next, ...picked.filter((r) => r.isNew).map((r) => newDef(r, level))];
         });
-        logActivity(`bulk-classified ${picked.length} node types at level ${level}${weight ? `, weight ×${weight.toFixed(2)}` : ""}`, me, "/configure/node-types");
+        logActivity(`bulk-classified ${picked.length} node types at level ${level}`, me, "/configure/node-types");
         toast(`${picked.length} node type${picked.length === 1 ? "" : "s"} set to level ${level}`);
         setSel([]); setBulk(false);
       }} />}
@@ -376,15 +386,96 @@ export function NodeTypesPage() {
   );
 }
 
+/** Set a level: matches the factors → drop the override; otherwise keep the factors and record an override. */
+function applyLevel(d: NodeTypeDef, level: CritLevel, reason: string): NodeTypeDef {
+  const factors = d.factors ?? { ...DEFAULT_FACTORS };
+  const computed = assessNode(factors).level;
+  return withAssessment({ ...d, factors, override: computed === level ? undefined : { level, reason } });
+}
+
+/** Compact business-impact breakdown for a table row: score, then the factors that drive it. */
+function ImpactCell({ d }: { d: NodeTypeDef }) {
+  if (!d.factors) return <WeightPill w={d.impactWeight} />;
+  const a = assessNode(d.factors, d.override);
+  const top = [...a.contributions].filter((c) => c.points >= 50).sort((x, y) => y.contribution - x.contribution).slice(0, 3);
+  return (
+    <div className="col" style={{ gap: 3, minWidth: 0 }} title={a.why}>
+      <span className="row" style={{ gap: 6 }}>
+        <span className="st-impact-bar" aria-hidden><span style={{ width: `${a.score}%` }} /></span>
+        <b className="mono small">{a.score}</b><span className="faint xs">/100</span><WeightPill w={a.weight} />
+        {a.overridden && <Badge tone="violet">Override</Badge>}
+      </span>
+      <span className="faint xs ellipsis">{top.length ? top.map((c) => c.short).join(" · ") : "No high-impact factor"}</span>
+    </div>
+  );
+}
+
+/** The seven business-impact questions with a live score, level and weight. */
+function FactorEditor({ d, setD }: { d: NodeTypeDef; setD: (d: NodeTypeDef) => void }) {
+  const factors: NodeFactors = d.factors ?? { ...DEFAULT_FACTORS };
+  const a = assessNode(factors, d.override);
+  const preset = presetFor(d.name);
+  const set = (f: NodeFactors) => setD(withAssessment({ ...d, factors: f }));
+  return (
+    <div className="st-factors">
+      <div className="st-factor-head">
+        <div className="col" style={{ gap: 2 }}>
+          <span className="section-label">Business impact</span>
+          <span className="row" style={{ gap: 8 }}>
+            <b className="mono" style={{ fontSize: 22 }}>{a.score}</b><span className="faint">/100</span>
+            <span className={cx("st-lvl-tag", `l${a.level}`)}>Level {a.level} · {critLabel(a.level)}</span>
+            <WeightPill w={a.weight} />
+          </span>
+        </div>
+        <span className="spacer" />
+        {preset && <button type="button" className="btn sm ghost" onClick={() => set({ ...preset.factors })}><Icon name="sparkle" size={14} /> Use {d.name} preset</button>}
+      </div>
+      {a.floor && <div className="faint small">{a.floor}.</div>}
+      <div className="st-factor-list">
+        {NODE_FACTORS.map((f) => {
+          const c = a.contributions.find((x) => x.key === f.key)!;
+          return (
+            <div key={f.key} className="st-factor">
+              <div className="col" style={{ gap: 2, minWidth: 0 }}>
+                <span className="strong small">{f.label} <span className="faint xs">· {f.weight}%</span></span>
+                <span className="faint xs">{f.question}</span>
+              </div>
+              <Select size="sm" value={String(factors[f.key] ?? 0)} options={f.options.map((o, i) => ({ value: String(i), label: o.label }))}
+                onChange={(v) => set({ ...factors, [f.key]: Number(v) })} />
+              <span className="mono small st-factor-pts" title="Points this factor adds to the score">+{Math.round(c.contribution)}</span>
+            </div>
+          );
+        })}
+      </div>
+      <label className="row" style={{ gap: 10, cursor: "pointer" }}>
+        <input type="checkbox" className="checkbox" checked={!!d.override}
+          onChange={(e) => setD(withAssessment({ ...d, factors, override: e.target.checked ? { level: a.computedLevel, reason: "" } : undefined }))} />
+        <span className="small">Override the level {d.override ? "" : <span className="faint">(factors give level {a.computedLevel})</span>}</span>
+      </label>
+      {d.override && (
+        <div className="grid g2">
+          <Seg size="sm" value={String(d.override.level)} onChange={(v) => setD(withAssessment({ ...d, factors, override: { ...d.override!, level: Number(v) as CritLevel } }))}
+            options={CRIT_LEVELS.map((c) => ({ value: String(c.value), label: String(c.value) }))} />
+          <input className="input" value={d.override.reason} placeholder="Why (required for audit)" onChange={(e) => setD({ ...d, override: { ...d.override!, reason: e.target.value } })} />
+        </div>
+      )}
+    </div>
+  );
+}
+
 /* ------------------------------------------------------------------ add / edit / classify */
 function NodeTypeModal({ row, types, lobNames, devices, me, onClose, onSave, onDelete }: {
   row?: TypeRow; types: NodeTypeDef[]; lobNames: string[]; devices: Asset[]; me: string;
   onClose: () => void; onSave: (d: NodeTypeDef, isNew: boolean) => void; onDelete: (d: NodeTypeDef) => void;
 }) {
   const isNew = !row?.def;
-  const [d, setD] = useState<NodeTypeDef>(() => row?.def ? { ...row.def, oemOverrides: row.def.oemOverrides.map((o) => ({ ...o })) } : {
-    id: uid("nt"), name: row?.name ?? "", lob: row?.lob && row.lob !== "Unassigned" ? row.lob : lobNames[0] ?? "", criticality: row?.suggested ?? 3, impactWeight: 1,
-    description: "", oemOverrides: [], origin: row ? "classified" : "manual", updatedAt: "", updatedBy: me,
+  const [d, setD] = useState<NodeTypeDef>(() => {
+    if (row?.def) return withAssessment({ ...row.def, factors: { ...(row.def.factors ?? DEFAULT_FACTORS) }, oemOverrides: row.def.oemOverrides.map((o) => ({ ...o })) });
+    const preset = row ? presetFor(row.name) : undefined;
+    return withAssessment({
+      id: uid("nt"), name: row?.name ?? "", lob: row?.lob && row.lob !== "Unassigned" ? row.lob : lobNames[0] ?? "", criticality: row?.suggested ?? 3, impactWeight: 1,
+      description: preset?.description ?? "", oemOverrides: [], origin: row ? "classified" : "manual", factors: { ...(preset?.factors ?? DEFAULT_FACTORS) }, updatedAt: "", updatedBy: me,
+    });
   });
   const key = nodeTypeKey(d.name);
   const dup = types.some((t) => t.id !== d.id && nodeTypeKey(t.name) === key);
@@ -395,7 +486,6 @@ function NodeTypeModal({ row, types, lobNames, devices, me, onClose, onSave, onD
   const setOv = (i: number, p: Partial<OemOverride>) => setD({ ...d, oemOverrides: d.oemOverrides.map((o, j) => (j === i ? { ...o, ...p } : o)) });
   const freeOems = [...oemsSeen.map((o) => o[0]), ...allOems].filter((o, i, l) => l.indexOf(o) === i && !d.oemOverrides.some((x) => x.oem === o));
   const overridden = matching.filter((a) => d.oemOverrides.some((o) => o.oem.toLowerCase() === (a.oem ?? "").toLowerCase())).length;
-  const lvl = CRIT_LEVELS.find((c) => c.value === d.criticality)!;
   const title = row?.isNew ? `Classify ${row.name}` : isNew ? "Add node type" : `Edit ${d.name}`;
   return (
     <Modal open onClose={onClose} title={title} size="wide"
@@ -403,7 +493,7 @@ function NodeTypeModal({ row, types, lobNames, devices, me, onClose, onSave, onD
         {!isNew && row?.def && <button className="btn ghost danger" onClick={() => onDelete(row.def!)}><Icon name="trash" size={14} /> Remove from registry</button>}
         <span className="spacer" />
         <button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn primary" disabled={!d.name.trim() || dup || !d.lob} onClick={() => onSave({ ...d, name: d.name.trim(), oemOverrides: d.oemOverrides.filter((o) => o.oem.trim()), updatedAt: new Date().toISOString(), updatedBy: me }, isNew)}>
+        <button className="btn primary" disabled={!d.name.trim() || dup || !d.lob || (!!d.override && !d.override.reason.trim())} onClick={() => onSave({ ...withAssessment(d), name: d.name.trim(), oemOverrides: d.oemOverrides.filter((o) => o.oem.trim()), updatedAt: new Date().toISOString(), updatedBy: me }, isNew)}>
           {row?.isNew ? "Classify" : isNew ? "Add node type" : "Save"}
         </button>
       </>}>
@@ -415,12 +505,7 @@ function NodeTypeModal({ row, types, lobNames, devices, me, onClose, onSave, onD
           </Field>
           <Field label="Line of business"><Select value={d.lob} onChange={(v) => setD({ ...d, lob: v })} options={lobNames} /></Field>
         </div>
-        <Field label="Criticality level" hint={`${lvl.value} · ${lvl.label}: ${lvl.hint}`}>
-          <Seg value={String(d.criticality)} onChange={(v) => setD({ ...d, criticality: Number(v) as CritLevel })} options={CRIT_LEVELS.map((c) => ({ value: String(c.value), label: `${c.value} · ${c.label}` }))} />
-        </Field>
-        <Field label={<span className="row" style={{ gap: 8 }}>Business-impact weight <WeightPill w={d.impactWeight} /></span>} hint="Multiplies the level's multiplier in the asset-context layer. ×1.00 is neutral; use it to separate types at the same level (HSS above PCRF).">
-          <Slider label="Business-impact weight" min={0.5} max={1.5} step={0.05} value={d.impactWeight} onChange={(v) => setD({ ...d, impactWeight: Math.round(v * 100) / 100 })} />
-        </Field>
+        <FactorEditor d={d} setD={setD} />
         <Field label="What it does"><input className="input" value={d.description} onChange={(e) => setD({ ...d, description: e.target.value })} placeholder="e.g. 5G access and mobility management" /></Field>
         <Field label="Per-OEM overrides" hint="Set a different level for one vendor's boxes of this type, e.g. a pilot cluster or a restricted vendor.">
           <div className="col" style={{ gap: 8 }}>
@@ -449,25 +534,19 @@ function NodeTypeModal({ row, types, lobNames, devices, me, onClose, onSave, onD
   );
 }
 
-function BulkModal({ rows, onClose, onApply }: { rows: TypeRow[]; onClose: () => void; onApply: (level: CritLevel, weight?: number) => void }) {
+function BulkModal({ rows, onClose, onApply }: { rows: TypeRow[]; onClose: () => void; onApply: (level: CritLevel) => void }) {
   const [level, setLevel] = useState<CritLevel>(() => (rows[0]?.def?.criticality ?? rows[0]?.suggested ?? 3) as CritLevel);
-  const [setW, setSetW] = useState(false);
-  const [w, setWv] = useState(1);
   const newCount = rows.filter((r) => r.isNew).length;
   return (
     <Modal open onClose={onClose} title={`Classify ${rows.length} node type${rows.length === 1 ? "" : "s"}`}
-      footer={<><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!rows.length} onClick={() => onApply(level, setW ? w : undefined)}>Apply to {rows.length}</button></>}>
+      footer={<><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!rows.length} onClick={() => onApply(level)}>Apply to {rows.length}</button></>}>
       <div className="st-dlg col" style={{ gap: 16 }}>
         <div className="st-chips">{rows.map((r) => <span key={r.key} className="st-chip" style={{ paddingRight: 10 }} title={r.lob}>{r.name}{r.isNew && <span className="faint xs">new</span>}</span>)}</div>
         {newCount > 0 && <div className="muted small">{newCount} of them {newCount === 1 ? "is" : "are"} new and will be added to the registry.</div>}
         <Field label="Criticality level" hint={CRIT_LEVELS.find((c) => c.value === level)?.hint}>
           <Seg value={String(level)} onChange={(v) => setLevel(Number(v) as CritLevel)} options={CRIT_LEVELS.map((c) => ({ value: String(c.value), label: `${c.value} · ${c.label}` }))} />
         </Field>
-        <label className="row" style={{ gap: 10, cursor: "pointer" }}>
-          <input type="checkbox" className="checkbox" checked={setW} onChange={(e) => setSetW(e.target.checked)} />
-          <span>Also set the business-impact weight {setW ? <WeightPill w={w} /> : <span className="faint">(otherwise each type keeps its own; new types get ×1.00)</span>}</span>
-        </label>
-        {setW && <Slider label="Business-impact weight" min={0.5} max={1.5} step={0.05} value={w} onChange={(v) => setWv(Math.round(v * 100) / 100)} />}
+        <div className="muted small">Each type keeps its business-impact factors; where the level differs from what they give, it is saved as an override.</div>
       </div>
     </Modal>
   );

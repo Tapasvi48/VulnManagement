@@ -1,12 +1,14 @@
 /** Small building blocks shared by the remediation pages. */
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { Badge, Modal, cx } from "../../ui/kit";
+import { Badge, Modal, Popover, cx } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { CASE_STATUS_LABEL, ago, fmtDate, personName, riskPct, type CaseStatus, type Ticket, type TicketEvent, type TicketStatus } from "../../data/core";
 import { JIRA_RESOLUTIONS, mappingFor } from "../../data/settings";
 import { daysLeft } from "../../data/remediation";
+import { usersSlice } from "../../data/core";
+import { contactsSlice } from "../../data/governance";
+import { BrandIcon } from "../../ui/brands";
 import { STATUS_LABEL, RESOLUTION_LABEL } from "../../data/core";
 
 export const CASE_TONE: Record<CaseStatus, string> = { open: "info", awaiting_verification: "violet", resolved: "low" };
@@ -20,7 +22,7 @@ export function TicketStatusBadge({ status }: { status: TicketStatus }) {
   return <Badge tone={TICKET_TONE[status]}>{status}</Badge>;
 }
 
-const PRIO_COLOR: Record<string, string> = { Highest: "var(--crit)", Critical: "var(--crit)", High: "var(--high)", Medium: "#d4a106", Low: "var(--low)" };
+const PRIO_COLOR: Record<string, string> = { Highest: "var(--crit)", Critical: "var(--crit)", High: "var(--high)", Medium: "var(--med-strong)", Low: "var(--low)" };
 export function Priority({ value }: { value: string }) {
   return <span className="rm-prio"><i style={{ background: PRIO_COLOR[value] ?? "var(--ink-4)" }} />{value}</span>;
 }
@@ -107,52 +109,23 @@ export function Section({ title, actions, children }: { title: ReactNode; action
 }
 
 /**
- * Menu rendered in a portal with fixed positioning, so it is never clipped by a scrolling
- * board column, a table wrapper or a card with overflow hidden. Flips above the trigger when
- * there is no room below and closes on outside click, Escape, scroll and resize.
+ * Row / card "more" menu built on the kit Popover: it renders in a portal, joins the shared
+ * overlay layer stack (so it always sits above the drawer or modal it was opened from), flips
+ * near the viewport edges and closes on outside click and Escape. Clicks inside never bubble to
+ * a clickable card or row underneath.
  */
 export function FloatingMenu({ trigger, children, width = 220, label = "More actions" }: { trigger?: ReactNode; children: (close: () => void) => ReactNode; width?: number; label?: string }) {
-  const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ top: number; left: number; maxHeight: number } | null>(null);
-  const btn = useRef<HTMLButtonElement>(null);
-  const pop = useRef<HTMLDivElement>(null);
-  const close = useCallback(() => setOpen(false), []);
-  const place = useCallback(() => {
-    const r = btn.current?.getBoundingClientRect();
-    if (!r) return;
-    const vw = window.innerWidth, vh = window.innerHeight;
-    const h = pop.current?.offsetHeight ?? 240;
-    const below = vh - r.bottom - 8, above = r.top - 8;
-    const up = below < Math.min(h, 260) && above > below;
-    const maxHeight = Math.max(140, Math.min(380, (up ? above : below) - 6));
-    const left = Math.max(8, Math.min(vw - width - 8, r.right - width));
-    const top = up ? Math.max(8, r.top - 6 - Math.min(h, maxHeight)) : r.bottom + 6;
-    setPos({ top, left, maxHeight });
-  }, [width]);
-  useLayoutEffect(() => { if (open) place(); }, [open, place]);
-  useEffect(() => {
-    if (!open) return;
-    const down = (e: MouseEvent) => { const t = e.target as Node; if (!pop.current?.contains(t) && !btn.current?.contains(t)) setOpen(false); };
-    const key = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    const away = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setOpen(false); };
-    document.addEventListener("mousedown", down); window.addEventListener("keydown", key);
-    window.addEventListener("scroll", away, true); window.addEventListener("resize", close);
-    return () => { document.removeEventListener("mousedown", down); window.removeEventListener("keydown", key); window.removeEventListener("scroll", away, true); window.removeEventListener("resize", close); };
-  }, [open, close]);
   return (
-    <>
-      <button ref={btn} type="button" className="icon-btn sm" aria-label={label} aria-haspopup="menu" aria-expanded={open}
-        onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }} onKeyDown={(e) => e.stopPropagation()}>
-        {trigger ?? <Icon name="moreH" size={15} />}
-      </button>
-      {open && createPortal(
-        <div ref={pop} className="popover rm-float" role="menu" style={{ position: "fixed", top: pos?.top ?? -9999, left: pos?.left ?? -9999, width, maxHeight: pos?.maxHeight ?? 360 }}
-          onClick={(e) => e.stopPropagation()} onMouseDown={(e) => e.stopPropagation()}>
-          {children(close)}
-        </div>,
-        document.body,
-      )}
-    </>
+    <span className="rm-menu-anchor" onClick={(e) => e.stopPropagation()} onKeyDown={(e) => e.stopPropagation()}>
+      <Popover align="right" width={width} trigger={({ open, toggle }) => (
+        <button type="button" className={cx("icon-btn sm", open && "on")} aria-label={label} aria-haspopup="menu" aria-expanded={open}
+          onClick={(e) => { e.stopPropagation(); toggle(); }}>
+          {trigger ?? <Icon name="moreH" size={15} />}
+        </button>
+      )}>
+        {(close) => <div role="menu" onClick={(e) => e.stopPropagation()}>{children(close)}</div>}
+      </Popover>
+    </span>
   );
 }
 
@@ -186,4 +159,26 @@ export function ProgressMini({ value, width }: { value: number; width?: number |
       <span className="mono xs strong">{v}%</span>
     </span>
   );
+}
+
+/** "Ericsson (OEM)" → "Ericsson": the company name used for its brand mark. */
+export function orgBrand(org: string | undefined): string { return (org ?? "").replace(/\s*\((OEM|MSP)\)\s*$/i, "").trim(); }
+/** Partner organization name with its company icon. */
+export function OrgName({ org, size = 16, className }: { org: string; size?: number; className?: string }) {
+  return <span className={cx("row", className)} style={{ gap: 6, flexWrap: "nowrap", minWidth: 0 }} title={org}><BrandIcon name={orgBrand(org)} size={size} /><span className="ellipsis">{org}</span></span>;
+}
+/** Tracker system (Jira / ServiceNow / Internal) with its icon. */
+export function SystemName({ system, size = 14 }: { system?: string; size?: number }) {
+  if (!system) return null;
+  return <span className="row" style={{ gap: 5, flexWrap: "nowrap", display: "inline-flex" }}>{system === "Internal" ? <Icon name="ticket" size={size} /> : <BrandIcon name={system} size={size} />}<span>{system}</span></span>;
+}
+/** Email addresses of a partner organization: its portal users and its contacts. */
+export function partnerEmails(org: string | undefined): string[] {
+  if (!org) return [];
+  const base = orgBrand(org).toLowerCase();
+  const out = [
+    ...usersSlice.get().filter((u) => u.active && (u.organization === org || orgBrand(u.organization).toLowerCase() === base)).map((u) => u.email),
+    ...contactsSlice.get().filter((c) => c.organization.toLowerCase() === base).map((c) => c.email),
+  ];
+  return [...new Set(out)];
 }

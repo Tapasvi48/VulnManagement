@@ -9,13 +9,15 @@ import {
   type ChangeRequest, type GateKey, type LifecycleState, type NetworkNode, type NodeInterface,
 } from "../../data/inventory";
 import { Icon } from "../../ui/icons";
+import { BrandIcon, hasBrand } from "../../ui/brands";
+import { SendEmailModal } from "../../components/SendEmailModal";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import {
   Badge, Callout, Card, ConfirmDialog, CvssPill, EmptyState, Field, Menu, Modal, PageHeader, SearchInput, Select, SeverityBadge, Tabs, useToast,
 } from "../../ui/kit";
 import {
-  CritBadge, GateList, InterfaceModal, NfCard, OemRequestModal, PlaneTag, SourceTag, StateBadge, TransitionModal, TypeChip, shortName, useCopyCsv, useInvCtx, useMe,
+  CritBadge, GateList, InterfaceModal, NfCard, OemRequestModal, VendorChip, PlaneTag, SourceTag, StateBadge, TransitionModal, TypeChip, shortName, useCopyCsv, useInvCtx, useMe,
 } from "./common";
 
 type Tab = "summary" | "ips" | "vulns" | "lifecycle" | "gate" | "history";
@@ -50,6 +52,7 @@ function NodeDetail({ node, nodes }: { node: NetworkNode; nodes: NetworkNode[] }
   const [moveTo, setMoveTo] = useState<LifecycleState | null>(null);
   const [editing, setEditing] = useState(false);
   const [oemReq, setOemReq] = useState(false);
+  const [email, setEmail] = useState<null | "oem" | "owner">(null);
   const [del, setDel] = useState(false);
 
   const crit = ctx.crit(node);
@@ -73,10 +76,12 @@ function NodeDetail({ node, nodes }: { node: NetworkNode; nodes: NetworkNode[] }
             {forward(s) ? <Icon name="arrowRight" size={15} /> : <Icon name="arrowLeft" size={15} />}{stateOf(s).short}
           </button>
         ))}
+        <button className="btn" onClick={() => setEmail("owner")}><Icon name="mail" size={15} /> Send email</button>
         <Menu items={[
           { label: "Edit node", icon: "pencil", onClick: () => setEditing(true) },
           { label: "Copy scan targets", icon: "copy", onClick: () => copyCsv(scanTargetRows([node]), "scan targets") },
           { label: "Request OEM correction", icon: "mail", onClick: () => setOemReq(true) },
+          { label: `Email ${node.vendor} support`, icon: "send", onClick: () => setEmail("oem") },
           { label: "Open in assets", icon: "server", disabled: !node.assetIds.length, onClick: () => nav(`/assets?id=${node.assetIds[0]}`) },
           { sep: true, label: "" },
           { label: "Delete node", icon: "trash", danger: true, onClick: () => setDel(true) },
@@ -84,7 +89,7 @@ function NodeDetail({ node, nodes }: { node: NetworkNode; nodes: NetworkNode[] }
       </>} />
 
       <div className="card pad iv-hero">
-        <div className="iv-hero-ico"><Icon name="server" size={24} /></div>
+        <div className={`iv-hero-ico${hasBrand(node.vendor) ? " brand" : ""}`}>{hasBrand(node.vendor) ? <BrandIcon name={node.vendor} size={30} title={node.vendor} /> : <Icon name="server" size={24} />}</div>
         <div className="grow" style={{ minWidth: 0 }}>
           <div className="row wrap" style={{ gap: 10 }}>
             <h1>{node.name}</h1><StateBadge state={node.state} /><CritBadge crit={crit} />
@@ -92,7 +97,7 @@ function NodeDetail({ node, nodes }: { node: NetworkNode; nodes: NetworkNode[] }
             {[...dupByIp.values()].some((g) => DUP_INFO[g.kind].level === "error" && !g.decision) && <Badge tone="crit">IP conflict</Badge>}
           </div>
           <div className="row wrap muted" style={{ gap: 8, marginTop: 6 }}>
-            <TypeChip type={node.nodeType} /><span>·</span><span>{node.vendor} {node.model}</span><span>·</span><span className="mono small">{node.swRelease}</span><span>·</span><span>{node.lob}</span><span>·</span><span>{node.site}</span>
+            <TypeChip type={node.nodeType} /><span>·</span><span className="row" style={{ gap: 6, display: "inline-flex" }}><BrandIcon name={node.vendor} size={14} />{node.vendor} {node.model}</span><span>·</span><span className="mono small">{node.swRelease}</span><span>·</span><span>{node.lob}</span><span>·</span><span>{node.site}</span>
           </div>
         </div>
       </div>
@@ -138,6 +143,7 @@ function NodeDetail({ node, nodes }: { node: NetworkNode; nodes: NetworkNode[] }
       <TransitionModal node={node} to={moveTo} open={!!moveTo} onClose={() => setMoveTo(null)} ctx={ctx} />
       <EditNodeModal node={node} open={editing} onClose={() => setEditing(false)} />
       <OemRequestModal nodes={[node]} open={oemReq} onClose={() => setOemReq(false)} />
+      <SendEmailModal open={!!email} onClose={() => setEmail(null)} context={{ kind: "node", id: node.id }} defaultTo={email === "oem" ? [node.oemEmail].filter(Boolean) : [node.ownerEmail].filter(Boolean)} />
       <ConfirmDialog open={del} onClose={() => setDel(false)} danger title={`Delete ${node.name}?`} confirmLabel="Delete node"
         body={<>The inventory record, its {node.interfaces.length} interfaces and history are removed. Linked assets and vulnerabilities are not touched. Prefer moving the node to Non-live or Archived to keep an audit trail.</>}
         onConfirm={() => { inventoryNodesSlice.set((l) => l.filter((n) => n.id !== node.id)); logActivity(`deleted network element ${node.name} from the inventory`, me); toast(`${node.name} deleted`); nav("/inventory/nodes"); }} />
@@ -166,7 +172,7 @@ function Summary({ node, crit, gate, openVulns, dupCount, onTab }: { node: Netwo
             {fact("Hostname", <span className="mono">{node.hostname}</span>, node.hostname)}
             {fact("Serial", <span className="mono">{node.serial}</span>, node.serial)}
             {fact("Node type", <TypeChip type={node.nodeType} plain />)}
-            {fact("OEM / vendor", node.vendor)}
+            {fact("OEM / vendor", <VendorChip vendor={node.vendor} />, node.vendor)}
             {fact("Model", node.model)}
             {fact("Software release", <span className="mono">{node.swRelease}{node.recommendedRelease && node.recommendedRelease !== node.swRelease && <span className="iv-warnc"> → {node.recommendedRelease}</span>}</span>)}
             {fact("Line of business", node.lob)}

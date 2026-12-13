@@ -7,6 +7,7 @@ import type { Ticket } from "../data/core";
 import { assetsSlice, casesSlice, ousSlice, usersSlice, vulnsSlice, workflowsSlice } from "../data/core";
 import { createTicket, PARTNER_ORGS } from "../data/remediation";
 import { Modal, useToast } from "../ui/kit";
+import { BrandIcon } from "../ui/brands";
 import { RichTextEditor } from "../pages/remediation/RichText";
 
 export interface CreateTicketProps {
@@ -79,9 +80,9 @@ export function CreateTicketModal(p: CreateTicketProps) {
     <Modal open={open} onClose={onClose} title="Create ticket"
       footer={<><button className="btn lg" onClick={onClose}>Cancel</button><div className="spacer" /><button className="btn primary lg" disabled={!title.trim() || !workflowId} onClick={submit}>Create ticket</button></>}>
       <div className="field">
-        <label htmlFor="ct-wf">Workflow</label>
+        <label htmlFor="ct-wf" className="row" style={{ gap: 6 }}>Workflow{(() => { const sys = workflows.find((w) => w.id === workflowId)?.system; return sys ? <span className="faint xs row" style={{ gap: 5, marginLeft: "auto", fontWeight: 400 }}>{sys !== "Internal" && <BrandIcon name={sys} size={14} />}Creates an issue in {sys === "Internal" ? "the internal tracker" : sys}</span> : null; })()}</label>
         <select id="ct-wf" className="select lg rm-sel" value={workflowId} onChange={(e) => setWorkflowId(e.target.value)}>
-          {workflows.map((w) => <option key={w.id} value={w.id}>{w.name}</option>)}
+          {workflows.map((w) => <option key={w.id} value={w.id}>{w.name} · {w.system}</option>)}
         </select>
       </div>
       <div className="field">
@@ -108,7 +109,7 @@ export function CreateTicketModal(p: CreateTicketProps) {
           </select>
         </div>
       </div>
-      {org && <div className="faint xs" style={{ marginTop: -8 }}>{org} will see this ticket, its vulnerabilities and affected assets in the partner portal, and can report progress and vendor status.</div>}
+      {org && <div className="faint xs row" style={{ marginTop: -8, gap: 6, alignItems: "flex-start", flexWrap: "nowrap" }}><BrandIcon name={org.replace(/\s*\((OEM|MSP)\)$/, "")} size={14} /><span>{org} will see this ticket, its vulnerabilities and affected assets in the partner portal, and can report progress and vendor status.</span></div>}
     </Modal>
   );
 }

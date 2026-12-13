@@ -2,7 +2,8 @@ import { useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { PieChart, Pie, Cell, Tooltip, ResponsiveContainer } from "recharts";
 import { Card, Kpi, DataTable, Badge, Tag, EmptyState, type Column } from "../../ui/kit";
-import { ScoreBar, TT } from "./common";
+import { ScoreBar, SourceList, TT, VendorName } from "./common";
+import { BrandIcon, hasBrand } from "../../ui/brands";
 import { Icon } from "../../ui/icons";
 import { assetsSlice, ago, type Asset } from "../../data/core";
 import { frameworksSlice, reqStatus, useQueryCtx, lastRotated, NHI_TYPE_COLORS, AI_PLATFORMS } from "../../data/platform";
@@ -10,8 +11,8 @@ import { frameworksSlice, reqStatus, useQueryCtx, lastRotated, NHI_TYPE_COLORS, 
 const PRIORITY = [
   { key: "P1", label: "P1 · Critical", color: "var(--crit)" },
   { key: "P2", label: "P2 · High", color: "var(--high)" },
-  { key: "P3", label: "P3 · Medium", color: "#eab308" },
-  { key: "none", label: "Unprioritized", color: "#f6cdb6" },
+  { key: "P3", label: "P3 · Medium", color: "var(--med)" },
+  { key: "none", label: "Unprioritized", color: "var(--ink-4)" },
 ];
 const qs = (o: Record<string, string>) => new URLSearchParams(o).toString();
 /** Identities filter for every AI platform that has at least one NHI (repeated aiPlatform keys are OR-ed). */
@@ -65,7 +66,7 @@ export function AiIdentityTab() {
   const cols: Column<(typeof d.risky)[number]>[] = [
     { key: "name", header: "Identity", sort: (r) => r.a.displayName, render: (r) => <span className="row" style={{ gap: 8, minWidth: 0 }}><Icon name="bot" size={15} style={{ color: "var(--ink-3)", flex: "none" }} /><span className="strong ellipsis" style={{ maxWidth: 260 }} title={r.a.displayName}>{r.a.displayName}</span></span> },
     { key: "type", header: "Type", sort: (r) => r.a.nhiType ?? "", render: (r) => <Tag style={{ borderColor: NHI_TYPE_COLORS[r.a.nhiType ?? "other"] }}>{r.a.nhiType}</Tag> },
-    { key: "plat", header: "AI platform", sort: (r) => r.a.aiPlatform ?? "", render: (r) => r.a.aiPlatform },
+    { key: "plat", header: "AI platform", sort: (r) => r.a.aiPlatform ?? "", render: (r) => (r.a.aiPlatform ? <VendorName name={r.a.aiPlatform} size={15} /> : <span className="faint">—</span>) },
     { key: "flags", header: "Risk factors", render: (r) => (
       <span className="row wrap" style={{ gap: 4 }}>
         {r.a.privileged && <Badge tone="crit">Privileged</Badge>}
@@ -75,7 +76,7 @@ export function AiIdentityTab() {
       </span>
     ) },
     { key: "rot", header: "Last rotated", sort: (r) => r.rotatedDays, render: (r) => <span style={{ color: r.rotatedDays > 90 ? "var(--crit)" : "var(--ink-3)" }}>{ago(lastRotated(r.a))}</span> },
-    { key: "src", header: "Source", render: (r) => <span className="muted ellipsis" style={{ display: "inline-block", maxWidth: 180 }} title={(r.a.sources as string[]).join(", ")}>{(r.a.sources as string[]).join(", ")}</span> },
+    { key: "src", header: "Source", render: (r) => <SourceList sources={r.a.sources as string[]} maxWidth={200} /> },
     { key: "score", header: "Exposure (0–100)", align: "right", sort: (r) => r.score, render: (r) => <ScoreBar value={r.score} /> },
   ];
 
@@ -117,7 +118,7 @@ export function AiIdentityTab() {
                 return (
                   <div key={p.name} className="pf-platform" onClick={() => nav(`/assets/identities?${qs({ nhi: "1", aiPlatform: p.name })}`)} role="link" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && nav(`/assets/identities?${qs({ nhi: "1", aiPlatform: p.name })}`)}>
                     <div className="row" style={{ gap: 8 }}>
-                      <span className="pf-pmark">{p.name.split(/\s+/).map((w) => w[0]).join("").slice(0, 2)}</span>
+                      {hasBrand(p.name) ? <span className="pf-pmark brand"><BrandIcon name={p.name} size={18} title={p.name} /></span> : <span className="pf-pmark">{p.name.split(/\s+/).map((w) => w[0]).join("").slice(0, 2)}</span>}
                       <span className="grow strong small ellipsis">{p.name}</span>
                       <span className="num small muted">{p.count}</span>
                     </div>

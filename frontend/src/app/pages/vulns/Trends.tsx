@@ -13,6 +13,7 @@ import {
   type RangePreset, type TrendGranularity,
 } from "../../data/vulns";
 import { Icon } from "../../ui/icons";
+import { BrandIcon, hasBrand } from "../../ui/brands";
 import { Card, Seg, FilterChip, DataTable, SeverityBadge, Select, EmptyState, copyText, toCsv, useToast, useLocalState, cx, type Column } from "../../ui/kit";
 
 interface TrendState {
@@ -189,7 +190,7 @@ export function Trends({ onOpenVuln }: { onOpenVuln: (vulnId: string) => void })
     { key: "sev", header: "Severity", render: (e) => <SeverityBadge severity={e.severity} />, sort: (e) => SEV_ORDER[e.severity], width: 100 },
     { key: "asset", header: "Asset", render: (e) => <span className="ellipsis vx-cell" style={{ maxWidth: 190 }} title={e.assetName}>{e.assetName}</span>, sort: (e) => e.assetName, width: 190 },
     { key: "lob", header: "Line of business", render: (e) => <span className="ellipsis vx-cell muted" title={e.lob}>{e.lob}</span>, sort: (e) => e.lob, width: 140 },
-    { key: "oem", header: "OEM", render: (e) => <span className="ellipsis vx-cell" title={e.oem}>{e.oem}</span>, sort: (e) => e.oem, width: 100 },
+    { key: "oem", header: "OEM", render: (e) => <span className="vx-cellmulti" title={e.oem}>{hasBrand(e.oem) && <BrandIcon name={e.oem} size={15} />}<span className="ellipsis">{e.oem}</span></span>, sort: (e) => e.oem, width: 100 },
     { key: "node", header: "Node type", render: (e) => <span className="ellipsis vx-cell" title={e.nodeType}>{e.nodeType}</span>, sort: (e) => e.nodeType, width: 120 },
     { key: "event", header: "In this period", render: (e) => <span className={cx("badge", e.event === "Closed" ? "tone-low" : e.event === "Opened" ? "tone-high" : "tone-violet")}>{e.event}</span>, sort: (e) => e.event, width: 140 },
     { key: "opened", header: "Opened", render: (e) => <span className="muted nowrap">{fmtDay(e.openedAt)}</span>, sort: (e) => e.openedAt, width: 120 },

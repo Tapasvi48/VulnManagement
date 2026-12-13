@@ -1,7 +1,7 @@
-import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
-import { createPortal } from "react-dom";
+import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { Icon } from "../../ui/icons";
-import { cx, copyText, toCsv, useToast, Select } from "../../ui/kit";
+import { cx, copyText, toCsv, useToast, Select, Popover } from "../../ui/kit";
+import { BrandIcon } from "../../ui/brands";
 import { createSlice } from "../../data/store";
 import { CATEGORIES, type Category, lobName, lobColor, SEVS, telcoClassify, type EaSev, type EaHost, type EaTarget, type Grade, type ScanPhase, type ScanLog, type Triage, type EaFinding } from "../../data/easm";
 
@@ -177,49 +177,24 @@ export function Shot({ url, title, seed, status }: { url: string; title: string;
   );
 }
 
-/* ---------------------------------------------------------------- portal menu (never clipped by table scroll or card overflow) */
+/* ---------------------------------------------------------------- action menu (kit Popover: portal + overlay layer, never clipped) */
 export interface EaMenuItem { label: ReactNode; icon?: string; onClick?: () => void; danger?: boolean; sep?: boolean; disabled?: boolean }
 export function EaMenu({ items, label, icon = "more", button, width = 220 }: { items: EaMenuItem[]; label?: ReactNode; icon?: string; button?: "btn" | "icon"; width?: number }) {
-  const [open, setOpen] = useState(false);
-  const [pos, setPos] = useState<{ top: number; left: number } | null>(null);
-  const tRef = useRef<HTMLButtonElement>(null);
-  const mRef = useRef<HTMLDivElement>(null);
-  useLayoutEffect(() => {
-    if (!open || !tRef.current) return;
-    const place = () => {
-      const r = tRef.current!.getBoundingClientRect();
-      const mh = mRef.current?.offsetHeight ?? 200;
-      const below = window.innerHeight - r.bottom;
-      const top = below < mh + 12 && r.top > mh + 12 ? r.top - mh - 6 : r.bottom + 6;
-      const left = Math.max(8, Math.min(window.innerWidth - width - 8, r.right - width));
-      setPos({ top, left });
-    };
-    place();
-    window.addEventListener("resize", place); window.addEventListener("scroll", place, true);
-    return () => { window.removeEventListener("resize", place); window.removeEventListener("scroll", place, true); };
-  }, [open, width]);
-  useEffect(() => {
-    if (!open) return;
-    const h = (e: MouseEvent) => { if (!mRef.current?.contains(e.target as Node) && !tRef.current?.contains(e.target as Node)) setOpen(false); };
-    const k = (e: KeyboardEvent) => { if (e.key === "Escape") setOpen(false); };
-    document.addEventListener("mousedown", h); window.addEventListener("keydown", k);
-    return () => { document.removeEventListener("mousedown", h); window.removeEventListener("keydown", k); };
-  }, [open]);
   return (
-    <>
-      {button === "btn" || label ? (
-        <button ref={tRef} className="btn sm" onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }} aria-haspopup="menu" aria-expanded={open}>{icon && <Icon name={icon} size={14} />}{label}<Icon name="chevronDown" size={13} /></button>
-      ) : (
-        <button ref={tRef} className="icon-btn sm" onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }} aria-label="More actions" aria-haspopup="menu" aria-expanded={open}><Icon name={icon} size={16} /></button>
-      )}
-      {open && typeof document !== "undefined" && document.body && createPortal(
-        <div ref={mRef} className="ea-menu" role="menu" style={{ top: pos?.top ?? -9999, left: pos?.left ?? -9999, width }} onClick={(e) => e.stopPropagation()}>
+    <Popover align="right" width={width} trigger={({ open, toggle }) => (button === "btn" || label ? (
+      <button className="btn sm" onClick={(e) => { e.stopPropagation(); toggle(); }} aria-haspopup="menu" aria-expanded={open}>{icon && <Icon name={icon} size={14} />}{label}<Icon name="chevronDown" size={13} /></button>
+    ) : (
+      <button className={cx("icon-btn sm", open && "on")} onClick={(e) => { e.stopPropagation(); toggle(); }} aria-label="More actions" aria-haspopup="menu" aria-expanded={open}><Icon name={icon} size={16} /></button>
+    ))}>
+      {(close) => (
+        <div role="menu" className="menu-list" onClick={(e) => e.stopPropagation()}>
           {items.map((it, i) => it.sep ? <div key={i} className="menu-sep" /> : (
             <button key={i} role="menuitem" className={cx("menu-item", it.danger && "danger")} disabled={it.disabled} style={it.disabled ? { opacity: 0.5, cursor: "not-allowed" } : undefined}
-              onClick={() => { setOpen(false); it.onClick?.(); }}>{it.icon && <Icon name={it.icon} size={15} />}<span className="grow ellipsis">{it.label}</span></button>
+              onClick={() => { close(); it.onClick?.(); }}>{it.icon && <Icon name={it.icon} size={15} />}<span className="grow ellipsis">{it.label}</span></button>
           ))}
-        </div>, document.body)}
-    </>
+        </div>
+      )}
+    </Popover>
   );
 }
 /** Copy as CSV / JSON (downloads are blocked in the hosted viewer). */
@@ -251,3 +226,26 @@ export function ChipX({ label, onClear }: { label: ReactNode; onClear: () => voi
 /* category slugs keep query strings to letters, digits and hyphens */
 export const CAT_SLUG: Record<Category, string> = { "Outdated software": "outdated", "Weak cryptography": "crypto", "Security headers": "headers", "Information disclosure": "disclosure", "Misconfiguration": "misconfig", "Exposed service/interface": "exposed", "Subdomain takeover": "takeover" };
 export const catFromSlug = (s: string | null) => CATEGORIES.find((c) => CAT_SLUG[c] === s);
+
+/* ---------------------------------------------------------------- vendor / technology marks */
+const VENDOR_RULES: [RegExp, string][] = [
+  [/fortinet|fortios|fortigate/i, "Fortinet"], [/ivanti|pulse secure/i, "Ivanti"], [/citrix|netscaler/i, "Citrix"], [/exchange|\biis\b|microsoft|outlook|azure|terminal services/i, "Microsoft"],
+  [/ericsson|\benm\b/i, "Ericsson"], [/nokia|netact/i, "Nokia"], [/huawei|imaster|u20[02]0/i, "Huawei"], [/\bzte\b|netnumen/i, "ZTE"], [/samsung/i, "Samsung"],
+  [/cisco/i, "Cisco"], [/juniper|junos/i, "Juniper"], [/\bhpe\b|\bilo\b/i, "HPE"], [/dell|idrac/i, "Dell"], [/lenovo|xclarity/i, "Lenovo"], [/oracle/i, "Oracle"], [/amdocs/i, "Amdocs"],
+  [/vmware|vcenter|esxi/i, "VMware"], [/red ?hat|jboss/i, "Red Hat"], [/kubernetes|k8s/i, "Kubernetes"], [/cloudflare/i, "Cloudflare"], [/akamai/i, "Akamai"],
+  [/\baws\b|amazon|cloudfront/i, "AWS"], [/\bgcp\b|google/i, "Google Cloud"], [/grafana/i, "Grafana"], [/jenkins/i, "Jenkins"], [/confluence|atlassian|jira/i, "Atlassian"],
+  [/nginx/i, "nginx"], [/apache|tomcat/i, "Apache"], [/openssh/i, "OpenSSH"], [/redis/i, "Redis"], [/elastic/i, "Elastic"], [/mysql/i, "MySQL"], [/postgres/i, "PostgreSQL"],
+  [/wordpress/i, "WordPress"], [/react/i, "React"], [/jquery/i, "jQuery"], [/php/i, "PHP"], [/teams/i, "Microsoft Teams"], [/splunk/i, "Splunk"], [/slack/i, "Slack"],
+];
+/** Best-effort vendor/technology name from a product string, banner or title. */
+export function vendorOf(...text: (string | undefined)[]): string | undefined {
+  const t = text.filter(Boolean).join(" ");
+  if (!t) return undefined;
+  return VENDOR_RULES.find(([re]) => re.test(t))?.[1];
+}
+/** Name with its company / technology icon. */
+export function Brand({ name, children, size = 14, title }: { name?: string; children?: ReactNode; size?: number; title?: string }) {
+  const label = children ?? name;
+  if (!name) return <span className="ea-cell" title={title}>{label}</span>;
+  return <span className="ea-brand" title={title ?? (typeof label === "string" ? label : name)}><BrandIcon name={name} size={size} title={name} /><span className="ellipsis">{label}</span></span>;
+}

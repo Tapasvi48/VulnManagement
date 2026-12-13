@@ -15,7 +15,7 @@ const COLORS: Record<Group, string> = { overdue: "var(--crit)", week: "var(--hig
 
 function Gauge({ value }: { value: number }) {
   const r = 54; const c = 2 * Math.PI * r;
-  const color = value >= 90 ? "var(--low)" : value >= 70 ? "#d4a106" : "var(--crit)";
+  const color = value >= 90 ? "var(--low)" : value >= 70 ? "var(--med-strong)" : "var(--crit)";
   return (
     <div className="rm-gauge">
       <svg width="132" height="132" viewBox="0 0 132 132" aria-hidden="true">

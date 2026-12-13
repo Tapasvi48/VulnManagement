@@ -5,6 +5,7 @@ import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
 import { useColl, channelsSlice, settingsSlice, SETTINGS, SEV_RANK, isRemote, easmFetch, logEa, type EaAlert, type EaChannel, type EaSev } from "../../data/easm";
 import { EaFrame } from "./frame";
+import { BrandIcon } from "../../ui/brands";
 import { Sev, ESelect, EaMenu, CopyMenu, ChipX, agoShort, dateTime, openHost, cap, IpLink, Cell } from "./common";
 import { RemarkModal } from "./drawers";
 import { setAlertStatus, ackAllAlerts, testChannel, saveSettings, deliveryFor } from "./actions";
@@ -106,7 +107,7 @@ function Channels() {
         {channels.map((c) => (
           <div key={c.id} className="card ea-node">
             <div className="row">
-              <span className="ea-node-ic"><Icon name={c.kind === "splunk" ? "database" : c.kind === "teams" ? "message" : "link"} size={18} /></span>
+              <span className="ea-node-ic">{c.kind === "webhook" ? <Icon name="link" size={18} /> : <BrandIcon name={c.kind === "splunk" ? "Splunk" : "Microsoft Teams"} size={20} />}</span>
               <div className="grow minw0"><b className="ellipsis" style={{ display: "block" }}>{c.name}</b><span className="small muted">{KIND_LABEL[c.kind]}</span></div>
               <Toggle on={c.enabled} label="Enabled" onChange={(v) => { channelsSlice.set((l) => l.map((x) => (x.id === c.id ? { ...x, enabled: v } : x))); toast(v ? `${c.name} enabled` : `${c.name} paused`); }} />
               <EaMenu items={[{ label: "Edit", icon: "pencil", onClick: () => setEdit(c) }, { label: "Delete", icon: "trash", danger: true, onClick: () => setDel(c) }]} />

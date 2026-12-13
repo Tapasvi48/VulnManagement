@@ -25,7 +25,7 @@ const EXTRA: Hit[] = [
   { group: "Pages", label: "Alert rules", to: "/alerts/rules", icon: "bolt" },
   { group: "Settings", label: "Risk configuration", to: "/configure/risk", icon: "sliders", keys: "scoring threshold kev" },
   { group: "Settings", label: "Node types", to: "/configure/node-types", icon: "cpu", keys: "node type mapping" },
-  { group: "Settings", label: "Node criticality", to: "/configure/node-criticality", icon: "target" },
+  { group: "Settings", label: "Node types & criticality", to: "/configure/node-types", icon: "target" },
   { group: "Settings", label: "Jira status mapping", to: "/configure/jira", icon: "flow" },
   { group: "Settings", label: "Org units and alert workflows", to: "/configure/ownership", icon: "users", keys: "owners" },
   { group: "Settings", label: "Users and access", to: "/configure/users", icon: "user", keys: "roles permissions" },

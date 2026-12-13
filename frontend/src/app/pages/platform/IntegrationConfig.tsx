@@ -643,7 +643,7 @@ function CsForm() {
 const EVENT_META: { key: keyof TeamsEvents; label: string; hint: string; color: string }[] = [
   { key: "kev", label: "New KEV match", hint: "A vulnerability on your assets is added to the CISA KEV catalog.", color: "var(--crit)" },
   { key: "critical", label: "Critical prioritized vulnerability", hint: "A vulnerability crosses the risk threshold below.", color: "var(--high)" },
-  { key: "sla", label: "SLA breach", hint: "A remediation case passes its due date.", color: "#eab308" },
+  { key: "sla", label: "SLA breach", hint: "A remediation case passes its due date.", color: "var(--med)" },
   { key: "ticket", label: "Ticket status change", hint: "A Jira or ServiceNow ticket moves to another status.", color: "var(--info)" },
 ];
 function TeamsForm() {

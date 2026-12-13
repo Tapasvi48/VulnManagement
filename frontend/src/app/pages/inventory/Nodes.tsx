@@ -10,7 +10,7 @@ import {
 import { ago } from "../../data/core";
 import { Icon } from "../../ui/icons";
 import { DataTable, Field, FilterChip, Modal, PageHeader, SearchInput, Select, useToast, type Column } from "../../ui/kit";
-import { CritBadge, StateBadge, TypeChip, useCopyCsv, useInvCtx, useMe } from "./common";
+import { CritBadge, StateBadge, TypeChip, VendorChip, useCopyCsv, useInvCtx, useMe } from "./common";
 
 const VENDORS = ["Ericsson", "Nokia", "Huawei", "Samsung", "ZTE", "Cisco", "Juniper", "Mavenir", "Oracle", "Amdocs", "Netcracker", "Palo Alto", "Fortinet", "F5", "Infoblox", "Ribbon"];
 
@@ -63,7 +63,7 @@ export function NodesPage() {
       <div style={{ minWidth: 0, maxWidth: 240 }}><div className="strong ellipsis" title={n.name}>{n.name}</div><div className="muted xs ellipsis mono" title={n.hostname}>{n.hostname}</div></div>
     ) },
     { key: "type", header: "Node type", sort: (n) => n.nodeType, render: (n) => <span onClick={(e) => e.stopPropagation()}><TypeChip type={n.nodeType} /></span> },
-    { key: "oem", header: "OEM / model", sort: (n) => n.vendor, render: (n) => <div style={{ maxWidth: 200 }}><div className="ellipsis">{n.vendor}</div><div className="muted xs ellipsis" title={`${n.model} · ${n.swRelease}`}>{n.model} · {n.swRelease}</div></div> },
+    { key: "oem", header: "OEM / model", sort: (n) => n.vendor, render: (n) => <div style={{ maxWidth: 200, minWidth: 0 }}><VendorChip vendor={n.vendor} /><div className="muted xs ellipsis" title={`${n.model} · ${n.swRelease}`}>{n.model} · {n.swRelease}</div></div> },
     { key: "lob", header: "LOB", sort: (n) => n.lob, render: (n) => <span className="ellipsis" style={{ maxWidth: 130, display: "inline-block" }} title={n.lob}>{n.lob}</span> },
     { key: "site", header: "Site / circle", sort: (n) => n.site, render: (n) => <div><div className="mono small">{n.site}</div><div className="muted xs">{n.circle}</div></div> },
     { key: "state", header: "Lifecycle", sort: (n) => STATES.findIndex((s) => s.value === n.state), render: (n) => <StateBadge state={n.state} short /> },
