@@ -4,11 +4,11 @@ import { Link } from "react-router-dom";
 import { ago, fmtDate, personName, vulnsSlice, type Ticket } from "../../data/core";
 import {
   addAttachment, addTicketComment, attachmentsSlice, fmtBytes, latestVendor, partnerProgressSlice, removeAttachment, vendorUpdatesSlice, verifyNotAffected,
-  FP_PENDING_TAG, ME, VENDOR_STATUSES, VENDOR_STATUS_HELP, VENDOR_STATUS_LABEL, VENDOR_STATUS_TONE, type VendorInput, type VendorStatus, type VendorUpdate,
+  FP_PENDING_TAG, useTicketFix, ME, VENDOR_STATUSES, VENDOR_STATUS_HELP, VENDOR_STATUS_LABEL, VENDOR_STATUS_TONE, type VendorInput, type VendorStatus, type VendorUpdate,
 } from "../../data/remediation";
 import { Avatar, Badge, ConfirmDialog, Tag, cx, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { ProgressMini } from "./shared";
+import { FixProgress } from "./shared";
 
 export function VendorBadge({ status, title }: { status?: VendorStatus; title?: string }) {
   if (!status) return <span className="faint xs">No vendor status</span>;
@@ -157,7 +157,7 @@ export function VendorUpdatesPanel({ ticket, compact }: { ticket: Ticket; compac
   const latest = useMemo(() => latestVendor(updates, ticket.id), [updates, ticket.id]);
   const overall = latest.get("");
   const pp = progress[ticket.id];
-  const pct = ticket.status === "Done" ? 100 : pp?.progress ?? 0;
+  const fix = useTicketFix()(ticket);
   const rows = ticket.vulnIds.map((id) => ({ v: vulns.find((x) => x.id === id), u: latest.get(id) })).filter((r) => r.v);
   const partnerComments = ticket.comments.filter((c) => !c.author.includes("@")).slice(-3).reverse();
   const etas = [overall?.eta, pp?.eta, ...rows.map((r) => r.u?.eta)].filter(Boolean) as string[];
@@ -169,9 +169,9 @@ export function VendorUpdatesPanel({ ticket, compact }: { ticket: Ticket; compac
     <div className="col" style={{ gap: 14 }}>
       <div className="rm-vsum">
         <div className="col" style={{ gap: 6, minWidth: 0 }}>
-          <span className="muted xs">Progress</span>
-          <ProgressMini value={pct} />
-          <span className="faint xs">{pp ? `Updated ${ago(pp.updatedAt)} by ${authorLabel(pp.by)}` : "No progress reported yet"}</span>
+          <span className="muted xs">Fixed</span>
+          <FixProgress fix={fix} />
+          <span className="faint xs">{pp ? `Partner update ${ago(pp.updatedAt)} by ${authorLabel(pp.by)}` : "No partner update yet"}</span>
         </div>
         <div className="col" style={{ gap: 6 }}><span className="muted xs">Overall vendor status</span><VendorBadge status={overall?.status} /></div>
         <div className="col" style={{ gap: 6 }}><span className="muted xs">ETA</span><span className="small strong">{eta ? fmtDate(eta) : "—"}</span></div>

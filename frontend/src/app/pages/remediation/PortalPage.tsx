@@ -10,16 +10,16 @@ import {
   type ScoredVuln, type Ticket, type TicketStatus,
 } from "../../data/core";
 import {
-  partnerProgressSlice, partnerUpdate, setVendorStatus, vendorUpdatesSlice, latestVendor, attachmentsSlice,
+  partnerProgressSlice, partnerUpdate, useTicketFix, setVendorStatus, vendorUpdatesSlice, latestVendor, attachmentsSlice,
   PARTNER_ORGS, FP_PENDING_TAG, VENDOR_STATUSES, VENDOR_STATUS_LABEL, daysLeft, type VendorStatus, type VendorUpdate,
 } from "../../data/remediation";
-import { Badge, Callout, Card, CvssPill, EmptyState, Modal, PageHeader, SearchInput, SeverityBadge, Slider, Tabs, Tag, cx, useLocalState, useToast } from "../../ui/kit";
+import { Badge, Callout, Card, CvssPill, EmptyState, Modal, PageHeader, SearchInput, SeverityBadge, Tabs, Tag, cx, useLocalState, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { Due, Priority, ProgressMini, RiskScore, TicketStatusBadge, Timeline, orgBrand, partnerEmails } from "./shared";
+import { Due, FixProgress, Priority, ProgressMini, RiskScore, TicketStatusBadge, Timeline, orgBrand, partnerEmails } from "./shared";
 import { BrandIcon } from "../../ui/brands";
 import { SendEmailModal } from "../../components/SendEmailModal";
 import { RichTextView } from "./RichText";
-import { Attachments, CommentThread, VendorBadge, VendorStatusForm, authorLabel } from "./vendor";
+import { Attachments, CommentThread, VendorBadge, VendorStatusForm } from "./vendor";
 
 const PARTNER_STATUSES: TicketStatus[] = ["In Progress", "Waiting on vendor", "In Review"];
 type DetailTab = "progress" | "vulns" | "conversation" | "files" | "activity";
@@ -29,7 +29,6 @@ export function PortalPage() {
   const toast = useToast();
   const session = sessionSlice.use();
   const tickets = ticketsSlice.use();
-  const progress = partnerProgressSlice.use();
   const updates = vendorUpdatesSlice.use();
   const scored = useScoredVulns();
   const isPartner = session.viewAs === "oem" || session.viewAs === "msp";
@@ -44,7 +43,7 @@ export function PortalPage() {
   const mine = useMemo(() => tickets.filter((t) => t.organization === org), [tickets, org]);
   const open = mine.filter((t) => t.status !== "Done");
   const overallOf = (t: Ticket) => latestVendor(updates, t.id).get("")?.status;
-  const pctOf = (t: Ticket) => (t.status === "Done" ? 100 : progress[t.id]?.progress ?? 0);
+  const fixOf = useTicketFix();
   const shown = useMemo(() => {
     const s = q.trim().toLowerCase();
     return mine
@@ -57,7 +56,8 @@ export function PortalPage() {
 
   const openVulnIds = new Set(open.flatMap((t) => t.vulnIds).filter((id) => vulnById.get(id)?.status !== "resolved"));
   const overdue = open.filter((t) => t.dueDate && daysLeft(t.dueDate) < 0).length;
-  const avg = open.length ? Math.round(open.reduce((s, t) => s + pctOf(t), 0) / open.length) : 0;
+  const fixAll = open.reduce((m, t) => { const f = fixOf(t); return { fixed: m.fixed + f.fixed, total: m.total + f.total }; }, { fixed: 0, total: 0 });
+  const avg = fixAll.total ? Math.round((fixAll.fixed / fixAll.total) * 100) : 0;
   const kind = org.includes("MSP") ? "Managed service provider" : "OEM vendor";
 
   return (
@@ -78,7 +78,7 @@ export function PortalPage() {
               {!isPartner && <Tag tone="info">Admin preview</Tag>}
             </div>
             <div className="muted small" style={{ marginTop: 4 }}>
-              {isPartner ? "Tickets TelecomSec shared with your organization. Report progress, give a vendor status for each vulnerability and message the security team." : "This is exactly what the partner sees. Updates you make here are recorded as the partner organization."}
+              {isPartner ? "Tickets TelecomSec shared with your organization. Set the ticket status, give a vendor status for each vulnerability and message the security team." : "This is exactly what the partner sees. Updates you make here are recorded as the partner organization."}
             </div>
           </div>
           {!isPartner && (
@@ -94,7 +94,7 @@ export function PortalPage() {
           <div><div className="v">{open.length}</div><div className="l">Open tickets</div></div>
           <div><div className="v">{openVulnIds.size}</div><div className="l">Open vulnerabilities</div></div>
           <div><div className="v" style={{ color: overdue ? "var(--crit)" : undefined }}>{overdue}</div><div className="l">Overdue tickets</div></div>
-          <div><div className="v">{avg}%</div><div className="l">Average progress</div><ProgressMini value={avg} width="100%" /></div>
+          <div><div className="v">{fixAll.fixed}/{fixAll.total}</div><div className="l">Vulnerabilities fixed</div><ProgressMini value={avg} width="100%" /></div>
         </div>
       </Card>
 
@@ -122,7 +122,7 @@ export function PortalPage() {
                   </div>
                   <div className="t" title={t.title}>{t.title}</div>
                   <div className="row" style={{ gap: 8, minWidth: 0 }}>
-                    <ProgressMini value={pctOf(t)} width={120} />
+                    <FixProgress fix={fixOf(t)} width={120} />
                     <span className="spacer" />
                     {ov ? <VendorBadge status={ov} /> : <span className="faint xs">{t.vulnIds.length} vuln{t.vulnIds.length === 1 ? "" : "s"}</span>}
                   </div>
@@ -138,7 +138,7 @@ export function PortalPage() {
         </Card>
 
         {sel ? <PortalDetail key={sel.id} ticket={sel} org={org} isPartner={isPartner} vulnById={vulnById} />
-          : <Card pad><EmptyState icon="kanban" title="Select a ticket" body="Pick a ticket on the left to update its progress, vendor status and conversation." /></Card>}
+          : <Card pad><EmptyState icon="kanban" title="Select a ticket" body="Pick a ticket on the left to update its status, vendor status and conversation." /></Card>}
       </div>
     </div>
   );
@@ -146,13 +146,12 @@ export function PortalPage() {
 
 function PortalDetail({ ticket: t, org, isPartner, vulnById }: { ticket: Ticket; org: string; isPartner: boolean; vulnById: Map<string, ScoredVuln> }) {
   const nav = useNavigate();
-  const progress = partnerProgressSlice.use();
   const updates = vendorUpdatesSlice.use();
   const attachments = attachmentsSlice.use();
   const [tab, setTab] = useState<DetailTab>("progress");
   const latest = useMemo(() => latestVendor(updates, t.id), [updates, t.id]);
   const overall = latest.get("");
-  const pp = progress[t.id];
+  const fixOf = useTicketFix();
   const done = t.status === "Done";
   const vulns = t.vulnIds.map((id) => vulnById.get(id)).filter(Boolean) as ScoredVuln[];
   const nFiles = attachments.filter((a) => a.ticketId === t.id).length;
@@ -179,13 +178,13 @@ function PortalDetail({ ticket: t, org, isPartner, vulnById }: { ticket: Ticket;
           <span className="row" style={{ gap: 6 }}><Icon name="clock" size={14} /> Updated {ago(t.updatedAt)}</span>
         </div>
         <div className="row" style={{ gap: 10 }}>
-          <span className="muted xs" style={{ flex: "none" }}>Progress</span>
-          <ProgressMini value={done ? 100 : pp?.progress ?? 0} width="100%" />
+          <span className="muted xs" style={{ flex: "none" }}>Fixed</span>
+          <FixProgress fix={fixOf(t)} width="100%" />
         </div>
       </div>
       <div className="rm-pdetail-tabs">
         <Tabs value={tab} onChange={setTab} tabs={[
-          { value: "progress", label: "Progress & status" },
+          { value: "progress", label: "Status & update" },
           { value: "vulns", label: "Vulnerabilities", count: vulns.length },
           { value: "conversation", label: "Conversation", count: t.comments.length },
           { value: "files", label: "Files", count: nFiles },
@@ -205,60 +204,63 @@ function PortalDetail({ ticket: t, org, isPartner, vulnById }: { ticket: Ticket;
   );
 }
 
+const PARTNER_STATUS_HELP: Record<string, string> = {
+  "In Progress": "You are working on the fix.",
+  "Waiting on vendor": "Blocked on a patch or answer from the product vendor.",
+  "In Review": "Your work is done. TelecomSec closes the ticket after a rescan.",
+};
+
 export function ProgressTab({ t, org, overall }: { t: Ticket; org: string; overall?: VendorUpdate }) {
   const toast = useToast();
   const progress = partnerProgressSlice.use();
+  const fixOf = useTicketFix();
+  const fix = fixOf(t);
   const pp = progress[t.id];
   const done = t.status === "Done";
-  const start = done ? 100 : pp?.progress ?? 0;
-  const [pct, setPct] = useState(start);
-  const [st, setSt] = useState<TicketStatus>(PARTNER_STATUSES.includes(t.status) ? t.status : "In Progress");
+  const current: TicketStatus = PARTNER_STATUSES.includes(t.status) ? t.status : "In Progress";
+  const [st, setSt] = useState<TicketStatus>(current);
   const [note, setNote] = useState("");
-  const changed = pct !== start || note.trim() !== "" || st !== t.status;
+  const [eta, setEta] = useState(pp?.eta?.slice(0, 10) ?? "");
+  const changed = note.trim() !== "" || st !== t.status || eta !== (pp?.eta?.slice(0, 10) ?? "");
   const save = () => {
-    partnerUpdate(t.id, org, { progress: pct, status: st !== t.status ? st : undefined, note: note.trim() || undefined });
-    toast(`${t.id}: progress saved at ${pct}%${st !== t.status ? ` · moved to ${st}` : ""}`, "check");
+    partnerUpdate(t.id, org, { status: st !== t.status ? st : undefined, note: note.trim() || undefined, eta: eta && eta !== pp?.eta?.slice(0, 10) ? eta : undefined });
+    toast(st !== t.status ? `${t.id} moved to ${st}` : `${t.id}: update posted`, "check");
     setNote("");
   };
   return (
     <>
       {done ? (
-        <Callout tone="ok" icon="checkCircle" title="Completed">TelecomSec verified the fix and closed this ticket{t.resolution ? ` as ${t.resolution}` : ""}. Use the conversation tab if something changes.</Callout>
+        <Callout tone="ok" icon="checkCircle" title="Completed">TelecomSec verified the fix and closed this ticket{t.resolution ? ` as ${t.resolution}` : ""}.</Callout>
       ) : (
         <section className="col" style={{ gap: 14 }}>
-          <div className="row" style={{ alignItems: "flex-end", gap: 16 }}>
-            <div className="col" style={{ gap: 4 }}>
-              <span className="section-label" style={{ margin: 0 }}>Remediation progress</span>
-              <span className="rm-pct">{pct}%</span>
-            </div>
+          <div className="row" style={{ gap: 10, alignItems: "center" }}>
+            <span className="section-label" style={{ margin: 0 }}>Ticket status</span>
             <span className="spacer" />
-            <span className="faint xs" style={{ textAlign: "right" }}>{pp ? <>Last reported {pp.progress}% · {ago(pp.updatedAt)}<br />by {authorLabel(pp.by)}</> : "No progress reported yet"}</span>
+            <span className="faint xs">{fix.fixed} of {fix.total} vulnerabilities fixed, from rescans</span>
           </div>
-          <div>
-            <Slider value={pct} min={0} max={100} step={5} label="Progress percent" onChange={(v) => { setPct(v); if (v === 100 && st !== "In Review") setSt("In Review"); }} />
-            <div className="rm-ticks"><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div>
+          <div className="rm-vchoices" role="radiogroup" aria-label="Ticket status">
+            {PARTNER_STATUSES.map((s) => (
+              <button key={s} type="button" role="radio" aria-checked={st === s} className={cx("rm-vchoice", st === s && "on")} onClick={() => setSt(s)} title={PARTNER_STATUS_HELP[s]}>
+                <span className={cx("rm-vdot", `tone-${s === "Waiting on vendor" ? "med" : s === "In Review" ? "low" : "info"}`)} />{s}{s === t.status ? " (now)" : ""}
+              </button>
+            ))}
           </div>
-          <div className="rm-quick">
-            {[0, 10, 25, 50, 75, 90, 100].map((v) => <button key={v} className={cx(pct === v && "on")} onClick={() => { setPct(v); if (v === 100) setSt("In Review"); }}>{v}%</button>)}
-          </div>
-          <div className="grid g2" style={{ gap: 12 }}>
-            <div className="field">
-              <label>Ticket status</label>
-              <select className="select sm" value={st} onChange={(e) => setSt(e.target.value as TicketStatus)}>
-                {PARTNER_STATUSES.map((s) => <option key={s} value={s}>{s}{s === t.status ? " (current)" : ""}</option>)}
-              </select>
-              <div className="hint">{t.status === "To Do" ? "The ticket is still To Do; saving moves it." : "Use In Review when your work is complete. TelecomSec closes the ticket after a rescan."}</div>
-            </div>
+          <div className="hint" style={{ marginTop: -6 }}>{PARTNER_STATUS_HELP[st]}</div>
+          <div className="grid g2" style={{ gap: 12, gridTemplateColumns: "1fr 170px" }}>
             <div className="field">
               <label>Progress note <span className="faint" style={{ fontWeight: 400 }}>(optional)</span></label>
               <textarea className="textarea" style={{ minHeight: 64 }} value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. Hotfix validated in the lab, rollout to 4 of 9 nodes done" />
             </div>
+            <div className="field">
+              <label>Expected fix date</label>
+              <input className="input sm" type="date" value={eta} onChange={(e) => setEta(e.target.value)} />
+            </div>
           </div>
           <div className="row">
-            {pp?.note && <span className="faint xs ellipsis" title={pp.note}>Last note: “{pp.note}”</span>}
+            {pp?.note ? <span className="faint xs ellipsis" title={pp.note}>Last note {ago(pp.updatedAt)}: “{pp.note}”</span> : <span className="faint xs">No update posted yet</span>}
             <span className="spacer" />
-            <button className="btn sm" disabled={!changed} onClick={() => { setPct(start); setNote(""); setSt(PARTNER_STATUSES.includes(t.status) ? t.status : "In Progress"); }}>Reset</button>
-            <button className="btn sm primary" disabled={!changed} onClick={save}><Icon name="check" size={14} /> Save progress</button>
+            <button className="btn sm" disabled={!changed} onClick={() => { setNote(""); setSt(current); setEta(pp?.eta?.slice(0, 10) ?? ""); }}>Reset</button>
+            <button className="btn sm primary" disabled={!changed} onClick={save}><Icon name="check" size={14} /> Post update</button>
           </div>
         </section>
       )}

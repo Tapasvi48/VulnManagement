@@ -4,12 +4,12 @@ import {
   casesSlice, ticketsSlice, usersSlice, workflowsSlice, useAssetMap, useScoredVulns, personName, fmtDate, ago, STATUS_LABEL,
   type Ticket, type TicketStatus,
 } from "../../data/core";
-import { addTicketComment, externalKey, moveTicket, partnerProgressSlice, vendorUpdatesSlice, latestVendor, attachmentsSlice, caseRiskReduction, PARTNER_ORGS, TICKET_STATUSES, updateTicketField, patchTicket } from "../../data/remediation";
+import { addTicketComment, externalKey, moveTicket, partnerProgressSlice, useTicketFix, vendorUpdatesSlice, latestVendor, attachmentsSlice, caseRiskReduction, PARTNER_ORGS, TICKET_STATUSES, updateTicketField, patchTicket } from "../../data/remediation";
 import { Avatar, Badge, Card, CvssPill, EmptyState, Menu, PageHeader, SeverityBadge, Tag, copyText, cx, toHref, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
-import { CaseStatusBadge, OrgName, Priority, ProgressMini, ResolveDialog, RiskScore, Section, SystemName, TICKET_DOT, TicketStatusBadge, Timeline, partnerEmails } from "./shared";
+import { CaseStatusBadge, OrgName, Priority, FixProgress, ResolveDialog, RiskScore, Section, SystemName, TICKET_DOT, TicketStatusBadge, Timeline, partnerEmails } from "./shared";
 import { SendEmailModal } from "../../components/SendEmailModal";
 import { BrandIcon } from "../../ui/brands";
 import { Attachments, VendorBadge, VendorUpdatesPanel } from "./vendor";
@@ -56,6 +56,7 @@ export function TicketDetail() {
   const people = users.filter((u) => u.active && u.role !== "oem" && u.role !== "msp");
   const assets = t.assetIds.map((id) => assetMap.get(id)).filter(Boolean);
   const pp = progress[t.id];
+  const fixOf = useTicketFix();
   const latest = latestVendor(vendorUpdates, t.id);
   const hasVendor = !!t.organization || latest.size > 0 || !!pp;
   const nFiles = attachments.filter((a) => a.ticketId === t.id).length;
@@ -219,8 +220,8 @@ export function TicketDetail() {
           {t.organization && (
             <Section title="Partner progress" actions={<><button className="btn sm ghost" onClick={() => setEmail("partner")} title={`Email ${t.organization}`}><Icon name="mail" size={13} /> Email</button><Link className="btn sm ghost" to="/remediation/portal">Portal</Link></>}>
               <div className="row small" style={{ marginBottom: 6 }}><span className="grow" style={{ minWidth: 0 }}><OrgName org={t.organization} /></span><VendorBadge status={latest.get("")?.status} /></div>
-              <ProgressMini value={t.status === "Done" ? 100 : pp?.progress ?? 0} width="100%" />
-              <div className="faint xs" style={{ marginTop: 6 }}>{pp ? `Updated ${ago(pp.updatedAt)}${pp.eta ? ` · ETA ${fmtDate(pp.eta)}` : ""}` : "No update from the partner yet"}</div>
+              <FixProgress fix={fixOf(t)} width="100%" />
+              <div className="faint xs" style={{ marginTop: 6 }}>{pp ? `Partner update ${ago(pp.updatedAt)}${pp.eta ? ` · ETA ${fmtDate(pp.eta)}` : ""}` : "No update from the partner yet"}</div>
             </Section>
           )}
 

@@ -133,44 +133,46 @@ function LocalScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskCon
     .sort((x, y) => Math.abs(Number(y.effect) || 0) - Math.abs(Number(x.effect) || 0));
   const quiet = factors.length - chips.length;
   const pct = riskPct(s.risk);
+  const drivers = factors.filter((f) => typeof f.effect === "number" && Math.abs(f.effect) >= 0.5)
+    .sort((x, y) => Math.abs(Number(y.effect)) - Math.abs(Number(x.effect)));
+  const top = drivers.slice(0, compact ? 4 : 5);
+  const maxEff = Math.max(1, ...top.map((f) => Math.abs(Number(f.effect))));
+  void chips;
   return (
     <div className={cx("vx-sc", compact && "compact")}>
-      <div className="vx-sc-eq" title="Risk = threat × context × controls, out of 100">
-        <span className="vx-sc-term"><span className="lbl">Threat</span><b className="mono">{riskPct(s.threat)}</b></span>
-        <span className="op">×</span>
-        <span className="vx-sc-term"><span className="lbl">Context</span><b className="mono">{s.context.toFixed(2)}</b></span>
-        <span className="op">×</span>
-        <span className="vx-sc-term"><span className="lbl">Controls</span><b className="mono">{s.controls.toFixed(2)}</b></span>
-        {hasTime && <><span className="op">×</span><span className="vx-sc-term"><span className="lbl">Time</span><b className="mono">{(time as number).toFixed(2)}</b></span></>}
-        <span className="op">=</span>
-        <span className={cx("vx-sc-total mono", s.prioritized && "hot")}>{pct}<span className="of">/100</span></span>
-        {Math.abs(riskPct(Math.min(1, s.threat * s.context * s.controls * (hasTime ? (time as number) : 1))) - pct) >= 2 && (
-          <span className="faint xs" title="The product is kept on the 0–100 scale by the soft ceiling and the other factors listed below">after ceiling</span>
-        )}
+      <div className="vx-sc-head">
+        <span className="vx-sc-big mono" style={{ color: riskTone(s.risk) }}>{pct}<small>/100</small></span>
+        <div className="col grow" style={{ gap: 6, minWidth: 0 }}>
+          <div className="vx-score-meter" style={{ margin: 0 }}><span style={{ width: `${pct}%`, background: riskTone(s.risk) }} /><i style={{ left: `${thr}%` }} title={`Threshold ${thr}`} /></div>
+          <span className={cx("vx-sc-verdict", s.prioritized && "hot")}>{s.prioritized ? "Prioritized" : "Below threshold"} <span className="faint">· threshold {thr}</span></span>
+        </div>
       </div>
-      <div className="vx-sc-meter-row">
-        <div className="vx-score-meter"><span style={{ width: `${pct}%`, background: riskTone(s.risk) }} /><i style={{ left: `${thr}%` }} title={`Threshold: risk ≥ ${thr}`} /></div>
-        <span className={cx("vx-sc-verdict", s.prioritized && "hot")}>{s.prioritized ? `Prioritized · ≥ ${thr}` : `Below ${thr}`}</span>
+      <div className="vx-sc-parts">
+        <div title="How likely and how bad an exploit is: CVSS impact, EPSS, KEV and exploit intel"><span>Threat</span><b className="mono">{riskPct(s.threat)}</b></div>
+        <div title="Node criticality and internet exposure"><span>Context</span><b className="mono">×{s.context.toFixed(2)}</b></div>
+        <div title="Discount for passing compensating controls"><span>Controls</span><b className="mono">×{s.controls.toFixed(2)}</b></div>
+        {hasTime && <div title="SLA breach boost"><span>Time</span><b className="mono">×{(time as number).toFixed(2)}</b></div>}
       </div>
-      {chips.length > 0 && (
-        <div className="vx-sc-chips" aria-label="Contributing factors, points out of 100">
-          {chips.slice(0, details ? chips.length : 10).map((x, i) => {
-            const e = typeof x.effect === "number" ? x.effect : 0;
+      {top.length > 0 && (
+        <div className="vx-sc-drivers" aria-label="Biggest drivers, points out of 100">
+          {top.map((x, i) => {
+            const e = Number(x.effect);
             return (
-              <span key={i} className={cx("vx-sc-chip", e > 0.5 ? "up" : e < -0.5 ? "down" : "")} title={`${fmtFactor(x.label)}${x.value !== undefined && x.value !== "" ? `: ${fmtFactor(x.value)}` : ""}`}>
-                <b className="mono">{fmtEffect(x.effect)}</b><span className="ellipsis">{fmtFactor(x.label)}</span>
-              </span>
+              <Fragment key={i}>
+                <span className="ellipsis" title={`${fmtFactor(x.label)}${x.value !== undefined && x.value !== "" ? `: ${fmtFactor(x.value)}` : ""}`}>{fmtFactor(x.label)}</span>
+                <span className="vx-sc-dbar"><b className={e > 0 ? "up" : "down"} style={{ width: `${Math.round((Math.abs(e) / maxEff) * 100)}%` }} /></span>
+                <b className={cx("mono eff", e > 0 ? "up" : "down")}>{fmtEffect(x.effect)}</b>
+              </Fragment>
             );
           })}
-          {!details && chips.length > 10 && <span className="faint xs">+{chips.length - 10} more</span>}
         </div>
       )}
       <button type="button" className="vx-sc-toggle" onClick={() => setDetails(!details)} aria-expanded={details}>
-        <Icon name={details ? "chevronUp" : "chevronDown"} size={13} />{details ? "Hide details" : "Details"}
+        <Icon name={details ? "chevronUp" : "chevronDown"} size={13} />{details ? "Hide calculation" : `How it's calculated${drivers.length > top.length ? ` · ${drivers.length - top.length} more factors` : ""}`}
       </button>
       {details && (
         <div className="vx-sc-details">
-          <div className="vx-sc-ex">CVSS {v.cvss.toFixed(1)} (impact {v.impact.toFixed(1)}/6) · EPSS {fmtPct(v.epss)}{v.kev ? " · KEV-listed" : ""}, on {s.exposed ? "an internet-exposed" : "an internal"} asset at criticality {s.criticality}. Risk {pct} {s.prioritized ? "≥" : "<"} threshold {thr}.</div>
+          <div className="vx-sc-ex">Risk = threat × context × controls{hasTime ? " × time" : ""}, kept on 0–100. CVSS {v.cvss.toFixed(1)} · EPSS {fmtPct(v.epss)}{v.kev ? " · KEV" : ""} · {s.exposed ? "internet-exposed" : "internal"} · criticality {s.criticality}.</div>
           <div className="vx-sc-notes">
             {notes.map(([k, n]) => <Fragment key={k}><span className="lbl">{k}</span><span className="note">{n}</span></Fragment>)}
           </div>
@@ -185,7 +187,7 @@ function LocalScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskCon
               ))}
             </div>
           )}
-          {quiet > 0 && <div className="faint xs">{quiet} factor{quiet === 1 ? "" : "s"} changed nothing for this vulnerability.</div>}
+          {quiet > 0 && <div className="faint xs">{quiet} factor{quiet === 1 ? "" : "s"} changed nothing.</div>}
         </div>
       )}
     </div>

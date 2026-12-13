@@ -488,16 +488,41 @@ export function verifyNotAffected(ticketId: string, vulnId: string, confirm: boo
   logActivity(confirm ? `closed ${cve} as a false positive (vendor not affected)` : `rejected the not-affected statement for ${cve}`, ME, `/remediation/tickets/${ticketId}`);
 }
 
-export function partnerUpdate(ticketId: string, org: string, p: { progress: number; status?: TicketStatus; note?: string; eta?: string }) {
+export function partnerUpdate(ticketId: string, org: string, p: { progress?: number; status?: TicketStatus; note?: string; eta?: string }) {
   const actor = `${org}`;
   const at = new Date().toISOString();
   const prev = partnerProgressSlice.get()[ticketId];
-  const pct = Math.max(0, Math.min(100, Math.round(p.progress)));
-  partnerProgressSlice.set((m) => ({ ...m, [ticketId]: { progress: pct, updatedAt: at, by: actor, eta: p.eta ?? prev?.eta, note: p.note } }));
-  patchTicket(ticketId, (t) => addTicketEvent({ ...t, progress: pct, progressNote: p.note, progressAt: at } as Ticket, `reported ${pct}% progress${prev ? ` (was ${prev.progress}%)` : ""}${p.eta ? `, ETA ${new Date(p.eta).toLocaleDateString()}` : ""}${p.note ? ` — “${p.note}”` : ""}`, actor));
+  const pct = p.progress == null ? prev?.progress ?? 0 : Math.max(0, Math.min(100, Math.round(p.progress)));
+  const note = p.note?.trim() || undefined;
+  if (note || p.eta || p.progress != null) {
+    partnerProgressSlice.set((m) => ({ ...m, [ticketId]: { progress: pct, updatedAt: at, by: actor, eta: p.eta ?? prev?.eta, note: note ?? prev?.note } }));
+  }
+  if (note || p.eta) {
+    patchTicket(ticketId, (t) => addTicketEvent({ ...t, progressNote: note ?? (t as Ticket & { progressNote?: string }).progressNote, progressAt: at } as Ticket,
+      `posted an update${p.eta ? ` (ETA ${new Date(p.eta).toLocaleDateString()})` : ""}${note ? `: “${note}”` : ""}`, actor));
+  }
   if (p.status) moveTicket(ticketId, p.status, undefined, actor);
-  notify(`${org} updated ${ticketId}`, `${pct}% complete${p.note ? ` · ${p.note}` : ""}`, `/remediation/tickets/${ticketId}`, "info");
-  logActivity(`${org} reported ${pct}% progress on ${ticketId}`, actor, `/remediation/tickets/${ticketId}`);
+  const what = [p.status && `moved to ${p.status}`, note].filter(Boolean).join(" · ");
+  if (what) {
+    notify(`${org} updated ${ticketId}`, what, `/remediation/tickets/${ticketId}`, "info");
+    logActivity(`${org} updated ${ticketId}${p.status ? ` (${p.status})` : ""}`, actor, `/remediation/tickets/${ticketId}`);
+  }
+}
+/**
+ * How far a ticket is: how many of its vulnerabilities are fixed. Counted from the data (a rescan
+ * that no longer finds it, or an accepted closure), never a percentage someone types in.
+ */
+export interface TicketFix { fixed: number; total: number; pct: number }
+export function ticketFixOf(t: Ticket, statusOf: (vulnId: string) => string | undefined): TicketFix {
+  const total = t.vulnIds.length;
+  const fixed = t.status === "Done" ? total : t.vulnIds.filter((id) => statusOf(id) === "resolved").length;
+  return { fixed, total, pct: total ? Math.round((fixed / total) * 100) : t.status === "Done" ? 100 : 0 };
+}
+/** Hook form of ticketFixOf, reading the current vulnerability statuses. */
+export function useTicketFix(): (t: Ticket) => TicketFix {
+  const vulns = vulnsSlice.use();
+  const status = new Map(vulns.map((v) => [v.id, v.status as string]));
+  return (t) => ticketFixOf(t, (id) => status.get(id));
 }
 export function addAttachment(ticketId: string, file: { name: string; size: number; type?: string }, by: string) {
   const a: TicketAttachment = { id: uid("at"), ticketId, name: file.name, size: file.size, type: file.type || undefined, by, at: new Date().toISOString() };

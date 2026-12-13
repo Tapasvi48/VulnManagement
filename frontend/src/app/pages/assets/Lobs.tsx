@@ -6,7 +6,7 @@ import { useNavigate } from "react-router-dom";
 import { assetsSlice, lobsSlice, sessionSlice, logActivity, PEOPLE, personName, riskPct, ticketsSlice, vulnsSlice, type Lob } from "../../data/core";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
-import { Avatar, ConfirmDialog, DataTable, EmptyState, Field, Kpi, Menu, Modal, PageHeader, Progress, SearchInput, Seg, Select, useLocalState, useToast, type Column } from "../../ui/kit";
+import { ConfirmDialog, DataTable, EmptyState, Field, Kpi, Menu, Modal, PageHeader, Progress, SearchInput, Seg, Select, useLocalState, useToast, type Column } from "../../ui/kit";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { SendEmailModal } from "../../components/SendEmailModal";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
@@ -202,7 +202,7 @@ function LobCard({ s, a, onVuln }: { s: LobStats; a: Actions; onVuln: (id: strin
         <LobMark lob={s.lob} />
         <div className="grow" style={{ minWidth: 0 }}>
           <div className="lob-card-name ellipsis" title={s.lob.name}>{s.lob.name}</div>
-          <div className="faint xs ellipsis" title={s.lob.description}>{s.lob.description || "No description"}</div>
+          <div className="faint xs ellipsis" title={s.lob.description}>{s.assets.toLocaleString()} assets{ownerName ? ` · ${ownerName}` : ""}</div>
         </div>
         <span onClick={(e) => e.stopPropagation()}><LobMenu a={a} canTicket={s.top.length > 0 || s.prioritized > 0} /></span>
       </header>
@@ -218,45 +218,38 @@ function LobCard({ s, a, onVuln }: { s: LobStats; a: Actions; onVuln: (id: strin
       <div className="lob-card-stats">
         <StatCell label="Critical" value={s.bySev.Critical} tone={s.bySev.Critical ? "var(--crit)" : undefined} />
         <StatCell label="High" value={s.bySev.High} tone={s.bySev.High ? "var(--high)" : undefined} />
-        <StatCell label="Prioritized" value={s.prioritized} hint="Open vulnerabilities at or above the risk threshold" />
         <StatCell label="KEV" value={s.kev} hint="On the CISA Known Exploited Vulnerabilities list" />
         <StatCell label="SLA breached" value={s.overdue} tone={s.overdue ? "var(--crit)" : undefined} hint={`${s.sla}% of open vulnerabilities are within SLA`} />
       </div>
       <SevBar bySev={s.bySev} height={6} />
 
       <div className="lob-card-top">
-        <div className="row"><span className="section-label grow">Top critical and high</span>{s.top.length > 3 && <span className="faint xs">+{s.top.length - 3} more</span>}</div>
         {s.top.length ? s.top.slice(0, 3).map((v) => (
           <button key={v.id} type="button" className="lob-vuln" onClick={(e) => { e.stopPropagation(); onVuln(v.id); }} title={`${v.cve}: ${v.title}`}>
             <span className="lob-sev-dot" style={{ background: SEV_VAR[v.severity] }} title={v.severity} />
-            <span className="mono xs strong as-nowrap">{v.cve}</span>
-            <span className="ellipsis small muted grow">{v.title}</span>
+            <span className="mono xs strong as-nowrap grow">{v.cve}</span>
             {v.kev && <span className="badge tone-crit sq" style={{ height: 18, fontSize: 10.5 }}>KEV</span>}
             <span className="mono xs strong as-nowrap" style={{ color: riskTone(riskPct(v.score.risk)) }}>{riskPct(v.score.risk)}</span>
           </button>
-        )) : <div className="row small muted" style={{ gap: 6, padding: "4px 0" }}><Icon name="checkCircle" size={15} style={{ color: "var(--low)" }} />No open critical or high vulnerabilities</div>}
+        )) : <div className="row small muted" style={{ gap: 6, padding: "4px 0" }}><Icon name="checkCircle" size={15} style={{ color: "var(--low)" }} />No open critical or high</div>}
+        {s.top.length > 3 && <span className="faint xs">+{s.top.length - 3} more</span>}
       </div>
 
       <div className="lob-card-split">
-        <div className="col" style={{ gap: 5, minWidth: 0 }}>
-          <div className="row xs"><span className="muted grow">EDR coverage</span><span className="mono strong">{s.devices ? `${s.edrCoverage}%` : "—"}</span></div>
+        <div className="col" style={{ gap: 5, minWidth: 0 }} title="Devices with the EDR agent installed">
+          <div className="row xs"><span className="muted grow">EDR</span><span className="mono strong">{s.devices ? `${s.edrCoverage}%` : "—"}</span></div>
           <Progress value={s.edrCoverage} color={edrColor} />
         </div>
-        <div className="col" style={{ gap: 5, minWidth: 0 }}>
-          <div className="row xs"><span className="muted grow">SLA met</span><span className="mono strong">{s.sla}%</span></div>
+        <div className="col" style={{ gap: 5, minWidth: 0 }} title="Open vulnerabilities within their SLA">
+          <div className="row xs"><span className="muted grow">SLA</span><span className="mono strong">{s.sla}%</span></div>
           <Progress value={s.sla} color={s.sla >= 85 ? "var(--low)" : s.sla >= 65 ? "var(--med)" : "var(--crit)"} />
         </div>
       </div>
 
-      <div className="col" style={{ gap: 6, minWidth: 0 }}>
-        <div className="row xs"><span className="muted grow">{s.assets.toLocaleString()} assets · {s.devices.toLocaleString()} devices</span><span className="faint">Node types</span></div>
-        <MixBar items={s.nodeTypes} max={3} />
-      </div>
-
       <footer className="lob-card-foot">
-        {ownerName ? <><Avatar name={ownerName} size="sm" /><span className="ellipsis small grow" title={s.lob.owner}>{ownerName}</span></> : <button type="button" className="btn sm ghost" onClick={(e) => { e.stopPropagation(); a.owner(); }}><Icon name="user" size={13} /> Assign owner</button>}
-        {!ownerName && <span className="grow" />}
-        <span className="lob-open xs">Open workspace <Icon name="arrowRight" size={13} /></span>
+        {!ownerName && <button type="button" className="btn sm ghost" onClick={(e) => { e.stopPropagation(); a.owner(); }}><Icon name="user" size={13} /> Assign owner</button>}
+        <span className="grow" />
+        <span className="lob-open xs">Open <Icon name="arrowRight" size={13} /></span>
       </footer>
     </section>
   );

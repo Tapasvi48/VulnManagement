@@ -146,7 +146,6 @@ export function VulnDetailPage() {
       <div className="vx-detail">
         <div className="col" style={{ gap: 16, minWidth: 0 }}>
           <Card title={<span className="row" style={{ gap: 8 }}><Icon name="info" size={16} />How this risk is scored</span>}
-            sub="Threat × asset context × compensating controls, scored out of 100 under the current risk configuration"
             actions={<Link className="btn sm" to="/configure/risk"><Icon name="sliders" size={14} />Tune scoring</Link>}>
             <ScoreBreakdown v={v} />
           </Card>

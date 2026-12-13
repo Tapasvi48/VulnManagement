@@ -3,7 +3,7 @@
  * subtle "Local only" label for screens with no backend counterpart, the toaster for write errors,
  * and the backend score breakdown (0–100).
  */
-import { createContext, Fragment, useContext, useEffect, type ReactNode } from "react";
+import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Icon } from "../ui/icons";
 import { useToast, cx } from "../ui/kit";
@@ -133,7 +133,10 @@ export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: bo
   const thr = threshold ?? riskPct(0.6);
   const score = live.score;
   const contributions = new Map((bd.contributions ?? []).map((c) => [c.key, c]));
-  const factors = liveFactors(live).filter((f) => !compact || Math.abs(f.effect) >= 0.5 || contributions.has(f.key));
+  const [all, setAll] = useState(false);
+  const ranked = liveFactors(live).filter((f) => Math.abs(f.effect) >= 0.5 || contributions.has(f.key))
+    .sort((a, b) => Math.abs(b.effect) - Math.abs(a.effect));
+  const factors = all ? ranked : ranked.slice(0, compact ? 4 : 5);
   const facts: string[] = [];
   if (live.bucket) facts.push(`Bucket: ${live.bucket}`);
   if (bd.evidence_tier) facts.push(`Evidence: ${bd.evidence_tier.replace(/_/g, " ")}`);
@@ -165,14 +168,19 @@ export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: bo
                   <span className="bar" title={`${Math.round(c.normalized * 100)}% of ${Math.round(c.weight)} points`}><b style={{ width: `${Math.round(Math.max(0, Math.min(1, c.normalized)) * 100)}%` }} /></span>
                 ) : <span className="faint xs ellipsis" title={f.value}>{f.value}</span>}
                 <span className="pts" style={{ color: f.effect < -0.4 ? "var(--low)" : undefined }}>{Math.abs(f.effect) < 0.05 ? "±0" : `${f.effect > 0 ? "+" : "−"}${Math.abs(Math.round(f.effect * 10) / 10)}`}</span>
-                {!compact && c?.detail && <span className="det">{c.detail}</span>}
+                {all && c?.detail && <span className="det">{c.detail}</span>}
               </Fragment>
             );
           })}
         </div>
       )}
-      {live.rationale && !compact && <div className="small muted">{live.rationale}</div>}
-      {facts.length > 0 && <div className="lv-score-facts">{facts.slice(0, compact ? 4 : facts.length).map((f) => <span key={f}>{f}</span>)}</div>}
+      {(ranked.length > factors.length || all || facts.length > 0) && (
+        <button type="button" className="vx-sc-toggle" onClick={() => setAll(!all)} aria-expanded={all}>
+          <Icon name={all ? "chevronUp" : "chevronDown"} size={13} />{all ? "Hide calculation" : `How it's calculated${ranked.length > factors.length ? ` · ${ranked.length - factors.length} more signals` : ""}`}
+        </button>
+      )}
+      {all && live.rationale && <div className="small muted">{live.rationale}</div>}
+      {all && facts.length > 0 && <div className="lv-score-facts">{facts.map((f) => <span key={f}>{f}</span>)}</div>}
     </div>
   );
 }

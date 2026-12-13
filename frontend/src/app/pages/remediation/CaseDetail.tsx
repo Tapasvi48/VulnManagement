@@ -4,7 +4,7 @@ import {
   casesSlice, ousSlice, ticketsSlice, usersSlice, useAssetMap, useScoredVulns, CLOSURE_LABEL, STATUS_LABEL, fmtDate, personName,
   type ClosureReason, type ScoredVuln, type Asset, type CaseStatus,
 } from "../../data/core";
-import { caseEventsSlice, caseStepsDoneSlice, exceptionsSlice, exceptionStatus, setCaseStatus, updateCase, addCaseEvent, caseRiskReduction, partnerProgressSlice, vendorUpdatesSlice, latestVendor, latestVendorForVuln, EXC_STATUS_LABEL, EXC_TONE } from "../../data/remediation";
+import { caseEventsSlice, caseStepsDoneSlice, exceptionsSlice, exceptionStatus, setCaseStatus, updateCase, addCaseEvent, caseRiskReduction, partnerProgressSlice, useTicketFix, vendorUpdatesSlice, latestVendor, latestVendorForVuln, EXC_STATUS_LABEL, EXC_TONE } from "../../data/remediation";
 import {
   Avatar, Badge, Card, CvssPill, DataTable, EmptyState, Menu, Modal, PageHeader, SeverityBadge, Tag, copyText, cx, toHref, useToast, type Column,
 } from "../../ui/kit";
@@ -15,7 +15,7 @@ import { SendEmailModal } from "../../components/SendEmailModal";
 import { BrandIcon } from "../../ui/brands";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
-import { CaseStatusBadge, Due, Priority, ProgressMini, RiskScore, ScoreBar, Section, TicketStatusBadge, Timeline } from "./shared";
+import { CaseStatusBadge, Due, Priority, FixProgress, RiskScore, ScoreBar, Section, TicketStatusBadge, Timeline } from "./shared";
 import { VendorBadge, VendorUpdatesPanel } from "./vendor";
 import { useCaseLob } from "./CasesPage";
 
@@ -57,6 +57,7 @@ export function CaseDetail() {
   const exceptions = exceptionsSlice.use();
   const vendorUpdates = vendorUpdatesSlice.use();
   const progress = partnerProgressSlice.use();
+  const fixOf = useTicketFix();
   const scored = useScoredVulns();
   const assetMap = useAssetMap();
   const lobOf = useCaseLob();
@@ -252,7 +253,7 @@ export function CaseDetail() {
                   <div className="row"><Icon name="ticket" size={15} /><span className="mono small strong">{ticket.id}</span><span className="spacer" /><TicketStatusBadge status={ticket.status} /></div>
                   <div className="small" style={{ marginTop: 6 }}>{ticket.title}</div>
                   <div className="row faint xs" style={{ marginTop: 6 }}>{ticket.assignee ? <><Avatar name={personName(ticket.assignee)} size="sm" /> {personName(ticket.assignee)}</> : "Unassigned"}{ticket.resolution && <> · {ticket.resolution}</>}</div>
-                  {(ticket.organization || progress[ticket.id]) && <div className="col" style={{ gap: 6, marginTop: 8 }}><div className="row xs" style={{ gap: 6 }}><span className="grow ellipsis muted">{ticket.organization ?? "Partner"}</span><VendorBadge status={tLatest.get("")?.status} /></div><ProgressMini value={ticket.status === "Done" ? 100 : progress[ticket.id]?.progress ?? 0} width="100%" /></div>}
+                  {(ticket.organization || progress[ticket.id]) && <div className="col" style={{ gap: 6, marginTop: 8 }}><div className="row xs" style={{ gap: 6 }}><span className="grow ellipsis muted">{ticket.organization ?? "Partner"}</span><VendorBadge status={tLatest.get("")?.status} /></div><FixProgress fix={fixOf(ticket)} width="100%" /></div>}
                 </Link>
               </div>
             ) : (

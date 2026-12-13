@@ -1,14 +1,14 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ticketsSlice, workflowsSlice, personName, ago, type Ticket, type TicketStatus } from "../../data/core";
-import { moveTicket, externalKey, latestVendor, partnerProgressSlice, vendorUpdatesSlice, PARTNER_ORGS, TICKET_STATUSES, VENDOR_STATUSES, VENDOR_STATUS_LABEL, daysLeft } from "../../data/remediation";
+import { moveTicket, externalKey, latestVendor, useTicketFix, vendorUpdatesSlice, PARTNER_ORGS, TICKET_STATUSES, VENDOR_STATUSES, VENDOR_STATUS_LABEL, daysLeft } from "../../data/remediation";
 import {
   Avatar, DataTable, FilterChip, Kpi, PageHeader, SearchInput, Seg, Tag, copyText, cx, toCsv, useLocalState, useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { BrandIcon } from "../../ui/brands";
-import { CaseLink, Due, FloatingMenu, orgBrand, Priority, PRIO_RANK, ProgressMini, ResolveDialog, TICKET_DOT, TicketStatusBadge } from "./shared";
+import { CaseLink, Due, FloatingMenu, orgBrand, Priority, PRIO_RANK, FixProgress, ResolveDialog, TICKET_DOT, TicketStatusBadge } from "./shared";
 import { VendorBadge } from "./vendor";
 
 function StatusMenu({ t, onMove }: { t: Ticket; onMove: (t: Ticket, s: TicketStatus) => void }) {
@@ -34,7 +34,6 @@ export function TicketsPage() {
   const [params] = useSearchParams();
   const tickets = ticketsSlice.use();
   const workflows = workflowsSlice.use();
-  const progress = partnerProgressSlice.use();
   const updates = vendorUpdatesSlice.use();
   const [vstat, setVstat] = useState<string[]>([]);
   const [view, setView] = useLocalState<"board" | "list">("rm.tickets.view", "board");
@@ -55,7 +54,7 @@ export function TicketsPage() {
     return m;
   }, [tickets, updates]);
   const overallOf = (t: Ticket) => overallMap.get(t.id) as (typeof VENDOR_STATUSES)[number] | undefined;
-  const pctOf = (t: Ticket) => (t.status === "Done" ? 100 : progress[t.id]?.progress);
+  const fixOf = useTicketFix();
   const rows = useMemo(() => {
     const s = q.trim().toLowerCase();
     return tickets.filter((t) => (!vstat.length || vstat.includes(overallMap.get(t.id) ?? "none")) &&
@@ -83,7 +82,7 @@ export function TicketsPage() {
     { key: "priority", header: "Priority", render: (t) => <Priority value={t.priority} />, sort: (t) => PRIO_RANK[t.priority] },
     { key: "assignee", header: "Assignee", render: (t) => (t.assignee ? <span className="row" style={{ gap: 6 }}><Avatar name={personName(t.assignee)} size="sm" /><span className="small">{personName(t.assignee)}</span></span> : <span className="faint small">Unassigned</span>), sort: (t) => personName(t.assignee) },
     { key: "org", header: "Partner", render: (t) => (t.organization ? <Tag tone={t.organization.includes("MSP") ? "high" : "violet"}><span className="row" style={{ gap: 5, flexWrap: "nowrap" }}><BrandIcon name={orgBrand(t.organization)} size={13} />{t.organization}</span></Tag> : <span className="faint">—</span>), sort: (t) => t.organization ?? "" },
-    { key: "progress", header: "Progress", render: (t) => (t.organization || progress[t.id] ? <ProgressMini value={pctOf(t) ?? 0} width={110} /> : <span className="faint">—</span>), sort: (t) => pctOf(t) ?? -1 },
+    { key: "progress", header: "Fixed", render: (t) => (t.vulnIds.length ? <FixProgress fix={fixOf(t)} width={110} /> : <span className="faint">—</span>), sort: (t) => fixOf(t).pct },
     { key: "vendor", header: "Vendor status", render: (t) => (overallOf(t) ? <VendorBadge status={overallOf(t)} /> : <span className="faint">—</span>), sort: (t) => overallMap.get(t.id) ?? "" },
     { key: "case", header: "Case", render: (t) => <CaseLink id={t.caseId} />, sort: (t) => t.caseId ?? "" },
     { key: "due", header: "Due", render: (t) => <Due iso={t.dueDate} done={t.status === "Done"} />, sort: (t) => t.dueDate ?? "" },
@@ -147,7 +146,7 @@ export function TicketsPage() {
                       </div>
                       <div className="t" title={t.title}>{t.title}</div>
                       {(t.organization || overallOf(t)) && <div className="rm-meta">{t.organization && <Tag tone={t.organization.includes("MSP") ? "high" : "violet"}><span className="row" style={{ gap: 5, flexWrap: "nowrap" }}><BrandIcon name={orgBrand(t.organization)} size={13} />{t.organization}</span></Tag>}{overallOf(t) && <VendorBadge status={overallOf(t)} />}</div>}
-                      {(t.organization || progress[t.id]) && <ProgressMini value={pctOf(t) ?? 0} width="100%" />}
+                      {t.vulnIds.length > 0 && <FixProgress fix={fixOf(t)} width="100%" />}
                       <div className="row" style={{ gap: 8 }}>
                         <Priority value={t.priority} />
                         <span className="spacer" />

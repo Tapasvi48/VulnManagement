@@ -151,12 +151,16 @@ export function ScoreBar({ value, width = 56, title }: { value: number; width?: 
   );
 }
 /** Compact progress bar with a percentage, for lists and board cards. */
-export function ProgressMini({ value, width }: { value: number; width?: number | string }) {
+export function FixProgress({ fix, width }: { fix: { fixed: number; total: number; pct: number }; width?: number | string }) {
+  return <ProgressMini value={fix.pct} width={width} label={`${fix.fixed}/${fix.total}`} title={`${fix.fixed} of ${fix.total} vulnerabilities fixed`} />;
+}
+/** Compact progress bar with a percentage, for lists and board cards. */
+export function ProgressMini({ value, width, label, title }: { value: number; width?: number | string; label?: string; title?: string }) {
   const v = Math.max(0, Math.min(100, Math.round(value)));
   return (
-    <span className="rm-pmini" style={{ width }} title={`${v}% complete`}>
+    <span className="rm-pmini" style={{ width }} title={title ?? `${v}% complete`}>
       <span className="progress grow"><div style={{ width: `${v}%`, background: v >= 100 ? "var(--low)" : undefined }} /></span>
-      <span className="mono xs strong">{v}%</span>
+      <span className="mono xs strong">{label ?? `${v}%`}</span>
     </span>
   );
 }

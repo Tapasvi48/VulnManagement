@@ -282,7 +282,7 @@ function Overview({ s, stats, onTab }: { s: LobStats; stats: LobStats[]; onTab: 
     <>
       <div className="lob-ws-cols">
         <section className="card">
-          <div className="card-head"><div className="grow"><h3>Highest-risk critical and high</h3><div className="sub">Open on {s.lob.name} assets, riskiest first{stats.length > 1 ? ` · ranked ${rank} of ${stats.length} lines by risk` : ""}</div></div>
+          <div className="card-head"><div className="grow"><h3>Highest-risk critical and high</h3><div className="sub">Riskiest first{stats.length > 1 ? ` · line ranked ${rank} of ${stats.length}` : ""}</div></div>
             <button className="btn sm ghost" onClick={() => onTab("risks")} disabled={!s.top.length}>All {s.top.length}</button></div>
           <div className="card-body" style={{ paddingTop: 4 }}>
             {s.top.length ? s.top.slice(0, 6).map((v) => {
@@ -331,7 +331,7 @@ function Overview({ s, stats, onTab }: { s: LobStats; stats: LobStats[]; onTab: 
 
       <div className="grid g2">
         <section className="card">
-          <div className="card-head"><div className="grow"><h3>New vs closed, last 12 months</h3><div className="sub">{newTotal.toLocaleString()} new · {closedTotal.toLocaleString()} closed exposures on this line's assets</div></div></div>
+          <div className="card-head"><div className="grow"><h3>New vs closed, last 12 months</h3><div className="sub">{newTotal.toLocaleString()} new · {closedTotal.toLocaleString()} closed</div></div></div>
           <div className="card-body" style={{ height: 250 }}>
             <ResponsiveContainer>
               <ComposedChart data={trendData} margin={{ top: 8, right: 8, left: -14, bottom: 0 }}>
@@ -364,13 +364,13 @@ function Overview({ s, stats, onTab }: { s: LobStats; stats: LobStats[]; onTab: 
       </div>
 
       <section className="card">
-        <div className="card-head"><div className="grow"><h3>Node type × severity</h3><div className="sub">Open vulnerabilities on each kind of node; a vulnerability counts once per node type it touches</div></div><button className="btn sm ghost" onClick={() => onTab("assets")}>Assets by node type</button></div>
+        <div className="card-head"><div className="grow"><h3>Node type × severity</h3><div className="sub">Open vulnerabilities per node type</div></div><button className="btn sm ghost" onClick={() => onTab("assets")}>Assets by node type</button></div>
         <div className="card-body"><HeatTable stats={[s]} lobs={lobs} lockLob={s.lob.id} /></div>
       </section>
 
       <div className="grid g2">
         <section className="card">
-          <div className="card-head"><div className="grow"><h3>Top risky assets</h3><div className="sub">Devices ranked by their riskiest open vulnerability</div></div><button className="btn sm ghost" onClick={() => onTab("assets")}>View all</button></div>
+          <div className="card-head"><div className="grow"><h3>Top risky assets</h3><div className="sub">By riskiest open vulnerability</div></div><button className="btn sm ghost" onClick={() => onTab("assets")}>View all</button></div>
           <div className="card-body" style={{ paddingTop: 6 }}>
             {riskyAssets.length ? riskyAssets.map((r) => (
               <div key={r.id} className="list-row" onClick={() => setAssetId(r.id)}>
@@ -566,7 +566,7 @@ function AssetsTab({ s }: { s: LobStats }) {
     <>
       <section className="card">
         <div className="card-head">
-          <div className="grow"><h3>Devices by {by === "nodeType" ? "node type" : "OEM"}</h3><div className="sub">Open critical and high exposures on each group · pick a row to filter the asset table below</div></div>
+          <div className="grow"><h3>Devices by {by === "nodeType" ? "node type" : "OEM"}</h3><div className="sub">Open critical and high · click a row to filter</div></div>
           <Seg size="sm" value={by} onChange={setBy} options={[{ value: "nodeType", label: "Node type" }, { value: "oem", label: "OEM" }]} />
         </div>
         <div className="card-body lob-ws-cols tight">
@@ -788,7 +788,7 @@ function ContactsTab({ s, onEmail, onOwner }: { s: LobStats; onEmail: () => void
         </div>
       </section>
       <section className="card">
-        <div className="card-head"><div className="grow"><h3>Contacts for {s.lob.name}</h3><div className="sub">Who is notified and escalated to for this line of business. Contacts are managed in settings.</div></div>
+        <div className="card-head"><div className="grow"><h3>Contacts for {s.lob.name}</h3><div className="sub">Notified and escalated for this line</div></div>
           <button className="btn sm" onClick={onEmail} disabled={!contacts.length && !owner}><Icon name="mail" size={14} /> Email contacts</button>
           <Link to="/configure/contacts" className="btn sm"><Icon name="external" size={14} /> Manage contacts</Link></div>
         <div className="card-body">
