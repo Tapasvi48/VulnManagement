@@ -353,3 +353,23 @@ def test_ticket_external_endpoint_and_create_with_system(client, db, fake_sn):
 def test_raise_without_configuration_is_a_400(client, ticket):
     resp = client.post(f"/api/servicenow/tickets/{ticket.id}")
     assert resp.status_code == 400 and "instance URL" in resp.json()["detail"]
+
+
+def test_ticket_sync_reports_a_structured_result(client, db, fake_sn):
+    """POST /api/tickets/{id}/external/sync returns sync_result {outcome, changed, from, to,
+    external_status} beside the sync_outcome string (console gap 9)."""
+    _configure(client)
+    g = VulnerabilityGroup(dedup_key="dk-sync", group_key="dk-sync::Core", node_type="MME",
+                           vulnerability_name="Sync me", lob="Core", max_severity="high",
+                           priority_bucket="high", risk_score=70.0)
+    db.add(g)
+    db.flush()
+    ticket = client.post("/api/tickets", json={"vulnerability_ids": [str(g.id)],
+                                               "external_system": "servicenow"}).json()
+    fake_sn.state = ("6", "Resolved")
+    out = client.post(f"/api/tickets/{ticket['id']}/external/sync").json()
+    assert out["sync_outcome"] == "pulled"
+    assert out["sync_result"] == {"outcome": "pulled", "changed": True, "from": "open", "to": "resolved",
+                                  "external_status": "6"}
+    again = client.post(f"/api/tickets/{ticket['id']}/external/sync").json()
+    assert again["sync_result"]["changed"] is False and again["sync_result"]["from"] == "resolved"

@@ -4,10 +4,10 @@
  */
 import { createSlice, uid } from "./store";
 import {
-  vulnsSlice, logActivity, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL,
+  vulnsSlice, sessionSlice, logActivity, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL,
   type Source, type Vulnerability, type VulnResolution, type VulnStatus,
 } from "./core";
-import { isLive, liveAssign, liveSetStatus } from "../live/writes";
+import { isLive, liveAddNote, liveAssign, liveSetStatus, liveSetTags, reportLiveError } from "../live/writes";
 
 export interface VulnNote { id: string; vulnId: string; author: string; at: string; body: string }
 
@@ -55,11 +55,15 @@ export function setVulnStatus(ids: string[], status: VulnStatus, resolution?: Vu
 }
 
 export function addVulnNote(vulnId: string, body: string) {
-  vulnNotesSlice.set((l) => [{ id: uid("vn"), vulnId, author: ME, at: new Date().toISOString(), body }, ...l]);
+  vulnNotesSlice.set((l) => [{ id: uid("vn"), vulnId, author: sessionSlice.get().userEmail || ME, at: new Date().toISOString(), body }, ...l]);
+  // Live mode: saved as a tracking note on the backend; the notes are then re-read from it.
+  if (isLive()) void liveAddNote(vulnId, body);
 }
 
 export function setVulnTags(id: string, tags: string[]) {
+  const before = vulnsSlice.get().find((v) => v.id === id)?.tags ?? [];
   vulnsSlice.set((l) => l.map((v) => (v.id === id ? { ...v, tags } : v)));
+  if (isLive()) void liveSetTags(id, tags, before).then((saved) => { if (!saved) reportLiveError("Tags kept in this browser only", "this backend has no analyst tags"); });
 }
 
 /** Link a newly created ticket to the vulnerabilities it covers (idempotent). */

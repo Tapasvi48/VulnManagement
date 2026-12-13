@@ -18,6 +18,8 @@ import { BrandIcon, hasBrand } from "../../ui/brands";
 import { useEntities } from "./model";
 import { columnsFor, EdrPill, RiskScore, VulnCounts } from "./cells";
 import { dueDate, LobModal, riskTone, slaDays, useLobStats, type LobStats } from "./Lobs";
+import { LocalOnly } from "../../live/ui";
+import { isLive } from "../../live/sync";
 
 type TabKey = "overview" | "vulnerabilities" | "assets" | "contacts" | "uploads" | "mapping";
 const SEVS: Severity[] = ["Critical", "High", "Medium", "Low"];
@@ -64,6 +66,12 @@ export function LobWorkspace() {
         { value: "overview", label: "Overview" }, { value: "vulnerabilities", label: "Vulnerabilities", count: s.open.length }, { value: "assets", label: "Assets", count: s.assets },
         { value: "contacts", label: "Contacts", count: contacts.filter((c) => c.lobs.includes(s.lob.name)).length }, { value: "uploads", label: "Uploads", count: lobUploads.length }, { value: "mapping", label: "Inventory mapping" },
       ]} />
+      {isLive() && (tab === "contacts" || tab === "uploads" || tab === "mapping") && (
+        <div className="row" style={{ gap: 8, margin: "-4px 0 8px" }}>
+          <LocalOnly what={tab === "contacts" ? "Contacts" : tab === "uploads" ? "Inventory uploads" : "Inventory mapping"} />
+          {tab === "uploads" && <span className="faint xs">Scan files go to the backend under <Link to="/vulnerabilities/imports">Scan imports</Link>.</span>}
+        </div>
+      )}
       {tab === "overview" && <Overview s={s} onTab={setTab} />}
       {tab === "vulnerabilities" && <VulnsTab s={s} />}
       {tab === "assets" && <AssetsTab s={s} />}

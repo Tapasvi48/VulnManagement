@@ -33,6 +33,9 @@ class Ticket(Base):
     status: Mapped[str] = mapped_column(String(32), default="open", index=True)
     priority: Mapped[str | None] = mapped_column(String(16), nullable=True, index=True)
     assignee: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # Partner (OEM / MSP) organization the ticket is shared with - its portal users see it
+    # (migration 0044). Tickets from before it are shared by assignee == organization name.
+    organization: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     due_date: Mapped[datetime | None] = mapped_column(Date, nullable=True)
     lob: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     notes: Mapped[str | None] = mapped_column(Text, nullable=True)

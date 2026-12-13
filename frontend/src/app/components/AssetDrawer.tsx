@@ -12,6 +12,7 @@ import { BrandName, ClassIcon, EdrPill, HostType, RiskScore, SourceMarks } from 
 import { BrandIcon } from "../ui/brands";
 import { SendEmailModal } from "./SendEmailModal";
 import { RelationshipGraph } from "../pages/assets/Graph";
+import { isLive, liveSaveAssets } from "../live/writes";
 
 export interface AssetDrawerProps { assetId: string | null; onClose: () => void }
 
@@ -78,7 +79,16 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
   const patchAsset = (changes: Partial<Asset>, msg: string) => {
     assetsSlice.set((l) => l.map((x) => (x.id === a.id ? { ...x, ...changes } : x)));
     logActivity(`${msg} on ${a.displayName}`, undefined, `/assets?id=${a.id}`);
-    toast(msg.charAt(0).toUpperCase() + msg.slice(1));
+    const text = msg.charAt(0).toUpperCase() + msg.slice(1);
+    // Live mode: criticality / owner / node type / exposure / EDR are saved on the backend, which rescores this asset's vulnerabilities.
+    if (isLive()) {
+      void liveSaveAssets([a.id], changes).then((r) => {
+        if (r.saved) toast(`${text}: saved, vulnerabilities rescored`);
+        else if (!r.failed) toast(`${text} (kept in this browser only: the backend has no field for it)`, "info");
+      });
+      return;
+    }
+    toast(text);
   };
   const addTag = () => {
     const t = tagDraft.trim().toLowerCase().replace(/\s+/g, "-");
@@ -224,7 +234,8 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
               </div>
               <div className="field">
                 <label>Line of business</label>
-                <Select className="as-select" value={a.lob} onChange={(v) => patchAsset({ lob: v }, `moved to ${v}`)} options={[...lobs.map((l) => l.name), ...(lobs.some((l) => l.name === a.lob) ? [] : [a.lob])]} size="sm" />
+                <Select className="as-select" value={a.lob} onChange={(v) => patchAsset({ lob: v }, `moved to ${v}`)} options={[...lobs.map((l) => l.name), ...(lobs.some((l) => l.name === a.lob) ? [] : [a.lob])]} size="sm" disabled={isLive()} />
+                {isLive() && <div className="hint">Set by the line of business of the scans that report it.</div>}
               </div>
             </div>
             <div className="field">

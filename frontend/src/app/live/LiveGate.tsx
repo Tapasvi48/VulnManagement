@@ -39,7 +39,7 @@ function AuthCard({ title, sub, children }: { title: string; sub: ReactNode; chi
 function Err({ text }: { text: string | null }) { return text ? <div className="lv-auth-err" role="alert"><Icon name="alert" size={15} />{text}</div> : null; }
 const PW_HINT = "10+ characters, upper and lower case and a number.";
 
-function SetupScreen({ onDone }: { onDone: () => void }) {
+export function SetupScreen({ onDone }: { onDone: () => void }) {
   const [f, setF] = useState({ name: "", email: "", password: "" });
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -60,7 +60,7 @@ function SetupScreen({ onDone }: { onDone: () => void }) {
   );
 }
 
-function LoginScreen({ ldap, note, onDone }: { ldap: boolean; note?: string; onDone: () => void }) {
+export function LoginScreen({ ldap, note, onDone }: { ldap: boolean; note?: string; onDone: () => void }) {
   const [method, setMethod] = useState<"local" | "ldap">("local");
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
@@ -89,7 +89,7 @@ function LoginScreen({ ldap, note, onDone }: { ldap: boolean; note?: string; onD
   );
 }
 
-function PasswordScreen({ onDone }: { onDone: () => void }) {
+export function PasswordScreen({ onDone }: { onDone: () => void }) {
   const [pw, setPw] = useState("");
   const [pw2, setPw2] = useState("");
   const [err, setErr] = useState<string | null>(null);

@@ -8,20 +8,28 @@ each gap gets a reply under it.
 > `uvicorn` started before the change keeps scoring with the old code, and a "Reprioritize"
 > run through it rewrites every score with the old numbers. Re-run
 > `POST /api/vulnerabilities/reprioritize` once after restarting.
+>
+> **2026-12-13:** migration 0044 (ticket `organization`) - run `alembic upgrade head` (already
+> applied to `vuln_platform`) and restart any API started before it to get `organization`.
 
 ## Running it
 
 ```bash
 cd backend
 export DATABASE_URL="postgresql+psycopg://vuln:vuln@127.0.0.1:5432/vuln_platform"
-alembic upgrade head                      # head is 0042
+alembic upgrade head                      # head is 0044
 export PUBLIC_INTEL_OFFLINE=1             # no NVD/EPSS/KEV/CIRCL calls - cached intel only
 DEMO_ADMIN_PASSWORD='choose-one' python scripts/seed_demo.py
 uvicorn app.main:app --port 8000
 ```
 
-`scripts/seed_demo.py` is idempotent (second run ~15 s, changes nothing but intel freshness
-and scores). Without `DEMO_ADMIN_PASSWORD` it generates a password and prints it **once**.
+Tests (`backend/`): `DATABASE_URL=... python -m pytest -q` - 411 passing on 2026-12-13. They run on
+their own `vuln_platform_test` database (or `TEST_DATABASE_URL`), never on the one above. The
+seed -> score -> prioritized list -> exception -> ticket -> dashboard path is
+`tests/test_console_backend.py::test_demo_seed_to_dashboard_end_to_end`.
+
+`scripts/seed_demo.py` is idempotent (first run ~70 s on an empty database, second run ~20 s,
+changes nothing but intel freshness and scores). Without `DEMO_ADMIN_PASSWORD` it generates a password and prints it **once**.
 Other demo accounts use `DEMO_USER_PASSWORD` (falls back to the admin password):
 
 | Account | Role | Notes |
@@ -48,9 +56,12 @@ Other demo accounts use `DEMO_USER_PASSWORD` (falls back to the admin password):
 - Offline threat intel for 44 CVEs (`fixtures/demo_intel.csv`): EPSS, CISA KEV, exploit refs,
   CrowdStrike ExPRT.
 - SOP rule (Unencrypted Telnet -> High), 2 compensating controls, 2 risk exceptions
-  (SOD-2026-0142, SOD-2026-0157), contacts, 4 tickets (TKT-0001..0004).
+  (SOD-2026-0142, SOD-2026-0157), contacts, 4 tickets (TKT-0001..0004; TKT-0002 is shared with
+  the Ericsson partner portal through `organization`).
 
-Result: 566 vulnerabilities (517 open), ~276 prioritized, 248 KEV/exploited, 3 excepted.
+Result (verified on a fresh database, 2026-12-13): 144 assets, 566 vulnerabilities (517 open),
+277 prioritized, 248 KEV/exploited, 2 excepted, 4 tickets. Top: F5 BIG-IP iControl REST on an
+internet-facing Cloud Platform load balancer, 90.7.
 
 ## Scoring model (what `risk_score` / `priority_bucket` mean now)
 
@@ -76,8 +87,10 @@ prioritize_threshold` (35), and no in-force exception.
    Scores pushed past 90 are compressed toward 100 (never above, order kept).
 4. **Floors / SOP** - KEV or in-the-wild exploitation floors at High, at Critical on a node
    >= 8/10; SOP rules shift the bucket. A score moved by a floor/SOP is placed inside its new
-   bucket's band (raised -> lowest quarter, lowered -> highest quarter), so it never outranks
-   one that earned the bucket; the unmoved number is kept as `score_breakdown.weighted_score`.
+   bucket's band (raised -> lowest quarter, lowered -> highest quarter), so it ranks below the
+   findings that earned the bucket well (one that barely earned it, inside that same quarter,
+   can still sit under it - e.g. on the seed a floored KEV at 84.9 above an earned 84.6); the
+   unmoved number is kept as `score_breakdown.weighted_score`.
 
 `score_breakdown.context` = `{affected_hosts, exposed_hosts, edr_hosts, network_reachable,
 age_days, sla_days, sla_breached}`. The console's four layers map to: threat =
@@ -101,11 +114,19 @@ age_days, sla_days, sla_breached}`. The console's four layers map to: threat =
 | Health: open without sign-in, checks the DB: `{"status":"ok","database":"ok","version"}`, 503 when the DB is down | `GET /api/health` |
 | Paging validated: `limit` >= 1 (max 5000 on most lists), `offset` >= 0 -> 422 instead of 500 | all list routes |
 | CORS: any `http(s)://localhost` / `127.0.0.1` port (5173, 4173 included) | middleware |
+| `host_ids` / `open_host_ids` on list rows; `breakdown=full` for the complete score breakdown | `GET /api/vulnerabilities` |
+| Analyst tags: `tags` replaces the analyst's own set (`user_tags`), system tags (KEV...) kept | `PATCH /api/vulnerabilities/{id}` |
+| Notes: `note` adds a note to the event log; events listed newest first | `PATCH` / `GET /api/vulnerabilities/{id}/tracking` |
+| Exception scoped to exact vulnerabilities: `vulnerability_ids` (stored as group keys), any `status` incl. `pending` | `PUT /api/exceptions` |
+| Ticket `priority` override, `organization` (partner portal sharing), delete (admins) | `POST/PATCH /api/tickets`, `DELETE /api/tickets/{id}` |
+| `sync_result` `{outcome, changed, from, to, external_status}` beside `sync_outcome` | `POST /api/tickets/{id}/external/sync` |
+| LOB `owner_email`, `tenable_repository` | `GET/POST/PATCH /api/lobs` |
 
 ### LOB scope (row-level)
 
 A non-admin user with `lob_scope` (e.g. analyst@telecomsec.local) now sees only those LOBs on
-every route - lists, counts, exports, dashboards, analytics, hosts, tickets, scans, `/api/lobs`;
+every route - lists, counts, exports, dashboards, analytics, hosts, tickets, scans, raw
+findings, inventory imports, `/api/lobs`;
 other LOBs' items 404. Admins and users with an empty scope are unrestricted. Tickets that span
 several LOBs (`lob` null) are hidden from scoped users. (`app/db/lob_scope.py`)
 
@@ -130,6 +151,14 @@ several LOBs (`lob` null) are hidden from scoped users. (`app/db/lob_scope.py`)
   0.03 s (node-type catalog match now memoised), contact tickets 1.0 s -> 0.07 s (N+1 after
   commit).
 - Net prioritization counted fixed vulnerabilities as LOB risk.
+- LOB scope leaked raw findings and inventory: a Core/RAN-scoped analyst saw all 1,614 raw
+  findings (Billing & BSS included) on `/api/findings` and other LOBs' inventory imports on
+  `/api/lobs/{id}/inventory` and `/api/inventory/{id}`. Raw/normalized findings, host scans,
+  inventory imports and records are now scoped too (`test_console_gaps.py`).
+- `/api/dashboard/aging` ran one query per remediation request (566 on the seed): 0.5-1 s ->
+  0.08 s (`test_console_gaps.py`).
+- Partner portal could only see tickets whose assignee was the organization name; tickets now
+  have an `organization` (migration 0044), so the assignee can stay the internal owner.
 
 ## Gaps found by the console
 
@@ -146,37 +175,116 @@ expect instead.
    calls `GET /api/vulnerabilities/{id}` for every row after the list (566 calls, about 6 s on
    the seed). Expected: `host_ids` on list rows, or a bulk `POST /api/vulnerabilities/details
    {ids: [...]}` returning hosts, occurrences and the full `score_breakdown`.
+   > **Backend:** done. List rows now carry `host_ids` (every host it was seen on) and
+   > `open_host_ids` (still open), two queries per page; `GET /api/vulnerabilities?breakdown=full`
+   > returns the complete `score_breakdown` (contributions, evidence) on every row. Together they
+   > replace the per-row calls. Test: `test_list_rows_carry_host_ids_and_open_host_ids`.
 2. **No pending exception for specific vulnerabilities.** `PUT /api/vulnerabilities/{id}/exception`
    always records an approved exception; `PUT /api/exceptions` (which takes `status: pending`)
    scopes only by CVE / plugin / name / host / node type / LOB. The console requests
    exceptions through `PUT /api/exceptions` scoped by CVE + LOB + node type, so a request can
    cover other groups with the same CVE in that LOB and node type. Expected: a
    `vulnerability_ids` (or `group_keys`) scope on `ExceptionUpsert`.
+   > **Backend:** done. `PUT /api/exceptions` takes `vulnerability_ids`; they are stored as the
+   > vulnerabilities' group keys (`scope.group_keys`) and cover exactly those, with any `status`
+   > (`pending` is recorded but not in force until approved). Approving later with the same
+   > `reference` keeps the scope. Unknown ids -> 404. Test:
+   > `test_pending_exception_by_vulnerability_ids_covers_only_those_and_is_not_in_force`.
 3. **No ticket delete.** There is no `DELETE /api/tickets/{id}`, so the live check leaves one
    "[console check]" ticket per run (moved to `verified`). Expected: a delete for admins, or a
    way to cancel/archive a ticket.
+   > **Backend:** done. `DELETE /api/tickets/{id}` -> 204, admins only (403 for others when
+   > sign-in is on); removes the ticket, its links and history, never the vulnerabilities. Tests:
+   > `test_ticket_priority_override_and_delete`, `test_ticket_delete_is_admin_only`.
 4. **Ticket fields the console has but the API does not:** `priority` and a partner
    `organization`. `TicketUpdate` takes status / comment / assignee / due_date / title only.
    The console shares a ticket with a partner by setting `assignee` to the organization name
    (what `/api/portal/*` keys on); priority stays in the browser. Expected: `priority` and
    `organization` on tickets.
+   > **Backend:** done. `PATCH /api/tickets/{id}` takes `priority` (critical/high/medium/low,
+   > else 422; logged). New `organization` on tickets (migration 0044) in `POST /api/tickets`,
+   > `PATCH` (`""` or null stops sharing; logged as a `shared` event) and every ticket payload.
+   > The portal shows a partner the tickets whose `organization` is theirs, plus older tickets
+   > with no organization whose assignee is the organization name - so `assignee` can go back to
+   > the internal owner. Test: `test_ticket_organization_shares_it_on_the_partner_portal`.
 5. **Vulnerability notes and tags are read-only.** `VulnerabilityGroupUpdate` accepts
    `solution_status` and `assignee` only (extra fields 422). The console keeps notes and added
    tags in the browser in live mode. Expected: `PATCH /api/vulnerabilities/{id}` with `tags`, and
    a notes/comments endpoint.
+   > **Backend:** done. `PATCH /api/vulnerabilities/{id}` `{"tags": [...]}` replaces the analyst's
+   > own tags (`user_tags`; trimmed, de-duplicated, max 50, 64 chars each, else 422); `tags` =
+   > system tags + analyst tags, and rescoring keeps the analyst's. Notes already existed:
+   > `PATCH /api/vulnerabilities/{id}/tracking {"note": "..."}` writes a `note` event and
+   > `GET .../tracking` returns `events` (`kind`, `detail`, `actor`, `created_at`; tag changes
+   > included). Test: `test_patch_tags_keeps_system_tags_and_logs_the_change`.
 6. **LOB has no owner, colour or Tenable repository.** `LineOfBusiness` has name / description /
    is_active / sort_order. The console keeps the rest in the browser (lost on reload in live
    mode; the colour comes from a palette). Expected: `owner_email` and `tenable_repository`
    at least.
+   > **Backend:** done. `owner_email` and `tenable_repository` on `GET/POST/PATCH /api/lobs`
+   > (migration 0043). Colour stays in the console. Test:
+   > `test_lob_owner_email_and_tenable_repository_round_trip`.
 7. **LOB delete wipes data.** `DELETE /api/lobs/{id}` hard-deletes scans, findings and
    vulnerability groups. The console's Delete deactivates instead (`PATCH is_active=false`).
    No change needed; noting the choice.
+   > **Backend:** agreed - deactivating is the right default for the console.
 8. **Shared database and pytest.** `backend/tests/conftest.py` runs `drop_all/create_all` on the
    same `vuln_platform` database the APIs on 8000/8001 use, so every backend test run wipes the
    seed and every account (the console's check accounts have to be recreated before each run).
    Expected: tests on their own database (e.g. `TEST_DATABASE_URL`).
+   > **Backend:** checked - pytest does not touch `vuln_platform`: `tests/conftest.py` builds and
+   > drops its own `vuln_platform_test` on the same server (a full run on 2026-12-13 left the
+   > seed's 566 vulnerabilities and all 8 accounts in place). The wipe was more likely a seed
+   > against a fresh database or an older checkout. Added anyway: `TEST_DATABASE_URL` picks
+   > another test database, and the test session refuses to start if it would be the
+   > application database.
 9. **`POST /api/tickets/{id}/external/sync`** returns the ticket plus `sync_outcome`, whose shape
    is not typed anywhere; the console shows only the resulting `external_status`. Expected: a
    documented `sync_outcome` (`changed`, `from`, `to`).
+   > **Backend:** done. `sync_outcome` stays the string `aligned` | `pushed` | `pulled` |
+   > `unchanged`; new `sync_result` = `{outcome, changed, from, to, external_status}` (`from`/`to`
+   > are our ticket status before/after; `changed` is true when the tracker's status was pulled
+   > in). Test: `test_ticket_sync_reports_a_structured_result` (`test_servicenow.py`).
 10. **Deadlines register paging:** `GET /api/remediation/deadlines` now caps `limit` at 5000; the
     console pages it. No change needed.
+    > **Backend:** noted, no change.
+
+### Console update (second pass): what the console now uses, what is still open
+
+Checked against a fresh API on port 8001 (restarted after migration 0044) with
+`frontend/src/app/live/__tests__/live.check.mjs`: 48 checks, all passing, including a
+server-side render of 90 console routes in live mode, a LOB-scoped analyst account and the
+demo mode with no backend. The console keeps a fallback for each item below, so it also works
+against a backend without it.
+
+- Item 1 (host ids): **used.** The console lists with `breakdown=full`, so the queue, every score
+  panel (contributions + adjustments) and each vulnerability's hosts are complete from the list
+  alone. Still open: the per-host occurrences (plugin, port, state - the console's "findings",
+  used by Trends, the asset drawer and attack surface) only come with `GET
+  /api/vulnerabilities/{id}`, so the console still fetches each detail once in the background
+  (566 calls, ~11 s for the whole load on the seed; refetched only when a scan touches the
+  vulnerability). `GET /api/findings` rows carry neither the host id nor the vulnerability id, so
+  they cannot replace those calls. Expected: `vulnerability_group_id` and `host_id` on
+  `/api/findings` rows (or `occurrences` behind a list flag).
+- Item 2 (exception scope): **used.** Requests send `vulnerability_ids`; the check asserts the
+  stored `group_keys` and that another vulnerability sharing the CVE is not covered.
+- Item 3 (ticket delete): **used** by the check's cleanup (falls back to `verified` on a 405).
+- Item 4 (ticket priority / organization): **used.** Priority writes `critical/high/medium/low`;
+  sharing writes `organization` ("Ericsson (OEM)" in the console is "Ericsson" on the API). The
+  check asserts the shared ticket shows on the partner's `/api/portal/tickets`.
+- Item 5 (tags / notes): **used.** Tags write the analyst's own tags (`PATCH .../{id}` `tags`,
+  system tags kept); notes are tracking notes (`PATCH .../{id}/tracking` `note`, read back from
+  the tracking events of kind `note`). Tracking notes cannot be deleted, so each check run adds
+  one "Console check note" to one vulnerability.
+- Item 6 (LOB owner / repository): **used** (`owner_email`, `tenable_repository`). The colour
+  stays in the browser.
+- Item 8 (shared database): fixed on the backend (`TEST_DATABASE_URL`). One leftover:
+  `tests/test_harness.py::test_engine_is_the_test_database` asserts the name
+  `vuln_platform_test`, so it fails when `TEST_DATABASE_URL` names another database (410 passed,
+  1 failed that way). Expected: compare with the configured test database name.
+- Item 9 (sync outcome): **used** (`sync_result`: the toast says whether the status moved and
+  which way).
+- New, used: `PATCH /api/hosts/{id}` from the asset drawer and the asset bulk bar (criticality,
+  owner); the check asserts the rescore shows in the queue and restores the host. LOB moves, org
+  units and asset tags stay in the browser (no backend field; the drawer's LOB field is read-only
+  in live mode).

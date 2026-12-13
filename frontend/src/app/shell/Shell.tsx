@@ -152,7 +152,7 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
           )}
         </Popover>
         <Popover placement="right" width={280} trigger={({ toggle, open }) => (
-          <button className={cx("rail-btn", open && "active")} onClick={() => { tip.hide(); toggle(); }} aria-label="Account" aria-expanded={open} {...tip.props(me)}><Avatar name={me} size="sm" /></button>
+          <button className={cx("rail-btn", open && "active")} onClick={() => { tip.hide(); toggle(); }} aria-label={liveSession ? `Account: ${me}, ${roleLabel(session.viewAs)}, ${session.lobScope?.length ? `LOB scope ${session.lobScope.join(", ")}` : "all lines of business"}` : "Account"} aria-expanded={open} {...tip.props(liveSession ? `${me} · ${roleLabel(session.viewAs)}` : me)}><Avatar name={me} size="sm" /></button>
         )}>
           {(close) => (
             <div className="col" style={{ gap: 0 }}>

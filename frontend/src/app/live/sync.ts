@@ -11,6 +11,7 @@ import {
 } from "../data/core";
 import { exceptionsSlice } from "../data/remediation";
 import { slaSlice } from "../data/governance";
+import { vulnNotesSlice, type VulnNote } from "../data/vulns";
 import { backendBase } from "../data/platform";
 import * as api from "./api";
 import { findingsOf, linkHypervisors, LIVE_WORKFLOWS, mapAsset, mapException, mapLob, mapTicket, mapUser, mapVuln } from "./map";
@@ -30,6 +31,8 @@ const LIVE_WF: TicketWorkflow[] = [
 const LIVE_SEEDS: Record<string, () => unknown> = {
   vulns: () => [], assets: () => [], findings: () => [], tickets: () => [], lobs: () => [], users: () => [], cases: () => [],
   rmExceptions: () => [], notifications: () => [], activity: () => [], workflows: () => LIVE_WF,
+  // Notes are the backend's tracking notes, loaded per vulnerability (ensureDetail / loadNotes).
+  "vuln-notes": () => [],
   session: () => ({ userEmail: "", viewAs: "viewer" as Role, live: true }),
   // Read from the backend (threshold, SLA days) so the local copies are not saved over the demo's.
   "risk.v3": () => ({ ...DEFAULT_RISK }),
@@ -98,7 +101,8 @@ export async function loadLobs() {
   return track("lobs", async () => {
     const list = await api.lobs.list();
     setLiveData({ apiLobs: list });
-    lobsSlice.set(list.map(mapLob));
+    const prev = new Map(lobsSlice.get().map((l) => [l.id, l]));
+    lobsSlice.set(list.map((l, i) => mapLob(l, i, prev.get(l.id))));
     return list;
   }, (x) => x.length);
 }
@@ -115,7 +119,8 @@ export async function loadScoring() {
 
 export async function loadVulns() {
   return track("vulns", async () => {
-    const { items, total } = await api.vulns.all();
+    // Full score breakdown and host ids on every row, so the queue and its score panels need no per-row call.
+    const { items, total } = await api.vulns.all({ breakdown: "full" });
     const prev = new Map(vulnsSlice.get().map((v) => [v.id, v]));
     vulnsSlice.set(items.map((g) => mapVuln(g, prev.get(g.id))));
     return { total, n: items.length };
@@ -275,12 +280,31 @@ export function clearLive() {
   liveStatusSlice.reset();
   sessionSlice.reset();
   workflowsSlice.reset();
+  vulnNotesSlice.reset();
+  notesLoaded.clear();
+}
+
+/** The analyst notes of one vulnerability: its tracking events of kind "note". */
+export function notesOf(id: string, events: { id: string; kind: string; detail: string; actor: string; created_at: string }[]): VulnNote[] {
+  return events.filter((e) => e.kind === "note").map((e) => ({ id: e.id, vulnId: id, author: e.actor || "system", at: e.created_at, body: e.detail }));
+}
+export function setNotes(id: string, notes: VulnNote[]) {
+  vulnNotesSlice.set((l) => [...notes.sort((a, b) => b.at.localeCompare(a.at)), ...l.filter((n) => n.vulnId !== id)]);
+}
+export async function loadNotes(id: string) {
+  const t = await api.vulns.tracking(id);
+  setNotes(id, notesOf(id, t.events ?? []));
 }
 
 /** Make sure one vulnerability has its hosts, findings and full score breakdown (drawer / detail page). */
 const detailInFlight = new Set<string>();
+const notesLoaded = new Set<string>();
 export async function ensureDetail(id: string) {
   const v = vulnsSlice.get().find((x) => x.id === id);
+  if (isLive() && v?.live && !notesLoaded.has(id)) {
+    notesLoaded.add(id);
+    loadNotes(id).catch((e) => { notesLoaded.delete(id); window.dispatchEvent(new CustomEvent("tsuvm-live-error", { detail: `Could not load the notes of ${v.title}: ${errText(e)}` })); });
+  }
   if (!isLive() || !v?.live || v.live.hostsLoaded || detailInFlight.has(id)) return;
   detailInFlight.add(id);
   try {

@@ -205,7 +205,7 @@ export function TicketDetail() {
               <dd><input type="date" className="input sm" value={t.dueDate?.slice(0, 10) ?? ""} onChange={(e) => set("dueDate", e.target.value ? new Date(e.target.value + "T17:00:00").toISOString() : undefined, e.target.value ? `set the due date to ${e.target.value}` : "cleared the due date")} /></dd>
               <dt>Partner org</dt>
               <dd><select className="select sm" value={t.organization ?? ""} onChange={(e) => set("organization", e.target.value || undefined, e.target.value ? `shared with ${e.target.value} in the partner portal` : "removed the partner organization", e.target.value ? `Shared with ${e.target.value}` : "Partner removed")}>
-                <option value="">None (internal)</option>{PARTNER_ORGS.map((o) => <option key={o}>{o}</option>)}
+                <option value="">None (internal)</option>{[...PARTNER_ORGS, ...(t.organization && !PARTNER_ORGS.includes(t.organization) ? [t.organization] : [])].map((o) => <option key={o}>{o}</option>)}
               </select></dd>
               <dt>Workflow</dt><dd className="small row" style={{ gap: 6, flexWrap: "wrap" }}><span>{wf?.name}</span><span className="faint"><SystemName system={wf?.system} size={13} /></span></dd>
               <dt>{wf?.system ?? "Jira"} key</dt><dd className="mono small">{externalKey(t)}</dd>

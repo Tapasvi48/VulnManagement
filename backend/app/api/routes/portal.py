@@ -6,7 +6,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
-from sqlalchemy import func
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app import auth
@@ -30,9 +30,17 @@ def _org() -> str:
     return user.organization
 
 
+def _shared_with_org():
+    """Tickets shared with the signed-in partner: `organization` names it, or (tickets from
+    before that field, organization empty) the assignee is the organization's name."""
+    org = _org().lower()
+    return or_(func.lower(Ticket.organization) == org,
+               and_(Ticket.organization.is_(None), func.lower(Ticket.assignee) == org))
+
+
 def _own(db: Session, ticket_id: uuid.UUID) -> Ticket:
-    ticket = db.get(Ticket, ticket_id)
-    if ticket is None or (ticket.assignee or "").lower() != _org().lower():
+    ticket = db.query(Ticket).filter(Ticket.id == ticket_id, _shared_with_org()).one_or_none()
+    if ticket is None:
         raise HTTPException(status_code=404, detail="Ticket not found")
     return ticket
 
@@ -40,7 +48,7 @@ def _own(db: Session, ticket_id: uuid.UUID) -> Ticket:
 @router.get("/tickets")
 def my_tickets(status: str = "", db: Session = Depends(get_db)) -> dict:
     svc.refresh_verification(db)
-    base = db.query(Ticket).filter(func.lower(Ticket.assignee) == _org().lower())
+    base = db.query(Ticket).filter(_shared_with_org())
     by = dict(base.with_entities(Ticket.status, func.count(Ticket.id)).group_by(Ticket.status).all())
     q = base.filter(Ticket.status == status) if status else base
     rows = q.order_by(Ticket.status.in_(("resolved", "verified")), Ticket.due_date.asc().nullslast()).limit(500).all()
@@ -92,7 +100,7 @@ def update_my_vulnerability(group_id: uuid.UUID, payload: dict, db: Session = De
         raise HTTPException(status_code=400, detail="Choose Rollout pending, No solution or No remark - a rescan closes it.")
     mine = (db.query(TicketVulnerability.id).join(Ticket, Ticket.id == TicketVulnerability.ticket_id)
             .filter(TicketVulnerability.vulnerability_group_id == group_id,
-                    func.lower(Ticket.assignee) == _org().lower()).first())
+                    _shared_with_org()).first())
     group = db.get(VulnerabilityGroup, group_id)
     if not mine or group is None:
         raise HTTPException(status_code=404, detail="Vulnerability not found")

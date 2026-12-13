@@ -33,10 +33,21 @@ import app.models  # noqa: F401  - registers every mapper on Base.metadata
 # or app.dependency_overrides would silently target the package, not the instance.
 from app.main import app
 
-TEST_DB_NAME = "vuln_platform_test"
+# Tests never touch the application database (the one DATABASE_URL names, which a running API
+# and the demo seed use): they build and drop their own, `vuln_platform_test` on the same server
+# by default, or the one TEST_DATABASE_URL names.
+_explicit = os.environ.get("TEST_DATABASE_URL", "").strip()
+TEST_DB_NAME = _explicit.rsplit("/", 1)[-1].split("?")[0] if _explicit else "vuln_platform_test"
+if TEST_DB_NAME == settings.database_url.rsplit("/", 1)[-1].split("?")[0]:
+    raise RuntimeError(
+        f"Refusing to run tests against {TEST_DB_NAME!r}: it is the application database and the "
+        "test session drops every table. Point TEST_DATABASE_URL at another database."
+    )
 
 
 def _test_database_url() -> str:
+    if _explicit:
+        return _explicit
     base = settings.database_url.rsplit("/", 1)[0]
     return f"{base}/{TEST_DB_NAME}"
 
@@ -44,7 +55,7 @@ def _test_database_url() -> str:
 def _create_test_database() -> None:
     """CREATE DATABASE cannot run inside a transaction, so use a raw autocommit
     connection to the maintenance database."""
-    admin_dsn = settings.database_url.replace("postgresql+psycopg://", "postgresql://")
+    admin_dsn = _test_database_url().replace("postgresql+psycopg://", "postgresql://")
     admin_dsn = admin_dsn.rsplit("/", 1)[0] + "/postgres"
     with psycopg.connect(admin_dsn, autocommit=True) as conn:
         exists = conn.execute(

@@ -1,10 +1,11 @@
 """Row-level LOB scope for signed-in users with `lob_scope` set.
 
 A non-admin user whose `lob_scope` lists LOB names sees only those LOBs' data, on every
-route: vulnerability lists, counts, exports, dashboards, analytics, hosts, tickets, scans and
-the LOB list itself. Enforced once, here, as ORM-wide criteria (`with_loader_criteria`) added
-to every ORM statement run while that user's request is being served - so a route that forgets
-a filter cannot leak another LOB, and aggregates (dashboards) agree with the lists.
+route: vulnerability lists, counts, exports, dashboards, analytics, hosts, tickets, scans,
+raw findings, host scans, inventory imports and the LOB list itself. Enforced once, here, as
+ORM-wide criteria (`with_loader_criteria`) added to every ORM statement run while that user's
+request is being served - so a route that forgets a filter cannot leak another LOB, and
+aggregates (dashboards) agree with the lists.
 
 Admins, users with an empty scope, background jobs and the test harness (no signed-in user)
 are unrestricted. Internal recomputation that must see the whole estate even when a scoped
@@ -75,8 +76,10 @@ def _add_scope_criteria(state) -> None:
     scope = active_scope()
     if scope is None:
         return
+    from app.models.finding import NormalizedFinding, RawFinding
     from app.models.host_asset import HostAsset
-    from app.models.host_scan import VulnHostState
+    from app.models.host_scan import HostScan, VulnHostState
+    from app.models.inventory_import import InventoryImport, InventoryRecord
     from app.models.line_of_business import LineOfBusiness
     from app.models.scan_import import ScanImport
     from app.models.ticket import Ticket
@@ -84,6 +87,14 @@ def _add_scope_criteria(state) -> None:
 
     names = tuple(scope)
     lob_ids = select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)).scalar_subquery()
+    # Scan- and inventory-level rows carry the LOB only through their import.
+    scan_ids = select(ScanImport.id).where(ScanImport.lob_id.in_(
+        select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)))).scalar_subquery()
+    raw_ids = select(RawFinding.id).where(RawFinding.scan_import_id.in_(
+        select(ScanImport.id).where(ScanImport.lob_id.in_(
+            select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)))))).scalar_subquery()
+    inventory_ids = select(InventoryImport.id).where(InventoryImport.lob_id.in_(
+        select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)))).scalar_subquery()
     state.statement = state.statement.options(
         with_loader_criteria(VulnerabilityGroup, VulnerabilityGroup.lob.in_(names), include_aliases=True),
         with_loader_criteria(HostAsset, HostAsset.lob.in_(names), include_aliases=True),
@@ -91,6 +102,13 @@ def _add_scope_criteria(state) -> None:
         with_loader_criteria(VulnHostState, VulnHostState.lob.in_(names), include_aliases=True),
         with_loader_criteria(LineOfBusiness, LineOfBusiness.name.in_(names), include_aliases=True),
         with_loader_criteria(ScanImport, ScanImport.lob_id.in_(lob_ids), include_aliases=True),
+        with_loader_criteria(RawFinding, RawFinding.scan_import_id.in_(scan_ids), include_aliases=True),
+        with_loader_criteria(NormalizedFinding, NormalizedFinding.raw_finding_id.in_(raw_ids),
+                             include_aliases=True),
+        with_loader_criteria(HostScan, HostScan.scan_import_id.in_(scan_ids), include_aliases=True),
+        with_loader_criteria(InventoryImport, InventoryImport.lob_id.in_(lob_ids), include_aliases=True),
+        with_loader_criteria(InventoryRecord, InventoryRecord.inventory_import_id.in_(inventory_ids),
+                             include_aliases=True),
     )
 
 
@@ -98,6 +116,18 @@ def get_scoped(db: Session, model, ident):
     """`db.get` that also honours the scope for a row already in the session's identity map
     (which `db.get` returns without a query, so the ORM-wide criteria never see it)."""
     obj = db.get(model, ident)
-    if obj is not None and not in_scope(getattr(obj, "lob", None)):
-        return None
-    return obj
+    if obj is None or active_scope() is None:
+        return obj
+    from app.models.line_of_business import LineOfBusiness
+
+    if isinstance(obj, LineOfBusiness):
+        lob = obj.name
+    elif hasattr(obj, "lob"):
+        lob = obj.lob
+    elif hasattr(obj, "lob_id"):  # scan and inventory imports name their LOB by id
+        with unscoped():
+            row = db.get(LineOfBusiness, obj.lob_id) if obj.lob_id else None
+        lob = row.name if row is not None else None
+    else:
+        return obj
+    return obj if in_scope(lob) else None

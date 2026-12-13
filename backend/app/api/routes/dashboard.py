@@ -609,8 +609,13 @@ def remediation_aging(db: Session = Depends(get_db)) -> dict:
     buckets = {"on_time": 0, "due_soon": 0, "overdue": 0}
     tickets_out: list[dict] = []
     contacts = {c.id: c for c in db.query(Contact).all()}
-    for ticket in db.query(RemediationTicket).all():
-        vuln = db.get(VulnerabilityGroup, ticket.vulnerability_group_id)
+    tickets = db.query(RemediationTicket).all()
+    # One query for every linked vulnerability (was one db.get per ticket). LOB scope applies
+    # here too, so a scoped user's tickets on other LOBs drop out just as before.
+    wanted = {t.vulnerability_group_id for t in tickets if t.vulnerability_group_id}
+    vulns = {g.id: g for g in db.query(VulnerabilityGroup).filter(VulnerabilityGroup.id.in_(wanted))} if wanted else {}
+    for ticket in tickets:
+        vuln = vulns.get(ticket.vulnerability_group_id)
         if vuln is None:
             continue
         age = ticket_age_days(ticket, now)

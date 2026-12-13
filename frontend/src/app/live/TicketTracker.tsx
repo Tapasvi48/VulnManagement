@@ -27,8 +27,13 @@ export function TicketTracker({ t }: { t: Ticket }) {
           ? <a className="btn sm pill" href={t.externalUrl} target="_blank" rel="noreferrer noopener"><BrandIcon name={NAME[sys] ?? sys} size={14} /> {t.externalRef}{t.externalStatus ? ` · ${t.externalStatus}` : ""} <Icon name="external" size={12} /></a>
           : <span className="btn sm pill" style={{ cursor: "default" }}><BrandIcon name={NAME[sys] ?? sys} size={14} /> {t.externalRef}{t.externalStatus ? ` · ${t.externalStatus}` : ""}</span>}
         <button className="btn sm" disabled={!!busy} onClick={() => run("sync", async () => {
-          const r = await liveSyncTicket(t) as { status?: string; external_status?: string | null } | undefined;
-          return `Synced with ${NAME[sys] ?? sys}${r?.external_status ? `: ${r.external_status}` : ""}`;
+          const r = await liveSyncTicket(t);
+          const x = r.sync_result;
+          const ext = x?.external_status ?? r.external_status;
+          // sync_result (newer backends): whether a status moved, and which way.
+          if (x?.changed) return `Synced with ${NAME[sys] ?? sys}: ${t.id} moved from ${x.from.replace(/_/g, " ")} to ${x.to.replace(/_/g, " ")}${ext ? ` (${ext})` : ""}`;
+          if (x?.outcome === "pushed") return `Synced: ${NAME[sys] ?? sys} now shows ${ext ?? "our status"}`;
+          return `Synced with ${NAME[sys] ?? sys}${ext ? `: ${ext}` : ""}${x ? ", already in step" : ""}`;
         })}><Icon name="refresh" size={14} /> {busy === "sync" ? "Syncing…" : "Sync status"}</button>
       </>
     );

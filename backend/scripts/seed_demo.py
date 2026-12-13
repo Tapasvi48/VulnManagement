@@ -438,22 +438,29 @@ def ensure_context(db) -> None:
 def ensure_tickets(db) -> None:
     from app.remediation import ticketing
 
-    if db.query(Ticket.id).filter(Ticket.notes.ilike("%seed_demo%")).first():
+    seeded = db.query(Ticket).filter(Ticket.notes.ilike("%seed_demo%")).all()
+    if seeded:
+        # Databases seeded before tickets had an organization: share the Ericsson one again.
+        for t in seeded:
+            if t.assignee == "Ericsson" and not t.organization:
+                t.organization = "Ericsson"
+        db.commit()
         return
     plans = [
-        ("Core Network", "Patch Cisco IOS XE web UI on the packet core", "Packet Core", "%IOS XE%"),
-        ("Core Network", "Upgrade Log4j on HSS / CSCF application servers", "Ericsson", "%Log4j%"),
-        ("Cloud Platform", "Patch F5 BIG-IP iControl REST", "Cloud Ops", "%BIG-IP%"),
-        ("Enterprise IT", "Remove SMBv1 / apply MS17-010 on servers", "IT Infrastructure", "%MS17-010%"),
+        ("Core Network", "Patch Cisco IOS XE web UI on the packet core", "Packet Core", "%IOS XE%", None),
+        ("Core Network", "Upgrade Log4j on HSS / CSCF application servers", "Ericsson", "%Log4j%", "Ericsson"),
+        ("Cloud Platform", "Patch F5 BIG-IP iControl REST", "Cloud Ops", "%BIG-IP%", None),
+        ("Enterprise IT", "Remove SMBv1 / apply MS17-010 on servers", "IT Infrastructure", "%MS17-010%", None),
     ]
-    for lob, title, assignee, pattern in plans:
+    for lob, title, assignee, pattern, organization in plans:
         groups = (db.query(VulnerabilityGroup)
                   .filter(VulnerabilityGroup.lob == lob, VulnerabilityGroup.vulnerability_name.ilike(pattern),
                           VulnerabilityGroup.solution_status != "resolved").all())
         if not groups:
             continue
         ticket = ticketing.create(db, [g.id for g in groups], title, assignee,
-                                  date.today() + timedelta(days=14), "Raised by seed_demo.py", None)
+                                  date.today() + timedelta(days=14), "Raised by seed_demo.py", None,
+                                  organization=organization)
         db.commit()
         log(f"Ticket {ticket.ref}: {title} ({len(groups)} vulnerabilities, {assignee})")
 

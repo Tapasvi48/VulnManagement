@@ -6,13 +6,17 @@
  *   cd frontend
  *   LIVE_API=http://127.0.0.1:8001 LIVE_EMAIL=<admin email> LIVE_PASSWORD=<password> \
  *     node src/app/live/__tests__/live.check.mjs
+ *   (LIVE_ONLY=<regex> runs sign-in, the full load and the matching checks only.)
  *
  * Needs a seeded backend (backend/scripts/seed_demo.py) and an admin account. The modules are
  * loaded through Vite (ssrLoadModule) so the check runs the exact TypeScript the console ships.
  * What it writes it undoes where the API allows: statuses and assignees are restored, the test
- * exception, SOP rule, compensating control, scan and LOB are deleted. Tickets have no delete
- * route, so each run leaves one "[console check]" ticket (moved to verified). Two helper accounts
- * (console-temp@ / console-partner-check@) are created or reset, then disabled again.
+ * exception, SOP rule, compensating control, scan, LOB, tags, asset context and "[console check]"
+ * tickets are removed (tickets are moved to verified instead on backends without a ticket delete).
+ * Tracking notes cannot be deleted: each run adds one "Console check note" to one vulnerability.
+ * Three helper accounts (console-temp@, console-partner-check@, console-analyst-check@) are created
+ * or reset, then disabled again. It also renders every console route in live mode (server-side,
+ * react-dom/server) and finally checks that the demo mode still works with no backend.
  */
 import { createRequire } from "node:module";
 import { randomBytes } from "node:crypto";
@@ -52,6 +56,8 @@ const pw = () => `Ck${randomBytes(9).toString("base64url")}9z`;
 
 /* ---------------------------------------------------------------- load the console modules */
 const req = createRequire(path.join(ROOT, "package.json"));
+// Server rendering has no DOM to portal into: render portals (modals, drawers, popovers) in place.
+req("react-dom").createPortal = (c) => c;
 const { createServer } = await import(path.join(ROOT, "node_modules/vite/dist/node/index.js"));
 const server = await createServer({ root: ROOT, configFile: false, server: { middlewareMode: true, hmr: false }, appType: "custom", logLevel: "error", optimizeDeps: { noDiscovery: true, include: [] } });
 void req;
@@ -135,6 +141,18 @@ check("unified vulnerabilities: every group loaded and mapped", async () => {
   }
   const g = first.items[0];
   const m = vs.find((v) => v.id === g.id);
+  const full = await api.vulns.list({ breakdown: "full" }, 5, 0);
+  if (full.items.every((x) => x.risk_score === null || Array.isArray(x.score_breakdown?.contributions))) {
+    // Newer backends: the list carries the whole breakdown, so every score panel is complete without detail calls.
+    const missing = vs.filter((v) => v.live.score !== null && !(v.live.breakdown.contributions ?? []).length);
+    eq(missing.length, 0, "scored vulnerabilities without their factor breakdown");
+  }
+  if (Array.isArray(g.host_ids)) {
+    // The list row names its hosts: the console has them without the per-vulnerability detail call.
+    const fromList = map.mapVuln(g);
+    eq(fromList.assetIds.slice().sort().join(), g.host_ids.slice().sort().join(), "hosts from the list row");
+    eq(fromList.assetIds.length, g.host_count, "one host id per affected host");
+  }
   eq(m.title, g.vulnerability_name, "title");
   eq(m.live.score, g.risk_score, "backend score kept as is");
   eq(m.kev, g.is_kev, "kev");
@@ -255,6 +273,32 @@ check("a write the backend refuses reports the server's message", async () => {
 });
 
 /* ================================================================ assets */
+check("tags and notes: saved on the backend, system tags kept", async () => {
+  const v = core.vulnsSlice.get().find((x) => x.status !== "resolved" && x.tags.length > 0) ?? core.vulnsSlice.get()[0];
+  if (v.live.userTags === undefined) { console.log("       (backend without analyst tags: skipped)"); return; }
+  const before = v.tags.slice();
+  vulnsMod.setVulnTags(v.id, [...before, "console-check"]);
+  await settled();
+  for (let i = 0; i < 50 && !(core.vulnsSlice.get().find((x) => x.id === v.id).live.userTags ?? []).includes("console-check"); i++) await new Promise((r) => setTimeout(r, 100));
+  let d = await api.vulns.detail(v.id);
+  assert(d.tags.includes("console-check") && d.user_tags.includes("console-check"), "analyst tag saved");
+  for (const t of before) assert(d.tags.includes(t), `tag ${t} kept`);
+  const after = core.vulnsSlice.get().find((x) => x.id === v.id);
+  vulnsMod.setVulnTags(v.id, after.tags.filter((t) => t !== "console-check"));
+  for (let i = 0; i < 50 && (core.vulnsSlice.get().find((x) => x.id === v.id).live.userTags ?? []).includes("console-check"); i++) await new Promise((r) => setTimeout(r, 100));
+  d = await api.vulns.detail(v.id);
+  assert(!d.tags.includes("console-check"), "analyst tag removed");
+  eq(d.tags.slice().sort().join(), before.slice().sort().join(), "tags back to what they were");
+  // Notes: a tracking note on the backend, re-read into the console's notes.
+  const body = `Console check note ${Date.now().toString(36)}`;
+  await writes.liveAddNote(v.id, body);
+  const t = await api.vulns.tracking(v.id);
+  assert(t.events.some((e) => e.kind === "note" && e.detail === body), "note saved as a tracking note");
+  assert(vulnsMod.vulnNotesSlice.get().some((n) => n.vulnId === v.id && n.body === body), "note shown");
+  sync.setNotes(v.id, []);
+  await sync.loadNotes(v.id);
+  assert(vulnsMod.vulnNotesSlice.get().some((n) => n.vulnId === v.id && n.body === body), "notes load from the backend");
+});
 check("assets: every host, node type / OEM / LOB / EDR, never merged by IP", async () => {
   const hosts = await api.hosts.all();
   const assets = core.assetsSlice.get();
@@ -286,6 +330,33 @@ check("asset detail and criticality write", async () => {
   eq(upd.criticality, "high", "criticality saved");
   await api.hosts.setCriticality(a.id, prev);
 });
+check("asset context edit from the console: saved, rescored, local-only fields named", async () => {
+  // A host with open vulnerabilities, so the rescore shows in the queue.
+  const v = core.vulnsSlice.get().find((x) => x.status !== "resolved" && x.live.score !== null && x.assetIds.length === 1);
+  assert(v, "an open vulnerability on one host");
+  const a = core.assetsSlice.get().find((x) => x.id === v.assetIds[0]);
+  const before = await api.hosts.detail(a.id);
+  const scoreBefore = v.live.score;
+  const target = before.node_criticality >= 6 ? 1 : 5; // move it the other way so the score must change
+  const r = await writes.liveSaveAssets([a.id], { criticality: target, tags: [...a.tags, "check"] });
+  eq(r.saved, 1, "saved"); eq(r.failed, 0, "no failure");
+  assert(r.localOnly.includes("tags"), "tags named as local only");
+  const after = await api.hosts.detail(a.id);
+  eq(after.criticality, writes.CRIT_TO_API[target], "backend criticality");
+  eq(core.assetsSlice.get().find((x) => x.id === a.id).criticality, target, "console criticality re-read from the backend");
+  const v2 = core.vulnsSlice.get().find((x) => x.id === v.id);
+  const fresh = await api.vulns.detail(v.id);
+  eq(v2.live.score, fresh.risk_score, "console shows the rescored score");
+  assert(fresh.risk_score !== scoreBefore, `score moved after the criticality change (${scoreBefore} -> ${fresh.risk_score})`);
+  // Restore every field exactly (criticality may have been unset).
+  await api.hosts.update(a.id, { criticality: before.criticality });
+  const restored = await writes.liveSaveAssets([a.id], { owner: before.owner ?? undefined });
+  eq(restored.saved, 1, "owner write");
+  eq((await api.hosts.detail(a.id)).criticality, before.criticality, "criticality restored");
+  eq((await api.vulns.detail(v.id)).risk_score, scoreBefore, "score restored");
+  const none = await writes.liveSaveAssets([a.id], { lob: "Elsewhere" });
+  eq(none.saved, 0, "a LOB move is not sent to the backend"); assert(none.localOnly.includes("lob"), "LOB move named as local only");
+});
 
 /* ================================================================ raw findings, scans and imports */
 check("raw findings page", async () => {
@@ -294,9 +365,14 @@ check("raw findings page", async () => {
   assert(f.items.every((x) => x.vulnerability_name), "named");
 });
 check("upload a scan file and follow the job (temporary LOB, removed after)", async () => {
-  const lob = await writes.liveSaveLob({ name: `Console check ${Date.now().toString(36)}`, description: "Temporary LOB for the console live check" });
+  const lob = await writes.liveSaveLob({ name: `Console check ${Date.now().toString(36)}`, description: "Temporary LOB for the console live check", owner_email: ctx.user.email, tenable_repository: "Console check repository" });
   ctx.tmpLob = lob;
   assert(core.lobsSlice.get().some((l) => l.id === lob.id), "new LOB shown");
+  if ("owner_email" in lob) {
+    const shown = core.lobsSlice.get().find((l) => l.id === lob.id);
+    eq(shown.owner, ctx.user.email, "LOB owner saved and shown");
+    eq(shown.tenableRepository, "Console check repository", "Tenable repository saved and shown");
+  }
   const renamed = await writes.liveSaveLob({ name: `${lob.name} renamed`, description: "Temporary" }, lob.id);
   eq(core.lobsSlice.get().find((l) => l.id === lob.id).name, renamed.name, "LOB renamed");
   const csv = "Plugin ID,Name,Host,DNS Name,Risk,CVE\n990001,Console check finding,192.0.2.10,check-01.example.invalid,High,CVE-2021-44228\n";
@@ -342,6 +418,15 @@ check("create a ticket, move it, comment, sync status", async () => {
   assert(core.ticketsSlice.get().find((x) => x.liveId === ticket.liveId).comments.some((c) => c.body.includes("Console check comment")), "comment shown");
   await writes.liveTicketField(t1, "assignee", ctx.user.email);
   eq((await api.tickets.detail(ticket.liveId)).assignee, ctx.user.email, "ticket assignee");
+  await writes.liveTicketField(t1, "priority", "Highest");
+  eq((await api.tickets.detail(ticket.liveId)).priority, "critical", "priority saved (Highest = critical)");
+  eq(core.ticketsSlice.get().find((x) => x.liveId === ticket.liveId).priority, "Highest", "priority shown");
+  await writes.liveTicketField(t1, "organization", "Ericsson (OEM)");
+  const shared = await api.tickets.detail(ticket.liveId);
+  if ("organization" in shared) eq(shared.organization, "Ericsson", "shared with the partner organization");
+  else eq(shared.assignee, "Ericsson", "older backend: shared by assignee");
+  eq(core.ticketsSlice.get().find((x) => x.liveId === ticket.liveId).organization, "Ericsson (OEM)", "partner shown in the console's form");
+  ctx.ticketShared = true;
   // No real Jira / ServiceNow here: the backend must answer with a clear configuration error, not hang.
   const e1 = await rejects(writes.livePushTicket(t1, "jira"), /HTTP (400|502)/, "push to Jira without configuration");
   assert(e1.message.length > 20, "readable tracker error");
@@ -351,31 +436,46 @@ check("create a ticket, move it, comment, sync status", async () => {
 });
 
 /* ================================================================ exceptions */
-check("exception: request (pending) → approve → withdraw, then remove", async () => {
-  const v = core.vulnsSlice.get().find((x) => x.status !== "resolved" && (x.live.cves ?? []).length && x.live.score !== null);
+check("exception: request (pending) for exactly the chosen vulnerability → approve → withdraw, then remove", async () => {
+  // A CVE that several unified vulnerabilities share: the request must cover only the one picked.
+  const byCve = new Map();
+  for (const x of core.vulnsSlice.get()) for (const c of x.live.cves ?? []) byCve.set(c, [...(byCve.get(c) ?? []), x]);
+  const shared = [...byCve.values()].find((l) => l.length > 1 && l.some((x) => x.status !== "resolved" && x.live.score !== null && !x.live.exception));
+  const v = shared ? shared.find((x) => x.status !== "resolved" && x.live.score !== null && !x.live.exception) : core.vulnsSlice.get().find((x) => x.status !== "resolved" && x.live.score !== null && !x.live.exception);
   const before = v.live.score;
   const e = await writes.liveRequestException({ title: "[console check] exception", vulnIds: [v.id], justification: "Live adapter check", compensatingControl: "None", approver: ctx.user.email, expiresAt: new Date(Date.now() + 20 * 86400000).toISOString() }, ctx.user.email);
   const rec = sync.liveDataSlice.get().exceptions.find((r) => r.reference === e.id);
   eq(rec.status, "pending", "pending on the backend");
   eq(core.vulnsSlice.get() && remediation.exceptionsSlice.get().find((x) => x.id === e.id).status, "requested", "requested in the console");
   assert(remediation.exceptionsSlice.get().find((x) => x.id === e.id).vulnIds.includes(v.id), "covers the vulnerability");
+  eq((rec.scope.group_keys ?? []).join(), v.live.groupKey, "scoped to the vulnerability itself (group key)");
+  if (shared) {
+    const covered = remediation.exceptionsSlice.get().find((x) => x.id === e.id).vulnIds;
+    for (const o of shared) if (o.live.groupKey !== v.live.groupKey) assert(!covered.includes(o.id), `does not cover ${o.id}, which only shares the CVE`);
+  }
   await writes.liveDecideException(e.id, "approved", "ok");
   const rec2 = sync.liveDataSlice.get().exceptions.find((r) => r.reference === e.id);
   eq(rec2.status, "approved", "approved");
   assert(rec2.in_force, "in force");
   eq(remediation.exceptionsSlice.get().find((x) => x.id === e.id).status, "approved", "console approved");
+  await sync.loadVulns();
+  const ex = core.scoreAll(core.vulnsSlice.get(), core.assetsSlice.get(), core.riskSlice.get()).find((x) => x.id === v.id);
+  eq(ex.live.exception?.ref, e.id, "the vulnerability shows the exception in force");
+  eq(ex.score.prioritized, false, "an excepted vulnerability leaves the prioritized queue");
   await writes.liveExtendException(e.id, 10);
   const rec3 = sync.liveDataSlice.get().exceptions.find((r) => r.reference === e.id);
   assert(new Date(rec3.expires_at).getTime() > new Date(rec2.expires_at).getTime(), "extended");
   await writes.liveDecideException(e.id, "revoked");
   eq(sync.liveDataSlice.get().exceptions.find((r) => r.reference === e.id).status, "withdrawn", "withdrawn");
+  await sync.loadVulns();
+  eq(core.vulnsSlice.get().find((x) => x.id === v.id).live.exception, null, "no exception after the withdrawal");
   await api.exceptions.remove(rec.id);
   await sync.loadExceptions();
   assert(!remediation.exceptionsSlice.get().some((x) => x.id === e.id), "removed");
   void before;
 });
-check("exception request without CVE or name is refused clearly", async () => {
-  await rejects(writes.liveRequestException({ title: "x", vulnIds: [], justification: "", compensatingControl: "", approver: "", expiresAt: new Date(Date.now() + 86400000).toISOString() }, ""), /no CVE/, "empty scope");
+check("exception request with no vulnerability is refused clearly", async () => {
+  await rejects(writes.liveRequestException({ title: "x", vulnIds: [], justification: "", compensatingControl: "", approver: "", expiresAt: new Date(Date.now() + 86400000).toISOString() }, ""), /at least one vulnerability/, "empty scope");
 });
 
 /* ================================================================ compensating controls */
@@ -442,6 +542,143 @@ check("re-prioritize run on the backend finishes and keeps scores 0-100", async 
   assert(core.vulnsSlice.get().every((v) => v.live.score === null || (v.live.score >= 0 && v.live.score <= 100)), "scores 0-100");
 });
 
+/* ================================================================ every screen renders on live data (server-side render) */
+const React = req("react");
+const { renderToString } = req("react-dom/server");
+const appMod = await load("/src/app/App.tsx");
+const liveUi = await load("/src/app/live/ui.tsx");
+const gate = await load("/src/app/live/LiveGate.tsx");
+const portalMod = await load("/src/app/live/Portal.tsx");
+const kit = await load("/src/app/ui/kit.tsx");
+const h = React.createElement;
+/** "/a/b?x=1&y=2" → the console's hash route "#a--b---x-is-1-and-y-is-2" (inverse of hashToPath). */
+function toHash(p) {
+  const [pathPart, q] = p.split("?");
+  const segs = pathPart.replace(/^\//, "").split("/").filter(Boolean).join("--");
+  return segs || q ? `#${segs}${q ? `---${q.split("&").map((kv) => kv.replace("=", "-is-")).join("-and-")}` : ""}` : "";
+}
+/** Render one element, failing on a thrown error or a React error logged while rendering. */
+function render(el) {
+  const errors = [];
+  const orig = console.error;
+  console.error = (...a) => { const m = a.map(String).join(" "); if (!/useLayoutEffect does nothing on the server/.test(m)) errors.push(m.slice(0, 300)); };
+  // React separates adjacent text nodes with <!-- --> in server output; drop them so text can be matched.
+  try { const html = renderToString(el).replace(/<!-- -->/g, ""); return { html, errors }; } finally { console.error = orig; }
+}
+function routePaths() {
+  const v = core.vulnsSlice.get().find((x) => x.assetIds.length > 0 && x.status !== "resolved");
+  const a = core.assetsSlice.get().find((x) => x.hypervisorId) ?? core.assetsSlice.get()[0];
+  const t = core.ticketsSlice.get()[0];
+  const lob = core.lobsSlice.get()[0];
+  const first = (mod, slice) => mod[slice]?.get()?.[0]?.id ?? "unknown";
+  return [
+    "/", "/search",
+    ...["", "?tab=vulnerabilities", "?tab=unified", "?tab=prioritized", "?tab=remediation", "?tab=trends"].map((q) => `/vulnerabilities${q}`),
+    "/vulnerabilities/imports", `/vulnerabilities/${v.id}`, "/vulnerabilities/not-a-vulnerability",
+    "/remediation", "/remediation/tickets", `/remediation/tickets/${t.id}`, "/remediation/tickets/TKT-NOPE", "/remediation/exceptions", "/remediation/deadlines",
+    "/remediation/cases", "/remediation/cases/unknown", "/remediation/portal",
+    "/assets", "/assets/devices", `/assets/devices?id=${a.id}`, "/assets/identities", "/assets/vulnerabilities", `/assets/vulnerabilities?vuln=${v.id}`, "/assets/sbom", "/assets/smart-classes",
+    `/assets/smart-classes/${first(assetsData, "smartClassesSlice")}`,
+    "/lobs", ...["overview", "vulnerabilities", "assets", "contacts", "uploads", "mapping"].map((tb) => `/lobs/${lob.id}?tab=${tb}`), "/lobs/unknown",
+    ...["", "/risk", "/sla", "/sop-rules", "/node-types", "/node-criticality", "/jira", "/users", "/contacts", "/contact-types", "/email-log", "/email-templates",
+      "/notification-center", "/notifications", "/ownership", "/template-fields", "/unified-rules"].map((x) => `/configure${x}`),
+    "/integrations", `/integrations/${first(platformData, "integrationsSlice")}`, "/compliance", `/compliance/${first(platformData, "frameworksSlice")}`,
+    "/attack-surface", "/alerts", "/alerts/rules", "/ai-asm", "/onboarding",
+    "/insights", `/insights/${first(insightsData, "dashboardsSlice")}`,
+    "/inventory", "/inventory/nodes", `/inventory/nodes/${first(inventoryData, "inventoryNodesSlice")}`, "/inventory/ip-plan", "/inventory/knowledge", "/inventory/lifecycle", "/inventory/reconciliation", "/inventory/uploads",
+    "/easm", ...["alerts", "certificates", "changes", "domains", "explore", "findings", "hosts", "policies", "reports", "scanners", "scans", "scope", "services", "settings", "validation", "web"].map((x) => `/easm/${x}`),
+  ];
+}
+const assetsData = await load("/src/app/data/assets.ts");
+const platformData = await load("/src/app/data/platform.ts");
+const insightsData = await load("/src/app/data/insights.ts");
+const inventoryData = await load("/src/app/data/inventory.ts");
+function renderRoute(p, session) {
+  location.hash = toHash(p);
+  return render(h(liveUi.LiveSessionCtx.Provider, { value: session }, h(appMod.ConsoleRoutes)));
+}
+/** Wait for background reloads started by earlier writes to settle. */
+async function settled(maxMs = 60000) {
+  const t0 = Date.now();
+  while (Object.values(sync.liveStatusSlice.get()).some((x) => x.state === "loading") && Date.now() - t0 < maxMs) await new Promise((r) => setTimeout(r, 200));
+}
+check("every console route renders on live data (SSR), with its live / local-only state", async () => {
+  await settled();
+  const session = { user: ctx.user, authEnabled: true, signOut() {}, refresh() {} };
+  const bad = [];
+  const paths = routePaths();
+  for (const p of paths) {
+    let r;
+    try { r = renderRoute(p, session); } catch (e) { bad.push(`${p}: threw ${e.message.split("\n")[0]}`); continue; }
+    if (r.errors.length) bad.push(`${p}: ${r.errors[0]}`);
+    if (r.html.length < 400) bad.push(`${p}: almost empty (${r.html.length} chars)`);
+    const cover = liveUi.coverageOf(p.split("?")[0]);
+    if ("local" in cover || /tab=(contacts|uploads|mapping)/.test(p)) { if (!r.html.includes("Local only")) bad.push(`${p}: local screen without the "Local only" label`); }
+    else {
+      if (r.html.includes("Could not load")) bad.push(`${p}: shows a load error`);
+      if (r.html.includes("from the backend…")) bad.push(`${p}: still loading after loadAll`);
+      if (r.html.includes("Local only") && /^\/(vulnerabilities|remediation\/tickets)$/.test(p)) bad.push(`${p}: live screen labelled local only`);
+    }
+    if (/^\/vulnerabilities\/(?!imports|not-a)/.test(p)) {
+      const v = core.vulnsSlice.get().find((x) => p.endsWith(x.id));
+      if (!r.html.includes(v.title.slice(0, 30).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#x27;"))) bad.push(`${p}: title not shown`);
+      if (!r.html.includes("/100")) bad.push(`${p}: no 0-100 score`);
+    }
+  }
+  assert(!bad.length, `${bad.length} of ${paths.length} routes failed:\n       ${bad.join("\n       ")}`);
+  ctx.routes = paths.length;
+  ctx.summary = `${core.vulnsSlice.get().length} vulnerabilities, ${core.assetsSlice.get().length} assets, ${core.findingsSlice.get().length} findings, ${core.ticketsSlice.get().length} tickets`;
+});
+check("load, error (with the server's text) and empty states show on live screens", () => {
+  const session = { user: ctx.user, authEnabled: true, signOut() {}, refresh() {} };
+  const keep = sync.liveStatusSlice.get();
+  try {
+    sync.liveStatusSlice.set({ ...keep, vulns: { state: "error", error: "HTTP 503 from /api/vulnerabilities: database unavailable" } });
+    let r = renderRoute("/vulnerabilities", session);
+    assert(r.html.includes("Could not load") && r.html.includes("database unavailable") && r.html.includes("Retry"), "error banner with the server's message and a retry");
+    sync.liveStatusSlice.set({ ...keep, tickets: { state: "loading" } });
+    r = renderRoute("/remediation/tickets", session);
+    assert(r.html.includes("Loading tickets from the backend"), "loading banner");
+    sync.liveStatusSlice.set({ ...keep, tickets: { state: "ready", total: 0 } });
+    r = renderRoute("/remediation/tickets", session);
+    assert(r.html.includes("No tickets yet."), "empty state");
+    sync.liveStatusSlice.set({ ...keep, vulns: { state: "ready", total: 0 } });
+    r = renderRoute("/vulnerabilities", session);
+    assert(r.html.includes("No vulnerabilities yet.") && r.html.includes("Scan imports"), "empty queue points at scan imports");
+  } finally { sync.liveStatusSlice.set(keep); }
+});
+check("the shell shows the signed-in user, role and LOB scope", () => {
+  const analyst = { id: "x", email: "analyst@example.invalid", name: "Ana Lyst", role: "analyst", lob_scope: ["Core Network", "Radio Access"], organization: null, external: false, auth_source: "local", is_active: true, must_change_password: false };
+  sync.applyUser(analyst);
+  try {
+    const { html } = renderRoute("/", { user: analyst, authEnabled: true, signOut() {}, refresh() {} });
+    assert(html.includes("Account: Ana Lyst, Analyst, LOB scope Core Network, Radio Access"), "account button names the user, role and LOB scope");
+  } finally { sync.applyUser(ctx.user); }
+  const { html } = renderRoute("/", { user: ctx.user, authEnabled: true, signOut() {}, refresh() {} });
+  assert(html.includes(`Account: ${ctx.user.name}, Admin, all lines of business`), "admin account button");
+});
+check("sign-in screens render: first-run setup, local / AD sign-in, forced password change, session ended", () => {
+  const wrap = (el) => render(h(kit.ToastProvider, null, el));
+  const noop = () => {};
+  const setup = wrap(h(gate.SetupScreen, { onDone: noop }));
+  assert(setup.html.includes("Create the admin account") && !setup.errors.length, "setup screen");
+  const login = wrap(h(gate.LoginScreen, { ldap: true, onDone: noop, note: "Your session ended. Sign in again." }));
+  assert(login.html.includes("Active Directory") && login.html.includes("Your session ended") && !login.errors.length, "sign-in with AD and the 401 note");
+  const local = wrap(h(gate.LoginScreen, { ldap: false, onDone: noop }));
+  assert(!local.html.includes("Active Directory"), "no AD switch when LDAP is off");
+  const pwd = wrap(h(gate.PasswordScreen, { onDone: noop }));
+  assert(pwd.html.includes("Set your password") && !pwd.errors.length, "forced password change");
+  const checking = render(h(gate.LiveGate, { console: () => h("div", null, "CONSOLE"), portal: () => h("div", null, "PORTAL") }));
+  assert(checking.html.includes("Connecting to") && !checking.html.includes("CONSOLE"), "nothing of the console before the backend answered");
+});
+check("partner portal renders for an OEM user (and nothing of the console)", () => {
+  const partner = { id: "p", email: "p@ericsson.example", name: "Partner", role: "oem", organization: "Ericsson", lob_scope: [], external: true, auth_source: "local", is_active: true, must_change_password: false };
+  const { html, errors } = render(h(liveUi.LiveSessionCtx.Provider, { value: { user: partner, authEnabled: true, signOut() {}, refresh() {} } }, h(kit.ToastProvider, null, h(portalMod.LivePortal))));
+  assert(!errors.length, errors[0]);
+  assert(html.includes("Ericsson") || html.includes("Partner"), "partner identity shown");
+  assert(!html.includes("Vulnerabilities</a>"), "no console navigation");
+});
+
 /* ================================================================ users: forced password change, partner portal */
 async function upsertUser(email, role, organization) {
   const temp = pw();
@@ -483,6 +720,7 @@ check("OEM partner sees the portal only", async () => {
     eq(s.user.external, true, "external user → partner portal");
     const t = await api.portal.tickets();
     eq(t.organization, "Ericsson", "own organization");
+    if (ctx.ticketShared) assert(t.items.some((x) => x.id === ctx.ticket.liveId), "the ticket the console shared with Ericsson is on Ericsson's portal");
     await rejects(api.vulns.list({}, 1, 0), /HTTP 403/, "no access to the console API");
     if (t.items[0]) {
       const d = await api.portal.ticket(t.items[0].id);
@@ -505,18 +743,78 @@ check("401 drops the token and signs out", async () => {
   eq(store["tsuvm.live.token"], undefined, "token removed from storage");
   platform.setBackendToken(keep);
 });
-check("ticket from the check moved to verified-ready state", async () => {
-  // Leave the check's ticket closed so it does not sit in anyone's queue.
-  const t = core.ticketsSlice.get().find((x) => x.liveId === ctx.ticket?.liveId);
-  if (t) await api.tickets.update(t.liveId, { status: "verified", comment: "Closed by the console live check" }).catch(() => {});
+check("tickets from the check are deleted (or closed on backends without delete)", async () => {
+  const mine = (await api.tickets.list({ search: "[console check]" })).items.filter((x) => x.title.startsWith("[console check]"));
+  for (const x of mine) {
+    try {
+      await writes.liveDeleteTicket(core.ticketsSlice.get().find((t) => t.liveId === x.id) ?? { liveId: x.id, vulnIds: [] });
+    } catch (e) {
+      if (!(e instanceof api.LiveError) || ![404, 405].includes(e.status)) throw e;
+      // No delete route: leave it closed so it does not sit in anyone's queue.
+      await api.tickets.update(x.id, { status: "verified", comment: "Closed by the console live check" }).catch(() => {});
+    }
+  }
+  const left = (await api.tickets.list({ search: "[console check]" })).items.filter((x) => x.title.startsWith("[console check]") && x.status !== "verified");
+  eq(left.length, 0, "no open check ticket left");
+});
+
+check("LOB-scoped analyst: loads without errors and sees only their lines of business", async () => {
+  const email = "console-analyst-check@telecomsec.local";
+  const scope = ["Core Network"];
+  const temp = pw();
+  const users = await api.auth.users();
+  const u0 = users.find((x) => x.email === email);
+  if (u0) await api.call("PATCH", `/api/users/${u0.id}`, { body: { password: temp, is_active: true, role: "analyst", lob_scope: scope } });
+  else await api.call("POST", "/api/users", { body: { email, name: "Console analyst check", role: "analyst", lob_scope: scope, password: temp } });
+  const admin = platform.getBackendToken();
+  try {
+    platform.setBackendToken((await api.auth.login({ email, password: temp, method: "local" })).token);
+    await api.auth.changePassword({ new_password: pw() });
+    const s = await api.auth.status();
+    sync.clearLive();
+    sync.applyUser(s.user);
+    eq(core.sessionSlice.get().lobScope.join(), scope.join(), "session LOB scope");
+    await sync.loadAll();
+    const st = sync.liveStatusSlice.get();
+    const bad = Object.entries(st).filter(([, x]) => x.state !== "ready");
+    assert(!bad.length, `not ready for an analyst: ${bad.map(([k, x]) => `${k}=${x.state} ${x.error ?? ""}`).join("; ")}`);
+    eq(core.lobsSlice.get().map((l) => l.name).join(), scope.join(), "only the scoped LOB is listed");
+    assert(core.vulnsSlice.get().length > 0 && core.vulnsSlice.get().every((v) => scope.includes(v.lob)), "only scoped vulnerabilities");
+    assert(core.assetsSlice.get().length > 0 && core.assetsSlice.get().every((a) => scope.includes(a.lob)), "only scoped assets");
+    eq(core.usersSlice.get().length, 0, "user management is not loaded for an analyst");
+    const counts = sync.liveDataSlice.get().counts;
+    eq(core.vulnsSlice.get().filter((v) => v.status !== "resolved").length, counts.unresolved, "scoped counts match");
+    const session = { user: s.user, authEnabled: true, signOut() {}, refresh() {} };
+    for (const p of ["/", "/vulnerabilities?tab=prioritized", "/assets/devices", "/lobs", "/remediation/tickets", "/remediation/exceptions", "/configure/risk"]) {
+      const r = renderRoute(p, session);
+      assert(!r.errors.length && !r.html.includes("Could not load"), `${p} renders for the analyst`);
+    }
+  } finally {
+    platform.setBackendToken(admin);
+    const u = (await api.auth.users()).find((x) => x.email === email);
+    if (u) await api.call("PATCH", `/api/users/${u.id}`, { body: { is_active: false } });
+  }
+});
+check("with no backend configured the console is the demo again (seeded data, no sign-in)", () => {
+  platform.backendSlice.set({ baseUrl: "", timeoutSec: 15, forceDemo: true });
+  eq(sync.initMode(), false, "demo mode");
+  eq(store_.isLiveMode(), false, "store demo mode");
+  assert(core.vulnsSlice.get().length > 100 && !core.vulnsSlice.get().some((v) => v.live), "seeded demo vulnerabilities, no backend fields");
+  const { html, errors } = renderRoute("/vulnerabilities?tab=prioritized", null);
+  assert(!errors.length, errors[0]);
+  assert(!html.includes("Local only") && !html.includes("from the backend"), "no live-mode banners in the demo");
+  const home = render(h(appMod.ConsoleApp));
+  assert(!home.html.includes("Sign in") && !home.html.includes("Connecting to"), "no sign-in in the demo");
 });
 
 /* ---------------------------------------------------------------- run */
-for (const [name, fn] of checks) {
+// LIVE_ONLY=<regex> runs the sign-in and load checks plus the matching ones (for iterating on one area).
+const only = process.env.LIVE_ONLY ? new RegExp(process.env.LIVE_ONLY, "i") : null;
+for (const [name, fn] of checks.filter(([n], i) => !only || i < 5 || only.test(n))) {
   const t0 = Date.now();
   try { await fn(); passed++; console.log(`  ok   ${name} (${Date.now() - t0} ms)`); }
   catch (e) { failures.push([name, e]); console.log(`  FAIL ${name}\n       ${e.message}`); }
 }
-console.log(`\n${passed} passed, ${failures.length} failed · full load ${ctx.loadMs ?? "?"} ms · ${core.vulnsSlice.get().length} vulnerabilities, ${core.assetsSlice.get().length} assets, ${core.findingsSlice.get().length} findings, ${core.ticketsSlice.get().length} tickets`);
+console.log(`\n${passed} passed, ${failures.length} failed · full load ${ctx.loadMs ?? "?"} ms · ${ctx.routes ?? 0} routes rendered · ${ctx.summary ?? ""}`);
 await server.close();
 process.exit(failures.length ? 1 : 0);

@@ -12,8 +12,9 @@ import type {
 } from "../data/core";
 import type { RiskException, ExceptionStatus } from "../data/remediation";
 import type {
-  AssetSummary, AuthUser, LineOfBusiness, RiskExceptionRecord, UniqueVulnerability, UniqueVulnerabilityDetail, ApiTicket, ApiTicketDetail, ApiTicketStatus,
+  AssetSummary, AuthUser, LiveLob, LiveRowExtras, RiskExceptionRecord, UniqueVulnerability, UniqueVulnerabilityDetail, ApiTicket, ApiTicketDetail, ApiTicketStatus, ApiTicketPriority,
 } from "./api";
+import { PARTNER_ORGS } from "../data/remediation";
 
 const SEV: Record<string, Severity> = { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Low", informational: "Low" };
 export const severityOf = (s?: string | null): Severity => SEV[(s ?? "").toLowerCase()] ?? "Low";
@@ -21,8 +22,13 @@ export const severityOf = (s?: string | null): Severity => SEV[(s ?? "").toLower
 const LOB_COLORS = ["#0f766e", "#6d5ce7", "#2563eb", "#ea580c", "#db2777", "#16a34a", "#b45309", "#0891b2", "#7c3aed", "#be123c"];
 
 /* ------------------------------------------------------------------ LOBs */
-export function mapLob(l: LineOfBusiness, i: number): Lob {
-  return { id: l.id, name: l.name, description: l.description ?? "", owner: "", createdAt: l.created_at, color: LOB_COLORS[i % LOB_COLORS.length] };
+export function mapLob(l: LiveLob, i: number, prev?: Lob): Lob {
+  return {
+    id: l.id, name: l.name, description: l.description ?? "", owner: l.owner_email ?? prev?.owner ?? "",
+    tenableRepository: l.tenable_repository ?? prev?.tenableRepository, createdAt: l.created_at,
+    // The backend keeps no colour: keep the one picked in this browser, else a palette colour.
+    color: prev?.color ?? LOB_COLORS[i % LOB_COLORS.length],
+  };
 }
 
 /* ------------------------------------------------------------------ users */
@@ -74,7 +80,7 @@ function exceptionOf(g: UniqueVulnerability, prev?: Vulnerability): LiveVulnInfo
   return { ref: x.exception_ref, expiresAt: x.exception_expires_at ?? null, approver: prev?.live?.exception?.approver ?? null };
 }
 
-export function mapVuln(g: UniqueVulnerability | UniqueVulnerabilityDetail, prev?: Vulnerability): Vulnerability {
+export function mapVuln(g: (UniqueVulnerability | UniqueVulnerabilityDetail) & LiveRowExtras, prev?: Vulnerability): Vulnerability {
   const d = g as UniqueVulnerabilityDetail;
   const cvss = g.max_cvss_v3 ?? g.max_cvss_v2 ?? 0;
   const hostsLoaded = Array.isArray(d.hosts);
@@ -101,7 +107,8 @@ export function mapVuln(g: UniqueVulnerability | UniqueVulnerabilityDetail, prev
     cwe: g.cwe_ids?.[0] ?? "",
     severity: severityOf(g.max_severity),
     sources: sourcesOf(g.sources),
-    assetIds: hostsLoaded ? d.hosts.map((h) => h.id) : prev?.assetIds ?? [],
+    // Hosts: the detail's list, else the list row's host_ids (newer backends), else what was loaded before.
+    assetIds: hostsLoaded ? d.hosts.map((h) => h.id) : Array.isArray(g.host_ids) ? g.host_ids : prev?.assetIds ?? [],
     findingsCount: g.finding_count ?? g.host_count ?? 0,
     firstSeen: g.first_seen_at,
     lastSeen: g.last_seen_at,
@@ -118,8 +125,11 @@ export function mapVuln(g: UniqueVulnerability | UniqueVulnerabilityDetail, prev
       score: g.risk_score, bucket: g.priority_bucket, source: g.priority_source, rationale: g.priority_rationale,
       nodeType: g.node_type, owner: g.owner, hostCount: g.host_count, solutionStatus: g.solution_status,
       breakdown: keepPrev ? prev!.live!.breakdown : bdIn, exploitSources: g.exploit_sources ?? [],
-      groupKey: g.group_key, cves: g.cve_list ?? [], hostsLoaded: hostsLoaded || (keepPrev && !!prev?.live?.hostsLoaded),
+      groupKey: g.group_key, cves: g.cve_list ?? [],
+      // The detail (occurrences, description) stays valid until a scan touches the vulnerability.
+      hostsLoaded: hostsLoaded || (!!prev?.live?.hostsLoaded && prev.lastSeen === g.last_seen_at && prev.live.hostCount === g.host_count && (keepPrev || Array.isArray(bdIn.contributions))),
       exception: exceptionOf(g, prev),
+      userTags: Array.isArray(g.user_tags) ? g.user_tags : prev?.live?.userTags,
     },
   };
 }
@@ -231,6 +241,15 @@ export const TICKET_TO_API: Record<TicketStatus, ApiTicketStatus> = {
 };
 export const LIVE_WORKFLOWS = { internal: "wf-live-internal", jira: "wf-live-jira", servicenow: "wf-live-snow" } as const;
 const PRIO: Record<string, Ticket["priority"]> = { critical: "Highest", high: "High", medium: "Medium", low: "Low" };
+export const PRIO_TO_API: Record<Ticket["priority"], ApiTicketPriority> = { Highest: "critical", High: "high", Medium: "medium", Low: "low" };
+/** "Ericsson (OEM)" → "Ericsson": the backend keys partner sharing on the organization name. */
+export const orgName = (o?: string | null) => (o ?? "").replace(/\s*\((OEM|MSP)\)$/, "").trim();
+/** The backend's organization name in the console's form ("Ericsson" → "Ericsson (OEM)" when it is a known partner). */
+export function consoleOrg(o?: string | null): string | undefined {
+  const n = orgName(o);
+  if (!n) return undefined;
+  return PARTNER_ORGS.find((x) => orgName(x).toLowerCase() === n.toLowerCase()) ?? n;
+}
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
 export function mapTicket(t: ApiTicket | ApiTicketDetail, prev?: Ticket): Ticket {
@@ -252,6 +271,8 @@ export function mapTicket(t: ApiTicket | ApiTicketDetail, prev?: Ticket): Ticket
     resolution: t.status === "verified" ? "Verified" : t.status === "resolved" ? "Fixed, awaiting rescan" : undefined,
     priority: PRIO[(t.priority ?? "").toLowerCase()] ?? "Medium",
     assignee: t.assignee ?? undefined,
+    // Newer backends store the partner organization; older ones shared a ticket by making the organization its assignee.
+    organization: "organization" in t ? consoleOrg(t.organization) : prev?.organization ?? (t.assignee && !t.assignee.includes("@") && PARTNER_ORGS.some((x) => orgName(x).toLowerCase() === t.assignee!.toLowerCase()) ? consoleOrg(t.assignee) : undefined),
     reporter: prev?.reporter ?? "system",
     vulnIds: Array.isArray(d.vulnerability_items) ? d.vulnerability_items.map((v) => v.id) : prev?.vulnIds ?? [],
     assetIds: prev?.assetIds ?? [],

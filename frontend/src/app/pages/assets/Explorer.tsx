@@ -12,6 +12,7 @@ import { chipValues, PROP_BY_KEY, PROPS, relationshipGraph, resolveProp, sharedI
 import { columnsFor, csvRows, headerFor, HostType, renderCell } from "./cells";
 import { RelationshipGraph } from "./Graph";
 import { termToText } from "./query";
+import { isLive, liveSaveAssets } from "../../live/writes";
 
 export type ExplorerView = "all" | "devices" | "identities" | "vulnerabilities";
 
@@ -192,9 +193,11 @@ export function Explorer({ view }: { view: ExplorerView }) {
     onCopy: async () => { const ok = await copyText(toCsv(csvRows(rows, shownKeys))); toast(ok ? `Copied ${rows.length} rows as CSV` : "Clipboard is blocked here", ok ? "copy" : "alert"); },
   };
   const selRows = rows.filter((r) => selected.includes(r.id));
-  const patchAssets = (fn: (a: ReturnType<typeof assetsSlice.get>[number]) => typeof a) => {
+  const patchAssets = (fn: (a: ReturnType<typeof assetsSlice.get>[number]) => typeof a, live?: Parameters<typeof liveSaveAssets>[1]) => {
     const ids = new Set(selected);
     assetsSlice.set((list) => list.map((a) => (ids.has(a.id) ? fn(a) : a)));
+    // Live mode: fields the backend stores are saved there (it rescores the vulnerabilities on those hosts).
+    if (live && isLive()) void liveSaveAssets([...ids], live);
   };
 
   return (
@@ -238,7 +241,7 @@ export function Explorer({ view }: { view: ExplorerView }) {
             <Popover align="right" width={260} trigger={({ toggle }) => <button className="btn sm" onClick={toggle}><Icon name="users" size={14} /> Set owner org unit</button>}>
               {(close) => ous.map((o) => (
                 <button key={o.id} className="menu-item" onClick={() => {
-                  patchAssets((a) => ({ ...a, ou: o.id, owner: o.ownerEmail ?? a.owner }));
+                  patchAssets((a) => ({ ...a, ou: o.id, owner: o.ownerEmail ?? a.owner }), o.ownerEmail ? { owner: o.ownerEmail } : undefined);
                   logActivity(`set the owner org unit of ${selected.length} assets to ${o.name}`);
                   toast(`${selected.length} assets now owned by ${o.name}`); close();
                 }}><span className="grow">{o.name}</span><span className="faint small">{o.type}</span></button>
@@ -248,7 +251,7 @@ export function Explorer({ view }: { view: ExplorerView }) {
           {view !== "vulnerabilities" && (
             <Popover align="right" width={220} trigger={({ toggle }) => <button className="btn sm" onClick={toggle}><Icon name="target" size={14} /> Set criticality</button>}>
               {(close) => [5, 4, 3, 2, 1].map((c) => (
-                <button key={c} className="menu-item" onClick={() => { patchAssets((a) => ({ ...a, criticality: c as 1 | 2 | 3 | 4 | 5 })); toast(`Criticality set to ${c} on ${selected.length} assets`); close(); }}>{CRIT_LABEL[String(c)]}</button>
+                <button key={c} className="menu-item" onClick={() => { patchAssets((a) => ({ ...a, criticality: c as 1 | 2 | 3 | 4 | 5 }), { criticality: c as 1 | 2 | 3 | 4 | 5 }); toast(`Criticality set to ${c} on ${selected.length} assets`); close(); }}>{CRIT_LABEL[String(c)]}</button>
               ))}
             </Popover>
           )}

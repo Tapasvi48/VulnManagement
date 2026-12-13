@@ -35,7 +35,8 @@ def worst_priority(groups: list[VulnerabilityGroup]) -> str | None:
 
 
 def create(db: Session, group_ids: list, title: str, assignee: str | None = None,
-           due_date: date | None = None, notes: str | None = None, external_ref: str | None = None) -> Ticket:
+           due_date: date | None = None, notes: str | None = None, external_ref: str | None = None,
+           organization: str | None = None) -> Ticket:
     groups = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.id.in_(group_ids)).all()
     if not groups:
         raise ValueError("No vulnerabilities to put on the ticket")
@@ -48,6 +49,7 @@ def create(db: Session, group_ids: list, title: str, assignee: str | None = None
     number = (db.query(func.max(Ticket.number)).scalar() or 0) + 1
     ticket = Ticket(number=number, title=title.strip()[:300] or groups[0].vulnerability_name[:300],
                     status="open", priority=priority, assignee=(assignee or "").strip() or None,
+                    organization=(organization or "").strip()[:255] or None,
                     due_date=due_date, lob=lobs.pop() if len(lobs) == 1 else None,
                     notes=(notes or "").strip() or None, external_ref=(external_ref or "").strip() or None)
     db.add(ticket)

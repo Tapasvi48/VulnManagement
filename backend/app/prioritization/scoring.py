@@ -482,8 +482,9 @@ def bucket_band(bucket: str, thresholds: dict[str, float]) -> tuple[float, float
 def place_in_bucket(score: float, bucket: str, thresholds: dict[str, float]) -> float:
     """A score moved into `bucket` by the exploit floor or an SOP rule, placed inside the
     bucket's band so the score agrees with the bucket. Moved up, it lands in the band's lowest
-    quarter; moved down, in its highest quarter - so a floored finding never outranks one that
-    earned the bucket on its own, and findings moved the same way keep their relative order."""
+    quarter; moved down, in its highest quarter - so a floored finding ranks below the findings
+    that earned the bucket well (only one that barely earned it, inside that same quarter, can sit
+    under it), and findings moved the same way keep their relative order."""
     lo, hi = bucket_band(bucket, thresholds)
     hi_open = hi - 0.01 if bucket != "critical" else hi
     quarter = (hi_open - lo) * 0.25

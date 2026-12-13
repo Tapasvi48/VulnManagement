@@ -2,7 +2,7 @@
 import { isLive, liveDeleteLob, liveSaveLob } from "../../live/writes";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { assetsSlice, lobsSlice, logActivity, personName, PEOPLE, riskPct, ticketsSlice, useScoredVulns, vulnsSlice, type Lob, type ScoredVuln, type Severity } from "../../data/core";
+import { assetsSlice, lobsSlice, sessionSlice, usersSlice, logActivity, personName, PEOPLE, riskPct, ticketsSlice, useScoredVulns, vulnsSlice, type Lob, type ScoredVuln, type Severity } from "../../data/core";
 import { slaSlice } from "../../data/governance";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
@@ -188,16 +188,23 @@ export function LobModal({ initial, onClose, onCreated }: { initial?: Lob; onClo
   const toast = useToast();
   const [name, setName] = useState(initial?.name ?? "");
   const [description, setDescription] = useState(initial?.description ?? "");
-  const [owner, setOwner] = useState<string>(initial?.owner ?? PEOPLE[0][1]);
+  const live = isLive();
+  const users = usersSlice.use();
+  const me = sessionSlice.use();
+  const [owner, setOwner] = useState<string>(initial?.owner ?? (live ? me.userEmail : PEOPLE[0][1]));
+  // Live: the backend's users (admins see them all) plus the signed-in user and the current owner.
+  const ownerOptions = live
+    ? [...new Map([...users.filter((u) => u.active !== false && u.role !== "oem" && u.role !== "msp").map((u) => [u.email, u.name] as const), [me.userEmail, me.userName || me.userEmail] as const, ...(owner ? [[owner, owner] as const] : [])].filter(([e]) => !!e)).entries()].map(([e, n]) => ({ value: e, label: n }))
+    : PEOPLE.map(([n, e]) => ({ value: e, label: n }));
   const [color, setColor] = useState(initial?.color ?? PALETTE[lobs.length % PALETTE.length]);
   const [repo, setRepo] = useState(initial?.tenableRepository ?? "");
   const clash = lobs.some((l) => l.name.toLowerCase() === name.trim().toLowerCase() && l.id !== initial?.id);
   const save = () => {
     const n = name.trim();
     if (isLive()) {
-      // The backend keeps name and description; owner, colour and Tenable repository stay in this browser.
-      void liveSaveLob({ name: n, description: description.trim() }, initial?.id).then((l) => {
-        lobsSlice.set((list) => list.map((x) => (x.id === l.id ? { ...x, owner, color, tenableRepository: repo.trim() || undefined } : x)));
+      // The backend keeps name, description, owner and Tenable repository; the colour stays in this browser.
+      void liveSaveLob({ name: n, description: description.trim(), owner_email: owner || null, tenable_repository: repo.trim() || null }, initial?.id).then((l) => {
+        lobsSlice.set((list) => list.map((x) => (x.id === l.id ? { ...x, owner: l.owner_email ?? owner, color, tenableRepository: l.tenable_repository ?? (repo.trim() || undefined) } : x)));
         toast(initial ? `${n} saved` : `${n} created. Upload a scan to populate it.`);
         onClose(); if (!initial) onCreated?.(l.id);
       }, (e) => toast(`${n} not saved: ${e instanceof Error ? e.message : String(e)}`, "alert"));
@@ -230,7 +237,7 @@ export function LobModal({ initial, onClose, onCreated }: { initial?: Lob; onClo
       </Field>
       <Field label="Description"><textarea className="textarea" style={{ minHeight: 70 }} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="Systems and services this line of business covers" /></Field>
       <div className="grid g2">
-        <Field label="Owner"><Select className="as-select" value={owner} onChange={setOwner} options={PEOPLE.map(([n, e]) => ({ value: e, label: n }))} /></Field>
+        <Field label="Owner"><Select className="as-select" value={owner} onChange={setOwner} options={ownerOptions} /></Field>
         <Field label="Tenable repository" hint="Optional: scans from this repository land here"><input className="input" value={repo} onChange={(e) => setRepo(e.target.value)} placeholder="e.g. core-repo" /></Field>
       </div>
       <Field label="Color"><div className="row" style={{ gap: 6 }}>{PALETTE.map((c) => <button key={c} type="button" className="as-swatch" aria-label={`Color ${c}`} style={{ background: c, outline: c === color ? "2px solid var(--ink)" : undefined }} onClick={() => setColor(c)} />)}</div></Field>

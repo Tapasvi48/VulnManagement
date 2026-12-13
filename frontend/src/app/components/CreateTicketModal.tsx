@@ -77,8 +77,8 @@ export function CreateTicketModal(p: CreateTicketProps) {
   const submitLive = async () => {
     setBusy(true); setError("");
     try {
-      // The backend shares a ticket with a partner by making the partner's organization its assignee.
-      const { ticket, externalError } = await liveCreateTicket({ workflowId, title, descriptionHtml: html, assignee: org ? orgName : assignee || undefined, organization: org || undefined, caseId: prefill.caseId, vulnIds: prefill.vulnIds, assetIds: prefill.assetIds });
+      // The backend shares the ticket with the partner organization on its portal (older backends: by assignee).
+      const { ticket, externalError } = await liveCreateTicket({ workflowId, title, descriptionHtml: html, assignee: assignee || undefined, organization: org || undefined, caseId: prefill.caseId, vulnIds: prefill.vulnIds, assetIds: prefill.assetIds });
       if (externalError) toast(`${ticket.id} created, but not in ${workflows.find((w) => w.id === workflowId)?.system ?? "the tracker"}: ${externalError}`, "alert");
       else toast(`${ticket.id} created${ticket.externalRef ? ` as ${ticket.externalRef}` : ""}${org ? ` and shared with ${orgName}` : ""}`, "ticket");
       onCreated?.(ticket);
@@ -130,7 +130,7 @@ export function CreateTicketModal(p: CreateTicketProps) {
           </select>
         </div>
       </div>
-      {org && <div className="faint xs row" style={{ marginTop: -8, gap: 6, alignItems: "flex-start", flexWrap: "nowrap" }}><BrandIcon name={org.replace(/\s*\((OEM|MSP)\)$/, "")} size={14} /><span>{org} will see this ticket, its vulnerabilities and affected assets in the partner portal, and can report progress and vendor status.{live ? ` The ticket is assigned to ${orgName}.` : ""}</span></div>}
+      {org && <div className="faint xs row" style={{ marginTop: -8, gap: 6, alignItems: "flex-start", flexWrap: "nowrap" }}><BrandIcon name={org.replace(/\s*\((OEM|MSP)\)$/, "")} size={14} /><span>{org} will see this ticket, its vulnerabilities and affected assets in the partner portal, and can report progress and vendor status.</span></div>}
     </Modal>
   );
 }

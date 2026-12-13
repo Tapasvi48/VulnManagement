@@ -146,7 +146,7 @@ export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: bo
         <span className="lv-score-num" style={{ color: score === null ? "var(--ink-3)" : tone(score / 100) }}>{score === null ? "—" : Math.round(score)}<small>/100</small></span>
         <span className={cx("badge", v.score.prioritized ? "tone-crit" : "tone-neutral")}>{score === null ? "Not scored yet" : v.score.prioritized ? `Prioritized · ≥ ${thr}` : score < thr ? `Below ${thr}` : live.exception ? `Excepted · ${live.exception.ref}` : v.status === "resolved" ? "Resolved" : `Below ${thr}`}</span>
         <LiveBadge title="Score computed by the backend from the weights on Settings → Risk configuration" />
-        {!live.hostsLoaded && <span className="faint xs">Loading the full breakdown…</span>}
+        {!live.hostsLoaded && !(bd.contributions ?? []).length && <span className="faint xs">Loading the full breakdown…</span>}
       </div>
       <div className="lv-score-meter" title={`Prioritize threshold ${thr}`}>
         <span style={{ width: `${Math.max(0, Math.min(100, score ?? 0))}%`, background: score === null ? "var(--line)" : tone((score ?? 0) / 100) }} />

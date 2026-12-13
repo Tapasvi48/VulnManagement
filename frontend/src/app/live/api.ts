@@ -21,6 +21,15 @@ export type {
   SopRuleCreate, SopRuleUpdate, DashboardMetrics, CisoOverview, DeadlineList, ReprioritizeStatus, VulnerabilityCounts, PortalTicketDetail,
 };
 
+/** List / detail row fields the backend added for the console (not in the classic client's types). */
+export interface LiveRowExtras {
+  host_ids?: string[]; open_host_ids?: string[]; user_tags?: string[]; open_host_count?: number;
+  exception_ref?: string | null; exception_expires_at?: string | null;
+}
+/** LOB fields the backend added for the console. */
+export type LiveLob = LineOfBusiness & { owner_email?: string | null; tenable_repository?: string | null };
+export interface LobInput { name?: string; description?: string | null; is_active?: boolean; owner_email?: string | null; tenable_repository?: string | null }
+
 export class LiveError extends Error {
   status: number;
   constructor(message: string, status: number) { super(message); this.status = status; this.name = "LiveError"; }
@@ -72,11 +81,13 @@ export const auth = {
 /* ------------------------------------------------------------------ vulnerabilities (unified groups) */
 export interface BulkResult { updated: number; changed: number }
 export const vulns = {
-  list: (f: UniqueVulnerabilityFilters = {}, limit = 500, offset = 0) => get<{ total: number; items: UniqueVulnerability[] }>("/api/vulnerabilities", { ...f, limit, offset }),
-  all: (f: UniqueVulnerabilityFilters = {}) => allPages((l, o) => vulns.list(f, l, o)),
+  list: (f: UniqueVulnerabilityFilters & { breakdown?: "full" } = {}, limit = 500, offset = 0) => get<{ total: number; items: (UniqueVulnerability & LiveRowExtras)[] }>("/api/vulnerabilities", { ...f, limit, offset }),
+  /** Every row; `breakdown: "full"` asks for the complete score breakdown (contributions) on each row (newer backends). */
+  all: (f: UniqueVulnerabilityFilters & { breakdown?: "full" } = {}) => allPages((l, o) => vulns.list(f, l, o)),
   counts: (f: UniqueVulnerabilityFilters = {}) => get<VulnerabilityCounts>("/api/vulnerabilities/counts", { ...f }),
   detail: (id: string) => get<UniqueVulnerabilityDetail>(`/api/vulnerabilities/${id}`),
-  update: (id: string, patch: { solution_status?: string; assignee?: string | null }) => call<UniqueVulnerability>("PATCH", `/api/vulnerabilities/${id}`, { body: patch }),
+  /** `tags` replaces the analyst's own tags (system tags such as KEV are kept by the backend). */
+  update: (id: string, patch: { solution_status?: string; assignee?: string | null; tags?: string[] }) => call<UniqueVulnerability & LiveRowExtras>("PATCH", `/api/vulnerabilities/${id}`, { body: patch }),
   bulk: (ids: string[], patch: { solution_status?: string; assignee?: string | null }) => call<BulkResult>("POST", "/api/vulnerabilities/bulk", { body: { ids, ...patch } }),
   /** The current view as CSV text (same filters and tab as the table). */
   exportCsv: (f: UniqueVulnerabilityFilters = {}) => call<string>("GET", "/api/vulnerabilities/export.csv", { query: { ...f } }),
@@ -84,24 +95,29 @@ export const vulns = {
   reprioritizeStatus: () => get<ReprioritizeStatus>("/api/vulnerabilities/reprioritize/status"),
   previewPriority: (id: string) => call<PriorityPreview>("POST", `/api/vulnerabilities/${id}/preview-priority`, { timeoutSec: 120 }),
   tracking: (id: string) => get<TrackingDetail>(`/api/vulnerabilities/${id}/tracking`),
+  /** Add an analyst note to a vulnerability's activity (stored as a tracking event of kind "note"). */
+  addNote: (id: string, note: string) => call<TrackingDetail>("PATCH", `/api/vulnerabilities/${id}/tracking`, { body: { note } }),
   setException: (id: string, p: { reference: string; reason?: string; approver?: string; expires_at?: string | null }) => call<TrackingDetail>("PUT", `/api/vulnerabilities/${id}/exception`, { body: p }),
   removeException: (id: string) => call<TrackingDetail>("DELETE", `/api/vulnerabilities/${id}/exception`),
 };
 
 /* ------------------------------------------------------------------ assets */
+export interface HostPatch { criticality?: string | null; node_type?: string | null; owner?: string | null; internet_exposed?: boolean | null; edr_installed?: boolean | null }
 export const hosts = {
   list: (f: Record<string, string> = {}, limit = 500, offset = 0) => get<{ total: number; items: AssetSummary[] }>("/api/hosts", { ...f, limit, offset }),
   all: (f: Record<string, string> = {}) => allPages((l, o) => hosts.list(f, l, o)),
   detail: (id: string) => get<AssetDetail>(`/api/hosts/${id}`),
   setCriticality: (id: string, criticality: string | null) => call<AssetSummary>("PATCH", `/api/hosts/${id}`, { body: { criticality } }),
+  /** Edit the asset context the score uses (criticality, node type, owner, exposure, EDR); the backend rescores its vulnerabilities. */
+  update: (id: string, p: HostPatch) => call<AssetSummary>("PATCH", `/api/hosts/${id}`, { body: p }),
   attackSurface: (id: string) => get<AttackSurface>(`/api/hosts/${id}/attack-surface`),
 };
 
 /* ------------------------------------------------------------------ LOBs */
 export const lobs = {
-  list: (includeInactive = false) => get<LineOfBusiness[]>("/api/lobs", { include_inactive: includeInactive }),
-  create: (p: { name: string; description?: string | null }) => call<LineOfBusiness>("POST", "/api/lobs", { body: p }),
-  update: (id: string, p: { name?: string; description?: string | null; is_active?: boolean }) => call<LineOfBusiness>("PATCH", `/api/lobs/${id}`, { body: p }),
+  list: (includeInactive = false) => get<LiveLob[]>("/api/lobs", { include_inactive: includeInactive }),
+  create: (p: LobInput & { name: string }) => call<LiveLob>("POST", "/api/lobs", { body: p }),
+  update: (id: string, p: LobInput) => call<LiveLob>("PATCH", `/api/lobs/${id}`, { body: p }),
   remove: (id: string) => call<void>("DELETE", `/api/lobs/${id}`),
 };
 
@@ -123,24 +139,30 @@ export const scans = {
 
 /* ------------------------------------------------------------------ tickets */
 export type ApiTicketStatus = "open" | "in_progress" | "waiting_vendor" | "resolved" | "verified";
-export type ApiTicket = TicketSummary & { external_system?: string | null; external_url?: string | null; external_status?: string | null; external_synced_at?: string | null; external_error?: string };
+export type ApiTicket = TicketSummary & { external_system?: string | null; external_url?: string | null; external_status?: string | null; external_synced_at?: string | null; external_error?: string; /** Partner organization it is shared with (newer backends; older ones share by assignee). */ organization?: string | null };
+/** What a two-way sync did: aligned (both agree), pushed (ours sent), pulled (theirs applied) or unchanged. */
+export interface SyncResult { outcome: string; changed: boolean; from: string; to: string; external_status: string | null }
+export type ApiTicketPriority = "critical" | "high" | "medium" | "low";
 export type ApiTicketDetail = TicketDetail & ApiTicket;
 export const tickets = {
   list: (p: { status?: string; lob?: string; search?: string; limit?: number; offset?: number } = {}) => get<TicketList & { items: ApiTicket[] }>("/api/tickets", { limit: 500, ...p }),
   detail: (id: string) => get<ApiTicketDetail>(`/api/tickets/${id}`),
-  create: (p: { vulnerability_ids: string[]; title?: string; assignee?: string | null; due_date?: string | null; notes?: string | null; external_system?: "jira" | "servicenow" | null }) =>
+  create: (p: { vulnerability_ids: string[]; title?: string; assignee?: string | null; due_date?: string | null; notes?: string | null; external_system?: "jira" | "servicenow" | null; organization?: string | null }) =>
     call<ApiTicket>("POST", "/api/tickets", { body: p }),
-  update: (id: string, p: { status?: ApiTicketStatus; comment?: string; assignee?: string | null; due_date?: string | null; title?: string }) => call<ApiTicketDetail>("PATCH", `/api/tickets/${id}`, { body: p }),
+  update: (id: string, p: { status?: ApiTicketStatus; comment?: string; assignee?: string | null; due_date?: string | null; title?: string; priority?: ApiTicketPriority; organization?: string | null }) => call<ApiTicketDetail>("PATCH", `/api/tickets/${id}`, { body: p }),
+  /** Admins only (newer backends). */
+  remove: (id: string) => call<void>("DELETE", `/api/tickets/${id}`),
   /** Raise the ticket in Jira or ServiceNow and link it. */
   pushExternal: (id: string, system: "jira" | "servicenow") => call<ApiTicketDetail>("POST", `/api/tickets/${id}/external`, { body: { system }, timeoutSec: 60 }),
-  syncExternal: (id: string) => call<Record<string, unknown>>("POST", `/api/tickets/${id}/external/sync`, { timeoutSec: 60 }),
+  syncExternal: (id: string) => call<ApiTicketDetail & { sync_outcome?: string; sync_result?: SyncResult }>("POST", `/api/tickets/${id}/external/sync`, { timeoutSec: 60 }),
   forVulnerability: (groupId: string) => get<{ id: string; ref: string; title: string; status: string }[]>(`/api/tickets/for-vulnerability/${groupId}`),
 };
 
 /* ------------------------------------------------------------------ exceptions, controls, SLA */
 export const exceptions = {
   list: () => get<RiskExceptionRecord[]>("/api/exceptions"),
-  save: (p: RiskExceptionInput) => call<RiskExceptionRecord>("PUT", "/api/exceptions", { body: p }),
+  /** `vulnerability_ids` scopes the exception to exactly those vulnerabilities (stored as their group keys). */
+  save: (p: RiskExceptionInput & { vulnerability_ids?: string[] }) => call<RiskExceptionRecord>("PUT", "/api/exceptions", { body: p }),
   remove: (id: string) => call<void>("DELETE", `/api/exceptions/${id}`),
 };
 export const controls = {

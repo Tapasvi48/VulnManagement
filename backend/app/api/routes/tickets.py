@@ -26,6 +26,8 @@ class TicketCreate(BaseModel):
     due_date: date | None = None
     notes: str | None = None
     external_ref: str | None = None
+    # Partner (OEM / MSP) organization to share it with on the portal.
+    organization: str | None = None
     # Also raise it in an external tracker right away: "servicenow" or "jira".
     external_system: str | None = None
 
@@ -43,6 +45,8 @@ class TicketUpdate(BaseModel):
     external_ref: str | None = None
     # Set by the worst linked vulnerability at creation; an analyst may override it.
     priority: str | None = None
+    # Partner organization the ticket is shared with ("" or null stops sharing it).
+    organization: str | None = None
 
 
 def _summary(db: Session, t: Ticket, counts: dict | None = None) -> dict:
@@ -51,7 +55,8 @@ def _summary(db: Session, t: Ticket, counts: dict | None = None) -> dict:
     return {
         "id": str(t.id), "ref": t.ref, "title": t.title, "status": t.status,
         "status_label": TICKET_STATUS_LABELS.get(t.status, t.status), "priority": t.priority,
-        "assignee": t.assignee, "due_date": t.due_date.isoformat() if t.due_date else None, "overdue": overdue,
+        "assignee": t.assignee, "organization": t.organization,
+        "due_date": t.due_date.isoformat() if t.due_date else None, "overdue": overdue,
         "lob": t.lob, "external_ref": t.external_ref, "notes": t.notes,
         "external_system": t.external_system, "external_url": t.external_url,
         "external_status": t.external_status,
@@ -118,7 +123,7 @@ def create_ticket(payload: TicketCreate, db: Session = Depends(get_db)) -> dict:
         raise HTTPException(status_code=400, detail=f"Unknown external system: {payload.external_system}")
     try:
         ticket = svc.create(db, payload.vulnerability_ids, payload.title, payload.assignee,
-                            payload.due_date, payload.notes, payload.external_ref)
+                            payload.due_date, payload.notes, payload.external_ref, payload.organization)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     external_error = None
@@ -184,6 +189,12 @@ def update_ticket(ticket_id: uuid.UUID, payload: TicketUpdate, db: Session = Dep
     if "due_date" in data and data["due_date"] != ticket.due_date:
         ticket.due_date = data["due_date"]
         svc.event(db, ticket, "due", f"Due {ticket.due_date.isoformat()}" if ticket.due_date else "Due date removed")
+    if "organization" in data:
+        org = (data["organization"] or "").strip()[:255] or None
+        if org != ticket.organization:
+            svc.event(db, ticket, "shared", f"Shared with {org}" if org else
+                      f"No longer shared with {ticket.organization}")
+            ticket.organization = org
     if data.get("priority") is not None:
         priority = data["priority"].strip().lower()
         if priority not in ("critical", "high", "medium", "low"):
@@ -267,6 +278,7 @@ def sync_external(ticket_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
         tracker = ext.open_tracker(db, ticket.external_system)
     except ext.ExternalTicketError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    before = ticket.status
     try:
         outcome = ext.sync_ticket(db, ticket, tracker)
         db.commit()
@@ -276,5 +288,11 @@ def sync_external(ticket_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
     finally:
         tracker.close()
     out = get_ticket(ticket.id, db)
+    # sync_outcome: "aligned" (both sides agree), "pushed" (our status sent to the tracker),
+    # "pulled" (the tracker's status applied here) or "unchanged". sync_result spells it out.
     out["sync_outcome"] = outcome
+    out["sync_result"] = {
+        "outcome": outcome, "changed": ticket.status != before,
+        "from": before, "to": ticket.status, "external_status": ticket.external_status,
+    }
     return out

@@ -67,6 +67,8 @@ export interface LiveVulnInfo {
   cves: string[];
   /** Host ids are loaded from the detail endpoint; false until then. */
   hostsLoaded: boolean;
+  /** The analyst's own tags (the backend keeps system tags such as KEV apart); undefined on older backends. */
+  userTags?: string[];
   /** An approved, unexpired exception covers it (from the remediation deadlines register). */
   exception?: { ref: string; expiresAt: string | null; approver: string | null } | null;
 }

@@ -5,6 +5,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFi
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
+from app.db.lob_scope import get_scoped
 from app.config import settings
 from app.db.session import SessionLocal
 from app.ingestion.inventory_matcher import run_inventory_match
@@ -35,7 +36,7 @@ async def upload_inventory(
     file: UploadFile,
     db: Session = Depends(get_db),
 ) -> InventoryUploadOut:
-    lob = db.get(LineOfBusiness, lob_id)
+    lob = get_scoped(db, LineOfBusiness, lob_id)
     if lob is None:
         raise HTTPException(status_code=404, detail="LOB not found")
 
@@ -105,7 +106,7 @@ def list_unmatched_scan_hosts(
     yet have no inventory classification (node_type/owner), so they'd otherwise be invisible
     in inventory-driven workflows. Empty until at least one inventory mapping has been
     applied (before that, "unmatched" would just mean "no inventory yet")."""
-    lob = db.get(LineOfBusiness, lob_id)
+    lob = get_scoped(db, LineOfBusiness, lob_id)
     if lob is None:
         raise HTTPException(status_code=404, detail="LOB not found")
 
@@ -146,7 +147,7 @@ def apply_mapping(
     background_tasks: BackgroundTasks,
     db: Session = Depends(get_db),
 ) -> InventoryImportOut:
-    inv = db.get(InventoryImport, inventory_id)
+    inv = get_scoped(db, InventoryImport, inventory_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")
 
@@ -177,7 +178,7 @@ def get_inventory(inventory_id: uuid.UUID, db: Session = Depends(get_db)) -> Inv
     from the response to the upload itself, which stranded any import whose mapping step
     was abandoned or needs redoing.
     """
-    inv = db.get(InventoryImport, inventory_id)
+    inv = get_scoped(db, InventoryImport, inventory_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")
 
@@ -206,12 +207,12 @@ def delete_inventory(inventory_id: uuid.UUID, db: Session = Depends(get_db)) -> 
     from app.grouping.pipeline import regroup_lob
     from app.ingestion.host_cleanup import prune_orphan_hosts, revert_inventory_fields
 
-    inv = db.get(InventoryImport, inventory_id)
+    inv = get_scoped(db, InventoryImport, inventory_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")
 
     lob_id = inv.lob_id
-    lob = db.get(LineOfBusiness, lob_id)
+    lob = get_scoped(db, LineOfBusiness, lob_id)
     records = db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).all()
     keep = {r[0] for r in db.query(InventoryImport.id).filter(InventoryImport.id != inv.id).all()}
     revert_inventory_fields(db, records, keep)
