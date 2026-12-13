@@ -1,7 +1,7 @@
 from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
-from sqlalchemy import and_, case, func, text, true
+from sqlalchemy import and_, case, func, select, text, true
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -337,16 +337,20 @@ def get_dashboard_metrics(
 
     # Hosts carrying at least one unresolved group — "how much of the estate is affected",
     # which the raw host count cannot answer.
-    hosts_with_open = (
-        db.query(func.count(func.distinct(VulnerabilityGroupInstance.host_asset_id)))
-        .join(
-            VulnerabilityGroup,
-            VulnerabilityGroup.id == VulnerabilityGroupInstance.vulnerability_group_id,
-        )
-        .filter(_IS_OPEN, scope)
-        .scalar()
-        or 0
+    # A semi-join per host (the instance's host is a required foreign key, so this is the
+    # same number as COUNT(DISTINCT host)) - it stops at each host's first open instance
+    # instead of de-duplicating lakhs of them. The host table is read as a plain table so
+    # the count stays keyed on the groups' LOB scope, as before.
+    hosts = HostAsset.__table__
+    open_instance = (
+        select(VulnerabilityGroupInstance.id)
+        .join(VulnerabilityGroup, VulnerabilityGroup.id == VulnerabilityGroupInstance.vulnerability_group_id)
+        .where(VulnerabilityGroupInstance.host_asset_id == hosts.c.id, _IS_OPEN, scope)
+        .exists()
     )
+    hosts_with_open = db.execute(
+        select(func.count()).select_from(hosts).where(open_instance)
+    ).scalar() or 0
 
     lob_rows = _dimension_rows(db, "lob", lob)
 
@@ -519,29 +523,31 @@ def get_net_prioritization(
     # had just remediated look worse than one that had not started.
     from app.vulnerability_groups.listing import exception_in_force
 
-    groups = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.solution_status != "resolved").all()
-    excepted = {
-        gid for (gid,) in db.query(VulnerabilityGroup.id)
-        .filter(VulnerabilityGroup.solution_status != "resolved", exception_in_force()).all()
-    }
-
-    by_lob: dict[str, list[VulnerabilityGroup]] = {}
-    for g in groups:
-        by_lob.setdefault(g.lob or "Unassigned", []).append(g)
+    G = VulnerabilityGroup
+    open_ = G.solution_status != "resolved"
+    # Per-LOB roll-up in one aggregate (it loaded every open vulnerability, score breakdown
+    # and all, to count them in Python).
+    lob_key = func.coalesce(G.lob, "Unassigned")
+    per_lob: dict[str, dict] = {}
+    for lob, bucket, n, score_sum in (
+        db.query(lob_key, G.priority_bucket, func.count(G.id), func.sum(func.coalesce(G.risk_score, 0)))
+        .filter(open_).group_by(lob_key, G.priority_bucket)
+    ):
+        row = per_lob.setdefault(lob, {"n": 0, "sum": 0.0, "buckets": {b: 0 for b in _BUCKET_ORDER}})
+        row["n"] += n
+        row["sum"] += float(score_sum or 0)
+        if bucket in row["buckets"]:
+            row["buckets"][bucket] += n
 
     lobs = []
-    for lob, rows in by_lob.items():
-        buckets = {b: 0 for b in _BUCKET_ORDER}
-        scored = [g.risk_score or 0 for g in rows]
-        for g in rows:
-            if g.priority_bucket in buckets:
-                buckets[g.priority_bucket] += 1
+    for lob, row in per_lob.items():
+        buckets = row["buckets"]
         critical = buckets["critical"]
         high = buckets["high"]
         lobs.append(
             LobNetPrioritization(
                 lob=lob,
-                group_count=len(rows),
+                group_count=row["n"],
                 critical_count=critical,
                 high_count=high,
                 by_bucket=[
@@ -549,8 +555,8 @@ def get_net_prioritization(
                     for b in _BUCKET_ORDER
                     if buckets[b] > 0
                 ],
-                avg_risk_score=round(sum(scored) / len(scored), 1) if scored else 0.0,
-                net_risk_score=round(sum(scored), 1),
+                avg_risk_score=round(row["sum"] / row["n"], 1) if row["n"] else 0.0,
+                net_risk_score=round(row["sum"], 1),
             )
         )
     lobs.sort(
@@ -570,17 +576,13 @@ def get_net_prioritization(
             parts.append(f"Rank #{g.ai_rank}: {g.ai_rank_rationale}")
         return " ".join(parts) if parts else None
 
-    def _sort_key(g: VulnerabilityGroup):
-        rank = g.ai_rank if g.ai_rank is not None else None
-        if rank is None:
-            rank = 10**6  # unranked groups sort below ranked ones
-        return (
-            rank,
-            -(g.risk_score or 0),
-        )
-
-    # Accepted risk (an in-force exception) is not something to work on next.
-    top = sorted((g for g in groups if g.id not in excepted), key=_sort_key)[:limit]
+    # Ranked groups first (by rank), then the rest; highest risk first within each. Accepted
+    # risk (an in-force exception) is not something to work on next.
+    top = (
+        db.query(G).filter(open_, ~exception_in_force())
+        .order_by(func.coalesce(G.ai_rank, 10**6), func.coalesce(G.risk_score, 0).desc(), G.id)
+        .limit(limit).all()
+    )
     top_vulns = [
         PrioritizedVulnerability(
             group_id=g.id,

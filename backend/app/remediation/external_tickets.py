@@ -117,9 +117,20 @@ class ServiceNowTracker:
         return {"external_id": sys_id, "ref": number_display or number or sys_id,
                 "url": self.client.record_url(sys_id), "marker": self._sn.state_marker(record.get("state"))}
 
-    def fetch(self, external_id: str) -> tuple[str, str | None]:
+    def prefetch(self, external_ids: list[str]) -> None:
+        """Reads the state of many records in batched queries (see get_records); fetch then
+        uses the batch and only asks for a record on its own when the batch lacked it."""
         try:
-            record = self.client.get_record(external_id)
+            batch = self.client.get_records(list(external_ids))
+            # A record without its state field is no answer; that ticket reads on its own.
+            self._batch = {k: v for k, v in batch.items() if "state" in v}
+        except self._sn.ServiceNowError:
+            self._batch = {}
+
+    def fetch(self, external_id: str) -> tuple[str, str | None]:
+        record = (getattr(self, "_batch", None) or {}).pop(str(external_id or "").strip().lower(), None)
+        try:
+            record = record if record is not None else self.client.get_record(external_id)
         except self._sn.ServiceNowError as exc:
             raise ExternalTicketError(str(exc)) from exc
         state = record.get("state")
@@ -184,9 +195,16 @@ class JiraTracker:
             raise ExternalTicketError(str(exc)) from exc
         return {"external_id": key, "ref": key, "url": url, "marker": marker}
 
+    def prefetch(self, external_ids: list[str]) -> None:
+        """Reads the status of many issues with batched JQL searches (see statuses); fetch
+        then uses the batch and only asks for an issue on its own when the batch lacked it."""
+        statuses = getattr(self.client, "statuses", None)
+        self._batch = statuses(list(external_ids)) if statuses else {}
+
     def fetch(self, external_id: str) -> tuple[str, str | None]:
+        name = (getattr(self, "_batch", None) or {}).pop(str(external_id or "").strip().upper(), None)
         try:
-            name = self.client.get_status(external_id)
+            name = name if name is not None else self.client.get_status(external_id)
         except self._error as exc:
             raise ExternalTicketError(str(exc)) from exc
         return name, JIRA_TICKET_STATUS_MAP.get(name.strip().lower())
@@ -293,6 +311,10 @@ def sync_system(db: Session, system: str, tracker=None) -> dict:
     try:
         tickets = (db.query(Ticket).filter(Ticket.external_system == system, Ticket.external_id.isnot(None))
                    .order_by(Ticket.external_synced_at.asc().nullsfirst()).limit(_MAX_PER_RUN).all())
+        # One batched read for all linked records instead of one request per ticket.
+        prefetch = getattr(tracker, "prefetch", None)
+        if prefetch is not None and tickets:
+            prefetch([t.external_id for t in tickets])
         for ticket in tickets:
             stats["tickets"] += 1
             try:

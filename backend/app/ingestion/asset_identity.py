@@ -32,6 +32,7 @@ was this node last looked at, and properly" is one column away.
 """
 
 import re
+import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
@@ -136,8 +137,20 @@ class AssetResolver:
         self._index: dict[tuple[str, str], list[HostAsset]] = {}
         # A host contributes one row per finding; resolve each distinct identity once.
         self._seen: dict[tuple, HostAsset] = {}
+        self._last: tuple | None = None
         for host in candidates:
             self._add(host)
+        # Read once, not a query per new host: the host_keys already taken under this LOB's
+        # prefix, and every scanner UUID in the estate (a UUID is matched across LOBs).
+        prefix = f"{(lob or 'unassigned').lower()}|"
+        self._taken_keys = {
+            row[0] for row in db.query(HostAsset.host_key).filter(HostAsset.host_key.startswith(prefix, autoescape=True))
+        }
+        self._uuid_elsewhere: dict[str, object] = {}
+        for host_id, scanner_uuid in (
+            db.query(HostAsset.id, HostAsset.scanner_uuid).filter(HostAsset.scanner_uuid.isnot(None))
+        ):
+            self._uuid_elsewhere.setdefault(scanner_uuid, host_id)
 
     def _add(self, host: HostAsset) -> None:
         ids = _host_ids(host)
@@ -154,7 +167,8 @@ class AssetResolver:
             if hit:
                 return hit[0]
             # The UUID is unique across the whole estate, so look beyond this LOB too.
-            other = self.db.query(HostAsset).filter(HostAsset.scanner_uuid == ids.scanner_uuid).first()
+            other_id = self._uuid_elsewhere.get(ids.scanner_uuid)
+            other = self.db.get(HostAsset, other_id) if other_id is not None else None
             if other is not None:
                 return other
         lookups = [("fqdn", ids.fqdn), ("netbios", ids.netbios), *(("mac", m) for m in sorted(ids.macs)), ("ip", ids.ip)]
@@ -169,12 +183,28 @@ class AssetResolver:
     def _unique_key(self, ids: HostIds) -> str:
         base = f"{(self.lob or 'unassigned').lower()}|{ids.primary() or 'unidentified'}"
         key, n = base, 1
-        while self.db.query(HostAsset.id).filter(HostAsset.host_key == key).first() is not None:
+        while key in self._taken_keys or (
+            # A key outside the preloaded prefix (an unusual LOB name) is still checked.
+            not key.startswith(f"{(self.lob or 'unassigned').lower()}|")
+            and self.db.query(HostAsset.id).filter(HostAsset.host_key == key).first() is not None
+        ):
             n += 1
             key = f"{base}#{n}"
+        self._taken_keys.add(key)
         return key
 
     def resolve(self, item: ParsedHostFinding) -> HostAsset:
+        # Rows of one host arrive together: the same identity as the previous row (same
+        # HostProperties block for a .nessus host) is the same asset, without re-deriving it.
+        quick = (item.host_ip, item.host_fqdn, item.netbios_name, item.mac_address, item.host_id_ext)
+        last = self._last
+        if last is not None and last[0] == quick and last[1] is item.host_properties:
+            return last[2]
+        host = self._resolve(item)
+        self._last = (quick, item.host_properties, host)
+        return host
+
+    def _resolve(self, item: ParsedHostFinding) -> HostAsset:
         ids = HostIds.from_item(item)
         seen_key = (ids.scanner_uuid, ids.fqdn, ids.netbios, frozenset(ids.macs), ids.ip)
         cached = self._seen.get(seen_key)
@@ -182,16 +212,18 @@ class AssetResolver:
             return cached
         host = self._find(ids)
         if host is None:
+            # Inserted with the next batch flush, not one round trip per new host.
             host = HostAsset(
+                id=uuid.uuid4(),
                 host_key=self._unique_key(ids),
                 host_ip=item.host_ip,
                 host_fqdn=item.host_fqdn,
                 netbios_name=item.netbios_name,
                 lob=self.lob,
                 identifiers={},
+                scan_count=0,
             )
             self.db.add(host)
-            self.db.flush()
         self._absorb(host, item, ids)
         self._add(host)
         self._seen[seen_key] = host

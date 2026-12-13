@@ -1,6 +1,6 @@
-from datetime import datetime
+from datetime import date, datetime
 
-from sqlalchemy import Boolean, DateTime, Float, Integer, String, Text, func
+from sqlalchemy import Boolean, Date, DateTime, Float, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -18,6 +18,24 @@ class EpssCache(Base):
     fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+    # The EPSS model date the score belongs to (the bulk file's score_date / the API's
+    # "date"). Null for rows cached before it was recorded.
+    score_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+
+
+class EpssHistory(Base):
+    """One EPSS point per (CVE, model date), kept for the CVEs in our data so a score's
+    trend can be shown. Written by the daily bulk load and by API lookups; pruned after
+    epss_history_days. A point is only written when the score or percentile moved since
+    the CVE's previous point, so a flat score costs one row, not one a day."""
+
+    __tablename__ = "epss_history"
+    __table_args__ = (Index("ix_epss_history_score_date", "score_date"),)
+
+    cve_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    score_date: Mapped[date] = mapped_column(Date, primary_key=True)
+    score: Mapped[float] = mapped_column(Float)
+    percentile: Mapped[float] = mapped_column(Float)
 
 
 class KevEntry(Base):
@@ -29,6 +47,16 @@ class KevEntry(Base):
     added_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    # The catalog's own fields, kept so a refresh can tell what changed for a CVE (not only
+    # whether it is listed). Null for rows mirrored before they were recorded.
+    vendor_project: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    product: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    vulnerability_name: Mapped[str | None] = mapped_column(String(512), nullable=True)
+    date_added: Mapped[date | None] = mapped_column(Date, nullable=True)
+    due_date: Mapped[date | None] = mapped_column(Date, nullable=True)
+    # "Known" | "Unknown" - CISA's knownRansomwareCampaignUse.
+    known_ransomware: Mapped[str | None] = mapped_column(String(16), nullable=True)
+    updated_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ExploitRef(Base):
@@ -112,6 +140,11 @@ class CveEnrichment(Base):
     fetched_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+    # NVD's own lastModified for the record we hold and its vulnStatus (Analyzed, Modified,
+    # Awaiting Analysis, Rejected, ...). A Rejected CVE keeps its row, flagged, so it is not
+    # re-requested and the console can say why it has no score.
+    nvd_last_modified: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    vuln_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 
 class PocGithubCache(Base):
@@ -240,3 +273,39 @@ class IntelFeedStatus(Base):
     cves_changed: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     vulns_rescored: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
     duration_seconds: Mapped[float | None] = mapped_column(Float, nullable=True)
+    # Incremental sync state: the point the next pull starts from (NVD lastModEndDate of the
+    # last good pull, EPSS model date, VulnCheck last-modified date, ...), and the HTTP
+    # validators of the last download (ETag / Last-Modified) for conditional GETs.
+    watermark: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    etag: Mapped[str | None] = mapped_column(Text, nullable=True)
+    last_modified: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Per-feed counters of the last attempt (added / removed / updated / rejected / pages /
+    # not_modified ...), shown on the status page.
+    details: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+
+
+class IntelMiss(Base):
+    """A feed was asked about a CVE and had nothing (EPSS has no score yet, NVD has no
+    record). Lets the new-CVE enrichment skip it until checked_at + the feed's TTL instead of
+    asking again on every pass. Removed when the feed later returns data."""
+
+    __tablename__ = "intel_miss"
+
+    feed: Mapped[str] = mapped_column(String(32), primary_key=True)
+    cve_id: Mapped[str] = mapped_column(String(32), primary_key=True)
+    checked_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class ScannerKbEntry(Base):
+    """Scanner knowledge-base records (Qualys QID, Rapid7 vulnerability id) fetched by the
+    API importers: title, severity, CVEs, CVSS, description, solution. Host detections only
+    carry the id, so the details are looked up once and cached here."""
+
+    __tablename__ = "scanner_kb_entry"
+
+    source: Mapped[str] = mapped_column(String(16), primary_key=True)
+    ref: Mapped[str] = mapped_column(String(128), primary_key=True)
+    data: Mapped[dict] = mapped_column(JSONB, default=dict)
+    fetched_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
+    )

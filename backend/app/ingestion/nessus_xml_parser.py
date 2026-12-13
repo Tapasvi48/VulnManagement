@@ -78,10 +78,15 @@ def read_policy_name(file_path: str) -> str | None:
 def parse_nessus_file(file_path: str) -> Iterator[ParsedHostFinding]:
     """Stream-parse a .nessus file, yielding one record per ReportItem.
 
-    Uses iterparse + elem.clear() so memory stays bounded on large scans
-    instead of loading the whole document tree at once.
+    Uses iterparse, and each ReportHost is cleared and detached once its items are yielded,
+    so memory stays bounded (one host's subtree) however large the file is.
     """
-    for _, elem in ET.iterparse(file_path, events=("end",)):
+    parents: list[Element] = []
+    for event, elem in ET.iterparse(file_path, events=("start", "end")):
+        if event == "start":
+            if elem.tag == "Report":
+                parents.append(elem)
+            continue
         if elem.tag != "ReportHost":
             continue
 
@@ -148,4 +153,9 @@ def parse_nessus_file(file_path: str) -> Iterator[ParsedHostFinding]:
                 host_properties=host_properties,
             )
 
+        # Drop the finished host from the tree entirely (clear() alone leaves an empty
+        # element per host on the Report), so memory stays flat across 20,000 hosts.
         elem.clear()
+        for parent in parents:
+            if len(parent) and parent[0] is elem:
+                parent.remove(elem)

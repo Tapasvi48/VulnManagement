@@ -5,6 +5,9 @@ GET  /api/intel/status          per-feed status (CISA KEV, EPSS, NVD CVSS), the 
 POST /api/intel/refresh         admin only: start a refresh in the background (409 while one
                                 runs or while public intel is offline); returns the job.
 GET  /api/intel/refresh/status  poll the job, like /api/vulnerability-groups/reprioritize/status.
+POST /api/intel/new-cves        admin only: look up EPSS / NVD now for open CVEs still without
+                                intel (also runs after every import and on the integrations tick).
+GET  /api/intel/epss/{cve}/history  stored EPSS points of one CVE (trend).
 
 See app/prioritization/intel_refresh.py for what a refresh does.
 """
@@ -39,6 +42,10 @@ class IntelFeedStatusOut(BaseModel):
     cves_changed: int = 0
     vulns_rescored: int = 0
     duration_seconds: float | None = None
+    # Incremental state: NVD lastModEndDate / EPSS model date / ... of the last good pull.
+    watermark: str | None = None
+    # Per-feed counters of the last attempt (added / removed / pages / not_modified ...).
+    details: dict | None = None
 
 
 class IntelRefreshJob(BaseModel):
@@ -97,3 +104,36 @@ def start_refresh(background_tasks: BackgroundTasks, db: Session = Depends(get_d
     progress = intel_refresh.start_job(db, "manual")
     background_tasks.add_task(intel_refresh.run_job, SessionLocal, "manual")
     return _job(progress)
+
+
+@router.post("/new-cves")
+def enrich_new_cves(background_tasks: BackgroundTasks, db: Session = Depends(get_db)) -> dict:
+    from app import auth
+
+    user = auth.current_user.get()
+    if user is not None and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only an admin can start a threat-intel lookup")
+    if net_guard.offline():
+        raise HTTPException(status_code=409, detail="Public threat intel is offline on this installation.")
+    pending = len(intel_refresh.cves_without_intel(db))
+    started = intel_refresh.start_new_cve_enrichment(SessionLocal) if pending else False
+    return {"pending_cves": pending, "started": started}
+
+
+@router.get("/epss/{cve_id}/history")
+def epss_history(cve_id: str, days: int | None = None, db: Session = Depends(get_db)) -> dict:
+    from app.models.threat_intel import EpssCache
+    from app.prioritization import epss_client
+
+    cve = cve_id.strip().upper()
+    if not cve.startswith("CVE-") or len(cve) > 32:
+        raise HTTPException(status_code=422, detail="Expected a CVE id such as CVE-2021-44228")
+    current = db.get(EpssCache, cve)
+    return {
+        "cve_id": cve,
+        "current": None if current is None else {
+            "score": current.score, "percentile": current.percentile,
+            "date": current.score_date.isoformat() if current.score_date else None,
+        },
+        "history": epss_client.history(db, cve, days=days if days and days > 0 else None),
+    }

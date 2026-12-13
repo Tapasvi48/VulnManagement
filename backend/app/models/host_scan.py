@@ -66,6 +66,12 @@ class VulnHostState(Base):
     fixed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     fixed_by_scan_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True)
     times_reopened: Mapped[int] = mapped_column(Integer, default=0)
+    # Carried from the last detection so one new scan can be applied without replaying the
+    # LOB's history (lifecycle.apply_scan): an uncredentialed / other-policy look must not
+    # close it. replayed=False rows predate this and force one full replay.
+    last_credentialed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    last_policy: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    replayed: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )

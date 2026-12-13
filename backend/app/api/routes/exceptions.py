@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -209,6 +209,7 @@ class SnowSettingsIn(BaseModel):
     query: str | None = None
     field_map: dict[str, str] | None = None
     interval_hours: int | None = None
+    full_sync_days: int | None = Field(default=None, ge=1, le=90)
     enabled: bool | None = None
 
 
@@ -244,5 +245,6 @@ def test_snow(db: Session = Depends(get_db)) -> ExploitTestOut:
 
 
 @router.post("/servicenow/sync")
-def sync_snow(db: Session = Depends(get_db)) -> dict:
-    return exc_mod.snow_sync(db)
+def sync_snow(full: bool = False, db: Session = Depends(get_db)) -> dict:
+    """Reads records changed since the last run; `?full=true` re-reads the whole query."""
+    return exc_mod.snow_sync(db, full=full)

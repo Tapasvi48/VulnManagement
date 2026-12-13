@@ -72,8 +72,13 @@ def login(payload: LoginIn, db: Session = Depends(get_db)) -> dict:
         login_id = email if "@" in email else f"{email}@{cfg['allowed_domain'] or 'ad'}"
         user = db.query(User).filter(User.email == login_id).first()
         if user is None:
-            user = User(email=login_id, name=email.split("@")[0], role=cfg["default_role"], auth_source="ldap")
+            user = User(email=login_id, name=email.split("@")[0], role=cfg["default_role"], auth_source="ldap",
+                        is_active=True)
             db.add(user)
+        elif user.auth_source != "ldap":
+            # An AD bind proves the AD account only: it must never open a local (password) account
+            # that happens to have the same email.
+            raise HTTPException(status_code=403, detail="This account signs in with its password, not Active Directory.")
         if not user.is_active:
             raise HTTPException(status_code=403, detail="This account is disabled.")
     else:

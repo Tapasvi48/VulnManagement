@@ -90,10 +90,12 @@ def _fetch_one(client: httpx.Client, api_base: str, cve_id: str) -> list[str]:
     `refmap` shape (list of {ref, type} records) is still parsed as a fallback for CVEs CIRCL
     has not re-exported yet.
     """
-    resp = client.get(f"{api_base.rstrip('/')}/{cve_id}")
+    from app.prioritization import feed_http
+
+    # 429 honours Retry-After; 5xx and network errors get one more try.
+    resp = feed_http.request(client, "GET", f"{api_base.rstrip('/')}/{cve_id}", attempts=2, passthrough=(404,))
     if resp.status_code == 404:
         return []
-    resp.raise_for_status()
     payload = resp.json()
     urls: list[str] = []
 

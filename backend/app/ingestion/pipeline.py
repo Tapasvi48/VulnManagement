@@ -5,9 +5,11 @@ Runs inside a FastAPI BackgroundTasks job, so it owns its own DB session
 """
 
 import logging
+import time
 import uuid
 from collections.abc import Callable, Iterator
 
+from sqlalchemy import String, text
 from sqlalchemy.orm import Session
 
 from app.grouping.pipeline import group_scan_findings
@@ -15,15 +17,22 @@ from app.ingestion.asset_identity import AssetResolver, HostScanRecorder
 from app.ingestion.nessus_csv_parser import parse_nessus_csv_file, parse_nessus_xlsx_file
 from app.ingestion.nessus_xml_parser import ParsedHostFinding, parse_nessus_file
 from app.ingestion.normalizer import extract_software_identity, normalized_severity_from_raw
-from app.models.finding import NormalizedFinding, RawFinding
 from app.prioritization.sop_matcher import find_matching_sop_rule, load_active_rules
-from app.models.host_asset import HostAsset
 from app.models.scan_import import ScanImport
 from app.db.lob_scope import unscoped_fn
 
 logger = logging.getLogger(__name__)
 
-BATCH_SIZE = 500
+# Findings are written in batches of this many with COPY (see _FindingWriter). Each batch is
+# one transaction, so memory stays flat whatever the file size.
+BATCH_SIZE = 5000
+# Imports at least this large refresh the planner statistics before the set-based stages.
+ANALYZE_AFTER_FINDINGS = 20000
+
+# Wall time per stage of the last run_ingestion in this process (seconds) - logged at the end
+# of every run and read by scripts/scale_benchmark.py.
+LAST_STAGE_TIMINGS: dict[str, float] = {}
+
 
 def _parse_crowdstrike_spotlight(file_path: str) -> Iterator[ParsedHostFinding]:
     # Imported lazily: the CrowdStrike module pulls in the API client, which a plain
@@ -44,46 +53,121 @@ _PARSERS: dict[str, Callable[[str], Iterator[ParsedHostFinding]]] = {
 # from a host is fixed there). A CSV export may be filtered, so it is not one of them.
 _COMPLETE_FORMATS = ("nessus_xml", "crowdstrike_spotlight")
 
+_RAW_COLUMNS = (
+    "id", "scan_import_id", "host_asset_id", "host_ip", "host_fqdn", "netbios_name", "mac_address",
+    "plugin_id", "plugin_name", "severity", "cvss_v2_score", "cvss_v3_score", "cve_list", "description",
+    "solution", "plugin_output", "vpr_score", "exploit_available", "raw_row",
+)
+_RAW_TYPES = (
+    "uuid", "uuid", "uuid", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "int4",
+    "float8", "float8", "varchar[]", "text", "text", "text", "float8", "bool", "jsonb",
+)
+_NORM_COLUMNS = (
+    "id", "raw_finding_id", "vulnerability_name", "normalized_severity", "sop_rule_name",
+    "severity_overridden", "original_normalized_severity", "cpe", "oem_vendor", "software_product",
+    "software_version", "primary_cve",
+)
+_NORM_TYPES = (
+    "uuid", "uuid", "varchar", "varchar", "varchar", "bool", "varchar", "varchar", "varchar", "varchar",
+    "varchar", "varchar",
+)
 
-def _flush_batch(db: Session, batch: list[RawFinding]) -> None:
-    db.add_all(batch)
-    db.flush()
 
-    # SOP rules are evaluated at ingestion: a match overrides the normalized severity with the
-    # rule's target bucket and records the badge + the pre-override severity on the finding.
-    # Rules are loaded once per batch so a thousand-finding upload is not a query per row.
-    sop_rules = load_active_rules(db)
+class _FindingWriter:
+    """Writes raw + normalized findings with COPY, BATCH_SIZE rows at a time.
 
-    for raw in batch:
-        cpe, vendor, product, version = extract_software_identity(
-            raw.plugin_output, explicit_cpe=(raw.raw_row or {}).get("cpe")
-        )
-        base_severity = normalized_severity_from_raw(raw.severity, raw.cvss_v3_score)
-        rule = find_matching_sop_rule(
-            db,
-            vulnerability_name=raw.plugin_name.strip() or raw.plugin_id,
-            software_product=product,
-            cve_list=raw.cve_list,
-            plugin_ids={raw.plugin_id},
-            rules=sop_rules,
-        )
-        db.add(
-            NormalizedFinding(
-                raw_finding_id=raw.id,
-                vulnerability_name=raw.plugin_name.strip() or raw.plugin_id,
-                normalized_severity=rule.priority_bucket if rule else base_severity,
-                sop_rule_name=rule.name if rule else None,
-                severity_overridden=bool(rule),
-                original_normalized_severity=base_severity,
-                cpe=cpe,
-                oem_vendor=vendor,
-                software_product=product,
-                software_version=version,
-                primary_cve=raw.cve_list[0] if raw.cve_list else None,
+    The ORM path (an object per finding, a flush per 500) cost ~0.3 ms a finding and held
+    every object in the session until commit; COPY is ~20x faster and keeps nothing. Ids are
+    generated here, so the normalized row can point at its raw row without a round trip.
+
+    SOP rules are evaluated at ingestion: a match overrides the normalized severity with the
+    rule's target bucket and records the badge + the pre-override severity on the finding.
+    The rule book is read once per upload.
+    """
+
+    def __init__(self, db: Session, scan_import_id: uuid.UUID):
+        self.db = db
+        self.scan_import_id = scan_import_id
+        self.rows: list[tuple[uuid.UUID, ParsedHostFinding]] = []
+        self.sop_rules = load_active_rules(db)
+        self._rule_cache: dict = {}
+        self.written = 0
+
+    def add(self, host_id: uuid.UUID, item: ParsedHostFinding) -> None:
+        self.rows.append((host_id, item))
+
+    def full(self) -> bool:
+        return len(self.rows) >= BATCH_SIZE
+
+    def _rule_for(self, name: str, product: str | None, cves: list[str], plugin_id: str):
+        if not self.sop_rules:
+            return None
+        key = (name, product, tuple(cves), plugin_id)
+        if key not in self._rule_cache:
+            if len(self._rule_cache) > 200_000:
+                self._rule_cache.clear()
+            self._rule_cache[key] = find_matching_sop_rule(
+                self.db, vulnerability_name=name, software_product=product, cve_list=cves,
+                plugin_ids={plugin_id}, rules=self.sop_rules,
             )
-        )
+        return self._rule_cache[key]
 
-    db.commit()
+    def flush(self) -> None:
+        if not self.rows:
+            return
+        from psycopg.types.json import Jsonb
+
+        # Hosts created since the last batch must exist before findings reference them.
+        self.db.flush()
+        raw_rows, norm_rows = [], []
+        for host_id, item in self.rows:
+            raw_id = uuid.uuid4()
+            raw_rows.append((
+                raw_id, self.scan_import_id, host_id, item.host_ip, item.host_fqdn, item.netbios_name,
+                item.mac_address, item.plugin_id, item.plugin_name, item.severity, item.cvss_v2_score,
+                item.cvss_v3_score, list(item.cve_list or []), item.description, item.solution,
+                item.plugin_output, item.vpr_score, item.exploit_available, Jsonb(item.raw_row or {}),
+            ))
+            cpe, vendor, product, version = extract_software_identity(
+                item.plugin_output, explicit_cpe=(item.raw_row or {}).get("cpe")
+            )
+            name = item.plugin_name.strip() or item.plugin_id
+            base_severity = normalized_severity_from_raw(item.severity, item.cvss_v3_score)
+            rule = self._rule_for(name, product, item.cve_list, item.plugin_id)
+            norm_rows.append((
+                uuid.uuid4(), raw_id, name, rule.priority_bucket if rule else base_severity,
+                rule.name if rule else None, bool(rule), base_severity, cpe, vendor, product, version,
+                item.cve_list[0] if item.cve_list else None,
+            ))
+        conn = self.db.connection().connection.driver_connection
+        with conn.cursor() as cur:
+            with cur.copy(f"COPY raw_finding ({', '.join(_RAW_COLUMNS)}) FROM STDIN") as copy:
+                copy.set_types(list(_RAW_TYPES))
+                for row in raw_rows:
+                    copy.write_row(row)
+            with cur.copy(f"COPY normalized_finding ({', '.join(_NORM_COLUMNS)}) FROM STDIN") as copy:
+                copy.set_types(list(_NORM_TYPES))
+                for row in norm_rows:
+                    copy.write_row(row)
+        self.written += len(self.rows)
+        self.rows = []
+        self.db.commit()
+
+
+class _Stages:
+    """Wall-clock per ingestion stage, for the log and the scale benchmark."""
+
+    def __init__(self):
+        self.times: dict[str, float] = {}
+        self._t = time.perf_counter()
+
+    def mark(self, stage: str) -> None:
+        now = time.perf_counter()
+        self.times[stage] = round(self.times.get(stage, 0.0) + now - self._t, 2)
+        self._t = now
+
+    def add(self, stage: str, seconds: float) -> None:
+        self.times[stage] = round(self.times.get(stage, 0.0) + seconds, 2)
 
 
 @unscoped_fn
@@ -104,8 +188,9 @@ def run_ingestion(
         scan_import.status = "parsing"
         db.commit()
 
-        batch: list[RawFinding] = []
+        stages = _Stages()
         finding_count = 0
+        writer = _FindingWriter(db, scan_import_id)
 
         # Assets are resolved per LOB on every identifier the scanner reports, and every host
         # in the scan gets a host_scan record - see app/ingestion/asset_identity.py.
@@ -123,10 +208,23 @@ def run_ingestion(
             complete_by_default=scan_import.file_format in _COMPLETE_FORMATS,
         )
         hosts_seen: dict = {}
+        stages.mark("setup")
+        # Batches commit as they go; the assets and the scan row stay loaded across those
+        # commits instead of being re-read one by one after each.
+        db.expire_on_commit = False
 
         unnamed = 0
         columns_seen: list[str] = []
-        for item in parse_file(file_path):
+        clock = time.perf_counter
+        t_parse = t_match = t_write = 0.0
+        items = iter(parse_file(file_path))
+        while True:
+            t0 = clock()
+            item = next(items, None)
+            t1 = clock()
+            t_parse += t1 - t0
+            if item is None:
+                break
             if item.plugin_name == f"Plugin {item.plugin_id}":
                 unnamed += 1
                 if not columns_seen:
@@ -134,41 +232,29 @@ def run_ingestion(
             host = resolver.resolve(item)
             hosts_seen[host.id] = host
             recorder.observe(host, item)
+            t2 = clock()
+            t_match += t2 - t1
             if item.host_only:
                 continue
-
-            batch.append(
-                RawFinding(
-                    scan_import_id=scan_import_id,
-                    host_asset_id=host.id,
-                    host_ip=item.host_ip,
-                    host_fqdn=item.host_fqdn,
-                    netbios_name=item.netbios_name,
-                    mac_address=item.mac_address,
-                    plugin_id=item.plugin_id,
-                    plugin_name=item.plugin_name,
-                    severity=item.severity,
-                    cvss_v2_score=item.cvss_v2_score,
-                    cvss_v3_score=item.cvss_v3_score,
-                    cve_list=item.cve_list,
-                    description=item.description,
-                    solution=item.solution,
-                    plugin_output=item.plugin_output,
-                    vpr_score=item.vpr_score,
-                    exploit_available=item.exploit_available,
-                    raw_row=item.raw_row,
-                )
-            )
+            writer.add(host.id, item)
             finding_count += 1
+            if writer.full():
+                if scan_import.status != "normalizing":
+                    scan_import.status = "normalizing"
+                scan_import.finding_count = finding_count
+                writer.flush()
+                t_write += clock() - t2
 
-            if len(batch) >= BATCH_SIZE:
-                scan_import.status = "normalizing"
-                _flush_batch(db, batch)
-                batch = []
-
-        if batch:
-            _flush_batch(db, batch)
+        t2 = clock()
+        writer.flush()
+        t_write += clock() - t2
+        stages.add("parse", t_parse)
+        stages.add("host_matching", t_match)
+        stages.add("insert+normalize", t_write)
+        stages.mark("_ingest_loop")
         scan_import.host_count = recorder.flush(db, hosts_seen)
+        stages.mark("host_scan_records")
+        db.expire_on_commit = True
         if finding_count and unnamed >= finding_count * 0.9:
             # Not a failure - the findings are usable - but say plainly why names are missing.
             scan_import.error_message = (
@@ -179,10 +265,28 @@ def run_ingestion(
 
         scan_import.status = "deduping"
         db.commit()
-        touched_dedup_keys = group_scan_findings(db, scan_import_id)
+        stages.mark("_status")
+        content_changed: set[str] = set()
+        touched_dedup_keys = group_scan_findings(db, scan_import_id, changed=content_changed)
+        stages.mark("grouping")
+        if finding_count >= ANALYZE_AFTER_FINDINGS:
+            # A large import changes the tables' shape faster than autovacuum notices; the
+            # set-based lifecycle and scoring queries that follow plan on fresh statistics.
+            try:
+                db.execute(text(
+                    "ANALYZE raw_finding, normalized_finding, vulnerability_group_instance, "
+                    "vulnerability_group, host_asset, host_scan, vuln_host_state"
+                ))
+                db.commit()
+            except Exception:
+                logger.warning("ANALYZE after import failed", exc_info=True)
+                db.rollback()
+            stages.mark("analyze")
 
-        # Replay this LOB's scan history: per-host open/fixed, auto-close, reopen, and
-        # first-seen dates - see app/remediation/lifecycle.py.
+        # This scan's step in the LOB's history: per-host open/fixed, auto-close, reopen, and
+        # first-seen dates - see app/remediation/lifecycle.py. A rescan is applied
+        # incrementally (only changed pairs written, fixed pairs closed in one UPDATE); an
+        # out-of-order or pre-upgrade history is replayed in full.
         try:
             from sqlalchemy import func as _f
 
@@ -190,25 +294,35 @@ def run_ingestion(
             from app.models.vulnerability_group import VulnerabilityGroup
             from app.remediation.lifecycle import refresh_after_scan
 
-            def _open_counts() -> dict:
-                return dict(db.query(VulnHostState.group_key, _f.count(VulnHostState.id))
-                            .filter(VulnHostState.status == "open").group_by(VulnHostState.group_key).all())
+            def _open_sets() -> dict:
+                # Count plus an order-independent hash of the open hosts: a rescan that fixes
+                # one host and opens another keeps the count but changes the set.
+                return {
+                    k: (n, h) for k, n, h in db.query(
+                        VulnHostState.group_key, _f.count(VulnHostState.id),
+                        _f.sum(_f.hashtext(_f.cast(VulnHostState.host_asset_id, String))),
+                    ).filter(VulnHostState.status == "open").group_by(VulnHostState.group_key)
+                }
 
-            before = _open_counts()
-            refresh_after_scan(db, scan_import_id)
-            after = _open_counts()
+            result = refresh_after_scan(db, scan_import_id, before_full_replay=_open_sets)
+            changed = result.get("changed")
+            if changed is None and result.get("before") is not None:
+                before, after = result["before"], _open_sets()
+                changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
             # Blast radius = open hosts: a rescan that closed (or reopened) hosts of OTHER
             # vulnerabilities changes their score too, so they are rescored with this scan's.
-            changed = {k for k in set(before) | set(after) if before.get(k, 0) != after.get(k, 0)}
             if changed:
-                touched_dedup_keys |= {
-                    row[0] for row in db.query(VulnerabilityGroup.dedup_key)
-                    .filter(VulnerabilityGroup.group_key.in_(changed)).all()
-                }
+                changed = list(changed)
+                for start in range(0, len(changed), 5000):
+                    touched_dedup_keys |= {
+                        row[0] for row in db.query(VulnerabilityGroup.dedup_key)
+                        .filter(VulnerabilityGroup.group_key.in_(changed[start:start + 5000])).distinct()
+                    }
         except Exception:
             logger.exception("Post-scan reconcile failed for scan_import=%s", scan_import_id)
             db.rollback()
 
+        stages.mark("lifecycle")
         # Tickets: a rescan that closed (or reopened) their vulnerabilities verifies (or reopens) them.
         try:
             from app.remediation.ticketing import refresh_verification
@@ -217,6 +331,7 @@ def run_ingestion(
         except Exception:
             logger.exception("Ticket verification after scan failed")
             db.rollback()
+        stages.mark("ticket_verification")
 
         # The findings and unique vulnerabilities are complete and visible now; scoring
         # follows. It used to run first, so on a network where the public intel sites are slow
@@ -234,26 +349,38 @@ def run_ingestion(
             from app.db.session import SessionLocal
             from app.prioritization.pipeline import prioritize_dedup_keys
 
+            def _progress(done: int, _total: int) -> None:
+                # Per scored chunk: the scan shows "N of M scored" while scoring runs.
+                # The last chunk is reported when the whole run (exception flags too) is done.
+                nonlocal prioritized
+                prioritized = min(done, _total - 1)
+                scan_import.groups_prioritized = prioritized
+                db.commit()
+
             if touched_dedup_keys and prioritize_dedup_keys(
                 db, touched_dedup_keys, session_factory=SessionLocal,
-                label=f"Scoring {scan_import.filename}",
+                label=f"Scoring {scan_import.filename}", progress_cb=_progress,
             ):
                 prioritized = len(touched_dedup_keys)
         except Exception:
             logger.exception("Scoring at upload failed for scan_import=%s", scan_import_id)
             db.rollback()
             scan_import = db.get(ScanImport, scan_import_id)
+        stages.mark("scoring")
 
         scan_import.finding_count = finding_count
         scan_import.groups_total = len(touched_dedup_keys)
         scan_import.groups_prioritized = prioritized
         scan_import.status = "complete"
         db.commit()
+        LAST_STAGE_TIMINGS.clear()
+        LAST_STAGE_TIMINGS.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
         logger.info(
-            "Ingestion complete for scan_import=%s, %d findings, %d groups",
+            "Ingestion complete for scan_import=%s, %d findings, %d groups; stage seconds %s",
             scan_import_id,
             finding_count,
             len(touched_dedup_keys),
+            LAST_STAGE_TIMINGS,
         )
     except Exception as exc:
         logger.exception("Ingestion failed for scan_import=%s", scan_import_id)

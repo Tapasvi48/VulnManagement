@@ -1,3 +1,4 @@
+import os
 import uuid
 from pathlib import Path
 
@@ -18,6 +19,16 @@ from app.prioritization.pipeline import prioritize_dedup_keys
 from app.schemas.scans import ScanImportOut
 
 router = APIRouter(prefix="/api/scans", tags=["scans"])
+
+def _new_cve_intel() -> None:
+    from app.ingestion.importers.intake import after_ingestion
+
+    after_ingestion(SessionLocal)
+
+
+# Upload size limit (MB); a 10-lakh-finding .nessus export is about 1.2 GB.
+MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "4096")) * 1024 * 1024
+_UPLOAD_CHUNK = 1024 * 1024
 
 _SUPPORTED_EXTENSIONS = {".nessus": "nessus_xml", ".csv": "tenable_csv", ".xlsx": "tenable_xlsx"}
 
@@ -45,8 +56,22 @@ async def upload_scan(
 
     scan_id = uuid.uuid4()
     storage_path = upload_dir / f"{scan_id}{suffix}"
-    contents = await file.read()
-    storage_path.write_bytes(contents)
+    # Streamed to disk in 1 MB chunks: a 10-lakh-finding .nessus is over a gigabyte, and
+    # reading it whole held all of it in the API process.
+    written = 0
+    try:
+        with storage_path.open("wb") as out:
+            while chunk := await file.read(_UPLOAD_CHUNK):
+                written += len(chunk)
+                if written > MAX_UPLOAD_BYTES:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"File is larger than the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.",
+                    )
+                out.write(chunk)
+    except BaseException:
+        storage_path.unlink(missing_ok=True)
+        raise
 
     scan_import = ScanImport(
         id=scan_id,
@@ -61,6 +86,8 @@ async def upload_scan(
     db.refresh(scan_import)
 
     background_tasks.add_task(run_ingestion, scan_id, str(storage_path), SessionLocal)
+    # Hook (threat-intel integration): CVEs this scan brought get NVD / EPSS / KEV intel at once.
+    background_tasks.add_task(_new_cve_intel)
 
     return ScanImportOut.model_validate(scan_import)
 

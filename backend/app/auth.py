@@ -11,6 +11,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 
@@ -123,25 +124,66 @@ def get_ldap_settings(db: Session) -> dict:
         "default_role": stored.get("default_role", "viewer"),
         "allowed_domain": stored.get("allowed_domain", ""),  # e.g. corp.local - empty = any
         "verify_tls": bool(stored.get("verify_tls", True)),
+        # ldap:// only: upgrade the connection with StartTLS before the password is sent.
+        "start_tls": bool(stored.get("start_tls", True)),
     }
 
 
+# sAMAccountName / UPN-prefix characters. Anything else (",", "=", "+", "\\", "*", "(", ...) could
+# change the DN or the UPN the bind uses, so it is refused rather than passed through.
+_LDAP_NAME = re.compile(r"^[A-Za-z0-9._'$-]{1,128}$")
+
+
+def ldap_principal(cfg: dict, username: str) -> str:
+    """The bind name for `username` ("jdoe", "jdoe@corp.local" or "CORP\\jdoe"). Raises ValueError
+    with a message for the user when the name is not acceptable."""
+    name = (username or "").strip()
+    domain = ""
+    if "\\" in name:
+        domain, name = name.split("\\", 1)
+    elif "@" in name:
+        name, domain = name.split("@", 1)
+    if not _LDAP_NAME.match(name):
+        raise ValueError("Enter your Active Directory user name.")
+    allowed = str(cfg.get("allowed_domain") or "").strip().lower()
+    domain = domain.strip().lower()
+    if domain and allowed and domain != allowed and not allowed.startswith(domain + "."):
+        raise ValueError(f"Only {allowed} accounts can sign in here.")
+    template = str(cfg.get("bind_template") or "{username}")
+    if "=" in template:  # a DN template ("CN={username},OU=Staff,DC=corp,DC=local")
+        from ldap3.utils.dn import escape_rdn
+
+        return template.replace("{username}", escape_rdn(name))
+    return template.replace("{username}", name)
+
+
 def ldap_authenticate(db: Session, username: str, password: str) -> tuple[bool, str]:
-    """Bind to AD as the user. (ok, message). The password is never stored or logged."""
+    """Bind to AD as the user. (ok, message). The password is never stored or logged, and is
+    never sent over a plain ldap:// connection unless StartTLS is switched off on purpose."""
     cfg = get_ldap_settings(db)
     if not cfg["enabled"] or not cfg["server_url"]:
         return False, "Active Directory sign-in is not set up."
     if not password:
+        # An empty password is an "unauthenticated bind", which AD answers with success.
         return False, "Enter your password."
+    try:
+        principal = ldap_principal(cfg, username)
+    except ValueError as exc:
+        return False, str(exc)
     try:
         import ssl
 
         from ldap3 import Connection, Server, Tls
 
         tls = Tls(validate=ssl.CERT_REQUIRED if cfg["verify_tls"] else ssl.CERT_NONE)
-        server = Server(cfg["server_url"], use_ssl=cfg["server_url"].startswith("ldaps://"), tls=tls, connect_timeout=8)
-        principal = cfg["bind_template"].replace("{username}", username.split("@")[0])
+        secure = cfg["server_url"].lower().startswith("ldaps://")
+        server = Server(cfg["server_url"], use_ssl=secure, tls=tls, connect_timeout=8)
         conn = Connection(server, user=principal, password=password, receive_timeout=8)
+        if not secure and cfg["start_tls"]:
+            conn.open()
+            if not conn.start_tls():
+                conn.unbind()
+                return False, "Active Directory did not accept StartTLS; use ldaps:// or fix the server certificate."
         if not conn.bind():
             return False, "Active Directory rejected the user name or password."
         conn.unbind()

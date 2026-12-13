@@ -209,19 +209,23 @@ def parse_nessus_xlsx_file(file_path: str) -> Iterator[ParsedHostFinding]:
 
 def parse_nessus_csv_file(file_path: str) -> Iterator[ParsedHostFinding]:
     """Parse a Nessus/Tenable.sc CSV scan export, yielding one record per row."""
+    import itertools
+
+    # Streamed: only the first 30 lines are held (to find the header); the rest is read row
+    # by row, so a multi-GB export costs no more memory than a small one.
     with open(file_path, newline="", encoding=_encoding(file_path)) as f:
         # Skip report lines above the table: the header is the first line (of 30) that names
         # at least two columns this parser knows.
-        lines = f.readlines()
-    start = 0
-    for i, row in enumerate(csv.reader(lines[:30])):
-        if _known_headers(row) >= 2:
-            start = i
-            break
-    reader = csv.DictReader(lines[start:])
-    if reader.fieldnames is None:
-        return
-    yield from _parse_rows(list(reader.fieldnames), reader)
+        head = list(itertools.islice(f, 30))
+        start = 0
+        for i, row in enumerate(csv.reader(head)):
+            if _known_headers(row) >= 2:
+                start = i
+                break
+        reader = csv.DictReader(itertools.chain(head[start:], f))
+        if reader.fieldnames is None:
+            return
+        yield from _parse_rows(list(reader.fieldnames), reader)
 
 
 def _encoding(file_path: str) -> str:

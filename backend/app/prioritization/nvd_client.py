@@ -15,62 +15,65 @@ its own module rather than another entry in exploit_intel:
 
 Everything is cached in cve_enrichment on a TTL and every call degrades gracefully: on a
 failure or a throttle we log and return whatever is cached, so ingestion never blocks on NVD.
+
+Incremental sync (sync_changes, run by the scheduled intel refresh)
+-------------------------------------------------------------------
+The CVE API 2.0 is also a change feed: lastModStartDate / lastModEndDate (both required, at
+most 120 days apart), resultsPerPage up to 2000, startIndex paging. After the first run the
+refresh asks only for CVEs NVD modified since the last good pull (the watermark on the
+"nvd" intel_feed_status row, minus a small overlap) and updates the ones we track - CVSS
+re-scores, new CWEs, vulnStatus "Rejected" - so the cost is proportional to NVD's daily churn
+(a few pages), not to the estate. The very first run has no watermark: it backfills only the
+CVEs present in our data (per CVE, bounded per run), and the watermark starts from then.
+Requests are paced with a sliding window at NVD's documented budget (5 per 30 s keyless,
+50 per 30 s with an apiKey header) and 429 / 403 / 503 answers honour Retry-After.
 """
 
 import logging
-import threading
-import time
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy.orm import Session
-from tenacity import retry, retry_if_exception, stop_after_attempt, wait_exponential
 
 from app.models.threat_intel import CveEnrichment
+from app.prioritization import feed_http
 from app.settings_store import get_float_setting, get_secret, get_setting
 
 logger = logging.getLogger(__name__)
 
-# Keyless NVD budget is ~5 requests / 30s. Stay comfortably under it: one request every 7s
-# without a key. With a key the ceiling is ~50/30s, so 0.7s. A process-wide lock enforces the
-# spacing across the scoring worker pool - the feed is per-CVE and the workers are parallel,
-# so without this they would burst straight past the limit and get throttled to a crawl.
-_KEYLESS_INTERVAL = 7.0
-_KEYED_INTERVAL = 0.7
-_rate_lock = threading.Lock()
-_last_call = 0.0
+# NVD's documented budget: 5 requests in a rolling 30 s window without a key, 50 with one.
+# A process-wide sliding-window limiter enforces it across the scoring worker pool and the
+# scheduled refresh - the feed is per-CVE and the workers are parallel, so without this they
+# would burst straight past the limit and get throttled to a crawl.
+KEYLESS_BUDGET = (5, 30.0)
+KEYED_BUDGET = (50, 30.0)
+_keyless_limiter = feed_http.RateLimiter(*KEYLESS_BUDGET)
+_keyed_limiter = feed_http.RateLimiter(*KEYED_BUDGET)
+# The change feed's documented limits.
+MAX_WINDOW = timedelta(days=120)
+PAGE_SIZE = 2000
+# Re-read a few minutes before the watermark: NVD's lastModified and our clock are not one
+# clock, and an update stamped just before the previous pull's end must not slip through.
+WATERMARK_OVERLAP = timedelta(minutes=15)
+# Safety stop per run (2000 records a page); a backlog carries on from the watermark.
+MAX_PAGES_PER_RUN = 200
 
 
 def _throttle(has_key: bool) -> None:
-    global _last_call
-    interval = _KEYED_INTERVAL if has_key else _KEYLESS_INTERVAL
-    with _rate_lock:
-        wait = interval - (time.monotonic() - _last_call)
-        if wait > 0:
-            time.sleep(wait)
-        _last_call = time.monotonic()
+    (_keyed_limiter if has_key else _keyless_limiter).acquire()
 
 
-def _retryable(exc: BaseException) -> bool:
-    """Network errors and 5xx get one more try. 403/429 do not: NVD's rolling window means
-    an immediate retry is throttled again."""
-    if isinstance(exc, httpx.HTTPStatusError):
-        return exc.response.status_code >= 500
-    return isinstance(exc, httpx.TransportError)
-
-
-@retry(
-    stop=stop_after_attempt(2),
-    wait=wait_exponential(multiplier=1, min=2, max=10),
-    retry=retry_if_exception(_retryable),
-    reraise=True,
-)
 def _fetch_one(client: httpx.Client, api_base: str, cve_id: str) -> dict | None:
-    resp = client.get(api_base, params={"cveId": cve_id})
+    """One CVE record, None when NVD has none. Network errors and 5xx get one more try; a
+    429 / 403 only when NVD says how long to wait (Retry-After) - NVD's rolling window means
+    an immediate retry is throttled again, so without one the caller stops its run."""
+    resp = feed_http.request(
+        client, "GET", api_base, params={"cveId": cve_id}, attempts=2, base_delay=2.0,
+        retry_statuses={403, 429, 500, 502, 503, 504}, hint_required={403, 429}, passthrough=(404,),
+    )
     if resp.status_code == 404:
         return None
-    resp.raise_for_status()
     payload = resp.json()
     vulns = payload.get("vulnerabilities") or []
     return vulns[0].get("cve") if vulns else None
@@ -141,6 +144,17 @@ def _parse(cve: dict) -> tuple[float | None, str | None, list[str], list[str]]:
     return r.cvss_score, r.cvss_vector, r.cwe_ids, r.exploit_references
 
 
+def _nvd_time(value) -> datetime | None:
+    """NVD timestamps ("2026-11-01T12:00:00.000", UTC, no offset) as aware datetimes."""
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+
+
 def _apply(row: CveEnrichment, raw: dict | None) -> None:
     record = parse_cve(raw) if raw else NvdRecord()
     row.cvss_v3_score = record.cvss_score
@@ -149,6 +163,10 @@ def _apply(row: CveEnrichment, raw: dict | None) -> None:
     row.cwe_ids = record.cwe_ids
     row.exploit_references = record.exploit_references
     row.fetched_at = datetime.now(timezone.utc)
+    if raw:
+        row.nvd_last_modified = _nvd_time(raw.get("lastModified"))
+        status = str(raw.get("vulnStatus") or "").strip()
+        row.vuln_status = status[:32] or None
 
 
 def _is_throttle(exc: BaseException) -> bool:
@@ -300,4 +318,273 @@ def refresh_missing_cvss(db: Session, cve_ids: list[str], *, max_fetch: int | No
             out.fetched += 1
             out.scores[cve] = (before, row.cvss_v3_score)
             db.commit()
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Change feed (lastModStartDate / lastModEndDate)
+# ---------------------------------------------------------------------------
+
+FEED_ID = "nvd"
+
+
+def _nvd_param(moment: datetime) -> str:
+    """NVD's extended ISO-8601 form with an explicit offset (both dates are required)."""
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000+00:00")
+
+
+def change_windows(start: datetime, end: datetime) -> list[tuple[datetime, datetime]]:
+    """[start, end) cut into windows NVD accepts (at most MAX_WINDOW each)."""
+    windows = []
+    cursor = start
+    while cursor < end:
+        stop = min(cursor + MAX_WINDOW, end)
+        windows.append((cursor, stop))
+        cursor = stop
+    return windows
+
+
+@dataclass
+class NvdSync:
+    mode: str = "incremental"  # incremental | backfill (first run: no watermark yet)
+    watermark: datetime | None = None  # where the next run starts (None = unchanged)
+    windows: int = 0
+    pages: int = 0
+    modified_total: int = 0  # records NVD reported modified in the windows read
+    updated: int = 0  # of those, CVEs we track whose record we rewrote
+    rejected: set[str] = field(default_factory=set)
+    # {cve: (CVSS before, CVSS after)} for every tracked CVE written this run
+    scores: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
+    complete: bool = True  # False when the page cap or a throttle cut the run short
+    throttled: bool = False
+    errors: list[str] = field(default_factory=list)
+    requests: int = 0
+    retries: int = 0
+    waited_seconds: float = 0.0
+
+    def details(self) -> dict:
+        return {
+            "mode": self.mode, "windows": self.windows, "pages": self.pages,
+            "modified_total": self.modified_total, "updated": self.updated,
+            "rejected": len(self.rejected), "complete": self.complete, "throttled": self.throttled,
+            "requests": self.requests, "retries": self.retries,
+            "waited_seconds": round(self.waited_seconds, 1),
+        }
+
+
+def _apply_change(row: CveEnrichment, cve: dict) -> bool:
+    """Rewrites a tracked row from a change-feed record. False when the record is the one we
+    already hold (same lastModified) - re-reading the overlap costs nothing."""
+    modified = _nvd_time(cve.get("lastModified"))
+    if modified is not None and row.nvd_last_modified is not None and modified <= row.nvd_last_modified:
+        return False
+    _apply(row, cve)
+    return True
+
+
+def sync_changes(
+    db: Session,
+    tracked: set[str],
+    *,
+    now: datetime | None = None,
+    max_pages: int = MAX_PAGES_PER_RUN,
+) -> NvdSync:
+    """Reads NVD's change feed from the stored watermark to `now` and rewrites the
+    cve_enrichment rows of the CVEs in `tracked` (plus any CVE already cached) that NVD
+    modified. Returns the new watermark to store; with no watermark yet (first run) it reads
+    nothing and returns mode "backfill" with the watermark set to `now` - the caller then
+    backfills the tracked CVEs per CVE (refresh_missing_cvss). Commits page by page. Raises
+    only when the very first request fails (nothing done); a later failure stops the run and
+    keeps the watermark at the last window read completely."""
+    from app.prioritization import feed_status
+    from app.prioritization.feed_status import describe_error
+
+    now = now or datetime.now(timezone.utc)
+    out = NvdSync()
+    status = feed_status.get(db, FEED_ID)
+    previous = None
+    if status is not None and status.watermark:
+        try:
+            previous = datetime.fromisoformat(status.watermark)
+        except ValueError:
+            previous = None
+    if previous is None:
+        out.mode = "backfill"
+        out.watermark = now
+        return out
+
+    wanted = {c.upper() for c in tracked}
+    cached_ids = {r[0] for r in db.query(CveEnrichment.cve_id).all()}
+    wanted |= cached_ids
+    api_base = str(get_setting(db, "nvd_api_base"))
+    api_key = get_secret(db, "nvd_api_key")
+    headers = {"apiKey": api_key} if api_key else {}
+    stats = feed_http.CallStats()
+    start = previous - WATERMARK_OVERLAP
+    windows = change_windows(start, now)
+    out.watermark = previous
+    with httpx.Client(timeout=60.0, headers=headers) as client:
+        for window_start, window_end in windows:
+            index = 0
+            while True:
+                if out.pages >= max_pages:
+                    out.complete = False
+                    break
+                _throttle(bool(api_key))
+                params = {
+                    "lastModStartDate": _nvd_param(window_start),
+                    "lastModEndDate": _nvd_param(window_end),
+                    "resultsPerPage": PAGE_SIZE,
+                    "startIndex": index,
+                }
+                try:
+                    resp = feed_http.request(
+                        client, "GET", api_base, params=params, attempts=4, base_delay=6.0,
+                        retry_statuses={403, 429, 500, 502, 503, 504}, passthrough=(), stats=stats,
+                    )
+                    payload = resp.json()
+                except Exception as exc:  # noqa: BLE001
+                    if out.pages == 0 and out.windows == 0:
+                        raise
+                    out.errors.append(describe_error(exc))
+                    out.throttled = _is_throttle(exc)
+                    out.complete = False
+                    break
+                out.pages += 1
+                items = payload.get("vulnerabilities") or []
+                try:
+                    total = int(payload.get("totalResults", len(items)))
+                except (TypeError, ValueError):
+                    total = len(items)
+                if index == 0:
+                    out.modified_total += total
+                hits = []
+                for item in items:
+                    cve = (item or {}).get("cve") if isinstance(item, dict) else None
+                    cve_id = str((cve or {}).get("id") or "").upper()
+                    if cve_id and cve_id in wanted:
+                        hits.append((cve_id, cve))
+                if hits:
+                    rows = {r.cve_id: r for r in db.query(CveEnrichment).filter(
+                        CveEnrichment.cve_id.in_([h[0] for h in hits])).all()}
+                    for cve_id, cve in hits:
+                        row = rows.get(cve_id)
+                        if row is None:
+                            before = None
+                            row = CveEnrichment(cve_id=cve_id)
+                            db.add(row)
+                            rows[cve_id] = row
+                            _apply(row, cve)
+                        else:
+                            before = row.cvss_v3_score
+                            if not _apply_change(row, cve):
+                                continue
+                        out.updated += 1
+                        out.scores[cve_id] = (before, row.cvss_v3_score)
+                        if str(cve.get("vulnStatus") or "").lower() == "rejected":
+                            out.rejected.add(cve_id)
+                    db.commit()
+                index += len(items)
+                if not items or index >= total:
+                    break
+            if not out.complete:
+                break
+            out.windows += 1
+            out.watermark = window_end
+    out.requests, out.retries, out.waited_seconds = stats.requests, stats.retries, stats.waited_seconds
+    return out
+
+
+# ---------------------------------------------------------------------------
+# Catalog backfill: the whole NVD catalog paged, for a large estate's first fill
+# ---------------------------------------------------------------------------
+
+# Above this many tracked CVEs without an NVD record, paging the whole catalog (~150 pages of
+# 2,000) is far cheaper than one request per CVE: 50,000 CVEs per CVE take 8+ hours at the
+# keyed rate limit (50 / 30 s), the catalog takes ~150 requests. Only tracked CVEs are stored.
+CATALOG_BACKFILL_MIN = 1000
+
+
+@dataclass
+class NvdCatalogBackfill:
+    start_index: int = 0
+    next_index: int | None = None  # where the next run resumes; None = done
+    pages: int = 0
+    total: int = 0
+    written: int = 0
+    scores: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
+    errors: list[str] = field(default_factory=list)
+    throttled: bool = False
+    requests: int = 0
+    waited_seconds: float = 0.0
+
+    def details(self) -> dict:
+        return {"catalog_start": self.start_index, "catalog_index": self.next_index, "catalog_pages": self.pages,
+                "catalog_total": self.total, "catalog_written": self.written, "catalog_throttled": self.throttled}
+
+
+def missing_tracked(db: Session, tracked: set[str]) -> set[str]:
+    """Tracked CVEs that have no cve_enrichment row at all."""
+    have: set[str] = set()
+    ordered = sorted(tracked)
+    for start in range(0, len(ordered), 5000):
+        chunk = ordered[start:start + 5000]
+        have |= {r[0] for r in db.query(CveEnrichment.cve_id).filter(CveEnrichment.cve_id.in_(chunk)).all()}
+    return set(tracked) - have
+
+
+def backfill_catalog(db: Session, tracked: set[str], *, start_index: int = 0,
+                     max_pages: int = MAX_PAGES_PER_RUN) -> NvdCatalogBackfill:
+    """Pages NVD's whole catalog from start_index and writes the tracked CVEs that have no
+    record yet. Resumable: next_index says where to go on (None once the catalog is read).
+    Raises only when the first request fails; a later failure stops with next_index set."""
+    from app.prioritization.feed_status import describe_error
+
+    out = NvdCatalogBackfill(start_index=start_index, next_index=start_index)
+    wanted = missing_tracked(db, {c.upper() for c in tracked})
+    if not wanted:
+        out.next_index = None
+        return out
+    api_base = str(get_setting(db, "nvd_api_base"))
+    api_key = get_secret(db, "nvd_api_key")
+    stats = feed_http.CallStats()
+    index = start_index
+    with httpx.Client(timeout=120.0, headers={"apiKey": api_key} if api_key else {}) as client:
+        while out.pages < max_pages and wanted:
+            _throttle(bool(api_key))
+            try:
+                resp = feed_http.request(
+                    client, "GET", api_base, params={"resultsPerPage": PAGE_SIZE, "startIndex": index},
+                    attempts=4, base_delay=6.0, retry_statuses={403, 429, 500, 502, 503, 504}, passthrough=(),
+                    stats=stats)
+                payload = resp.json()
+            except Exception as exc:  # noqa: BLE001
+                if out.pages == 0:
+                    raise
+                out.errors.append(describe_error(exc))
+                out.throttled = _is_throttle(exc)
+                break
+            out.pages += 1
+            items = payload.get("vulnerabilities") or []
+            try:
+                out.total = int(payload.get("totalResults", 0))
+            except (TypeError, ValueError):
+                out.total = 0
+            for item in items:
+                cve = (item or {}).get("cve") if isinstance(item, dict) else None
+                cve_id = str((cve or {}).get("id") or "").upper()
+                if cve_id in wanted:
+                    row = CveEnrichment(cve_id=cve_id)
+                    _apply(row, cve)
+                    db.add(row)
+                    wanted.discard(cve_id)
+                    out.written += 1
+                    out.scores[cve_id] = (None, row.cvss_v3_score)
+            db.commit()
+            index += len(items)
+            out.next_index = index
+            if not items or index >= out.total:
+                out.next_index = None
+                break
+    out.requests, out.waited_seconds = stats.requests, stats.waited_seconds
     return out

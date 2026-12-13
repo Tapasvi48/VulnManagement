@@ -27,7 +27,7 @@ import io
 import logging
 import re
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 
 import httpx
 from sqlalchemy.orm import Session
@@ -38,7 +38,7 @@ from app.models.host_scan import VulnHostState
 from app.models.risk_context import RiskException
 from app.models.vulnerability_group import VulnerabilityGroup
 from app.prioritization import controls as controls_mod
-from app.settings_store import get_secret, set_setting
+from app.settings_store import get_secret, get_setting_json, set_setting
 from app.db.lob_scope import unscoped_fn
 
 logger = logging.getLogger(__name__)
@@ -337,8 +337,15 @@ DEFAULT_SNOW = {
     "field_map": {"reference": "number", "title": "short_description", "status": "state",
                   "reason": "justification", "approver": "approved_by", "expires_at": "expiry_date"},
     "interval_hours": 24,
+    # Runs in between read only records changed since the last complete run (sys_updated_on);
+    # a full read every full_sync_days catches anything the change filter could miss.
+    "full_sync_days": 7,
     "enabled": False,
 }
+
+# ServiceNow reads a sys_updated_on value in the API user's own time zone, which this side
+# does not know; a day of overlap covers every zone, and re-reading a record is harmless.
+_SNOW_OVERLAP = timedelta(days=1)
 
 
 def get_snow_settings(db: Session) -> dict:
@@ -386,11 +393,16 @@ def _snow_error(exc: Exception) -> str:
     return f"Unexpected error ({type(exc).__name__})"
 
 
-def _snow_page(client: httpx.Client, cfg: dict, offset: int, limit: int) -> list[dict]:
+def _snow_page(client: httpx.Client, cfg: dict, offset: int, limit: int,
+               changed_since: datetime | None = None) -> list[dict]:
     params = {"sysparm_limit": str(limit), "sysparm_offset": str(offset),
               "sysparm_display_value": "true", "sysparm_exclude_reference_link": "true"}
-    if cfg["query"]:
-        params["sysparm_query"] = cfg["query"]
+    query = cfg["query"]
+    if changed_since is not None:
+        since = f"sys_updated_on>={changed_since:%Y-%m-%d %H:%M:%S}"
+        query = f"{query}^{since}" if query else since
+    if query:
+        params["sysparm_query"] = query
     resp = client.get(f"/api/now/table/{cfg['table']}", params=params)
     resp.raise_for_status()
     return resp.json().get("result") or []
@@ -411,16 +423,42 @@ def snow_test(db: Session) -> tuple[bool, str]:
         return False, _snow_error(exc)
 
 
-def snow_sync(db: Session) -> dict:
+def _snow_fingerprint(cfg: dict) -> str:
+    return f"{cfg['instance_url']}|{cfg['table']}|{cfg['query']}"
+
+
+def _snow_changed_since(previous: dict, cfg: dict, now: datetime) -> datetime | None:
+    """None for a full read: first run, the table/query changed, or the last full read is
+    older than full_sync_days. Otherwise the last good watermark less the overlap."""
+    watermark, full_at = previous.get("watermark"), previous.get("full_sync_at")
+    if not watermark or not full_at or previous.get("query_fingerprint") != _snow_fingerprint(cfg):
+        return None
+    try:
+        watermark, full_at = datetime.fromisoformat(watermark), datetime.fromisoformat(full_at)
+    except (TypeError, ValueError):
+        return None
+    try:
+        full_days = max(1, min(90, int(cfg.get("full_sync_days") or 7)))
+    except (TypeError, ValueError):
+        full_days = 7
+    if now - full_at >= timedelta(days=full_days):
+        return None
+    return (watermark - _SNOW_OVERLAP).astimezone(timezone.utc)
+
+
+def snow_sync(db: Session, full: bool = False) -> dict:
     """Pulls every record the configured query returns and upserts it. Never raises."""
     started = datetime.now(timezone.utc)
+    previous = get_setting_json(db, SNOW_STATE_KEY) or {}
+    previous = previous if isinstance(previous, dict) else {}
     try:
         client, cfg = _snow_client(db)
+        changed_since = None if full else _snow_changed_since(previous, cfg, started)
         rows: list[dict] = []
         with client:
             offset = 0
             while True:
-                page = _snow_page(client, cfg, offset, 500)
+                page = _snow_page(client, cfg, offset, 500, changed_since)
                 rows.extend(page)
                 if len(page) < 500 or len(rows) >= 50000:
                     break
@@ -439,10 +477,19 @@ def snow_sync(db: Session) -> dict:
             result[upsert(db, record, source="servicenow", external_id=row.get("sys_id"), raw=row)] += 1
         db.commit()
         refresh_exception_flags(db)
-        state = {"status": "complete", "records": len(rows), **result}
+        full = changed_since is None
+        state = {"status": "complete", "records": len(rows), **result,
+                 "mode": "full" if full else "incremental",
+                 # The next run reads changes from this run's start (less the overlap).
+                 "watermark": started.isoformat(),
+                 "full_sync_at": started.isoformat() if full else previous.get("full_sync_at"),
+                 "query_fingerprint": _snow_fingerprint(cfg)}
     except Exception as exc:  # noqa: BLE001
         db.rollback()
-        state = {"status": "failed", "error": _snow_error(exc)}
+        state = {"status": "failed", "error": _snow_error(exc),
+                 # A failed run keeps the last good watermark so nothing is skipped.
+                 **{k: previous.get(k) for k in ("watermark", "full_sync_at", "query_fingerprint")
+                    if previous.get(k)}}
     state.update(started_at=started.isoformat(), finished_at=datetime.now(timezone.utc).isoformat())
     set_setting(db, SNOW_STATE_KEY, state)
     if state["status"] == "failed":

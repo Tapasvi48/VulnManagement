@@ -1,3 +1,5 @@
+import re
+
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
@@ -82,6 +84,9 @@ def _raw_columns():
     }
 
 
+_CVE_TEXT = re.compile(r"[A-Za-z0-9 -]+")
+
+
 def _findings_query(db: Session, lob: str | None, search: str | None, severity: str | None,
                     cf: str | None, except_key: str | None = None):
     import json
@@ -105,10 +110,15 @@ def _findings_query(db: Session, lob: str | None, search: str | None, severity: 
         query = query.filter(NormalizedFinding.normalized_severity == severity)
     if search:
         like = f"%{search}%"
-        query = query.filter(
-            RawFinding.plugin_name.ilike(like) | RawFinding.host_ip.ilike(like)
-            | RawFinding.host_fqdn.ilike(like) | func.array_to_string(RawFinding.cve_list, " ").ilike(like)
+        clause = (
+            RawFinding.plugin_name.ilike(like) | RawFinding.host_ip.ilike(like) | RawFinding.host_fqdn.ilike(like)
         )
+        # The CVE text cannot be indexed; it is only searched when the text could be part
+        # of a CVE id list (letters, digits, '-' and spaces) - an IP or a host name with a
+        # dot never matches one, and skipping it lets the trigram indexes answer.
+        if _CVE_TEXT.fullmatch(search):
+            clause = clause | func.array_to_string(RawFinding.cve_list, " ").ilike(like)
+        query = query.filter(clause)
     columns = _raw_columns()
     try:
         filters = json.loads(cf) if cf else {}
@@ -171,10 +181,47 @@ def list_findings(
     search: str | None = None,
     severity: str | None = None,
     cf: str | None = None,
+    after: str | None = Query(default=None, description="Keyset cursor (next_cursor of the previous page)"),
 ) -> FindingListResponse:
+    from sqlalchemy import and_, func, or_
+
     query = _findings_query(db, lob, search, severity, cf)
-    total = query.count()
-    rows = query.order_by(RawFinding.severity.desc(), RawFinding.id).offset(offset).limit(limit).all()
+    filtered = any(v not in (None, "") for v in (lob, search, severity, cf))
+    # Count the ids, not the rows: query.count() wrapped the selected columns (raw rows and
+    # their JSON) in a subquery, which at lakhs of findings read the whole table.
+    # Unfiltered, every normalized finding is one row (it has exactly one raw finding and the
+    # host join is outer), so the count needs no join at all.
+    count_query = db.query(func.count(NormalizedFinding.id)) if not filtered else (
+        query.with_entities(func.count(NormalizedFinding.id)).order_by(None)
+    )
+    total = count_query.scalar() or 0
+
+    # Page the ids first (the order is served by the (severity DESC, id) index), then load
+    # only that page's rows: a deep page no longer drags every skipped row's columns along.
+    page = query.with_entities(RawFinding.id, RawFinding.severity).order_by(
+        RawFinding.severity.desc(), RawFinding.id
+    )
+    if after:
+        cursor = _decode_cursor(after)
+        page = page.filter(or_(
+            RawFinding.severity < cursor[0],
+            and_(RawFinding.severity == cursor[0], RawFinding.id > cursor[1]),
+        ))
+    else:
+        page = page.offset(offset)
+    page_rows = page.limit(limit).all()
+    ids = [r[0] for r in page_rows]
+    by_id = {}
+    if ids:
+        by_id = {
+            raw.id: (normalized, raw, host)
+            for normalized, raw, host in _findings_query(db, None, None, None, None)
+            .filter(RawFinding.id.in_(ids)).all()
+        }
+    rows = [by_id[i] for i in ids if i in by_id]
+    next_cursor = (
+        f"{page_rows[-1][1]}:{page_rows[-1][0]}" if len(page_rows) == limit else None
+    )
 
     items = []
     for normalized, raw, host in rows:
@@ -221,4 +268,14 @@ def list_findings(
                 raw_row=raw_row,
             )
         )
-    return FindingListResponse(total=total, items=items)
+    return FindingListResponse(total=total, items=items, next_cursor=next_cursor)
+
+
+def _decode_cursor(after: str):
+    import uuid as _uuid
+
+    try:
+        severity, ident = after.split(":", 1)
+        return int(severity), _uuid.UUID(ident)
+    except (ValueError, AttributeError):
+        raise HTTPException(status_code=400, detail="Invalid cursor") from None

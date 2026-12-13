@@ -62,6 +62,7 @@ class FakeFalcon:
     def __init__(self, vulns):
         self.vulns = list(vulns)
         self.calls: list[tuple[str, str]] = []
+        self.filters: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         path = request.url.path
@@ -85,8 +86,19 @@ class FakeFalcon:
             ids = json.loads(request.content)["ids"]
             return httpx.Response(200, json={"resources": [DEVICES[i] for i in ids if i in DEVICES]})
         if path == spotlight.VULN_QUERY_PATH:
-            assert query["filter"] == ["status:['open','reopen']"]
-            ids = [v["id"] for v in self.vulns]
+            fql = query["filter"][0]
+            self.filters.append(fql)
+            rows = self.vulns
+            if fql.startswith("updated_timestamp:>"):
+                since = fql.split("'")[1]
+                rows = [v for v in rows if (v.get("updated_timestamp") or "") > since]
+            else:
+                assert fql.startswith("status:['open','reopen']")
+                rows = [v for v in rows if v.get("status", "open") in ("open", "reopen")]
+                if "+aid:[" in fql:
+                    wanted_aids = {a.strip("'") for a in fql.split("+aid:[")[1].rstrip("]").split(",")}
+                    rows = [v for v in rows if v["aid"] in wanted_aids]
+            ids = [v["id"] for v in rows]
             # Page size 2: the `after` token carries on to the rest.
             start = int(query.get("after", ["0"])[0])
             page = ids[start:start + 2]
@@ -238,9 +250,14 @@ def test_ingest_creates_findings_hosts_and_coverage_then_closes_a_fix(db, lob, f
     coverage = spotlight.get_coverage(db)
     assert coverage["status"] == "complete" and coverage["coverage_percent"] == 100.0
 
-    # Next run: Falcon no longer reports Log4j on web01 -> closed by the replay.
-    fake.vulns = [NOT_A_CVE, WEBP]
-    assert spotlight.ingest(db, session_factory=real_pipeline)["status"] == "complete"
+    # Next run (incremental): Falcon closed Log4j on web01 -> only web01 is re-read, and the
+    # replay closes the finding.
+    fake.vulns = [{**LOG4J, "status": "closed", "updated_timestamp": "2099-01-01T00:00:00Z"}, NOT_A_CVE, WEBP]
+    fake.filters.clear()
+    state = spotlight.ingest(db, session_factory=real_pipeline)
+    assert state["status"] == "complete" and state["mode"] == "incremental" and state["changed_hosts"] == 1
+    assert fake.filters[0].startswith("updated_timestamp:>'") and fake.filters[1] == "status:['open','reopen']+aid:['aid1']"
+    assert state["imports"][0]["hosts"] == 1 and state["imports"][0]["findings"] == 0
     db.expire_all()
     log4j = db.query(VulnerabilityGroup).filter_by(vulnerability_name="CVE-2021-44228 in Log4j").one()
     assert log4j.solution_status == "resolved"
@@ -313,3 +330,24 @@ def test_coverage_refresh_endpoint(client, db, falcon):
     assert out["assets_total"] == 2 and out["assets_with_sensor"] == 1 and out["coverage_percent"] == 50.0
     assert out["sensors_not_in_inventory"] == 2
     assert client.get("/api/crowdstrike/coverage").json()["assets_with_sensor"] == 1
+
+
+def test_incremental_run_with_no_change_imports_nothing_and_full_runs_return(db, lob, falcon, monkeypatch):
+    _configure(db, lob.id)
+    fake = falcon([LOG4J, WEBP])
+    ingested = []
+    monkeypatch.setattr("app.ingestion.pipeline.run_ingestion", lambda *a: ingested.append(a))
+    monkeypatch.setattr(app_settings, "upload_dir", "/tmp")
+    first = spotlight.ingest(db)
+    assert first["mode"] == "full" and first["watermark"] and first["full_sync_at"] == first["watermark"]
+    second = spotlight.ingest(db)
+    assert (second["mode"], second["changed_hosts"], second["imports"]) == ("incremental", 0, [])
+    assert second["full_sync_at"] == first["full_sync_at"] and len(ingested) == 1
+    # A week after the last full snapshot the next run is full again.
+    state = spotlight.get_state(db)
+    state["full_sync_at"] = "2000-01-01T00:00:00+00:00"
+    from app.settings_store import set_setting
+
+    set_setting(db, spotlight.INGEST_STATE_KEY, state)
+    assert spotlight.ingest(db)["mode"] == "full"
+    assert fake.filters[-1] == "status:['open','reopen']"

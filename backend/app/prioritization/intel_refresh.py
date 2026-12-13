@@ -6,17 +6,27 @@ rescore an existing open vulnerability when CISA adds its CVE to KEV or its EPSS
 a finding could sit at Medium for weeks after it started being exploited.
 
 One run (run_intel_refresh), every intel_refresh_interval_hours (default 24, 0 = off) from the
-scheduler or on demand from POST /api/intel/refresh:
+scheduler or on demand from POST /api/intel/refresh. Every step is incremental, so the cost
+follows what the feeds changed, not the size of the estate:
 
-  1. CISA KEV - pull the whole catalog now (TTL ignored) and sync the mirror.
-  2. FIRST EPSS - re-fetch the score of every CVE on an open vulnerability, 100 per request.
-  3. NVD CVSS - fetch CVEs on open vulnerabilities that still have no CVSS, paced to NVD's rate
-     limit (more per run with an API key); the rest wait for the next run.
-  4. Rescore only the open vulnerabilities carrying a CVE whose KEV status changed, whose EPSS
-     moved by >= EPSS_MIN_CHANGE or crossed scoring.EPSS_HIGH, or whose NVD CVSS changed
-     (pipeline.rescore_for_cves with open_only=True - resolved findings are not rewritten).
-  5. Run the Teams watch at once, so a vulnerability that just became KEV-listed is announced
+  1. CISA KEV - conditional GET (ETag / If-Modified-Since); a changed catalog is diffed against
+     the mirror (added / removed / catalog fields updated).
+  2. FIRST EPSS - at scale (epss_refresh_mode "auto" with >= epss_bulk_min_cves open CVEs, or
+     "bulk") the daily bulk file, loaded once per model date; otherwise the API, 100 CVEs per
+     request. Score history is kept for the CVEs in our data.
+  3. NVD - the CVE API change feed from the stored watermark (only CVEs NVD modified since the
+     last good pull), then a bounded per-CVE backfill of open CVEs that still have no record.
+  4. Exploit sources - ExploitDB / Metasploit / nuclei by conditional GET and diff, VulnCheck
+     KEV by its modified-since index between periodic full backups.
+  5. Rescore only the open vulnerabilities carrying a CVE whose KEV status changed, whose EPSS
+     moved by >= EPSS_MIN_CHANGE or crossed scoring.EPSS_HIGH, whose NVD CVSS changed, or whose
+     exploit sources changed (pipeline.rescore_for_cves with open_only=True).
+  6. Run the Teams watch at once, so a vulnerability that just became KEV-listed is announced
      now rather than at the next watch tick.
+
+New CVEs do not wait for the daily run: enrich_new_cves() looks up just the CVEs a scan
+brought that have no EPSS / NVD data yet and rescores their vulnerabilities. It runs in the
+background right after an import (start_new_cve_enrichment) and on the integrations tick.
 
 Each feed gets a status row (intel_feed_status): last attempt, last success, error text, item
 count, CVEs changed and vulnerabilities rescored. A failing feed keeps its cached data and does
@@ -34,7 +44,7 @@ from sqlalchemy.orm import Session
 
 from app import net_guard
 from app.models.solution_status import RESOLVED
-from app.models.threat_intel import CveEnrichment, EpssCache, IntelFeedStatus, KevEntry
+from app.models.threat_intel import CveEnrichment, EpssCache, ExploitRef, IntelFeedStatus, KevEntry
 from app.models.vulnerability_group import VulnerabilityGroup
 from app.prioritization import feed_status
 from app.prioritization.scoring import EPSS_HIGH
@@ -47,9 +57,13 @@ PROGRESS_KEY = "intel_refresh_progress"
 # rescore. Absolute, on the 0-1 probability scale.
 EPSS_MIN_CHANGE = 0.05
 FEEDS = (
-    ("cisa_kev", "CISA KEV catalog", "Known exploited vulnerabilities (whole catalog)"),
-    ("epss", "FIRST EPSS", "Exploit prediction score of every CVE on an open vulnerability"),
-    ("nvd", "NVD CVSS", "CVSS base score for CVEs that still have none"),
+    ("cisa_kev", "CISA KEV catalog", "Known exploited vulnerabilities - conditional GET, diffed against the mirror"),
+    ("epss", "FIRST EPSS", "Exploit prediction score of every CVE on an open vulnerability (API or daily bulk file)"),
+    ("epss_bulk", "FIRST EPSS bulk file", "Daily file of every scored CVE, loaded once per model date"),
+    ("nvd", "NVD CVE API", "Change feed since the watermark, plus a bounded backfill of CVEs without a record"),
+    ("exploit_refs", "Public exploit sources", "ExploitDB, Metasploit and nuclei - conditional GET, diffed"),
+    ("vulncheck_kev", "VulnCheck KEV", "VulnCheck KEV - modified-since index between full backups (API token)"),
+    ("new_cves", "New-CVE enrichment", "EPSS / NVD lookups for CVEs a scan just brought in"),
 )
 FEED_LABELS = {feed: label for feed, label, _ in FEEDS}
 
@@ -141,22 +155,67 @@ def _refresh_kev(db: Session, cves: set[str]) -> set[str]:
         db.commit()
         return set()
     changed = result.changed & cves
-    feed_status.record(db, FEED_ID, started=started, item_count=result.total, cves_changed=len(changed))
+    result.record(db, started, cves_changed=len(changed))
     db.commit()
-    logger.info("Intel refresh: CISA KEV %d CVEs (%d added, %d removed; %d on open vulnerabilities)",
-                result.total, len(result.added), len(result.removed), len(changed))
+    logger.info("Intel refresh: CISA KEV %d CVEs (%s; %d added, %d removed, %d updated; %d on open vulnerabilities)",
+                result.total, "not modified" if result.not_modified else "downloaded", len(result.added),
+                len(result.removed), len(result.updated), len(changed))
+    return changed
+
+
+def use_epss_bulk(db: Session, cve_count: int) -> bool:
+    from app.settings_store import get_exploit_intel_config
+
+    config = get_exploit_intel_config(db)
+    mode = config.get("epss_refresh_mode", "auto")
+    return mode == "bulk" or (mode == "auto" and cve_count >= config.get("epss_bulk_min_cves", 1000.0))
+
+
+def _refresh_epss_bulk(db: Session, cves: set[str]) -> set[str] | None:
+    """The daily bulk file. None when it failed (the caller falls back to the API)."""
+    from app.prioritization.epss_client import BULK_FEED_ID, FEED_ID, refresh_epss_bulk
+
+    started = _now()
+    try:
+        result = refresh_epss_bulk(db)
+    except Exception as exc:  # noqa: BLE001 - the cache stays; the API is the fallback
+        db.rollback()
+        error = feed_status.describe_error(exc)
+        logger.warning("Intel refresh: EPSS bulk file failed: %s", error)
+        feed_status.record(db, BULK_FEED_ID, started=started, error=error)
+        db.commit()
+        return None
+    changed = {cve for cve, (old, new) in result.tracked_scores.items() if cve in cves and epss_changed(old, new)}
+    feed_status.record(
+        db, BULK_FEED_ID, started=started, item_count=result.total, cves_changed=len(changed),
+        watermark=result.score_date.isoformat() if result.score_date else None,
+        etag=result.etag, last_modified=result.last_modified, details=result.details(),
+    )
+    feed_status.record(db, FEED_ID, started=started, item_count=len(result.tracked_scores),
+                       cves_changed=len(changed), details={"mode": "bulk", **result.details()})
+    db.commit()
+    logger.info("Intel refresh: EPSS bulk %s (%d rows, model date %s), %d open CVE(s) moved enough to rescore",
+                "not modified" if result.not_modified else "loaded", result.total, result.score_date, len(changed))
     return changed
 
 
 def _refresh_epss(db: Session, cves: set[str]) -> set[str]:
     from app.prioritization.epss_client import FEED_ID, refresh_epss_scores
 
+    fallback_note = None
+    if use_epss_bulk(db, len(cves)):
+        changed = _refresh_epss_bulk(db, cves)
+        if changed is not None:
+            return changed
+        fallback_note = "bulk file failed, used the API"
+
     started = _now()
     ordered = sorted(cves)
-    before = {
-        row.cve_id: row.score
-        for row in db.query(EpssCache.cve_id, EpssCache.score).filter(EpssCache.cve_id.in_(ordered)).all()
-    } if ordered else {}
+    before = {}
+    for start in range(0, len(ordered), 5000):
+        chunk = ordered[start:start + 5000]
+        before.update({row.cve_id: row.score for row in
+                       db.query(EpssCache.cve_id, EpssCache.score).filter(EpssCache.cve_id.in_(chunk)).all()})
     try:
         result = refresh_epss_scores(db, ordered)
     except Exception as exc:  # noqa: BLE001
@@ -173,8 +232,11 @@ def _refresh_epss(db: Session, cves: set[str]) -> set[str]:
         f"{result.failed_batches} of {result.batches} batches failed: {result.errors[0]}"
         if result.failed_batches else None
     )
+    if fallback_note:
+        warning = f"{fallback_note}" + (f"; {warning}" if warning else "")
     feed_status.record(db, FEED_ID, started=started, warning=warning,
-                       item_count=len(result.scores), cves_changed=len(changed))
+                       item_count=len(result.scores), cves_changed=len(changed),
+                       details={"mode": "api", "batches": result.batches, "failed_batches": result.failed_batches})
     db.commit()
     logger.info("Intel refresh: EPSS %d scores for %d CVEs, %d moved enough to rescore",
                 len(result.scores), len(ordered), len(changed))
@@ -182,37 +244,90 @@ def _refresh_epss(db: Session, cves: set[str]) -> set[str]:
 
 
 def _refresh_nvd(db: Session, cves: set[str]) -> set[str]:
-    from app.prioritization.nvd_client import refresh_missing_cvss
+    from app.prioritization.nvd_client import FEED_ID, refresh_missing_cvss, sync_changes
 
     started = _now()
     try:
-        result = refresh_missing_cvss(db, sorted(cves))
+        sync = sync_changes(db, cves)
+    except Exception as exc:  # noqa: BLE001 - nothing read; the watermark stays
+        db.rollback()
+        feed_status.record(db, FEED_ID, started=started, error=feed_status.describe_error(exc))
+        db.commit()
+        return set()
+    # Backfill of tracked CVEs with no NVD record: per CVE for a handful, the paged catalog for
+    # a large estate (resumed from where the previous run stopped).
+    from app.prioritization import nvd_client
+
+    previous = feed_status.get(db, FEED_ID)
+    catalog_index = ((previous.details or {}).get("catalog_index") if previous is not None else None)
+    catalog = None
+    try:
+        if catalog_index is not None or len(nvd_client.missing_tracked(db, cves)) >= nvd_client.CATALOG_BACKFILL_MIN:
+            catalog = nvd_client.backfill_catalog(db, cves, start_index=int(catalog_index or 0))
+        result = refresh_missing_cvss(db, sorted(cves)) if catalog is None or catalog.next_index is None \
+            else nvd_client.NvdRefresh()
     except Exception as exc:  # noqa: BLE001
         db.rollback()
-        feed_status.record(db, "nvd", started=started, error=feed_status.describe_error(exc))
+        feed_status.record(db, FEED_ID, started=started, error=feed_status.describe_error(exc),
+                           details={**sync.details(), "catalog_index": catalog_index})
         db.commit()
         return set()
-    changed = {cve for cve, (old, new) in result.scores.items() if new is not None and new != old}
-    if result.attempted and not result.fetched:
-        feed_status.record(db, "nvd", started=started, error=result.errors[0] if result.errors else "No NVD record fetched")
+    changed = {cve for cve, (old, new) in sync.scores.items() if cve in cves and new != old}
+    changed |= {cve for cve, (old, new) in result.scores.items() if new is not None and new != old}
+    if catalog is not None:
+        changed |= {cve for cve, (_, new) in catalog.scores.items() if new is not None}
+    details = {**sync.details(), "backfilled": result.fetched, "backfill_left": result.skipped,
+               "backfill_errors": len(result.errors),
+               **(catalog.details() if catalog is not None else {"catalog_index": None})}
+    watermark = sync.watermark.isoformat(timespec="seconds") if sync.watermark else None
+    if result.attempted and not result.fetched and not sync.updated and not (catalog and catalog.written):
+        feed_status.record(db, FEED_ID, started=started, error=result.errors[0] if result.errors else "No NVD record fetched",
+                           watermark=watermark if sync.mode == "incremental" else None, details=details)
         db.commit()
         return set()
-    warning = None
+    warnings = []
+    if not sync.complete:
+        warnings.append(f"change feed stopped early ({sync.pages} page(s) read"
+                        + (f"; {sync.errors[-1]}" if sync.errors else "") + "); the next run resumes from the watermark")
+    if catalog is not None and catalog.next_index is not None:
+        warnings.append(f"NVD catalog backfill at record {catalog.next_index:,} of {catalog.total:,}"
+                        + (f" ({catalog.errors[-1]})" if catalog.errors else "") + "; the next run goes on from there")
     if result.throttled:
-        warning = (f"NVD throttled the refresh after {result.fetched} request(s); "
-                   f"{result.skipped} CVE(s) left for the next run ({result.errors[-1]})")
+        warnings.append(f"NVD throttled the backfill after {result.fetched} request(s); "
+                        f"{result.skipped} CVE(s) left for the next run ({result.errors[-1]})")
     elif result.errors:
-        warning = f"{len(result.errors)} CVE(s) failed: {result.errors[-1]}"
-        if result.skipped:
-            warning += f"; {result.skipped} CVE(s) left for the next run"
+        warnings.append(f"{len(result.errors)} CVE(s) failed: {result.errors[-1]}"
+                        + (f"; {result.skipped} CVE(s) left for the next run" if result.skipped else ""))
     elif result.skipped:
-        warning = f"{result.skipped} CVE(s) still without CVSS are left for the next run (NVD rate limit)"
-    feed_status.record(db, "nvd", started=started, warning=warning,
-                       item_count=result.fetched, cves_changed=len(changed))
+        warnings.append(f"{result.skipped} CVE(s) still without CVSS are left for the next run (NVD rate limit)")
+    feed_status.record(db, FEED_ID, started=started, warning="; ".join(warnings) or None,
+                       item_count=sync.updated + result.fetched + (catalog.written if catalog else 0),
+                       cves_changed=len(changed),
+                       watermark=watermark, details=details)
     db.commit()
-    logger.info("Intel refresh: NVD fetched %d CVE(s), %d CVSS changed, %d left", result.fetched,
+    logger.info("Intel refresh: NVD %s - %d changed record(s) read, %d tracked updated, %d backfilled, "
+                "%d CVSS changed, %d left", sync.mode, sync.modified_total, sync.updated, result.fetched,
                 len(changed), result.skipped)
     return changed
+
+
+def _refresh_exploits(db: Session, cves: set[str]) -> tuple[set[str], set[str]]:
+    """(open CVEs whose exploit sources changed, of those the VulnCheck-KEV ones)."""
+    from app.prioritization import exploit_intel
+
+    try:
+        result = exploit_intel.refresh_exploit_refs(db)
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        feed_status.record(db, exploit_intel.BULK_FEED_ID, started=_now(), error=feed_status.describe_error(exc))
+        db.commit()
+        return set(), set()
+    changed = result.changed & cves
+    vulncheck = set()
+    if changed and result.vulncheck.get("status") == "ok":
+        vulncheck = {r[0] for r in db.query(ExploitRef.cve_id).filter(
+            ExploitRef.cve_id.in_(sorted(changed)), ExploitRef.in_vulncheck_kev.is_(True)).all()}
+    return changed, vulncheck
 
 
 def run_intel_refresh(
@@ -240,11 +355,14 @@ def run_intel_refresh(
             kev = _refresh_kev(db, cves)
             _set_progress(db, phase=f"EPSS for {len(cves)} CVE(s)")
             epss = _refresh_epss(db, cves)
-            _set_progress(db, phase="NVD CVSS for CVEs without a score")
+            _set_progress(db, phase="NVD change feed and backfill")
             nvd = _refresh_nvd(db, cves)
+            _set_progress(db, phase="Public exploit sources and VulnCheck KEV")
+            exploits, vulncheck = _refresh_exploits(db, cves)
 
-            changed = kev | epss | nvd
-            per_feed = {"cisa_kev": kev, "epss": epss, "nvd": nvd}
+            changed = kev | epss | nvd | exploits
+            per_feed = {"cisa_kev": kev, "epss": epss, "nvd": nvd, "exploit_refs": exploits,
+                        "vulncheck_kev": vulncheck}
             vulns = _open_groups_with(db, changed)
             _set_progress(db, phase=f"Rescoring {vulns} open vulnerabilit{'y' if vulns == 1 else 'ies'}")
             from app.prioritization import pipeline
@@ -276,6 +394,7 @@ def run_intel_refresh(
                 "kev_changed": sorted(kev),
                 "epss_changed": len(epss),
                 "nvd_changed": len(nvd),
+                "exploit_changed": len(exploits),
                 "cves_changed": len(changed),
                 "vulns_rescored": vulns,
                 "dedup_keys_rescored": keys,
@@ -347,7 +466,11 @@ def status(db: Session) -> dict:
     counts = {
         "cisa_kev": db.query(KevEntry).count(),
         "epss": db.query(EpssCache).count(),
+        "epss_bulk": db.query(EpssCache).count(),
         "nvd": db.query(CveEnrichment).filter(CveEnrichment.cvss_v3_score.isnot(None)).count(),
+        "exploit_refs": db.query(ExploitRef).count(),
+        "vulncheck_kev": db.query(ExploitRef).filter(ExploitRef.in_vulncheck_kev.is_(True)).count(),
+        "new_cves": 0,
     }
     now = _now()
     feeds = []
@@ -368,6 +491,8 @@ def status(db: Session) -> dict:
             "cves_changed": row.cves_changed if row else 0,
             "vulns_rescored": row.vulns_rescored if row else 0,
             "duration_seconds": row.duration_seconds if row else None,
+            "watermark": row.watermark if row else None,
+            "details": row.details if row else None,
         })
     nxt = next_run_at(db)
     return {
@@ -377,3 +502,127 @@ def status(db: Session) -> dict:
         "job": get_progress(db),
         "feeds": feeds,
     }
+
+
+# ---------------------------------------------------------------------------
+# New CVEs: intel at once, not at the next daily run
+# ---------------------------------------------------------------------------
+
+NEW_CVES_FEED = "new_cves"
+_new_cve_lock = threading.Lock()
+
+
+def cves_without_intel(db: Session, limit: int = 20000) -> list[str]:
+    """CVEs on open vulnerabilities that have no NVD record, or no EPSS score and no recent
+    "EPSS has nothing" note. One set-based query, so it is cheap to run on every tick."""
+    from sqlalchemy import text
+
+    rows = db.execute(text(
+        "SELECT t.cve_id FROM (SELECT DISTINCT upper(btrim(c)) AS cve_id FROM vulnerability_group g, "
+        "unnest(g.cve_list) AS c WHERE g.solution_status IS DISTINCT FROM :resolved "
+        "AND c IS NOT NULL AND btrim(c) <> '') t "
+        "LEFT JOIN cve_enrichment e ON e.cve_id = t.cve_id "
+        "LEFT JOIN epss_cache p ON p.cve_id = t.cve_id "
+        "LEFT JOIN intel_miss m ON m.feed = 'epss' AND m.cve_id = t.cve_id "
+        "AND m.checked_at > now() - interval '12 hours' "
+        "WHERE t.cve_id LIKE 'CVE-%' AND (e.cve_id IS NULL OR (p.cve_id IS NULL AND m.cve_id IS NULL)) "
+        "ORDER BY t.cve_id DESC LIMIT :limit"), {"resolved": RESOLVED, "limit": limit}).all()
+    return [r[0] for r in rows]
+
+
+def enrich_new_cves(
+    db: Session,
+    cve_ids: list[str] | set[str] | None = None,
+    session_factory: Callable[[], Session] | None = None,
+    *,
+    rescore: bool = True,
+    max_nvd: int | None = None,
+) -> dict:
+    """EPSS, NVD and KEV for just the given CVEs (default: every open CVE still without
+    intel), then a rescore of the open vulnerabilities whose CVEs got data. EPSS is one API
+    request per 100 CVEs (or nothing, when the daily bulk file already covered them); NVD is
+    per CVE, paced, at most max_nvd (default the per-run budget: 50 keyless, 500 keyed) - the
+    rest are picked up by the next pass. KEV is the local mirror (refreshed if its TTL ran
+    out). Never raises; records the "new_cves" status row."""
+    if net_guard.offline():
+        return {"status": "skipped", "reason": "offline"}
+    from app.prioritization import epss_client, kev_client, nvd_client
+
+    started = _now()
+    wanted = sorted({c.strip().upper() for c in (cve_ids if cve_ids is not None else cves_without_intel(db))
+                     if c and c.strip().upper().startswith("CVE-")})
+    if not wanted:
+        return {"status": "complete", "cves": 0}
+    summary: dict = {"cves": len(wanted)}
+    try:
+        have_epss = set()
+        have_nvd = set()
+        for start in range(0, len(wanted), 5000):
+            chunk = wanted[start:start + 5000]
+            have_epss |= {r[0] for r in db.query(EpssCache.cve_id).filter(EpssCache.cve_id.in_(chunk)).all()}
+            have_nvd |= {r[0] for r in db.query(CveEnrichment.cve_id).filter(CveEnrichment.cve_id.in_(chunk)).all()}
+        need_epss = [c for c in wanted if c not in have_epss]
+        need_nvd = [c for c in wanted if c not in have_nvd]
+        epss = epss_client.get_epss_scores(db, need_epss) if need_epss else {}
+        nvd = nvd_client.refresh_missing_cvss(
+            db, need_nvd, max_fetch=max_nvd if max_nvd is not None else nvd_client.max_fetch_per_run(db),
+        ) if need_nvd else nvd_client.NvdRefresh()
+        kev = kev_client.get_kev_cve_set(db)
+        changed = set(epss) | {c for c, (_, new) in nvd.scores.items() if new is not None}
+        summary.update(epss_asked=len(need_epss), epss_found=len(epss), nvd_asked=len(need_nvd),
+                       nvd_fetched=nvd.fetched, nvd_left=nvd.skipped, nvd_throttled=nvd.throttled,
+                       kev_listed=sum(1 for c in wanted if c in kev), cves_changed=len(changed))
+        keys = 0
+        if rescore and changed:
+            from app.prioritization import pipeline
+
+            keys = pipeline.rescore_for_cves(db, changed, session_factory=session_factory, open_only=True,
+                                             label="Scoring new CVEs with their threat intel", enrich=False)
+        summary["dedup_keys_rescored"] = keys
+        warning = None
+        if nvd.throttled or nvd.skipped:
+            warning = f"{nvd.skipped} CVE(s) left for the next pass (NVD rate limit)"
+        feed_status.record(db, NEW_CVES_FEED, started=started, item_count=len(wanted),
+                           cves_changed=len(changed), warning=warning, details=summary)
+        db.commit()
+        logger.info("New-CVE enrichment: %d CVE(s), %d EPSS, %d NVD, %d rescored key(s)",
+                    len(wanted), len(epss), nvd.fetched, keys)
+        return {"status": "complete", **summary}
+    except Exception as exc:  # noqa: BLE001 - recorded, never raised
+        logger.exception("New-CVE enrichment failed")
+        db.rollback()
+        feed_status.record(db, NEW_CVES_FEED, started=started, error=feed_status.describe_error(exc),
+                           details=summary)
+        db.commit()
+        return {"status": "failed", "error": feed_status.describe_error(exc), **summary}
+
+
+def enrich_new_cves_if_any(db: Session, session_factory: Callable[[], Session] | None = None) -> dict | None:
+    """Scheduler step (integrations tick): enriches open CVEs still without intel, if any.
+    Skipped while the daily refresh or another enrichment runs."""
+    if net_guard.offline() or _run_lock.locked() or _new_cve_lock.locked():
+        return None
+    if not cves_without_intel(db, limit=1):
+        return None
+    with _new_cve_lock:
+        return enrich_new_cves(db, session_factory=session_factory)
+
+
+def start_new_cve_enrichment(session_factory: Callable[[], Session]) -> bool:
+    """Background: enrich_new_cves for whatever an import just brought. Returns False when a
+    pass is already running (it, or the next tick, picks the new CVEs up)."""
+    if net_guard.offline() or not _new_cve_lock.acquire(blocking=False):
+        return False
+
+    def run() -> None:
+        db = session_factory()
+        try:
+            enrich_new_cves(db, session_factory=session_factory)
+        except Exception:  # noqa: BLE001
+            logger.exception("New-CVE enrichment failed")
+        finally:
+            db.close()
+            _new_cve_lock.release()
+
+    threading.Thread(target=run, name="new-cve-intel", daemon=True).start()
+    return True

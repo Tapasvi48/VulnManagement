@@ -366,6 +366,9 @@ app.include_router(servicenow.router)
 app.include_router(teams.router)
 from app.api.routes import intel as _intel_routes  # noqa: E402
 app.include_router(_intel_routes.router)
+# Scanner importers (Qualys, Rapid7, Tenable.io, generic CSV / JSON) - app/ingestion/importers.
+from app.api.routes import scanner_imports as _scanner_import_routes  # noqa: E402
+app.include_router(_scanner_import_routes.router)
 
 
 from fastapi import Depends  # noqa: E402

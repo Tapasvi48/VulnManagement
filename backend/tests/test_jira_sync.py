@@ -273,3 +273,38 @@ def test_jira_unchanged_local_change_is_pushed_on_a_later_sync(db):
     result = sync_one_ticket(db, client, t, v)
     assert result["pushed"] is True and client.transition_calls == [("VULN-1", "21")]
     assert t.jira_last_status == "In Progress"
+
+
+def test_run_reads_linked_statuses_in_one_batch(db, monkeypatch):
+    """run_jira_sync asks for every linked issue's status in one batched search; an issue
+    the batch lacked is read on its own (JiraClient.statuses / get_issue)."""
+    _seed_options(db)
+    lob = LineOfBusiness(name="Payments")
+    db.add(lob)
+    db.flush()
+    c = Contact(name="Bo", email="bo@vendor.com", lob_id=lob.id, scope_mode="lob", scope_lob_id=lob.id)
+    db.add(c)
+    db.flush()
+    for n in range(3):
+        db.add(_vuln(db, name=f"CVE-B{n}", bucket="high"))
+    db.flush()
+
+    class BatchJira(FakeJira):
+        def __init__(self):
+            super().__init__()
+            self.batches, self.single = [], []
+
+        def statuses(self, keys):
+            self.batches.append(sorted(keys))
+            return {k: self.issue_statuses[k] for k in keys if k != "VULN-3"}
+
+        def get_issue(self, key):
+            self.single.append(key)
+            return super().get_issue(key)
+
+    client = BatchJira()
+    sync_contact(db, client, c)  # links VULN-1..3
+    client.single.clear()
+    monkeypatch.setattr(db, "commit", lambda: None)
+    run_jira_sync(db, client)
+    assert client.batches == [["VULN-1", "VULN-2", "VULN-3"]] and client.single == ["VULN-3"]

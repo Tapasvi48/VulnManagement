@@ -123,7 +123,24 @@ def build_description(vuln: VulnerabilityGroup) -> str:
     ])
 
 
+def prefetch_statuses(client: JiraClient, keys: list[str]) -> None:
+    """Batched status read for a sweep (JiraClient.statuses), kept on the client for this run
+    so _issue_status_name needs one GET only for an issue the batch did not return."""
+    statuses = getattr(client, "statuses", None)
+    if statuses is None or not keys:
+        return
+    try:
+        client._status_batch = statuses(keys)
+    except JiraError:
+        client._status_batch = {}
+
+
 def _issue_status_name(client: JiraClient, ticket: RemediationTicket) -> str:
+    batch = getattr(client, "_status_batch", None)
+    if batch:
+        name = batch.pop(str(ticket.jira_issue_key or "").strip().upper(), None)
+        if name is not None:
+            return name
     issue = client.get_issue(ticket.jira_issue_key)
     return (issue.get("fields", {}) or {}).get("status", {}).get("name", "")
 
@@ -256,6 +273,9 @@ def run_jira_sync(db: Session, client: JiraClient | None = None) -> dict:
     started = datetime.now(timezone.utc).isoformat()
     client = client or get_jira_client(db)
     total = {"contacts": 0, "tickets": 0, "created": 0, "pushed": 0, "pulled": 0, "errors": 0}
+    linked = [k for (k,) in db.query(RemediationTicket.jira_issue_key)
+              .filter(RemediationTicket.jira_issue_key.isnot(None)).all()]
+    prefetch_statuses(client, linked)
     for contact in db.query(Contact).order_by(Contact.name).all():
         stats = sync_contact(db, client, contact)
         total["contacts"] += 1

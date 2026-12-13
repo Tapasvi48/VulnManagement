@@ -4,6 +4,7 @@ UI instead. See app/api/routes/vulnerability_groups.py.
 """
 
 import smtplib
+import ssl
 from email.message import EmailMessage
 
 from app.config import settings
@@ -46,12 +47,23 @@ def send_notification_email(
     if html_body:
         message.add_alternative(html_body, subtype="html")
 
+    # TLS: port 465 is implicit TLS (SMTPS); any other port upgrades with STARTTLS when
+    # smtp_use_tls is on. Both verify the server certificate and host name - smtplib's own
+    # default context does not, so a man in the middle could otherwise read the login.
+    context = ssl.create_default_context()
+    implicit_tls = settings.smtp_use_tls and int(settings.smtp_port) == 465
     try:
-        with smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10) as client:
-            if settings.smtp_use_tls:
-                client.starttls()
+        if implicit_tls:
+            client_cm = smtplib.SMTP_SSL(settings.smtp_host, settings.smtp_port, timeout=10, context=context)
+        else:
+            client_cm = smtplib.SMTP(settings.smtp_host, settings.smtp_port, timeout=10)
+        with client_cm as client:
+            if settings.smtp_use_tls and not implicit_tls:
+                client.starttls(context=context)
             if settings.smtp_user:
+                if not settings.smtp_use_tls:
+                    raise EmailSendError("Refusing to send the SMTP password without TLS (set SMTP_USE_TLS)")
                 client.login(settings.smtp_user, settings.smtp_password)
             client.send_message(message)
     except (OSError, smtplib.SMTPException) as exc:
-        raise EmailSendError(str(exc)) from exc
+        raise EmailSendError(f"{type(exc).__name__}: {str(exc)[:300]}") from exc

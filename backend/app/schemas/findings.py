@@ -72,3 +72,5 @@ class FindingOut(BaseModel):
 class FindingListResponse(BaseModel):
     total: int
     items: list[FindingOut]
+    # Keyset cursor for the next page (pass as ?after=); offset paging still works.
+    next_cursor: str | None = None

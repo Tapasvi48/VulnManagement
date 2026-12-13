@@ -139,22 +139,51 @@ def list_hosts(
 
     rules = get_criticality_rules(db)
     catalog = TelecomCatalog(get_telecom_profile(db))
-    all_hosts = query.all()
-    total = len(all_hosts)
-    crit = {h.id: host_node_criticality(h, rules, catalog) for h in all_hosts}
-    all_counts = get_severity_counts_by_host(db, [h.id for h in all_hosts])
-    sev_rank = {"critical": 4, "high": 3, "medium": 2, "low": 1}
+    # The ranking needs every matching host, but only these columns of it - the full rows
+    # (properties, custom fields, scan details) are loaded for the returned page alone.
+    ranked = query.with_entities(
+        HostAsset.id, HostAsset.criticality, HostAsset.node_type, HostAsset.custom_fields, HostAsset.host_key
+    ).all()
+    total = len(ranked)
+    crit = {h.id: host_node_criticality(h, rules, catalog) for h in ranked}
+    worst = _worst_counts(db, query, filtered=len(ranked) != _host_count(db))
+    none = (0, 0, 0, 0)
+    ranked.sort(key=lambda h: (-crit[h.id].value, tuple(-n for n in worst.get(h.id, none)), h.host_key))
+    page_ids = [h.id for h in ranked[offset: offset + limit]]
+    loaded = {h.id: h for h in db.query(HostAsset).filter(HostAsset.id.in_(page_ids))} if page_ids else {}
+    counts_by_host = get_severity_counts_by_host(db, page_ids)
 
-    def worst(host_id) -> tuple:
-        buckets = {b.key: b.count for b in all_counts.get(host_id, [])}
-        return tuple(buckets.get(k, 0) for k in sorted(sev_rank, key=lambda k: -sev_rank[k]))
-
-    all_hosts.sort(key=lambda h: (-crit[h.id].value, tuple(-n for n in worst(h.id)), h.host_key))
-    hosts = all_hosts[offset: offset + limit]
-    counts_by_host = all_counts
-
-    items = [_summary(h, counts_by_host.get(h.id, []), crit[h.id]) for h in hosts]
+    items = [_summary(loaded[i], counts_by_host.get(i, []), crit[i]) for i in page_ids if i in loaded]
     return HostListResponse(total=total, items=items)
+
+
+def _host_count(db: Session) -> int:
+    from sqlalchemy import func
+
+    return db.query(func.count(HostAsset.id)).scalar() or 0
+
+
+def _worst_counts(db: Session, host_query, filtered: bool) -> dict:
+    """Per host: distinct vulnerabilities at (critical, high, medium, low), in one aggregate.
+
+    The same numbers as get_severity_counts_by_host, but only the four the ranking reads and
+    without an IN list of every host id (20k ids at a 10-lakh-finding estate)."""
+    from sqlalchemy import func, select
+
+    VGI, G = VulnerabilityGroupInstance, VulnerabilityGroup
+    distinct_group = func.distinct(VGI.vulnerability_group_id)
+    query = (
+        select(
+            VGI.host_asset_id,
+            *(func.count(distinct_group).filter(G.max_severity == k) for k in ("critical", "high", "medium", "low")),
+        )
+        .join(G, G.id == VGI.vulnerability_group_id)
+        .group_by(VGI.host_asset_id)
+    )
+    if filtered:
+        query = query.where(VGI.host_asset_id.in_(host_query.with_entities(HostAsset.id).subquery().select()))
+    rows = db.execute(query).all()
+    return {r[0]: tuple(r[1:]) for r in rows}
 
 
 @router.patch("/{host_id}", response_model=HostSummaryOut)

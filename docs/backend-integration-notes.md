@@ -376,3 +376,37 @@ the seed), because `/api/findings` rows name neither the host nor the vulnerabil
 - Measured on the seed (566 vulnerabilities, 1,041 occurrences, API on one local worker): the
   details step went from 8.7 s (566 calls, 8 at a time) to 0.5 s (3 calls, 3.4 MB); the whole
   `loadAll` is 2.2 s and 29 requests, with every vulnerability's hosts and findings loaded.
+
+### Threat-intel feeds incremental + integrations audit (intel engineer)
+
+Full list of integrations, schedules, credentials and tests: `docs/integrations-checklist.md`.
+
+Owned files changed: `app/prioritization/{feed_http (new),feed_status,kev_client,epss_client,
+nvd_client,circl_client,exploit_intel,intel_refresh}.py`, `app/ingestion/importers/**` (new:
+Qualys, Rapid7, Tenable.io, generic CSV/JSON, shared intake), `app/api/routes/{intel,scanner_imports
+(new),exceptions}.py`, `app/remediation/{exceptions,external_tickets,jira_sync,jira_client}.py`,
+`app/integrations/servicenow.py`, `app/notifications/email_sender.py`, `app/auth.py` +
+`routes/auth_routes.py` (LDAP), migration `0046_intel_incremental` (new tables `epss_history`,
+`intel_miss`, `scanner_kb_entry`; columns on KEV / enrichment / feed status).
+
+Small hooks in shared files (kept minimal, clearly marked):
+- `app/main.py`: `include_router(scanner_imports.router)` (3 lines).
+- `app/api/routes/scans.py`: upload adds one background task, `_new_cve_intel()`, after
+  `run_ingestion`; it calls `importers.intake.after_ingestion` (new CVEs get EPSS/KEV/exploit/NVD
+  intel and only affected groups are rescored). No change to the pipeline itself.
+- `app/remediation/scheduler.py`: integrations steps `importers` (scanner API pulls when due) and
+  `new_cves` added; `tests/test_remediation_scheduler.py` expects them.
+- `app/ingestion/crowdstrike_spotlight.py`: incremental mode (changed hosts since the watermark,
+  full read every 7 days). Not in the scale engineer's list, but it is ingestion: please keep
+  `changed_aids` / `iter_open_for_hosts` if you touch it.
+- Migration chain: `0045 -> 0046 (intel) -> 0047 (scale)`.
+
+Importers feed the pipeline only through `run_ingestion(scan_id, path, session_factory)`: complete
+API results as `.nessus` (`nessus_xml`, so closure works), partial files as Tenable-style CSV
+(`tenable_csv`). Scanner host ids are host properties, never identity tags; assets are matched by
+LOB + device identity as before.
+
+Test status when this was written: the default command (`pytest -q` on `vuln_platform_test`)
+passes on the live tree, 495 tests. With another `TEST_DATABASE_URL` only the known
+`test_harness.py::test_engine_is_the_test_database` name check fails. The same holds on a clean
+`HEAD` copy with only these files applied.

@@ -62,15 +62,16 @@ def feeds(monkeypatch):
 
     monkeypatch.setattr(httpx, "Client", client)
     monkeypatch.delenv("PUBLIC_INTEL_OFFLINE", raising=False)
-    for fn in (kev_client._fetch_kev_catalog, epss_client._fetch_page, nvd_client._fetch_one):
-        monkeypatch.setattr(fn.retry, "sleep", lambda _s: None)
+    from app.prioritization import exploit_intel, feed_http
+
+    fake.sleeps = []
+    monkeypatch.setattr(feed_http, "_sleep", lambda s: fake.sleeps.append(round(s, 2)))
     monkeypatch.setattr(nvd_client, "_throttle", lambda _has_key: None)
     monkeypatch.setattr(circl_client, "_throttle", lambda: None)
-    # Rescoring reads the bulk exploit sources (ExploitDB, Metasploit, nuclei); they are not
-    # part of the intel refresh and have their own tests - keep their cache as it is.
-    from app.prioritization import exploit_intel
-
+    # The bulk exploit sources (ExploitDB, Metasploit, nuclei, VulnCheck) have their own tests
+    # (tests/test_intel_incremental.py) - keep their cache as it is here.
     monkeypatch.setattr(exploit_intel, "_refresh_exploit_refs", lambda _db: None)
+    monkeypatch.setattr(exploit_intel, "refresh_exploit_refs", lambda _db, **_k: exploit_intel.ExploitRefresh())
     yield fake
     assert fake.unexpected == [], f"unexpected outbound requests: {fake.unexpected}"
 
@@ -570,8 +571,11 @@ def test_failing_feeds_keep_their_cache_and_record_errors(db, feeds, estate):
     db.expire_all()
     assert (_snapshot(a), _snapshot(b)) == before
 
-    # The next good run clears the error and keeps the success time.
+    # The next good run clears the error and keeps the success time. NVD now has a watermark
+    # from the first run, so this run reads its change feed (nothing modified).
     _feeds_answering(feeds, ["CVE-2021-44228"], {"CVE-2026-1001": 0.01, "CVE-2026-1002": 0.02})
+    feeds.on(NVD_HOST, lambda r: httpx.Response(200, json={
+        "resultsPerPage": 0, "startIndex": 0, "totalResults": 0, "vulnerabilities": []}))
     intel_refresh.run_intel_refresh(db)
     db.expire_all()
     status = {f["feed"]: f for f in intel_refresh.status(db)["feeds"]}
@@ -656,7 +660,8 @@ def test_scheduler_loop_step_skips_offline(monkeypatch):
 
 def test_status_and_manual_refresh_api(client, db, feeds, estate, monkeypatch):
     status = client.get("/api/intel/status").json()
-    assert [f["feed"] for f in status["feeds"]] == ["cisa_kev", "epss", "nvd"]
+    assert [f["feed"] for f in status["feeds"]] == [
+        "cisa_kev", "epss", "epss_bulk", "nvd", "exploit_refs", "vulncheck_kev", "new_cves"]
     assert status["job"]["status"] == "idle" and status["interval_hours"] == 24.0
     assert status["feeds"][0]["cached_count"] == 1 and status["feeds"][0]["last_success_at"] is None
     assert status["next_run_at"] is not None and status["offline"] is False

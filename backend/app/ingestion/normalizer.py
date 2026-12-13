@@ -7,6 +7,7 @@ version).
 """
 
 import re
+from functools import lru_cache
 
 from cpe import CPE
 
@@ -47,11 +48,18 @@ def extract_software_identity(
             return None, None, None, None
         cpe_str = match.group(0)
 
+    return (cpe_str, *_parse_cpe(cpe_str))
+
+
+@lru_cache(maxsize=65536)
+def _parse_cpe(cpe_str: str) -> tuple[str | None, str | None, str | None]:
+    """(vendor, product, version) of a CPE string. Cached: a scan repeats the same few
+    thousand CPEs across lakhs of findings, and parsing one costs ~50 us."""
     try:
         parsed = CPE(cpe_str)
         vendor = next(iter(parsed.get_vendor()), None) or None
         product = next(iter(parsed.get_product()), None) or None
         version = next(iter(parsed.get_version()), None) or None
-        return cpe_str, vendor, product, version
+        return vendor, product, version
     except Exception:
-        return cpe_str, None, None, None
+        return None, None, None

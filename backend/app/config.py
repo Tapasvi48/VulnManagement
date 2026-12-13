@@ -30,6 +30,14 @@ class Settings(BaseSettings):
     epss_threshold: float = 0.10
     cvss_threshold: float = 7.0
     epss_api_base: str = "https://api.first.org/data/v1/epss"
+    # EPSS daily bulk file (every scored CVE, gzipped CSV, ~250k rows). The scheduled refresh
+    # loads it once a day instead of asking the API per CVE once the estate is large
+    # (epss_refresh_mode "auto": bulk at >= epss_bulk_min_cves open CVEs; "bulk"; "api").
+    epss_bulk_url: str = "https://epss.cyentia.com/epss_scores-current.csv.gz"
+    epss_refresh_mode: str = "auto"
+    epss_bulk_min_cves: float = 1000.0
+    # Days of EPSS score history kept per CVE in our data (trend); 0 keeps none.
+    epss_history_days: float = 365.0
     # NVD 2.0 - authoritative CVSS v3.1 + CWE. Keyless works (throttled); a free key raises
     # the rate limit ~10x. Enrichment only, never an exploit-evidence signal.
     nvd_api_base: str = "https://services.nvd.nist.gov/rest/json/cves/2.0"
@@ -75,6 +83,10 @@ class Settings(BaseSettings):
     # VulnCheck KEV (superset of CISA KEV) - requires an API token to enable.
     vulncheck_api_key: str = ""
     vulncheck_kev_url: str = "https://api.vulncheck.com/v3/backup/vulncheck-kev"
+    # Paged index of the same dataset, queried with lastModStartDate for the incremental
+    # pulls between full backups (vulncheck_full_sync_days).
+    vulncheck_index_url: str = "https://api.vulncheck.com/v3/index/vulncheck-kev"
+    vulncheck_full_sync_days: float = 7.0
     # GreyNoise live active-exploitation telemetry - per-CVE, requires an API key.
     greynoise_api_key: str = ""
     greynoise_api_base: str = "https://api.greynoise.io/v2/cve"
@@ -103,6 +115,16 @@ class Settings(BaseSettings):
     crowdstrike_api_base: str = "https://api.crowdstrike.com"
     crowdstrike_client_id: str = ""
     crowdstrike_client_secret: str = ""
+
+    # --- Scanner importers (app/ingestion/importers/) ----------------------
+    # Credentials are secrets (settings_store.EXPLOIT_INTEL_SECRET_KEYS), entered on the
+    # importer settings; the env values are the fallback. Never logged or returned.
+    qualys_username: str = ""
+    qualys_password: str = ""
+    rapid7_username: str = ""
+    rapid7_password: str = ""
+    tenable_io_access_key: str = ""
+    tenable_io_secret_key: str = ""
 
     smtp_host: str = ""
     smtp_port: int = 587

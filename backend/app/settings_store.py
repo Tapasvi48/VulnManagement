@@ -32,6 +32,18 @@ _DEFAULTS = {
     "greynoise_api_base": "greynoise_api_base",
     "kev_feed_url": "kev_feed_url",
     "epss_api_base": "epss_api_base",
+    "epss_bulk_url": "epss_bulk_url",
+    "epss_refresh_mode": "epss_refresh_mode",
+    "epss_bulk_min_cves": "epss_bulk_min_cves",
+    "epss_history_days": "epss_history_days",
+    "vulncheck_index_url": "vulncheck_index_url",
+    "vulncheck_full_sync_days": "vulncheck_full_sync_days",
+    "qualys_username": "qualys_username",
+    "qualys_password": "qualys_password",
+    "rapid7_username": "rapid7_username",
+    "rapid7_password": "rapid7_password",
+    "tenable_io_access_key": "tenable_io_access_key",
+    "tenable_io_secret_key": "tenable_io_secret_key",
     "nvd_api_base": "nvd_api_base",
     "circl_api_base": "circl_api_base",
     "nvd_api_key": "nvd_api_key",
@@ -353,12 +365,16 @@ EXPLOIT_INTEL_URL_KEYS = (
     "sploitus_search_url",
     "attackerkb_api_base",
     "vulncheck_kev_url",
+    "vulncheck_index_url",
     "greynoise_api_base",
     "kev_feed_url",
     "epss_api_base",
+    "epss_bulk_url",
     "nvd_api_base",
     "circl_api_base",
 )
+# Free-text choices on the same page, validated against their allowed values.
+EXPLOIT_INTEL_CHOICE_KEYS = {"epss_refresh_mode": ("auto", "bulk", "api")}
 EXPLOIT_INTEL_TTL_KEYS = (
     "epss_cache_ttl_hours",
     "kev_cache_ttl_hours",
@@ -371,6 +387,11 @@ EXPLOIT_INTEL_TTL_KEYS = (
     # Not a cache TTL, but the same kind of value (hours, >= 0, float) on the same page: how
     # often the scheduled threat-intel refresh runs. 0 = off.
     "intel_refresh_interval_hours",
+    # Same shape again (numbers >= 0): EPSS bulk threshold and history retention, VulnCheck
+    # full re-sync period.
+    "epss_bulk_min_cves",
+    "epss_history_days",
+    "vulncheck_full_sync_days",
 )
 EXPLOIT_INTEL_SECRET_KEYS = (
     "vulncheck_api_key",
@@ -386,6 +407,12 @@ EXPLOIT_INTEL_SECRET_KEYS = (
     "tenable_sc_secret_key",
     "jira_api_token",
     "teams_webhook_url",
+    "qualys_username",
+    "qualys_password",
+    "rapid7_username",
+    "rapid7_password",
+    "tenable_io_access_key",
+    "tenable_io_secret_key",
 )
 
 
@@ -431,6 +458,9 @@ def get_exploit_intel_config(db: Session) -> dict:
     """
     config: dict = {key: str(get_setting(db, key) or "") for key in EXPLOIT_INTEL_URL_KEYS}
     config.update({key: get_float_setting(db, key) for key in EXPLOIT_INTEL_TTL_KEYS})
+    for key, allowed in EXPLOIT_INTEL_CHOICE_KEYS.items():
+        value = str(get_setting(db, key) or "").strip().lower()
+        config[key] = value if value in allowed else allowed[0]
     return config
 
 
@@ -442,6 +472,11 @@ def set_exploit_intel_config(db: Session, values: dict) -> None:
             set_setting(db, key, str(value).strip())
         elif key in EXPLOIT_INTEL_TTL_KEYS and value is not None:
             set_setting(db, key, max(0.0, float(value)))
+        elif key in EXPLOIT_INTEL_CHOICE_KEYS and value is not None:
+            choice = str(value).strip().lower()
+            if choice not in EXPLOIT_INTEL_CHOICE_KEYS[key]:
+                raise ValueError(f"{key} must be one of {', '.join(EXPLOIT_INTEL_CHOICE_KEYS[key])}")
+            set_setting(db, key, choice)
 
 
 def set_scoring_config(db: Session, config: dict) -> None:

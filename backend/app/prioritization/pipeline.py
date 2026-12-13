@@ -264,7 +264,12 @@ def _joined_instances_query(db: Session, group_ids: list):
 
 
 def _collect_plugin_ids(db: Session, group_ids: list) -> set[str]:
-    return {row.plugin_id for row in _joined_instances_query(db, group_ids).all()}
+    # The plugin ids only - loading whole raw findings (descriptions, plugin output, raw_row)
+    # to read one column made a popular plugin on 20,000 hosts read 30 MB per score.
+    return {
+        row[0]
+        for row in _joined_instances_query(db, group_ids).with_entities(RawFinding.plugin_id).distinct().all()
+    }
 
 
 def _max_host_criticality_rank(db: Session, group_ids: list) -> int | None:
@@ -695,6 +700,289 @@ def _sla_days_for_node(db: Session, node_criticality: int | None) -> dict[str, i
     return days
 
 
+# --------------------------------------------------------------------------------------------
+# Set-based facts for a run of many keys
+# --------------------------------------------------------------------------------------------
+@dataclass
+class KeyFacts:
+    """What score_dedup_key reads from findings, hosts and host state for one dedup_key's
+    groups - the same values the per-key helpers above compute, gathered for a whole chunk of
+    keys at once by ScoringContext.load_chunk."""
+
+    plugin_ids: set[str]
+    scanner_exploit: bool
+    network_reachable: bool
+    criticality_labels: set[str]
+    # Distinct (node_type, {rule field: value}) of the hosts carrying the groups.
+    host_rows: list[tuple]
+    # Hosts' and groups' node types (what _group_node_types returns).
+    node_types: set[str]
+    open_rows: int = 0
+    state_rows: int = 0
+    open_hosts: int = 0
+    exposed_hosts: int = 0
+    edr_hosts: int = 0
+
+
+def _node_criticality_from_facts(
+    facts: KeyFacts, rules: dict[str, dict[str, int]], catalog: TelecomCatalog
+) -> NodeCriticality:
+    """resolve_node_criticality_detail over pre-fetched host facts: label, then rule, then
+    catalog, then the default - same precedence, same values."""
+    ranks = [CRITICALITY_RANK[c] for c in facts.criticality_labels if c in CRITICALITY_RANK]
+    if ranks:
+        return NodeCriticality(max(ranks), "asset_label", "per-asset criticality label")
+    best: tuple[int, str, str] | None = None
+    for node_type, custom in facts.host_rows:
+        custom = dict(custom) if custom else {}
+        for field_key, weights in rules.items():
+            value = node_type if field_key == "node_type" else custom.get(field_key)
+            if value in (None, ""):
+                continue
+            weight = weights.get(value)
+            if weight is not None and (best is None or weight > best[0]):
+                best = (weight, field_key, str(value))
+    if best is not None:
+        weight, field_key, value = best
+        return NodeCriticality(weight, "rule", f"rule {field_key} = {value}")
+    if catalog.enabled:
+        matches = [e for e in (catalog.match(nt) for nt in facts.node_types) if e is not None]
+        if matches:
+            entry = max(matches, key=lambda e: e.criticality)
+            return NodeCriticality(
+                entry.criticality, "telecom_catalog", catalog.explain(entry),
+                {"id": entry.id, "name": entry.name, "domain": entry.domain, "factors": entry.factors,
+                 "rationale": entry.rationale},
+            )
+    return NodeCriticality(DEFAULT_NODE_CRITICALITY, "default", "no label, rule or catalog match - default")
+
+
+def _upper_unique(cves) -> list[str]:
+    return sorted({c.strip().upper() for c in cves if c and c.strip()})
+
+
+class ScoringContext:
+    """Everything score_dedup_key reads, fetched once per run (KEV set, SOP rules, catalog,
+    controls, remediation policy) and once per chunk of keys (EPSS / exploit intel / NVD /
+    CrowdStrike coverage / telecom campaigns for the chunk's CVEs, and per-group facts from
+    findings, hosts and per-host state) - a few set-based queries per chunk in place of
+    ~100 queries per key. Read-only apart from the intel lookup telemetry it records."""
+
+    def __init__(self, db: Session, criticality_rules: dict[str, dict[str, int]]):
+        from app.prioritization.sop_matcher import load_active_rules
+        from app.remediation.deadlines import get_policy
+
+        self.rules = criticality_rules
+        self.kev_set = get_kev_cve_set(db)
+        self.sop_rules = load_active_rules(db)
+        self.catalog = TelecomCatalog(get_telecom_profile(db))
+        self.controls = controls_mod.active_controls(db)
+        self.policy = get_policy(db)
+        self._watchlist: list[str] | None = None
+        self._chunk_cves: list[str] = []
+        self._key_facts: dict[str, KeyFacts] = {}
+        self.open_by_group_key: dict[str, tuple[int, int]] = {}
+
+    # -- per run ------------------------------------------------------------------------
+    def telecom_watchlist(self, db: Session) -> list[str]:
+        if self._watchlist is None:
+            self._watchlist = get_crowdstrike_settings(db)["telecom_actors"]
+        return self._watchlist
+
+    def sla_days(self, node_criticality: int | None) -> dict[str, int]:
+        days = dict(self.policy["sla_days"])
+        threshold = self.policy["critical_node_threshold"]
+        if threshold > 0 and node_criticality is not None and node_criticality >= threshold:
+            days = {b: max(1, round(d * self.policy["critical_node_factor"])) for b, d in days.items()}
+        return days
+
+    # -- per chunk ----------------------------------------------------------------------
+    def load_chunk(self, db: Session, groups_by_key: dict[str, list[VulnerabilityGroup]]) -> None:
+        from sqlalchemy import cast, literal
+        from sqlalchemy.dialects.postgresql import JSONB
+
+        from app.models.threat_intel import CrowdStrikeCve
+        from app.models.host_scan import VulnHostState
+
+        groups = [g for gs in groups_by_key.values() for g in gs]
+        ids = [g.id for g in groups]
+        cves = _upper_unique(c for g in groups for c in (g.cve_list or []))
+        # Intel for every CVE in the chunk, one call per feed. Results are per CVE, so a key
+        # reads its own slice of them (see epss_for / intel_for / enrichment_for).
+        self.epss = get_epss_scores(db, cves) if cves else {}
+        self.intel = get_exploit_intel(db, cves, fetch_missing=False) if cves else {}
+        self.enrichment = get_cve_enrichment(db, cves, fetch_missing=False) if cves else {}
+        self.cs_covered = (
+            {r[0] for r in db.query(CrowdStrikeCve.cve_id).filter(CrowdStrikeCve.cve_id.in_(cves)).all()}
+            if cves else set()
+        )
+        self.campaigns = telecom_intel.campaign_hits(db, cves) if cves else []
+        self._chunk_cves = cves
+        if ids:
+            # A feed lookup may commit (a cache write), which expires the chunk's groups; one
+            # query reloads them all instead of one lazy load per group later.
+            db.query(VulnerabilityGroup).filter(VulnerabilityGroup.id.in_(ids)).all()
+
+        facts: dict = {
+            g.id: {"plugins": set(), "exploit": False, "net": False, "labels": set(), "hosts": set(),
+                   "node_types": {g.node_type} if g.node_type else set()}
+            for g in groups
+        }
+        if ids:
+            vgi = VulnerabilityGroupInstance
+            port = RawFinding.raw_row["port"].astext
+            ease = RawFinding.raw_row["exploit_ease"].astext
+            exploit = func.bool_or(
+                RawFinding.exploit_available.is_(True)
+                | ease.ilike("%exploits are available%")
+                | ease.ilike("%no exploit is required%")
+            )
+            net = func.bool_or(func.coalesce(port, "").notin_(("", "0")))
+            for gid, plugin_id, has_exploit, reachable in (
+                db.query(vgi.vulnerability_group_id, RawFinding.plugin_id, exploit, net)
+                .join(NormalizedFinding, NormalizedFinding.id == vgi.normalized_finding_id)
+                .join(RawFinding, RawFinding.id == NormalizedFinding.raw_finding_id)
+                .filter(vgi.vulnerability_group_id.in_(ids))
+                .group_by(vgi.vulnerability_group_id, RawFinding.plugin_id)
+            ):
+                f = facts[gid]
+                f["plugins"].add(plugin_id)
+                f["exploit"] = f["exploit"] or bool(has_exploit)
+                f["net"] = f["net"] or bool(reachable)
+
+            rule_fields = sorted(k for k in self.rules if k != "node_type")
+            custom = (
+                func.jsonb_build_object(*[x for k in rule_fields for x in (literal(k), HostAsset.custom_fields[k])])
+                if rule_fields else cast(literal(None), JSONB)
+            )
+            for gid, label, node_type, values in (
+                db.query(vgi.vulnerability_group_id, HostAsset.criticality, HostAsset.node_type, custom)
+                .join(HostAsset, HostAsset.id == vgi.host_asset_id)
+                .filter(vgi.vulnerability_group_id.in_(ids))
+                .distinct()
+            ):
+                f = facts[gid]
+                if label is not None:
+                    f["labels"].add(label)
+                if node_type:
+                    f["node_types"].add(node_type)
+                f["hosts"].add((node_type, _freeze(values)))
+
+            # Host state: per group (open hosts on THIS group) and per dedup_key (distinct
+            # open hosts across its groups, with their exposure / EDR flags).
+            self.open_by_group_key = {
+                key: (int(n_open or 0), int(n_all or 0))
+                for key, n_open, n_all in db.query(
+                    VulnHostState.group_key,
+                    func.count(VulnHostState.id).filter(VulnHostState.status == "open"),
+                    func.count(VulnHostState.id),
+                ).filter(VulnHostState.group_key.in_([g.group_key for g in groups])).group_by(VulnHostState.group_key)
+            }
+            is_open = VulnHostState.status == "open"
+            host_stats = {
+                row[0]: row[1:]
+                for row in db.query(
+                    VulnerabilityGroup.dedup_key,
+                    func.count(func.distinct(VulnHostState.host_asset_id)).filter(is_open),
+                    func.count(func.distinct(VulnHostState.host_asset_id)).filter(
+                        is_open & HostAsset.internet_exposed.is_(True)),
+                    func.count(func.distinct(VulnHostState.host_asset_id)).filter(
+                        is_open & HostAsset.edr_installed.is_(True)),
+                )
+                .join(VulnHostState, VulnHostState.group_key == VulnerabilityGroup.group_key)
+                .join(HostAsset, HostAsset.id == VulnHostState.host_asset_id)
+                .filter(VulnerabilityGroup.id.in_(ids))
+                .group_by(VulnerabilityGroup.dedup_key)
+            }
+        else:
+            host_stats = {}
+
+        self._key_facts = {}
+        for key, gs in groups_by_key.items():
+            parts = [facts[g.id] for g in gs]
+            kf = KeyFacts(
+                plugin_ids=set().union(*(p["plugins"] for p in parts)),
+                scanner_exploit=any(p["exploit"] for p in parts),
+                network_reachable=any(p["net"] for p in parts),
+                criticality_labels=set().union(*(p["labels"] for p in parts)),
+                host_rows=sorted({h for p in parts for h in p["hosts"]}, key=repr),
+                node_types=set().union(*(p["node_types"] for p in parts)),
+            )
+            for g in gs:
+                n_open, n_all = self.open_by_group_key.get(g.group_key, (0, 0))
+                kf.open_rows += n_open
+                kf.state_rows += n_all
+            stats = host_stats.get(key)
+            if stats:
+                kf.open_hosts, kf.exposed_hosts, kf.edr_hosts = (int(x or 0) for x in stats)
+            self._key_facts[key] = kf
+
+    def record_lookups(self, db: Session) -> None:
+        """The intel-feed hit/miss telemetry for the chunk's CVEs (what each key records on
+        its own when scored alone). Commits, so it runs after the chunk's scores are saved."""
+        if self._chunk_cves:
+            record_intel_lookups(db, self._chunk_cves, kev_set=self.kev_set, epss_scores=self.epss, intel=self.intel)
+            record_crowdstrike_lookups(db, self._chunk_cves, sorted(self.cs_covered))
+
+    def facts_for(self, groups: list[VulnerabilityGroup]) -> KeyFacts:
+        return self._key_facts[groups[0].dedup_key]
+
+    def epss_for(self, cve_list) -> dict:
+        return {c: self.epss[c] for c in _upper_unique(cve_list) if c in self.epss}
+
+    def intel_for(self, cve_list) -> dict:
+        from app.prioritization.exploit_intel import CveIntel
+
+        return {c: self.intel.get(c) or CveIntel() for c in _upper_unique(cve_list)}
+
+    def enrichment_for(self, cve_list) -> dict:
+        return {c: self.enrichment[c] for c in _upper_unique(cve_list) if c in self.enrichment}
+
+    def cs_for(self, db: Session, cve_list):
+        from app.prioritization.crowdstrike_client import CsIntel
+
+        wanted = _upper_unique(cve_list)
+        if not any(c in self.cs_covered for c in wanted):
+            return CsIntel()  # what get_cs_intel returns when it has no row for these CVEs
+        return get_cs_intel(db, wanted)
+
+    def campaign_for(self, cve_list) -> list:
+        wanted = set(_upper_unique(cve_list))
+        return [e for e in self.campaigns if e.cve_id in wanted]
+
+    def context_for(self, db: Session, groups: list[VulnerabilityGroup], facts: KeyFacts) -> ContextFacts:
+        """_context_facts from the chunk's host-state aggregates. A key with no per-host
+        state at all (state not built yet) takes the per-key path, which falls back to every
+        host it was found on."""
+        if facts.state_rows == 0:
+            return _context_facts(db, groups)
+        from app.models.solution_status import RESOLVED
+
+        out = ContextFacts(affected_hosts=facts.open_hosts, network_reachable=facts.network_reachable)
+        if facts.open_hosts and out.network_reachable:
+            out.exposed_hosts = facts.exposed_hosts
+        if facts.open_hosts:
+            out.edr_hosts = facts.edr_hosts
+        open_groups = [g for g in groups if g.solution_status != RESOLVED]
+        out.is_open = bool(open_groups)
+        seen = [g.first_seen_at for g in (open_groups or groups) if g.first_seen_at is not None]
+        if seen:
+            first = min(seen)
+            if first.tzinfo is None:
+                first = first.replace(tzinfo=timezone.utc)
+            out.age_days = max(0, (datetime.now(timezone.utc) - first).days)
+        return out
+
+
+def _freeze(value):
+    """Hashable form of a small JSON value (the rule fields of a host)."""
+    if isinstance(value, dict):
+        return tuple(sorted((k, _freeze(v)) for k, v in value.items()))
+    if isinstance(value, list):
+        return tuple(_freeze(v) for v in value)
+    return value
+
+
 def score_dedup_key(
     db: Session,
     groups: list[VulnerabilityGroup],
@@ -703,6 +991,7 @@ def score_dedup_key(
     scoring_config: dict | None = None,
     criticality_rules: dict[str, dict[str, int]] | None = None,
     trace: ScoreTrace | None = None,
+    ctx: "ScoringContext | None" = None,
 ) -> ScoreResult:
     """Computes (but does not persist) the weighted prioritization for one dedup_key, given the
     VulnerabilityGroup rows that share it. `groups` must be non-empty. See the module docstring
@@ -720,6 +1009,13 @@ def score_dedup_key(
     scoring_config and criticality_rules are read once per run by prioritize_dedup_keys and
     passed down; they are fetched here only when a caller (a preview, a test run) scores a
     single dedup_key on its own.
+
+    ctx (a ScoringContext, built by prioritize_dedup_keys for a chunk of keys) supplies every
+    fact this function would otherwise query per key - intel for the chunk's CVEs, the rule
+    book, catalog and controls, and the per-group facts from findings, hosts and host state -
+    so scoring a run of thousands of keys is a few set-based queries per chunk rather than a
+    hundred queries per key. Without it (previews, the trace tool) the facts are read here,
+    and the result is the same.
     """
     tiers = tiers or {"sop": True, "public_exploit": True, "ai_reasoning": True}
     trace = trace or NULL_TRACE
@@ -730,8 +1026,8 @@ def score_dedup_key(
     options = config["options"]
     group_ids = [g.id for g in groups]
     cve_list = sorted({cve for g in groups for cve in g.cve_list})
-    plugin_ids = _collect_plugin_ids(db, group_ids)
-    representative = _representative_raw_finding(db, group_ids)
+    facts = ctx.facts_for(groups) if ctx is not None else None
+    plugin_ids = facts.plugin_ids if facts is not None else _collect_plugin_ids(db, group_ids)
 
     vulnerability_name = groups[0].vulnerability_name
     software_product = groups[0].software_product
@@ -758,6 +1054,7 @@ def score_dedup_key(
                 software_product=software_product,
                 cve_list=cve_list,
                 plugin_ids=plugin_ids,
+                rules=ctx.sop_rules if ctx is not None else None,
             )
             if tiers.get("sop", True)
             else None
@@ -766,7 +1063,9 @@ def score_dedup_key(
                   rule_bucket=rule.priority_bucket if rule else None)
 
     with trace.step("EPSS feed", FEED, {"cves": cve_list}) as _s:
-        epss_scores = get_epss_scores(db, cve_list) if cve_list else {}
+        epss_scores = (
+            (ctx.epss_for(cve_list) if ctx is not None else get_epss_scores(db, cve_list)) if cve_list else {}
+        )
         epss_score = max((score for score, _ in epss_scores.values()), default=None)
         # Percentile is what the weighted score ranks on - raw EPSS is too skewed to separate
         # findings (see app/prioritization/scoring.py). Kept alongside the raw score, which is
@@ -777,14 +1076,17 @@ def score_dedup_key(
         _s.update(scores_found=len(epss_scores), max_epss=epss_score, max_percentile=epss_percentile)
 
     with trace.step("CISA KEV catalog", FEED, {"cves": cve_list}) as _s:
-        kev_set = get_kev_cve_set(db)
+        kev_set = ctx.kev_set if ctx is not None else get_kev_cve_set(db)
         is_kev = any(cve.upper() in kev_set for cve in cve_list)
         _s.update(kev_catalog_size=len(kev_set), is_kev=is_kev,
                   matched_cves=sorted(c for c in cve_list if c.upper() in kev_set))
 
     with trace.step("Exploit intel", FEED, {"cves": cve_list}) as _s:
-        intel = get_exploit_intel(db, cve_list, fetch_missing=False) if cve_list else {}
-        record_intel_lookups(db, cve_list, kev_set=kev_set, epss_scores=epss_scores, intel=intel)
+        if ctx is not None:
+            intel = ctx.intel_for(cve_list) if cve_list else {}  # lookups recorded per chunk
+        else:
+            intel = get_exploit_intel(db, cve_list, fetch_missing=False) if cve_list else {}
+            record_intel_lookups(db, cve_list, kev_set=kev_set, epss_scores=epss_scores, intel=intel)
         exploit_sources = sorted({s for i in intel.values() for s in i.exploit_sources})
         _s.update(
             exploit_sources=exploit_sources,
@@ -806,18 +1108,26 @@ def score_dedup_key(
     # CWE from NVD, cache-only: never fetch in the scoring path (rate-limited, would stall the
     # worker pool). The pre-warm phase populates the cache. Union across the group's CVEs.
     with trace.step("NVD / CWE enrichment (cache-only)", FEED, {"cves": cve_list}) as _s:
-        enrichment = get_cve_enrichment(db, cve_list, fetch_missing=False) if cve_list else {}
+        enrichment = (
+            (ctx.enrichment_for(cve_list) if ctx is not None
+             else get_cve_enrichment(db, cve_list, fetch_missing=False))
+            if cve_list else {}
+        )
         cwe_ids = sorted({cwe for e in enrichment.values() for cwe in (e.cwe_ids or [])})
         _s.update(cwe_ids=cwe_ids)
     # CrowdStrike Falcon, from the local table only - synced separately, never fetched here.
     with trace.step("CrowdStrike intelligence (local)", FEED, {"cves": cve_list}) as _s:
-        cs = get_cs_intel(db, cve_list)
+        cs = ctx.cs_for(db, cve_list) if ctx is not None else get_cs_intel(db, cve_list)
         cs_telecom_actors = (
-            telecom_actors_in(cs.actors, get_crowdstrike_settings(db)["telecom_actors"])
+            telecom_actors_in(
+                cs.actors,
+                ctx.telecom_watchlist(db) if ctx is not None else get_crowdstrike_settings(db)["telecom_actors"],
+            )
             if cs.actors
             else []
         )
-        record_crowdstrike_lookups(db, cve_list, cs.covered)
+        if ctx is None:  # a chunk records its lookups once
+            record_crowdstrike_lookups(db, cve_list, cs.covered)
         _s.update(
             covered_cves=cs.covered,
             exprt_rating=cs.exprt_rating,
@@ -844,7 +1154,7 @@ def score_dedup_key(
 
     # Telecom intel: campaign watchlist (by CVE) and weak-configuration patterns (by name).
     with trace.step("Telecom intel", COMPUTE, {"cves": cve_list, "name": vulnerability_name}) as _s:
-        campaign = telecom_intel.campaign_hits(db, cve_list)
+        campaign = ctx.campaign_for(cve_list) if ctx is not None else telecom_intel.campaign_hits(db, cve_list)
         weaknesses = telecom_intel.weakness_hits(vulnerability_name)
         _s.update(campaign_cves=[c.cve_id for c in campaign],
                   weakness_patterns=[w.id for w in weaknesses])
@@ -912,21 +1222,33 @@ def score_dedup_key(
     from app.models.host_scan import VulnHostState
 
     _keys = [g.group_key for g in groups]
-    open_host_count = (
-        db.query(func.count(VulnHostState.id))
-        .filter(VulnHostState.group_key.in_(_keys), VulnHostState.status == "open").scalar()
-    )
-    if not open_host_count and not db.query(VulnHostState.id).filter(VulnHostState.group_key.in_(_keys)).first():
+    if facts is not None:
+        open_host_count = facts.open_rows
+        has_state = facts.state_rows > 0
+    else:
+        open_host_count = (
+            db.query(func.count(VulnHostState.id))
+            .filter(VulnHostState.group_key.in_(_keys), VulnHostState.status == "open").scalar()
+        )
+        has_state = bool(open_host_count) or (
+            db.query(VulnHostState.id).filter(VulnHostState.group_key.in_(_keys)).first() is not None
+        )
+    if not open_host_count and not has_state:
         open_host_count = host_count  # per-host state not built yet: every host counts as open
-    catalog = TelecomCatalog(get_telecom_profile(db))
-    criticality = resolve_node_criticality_detail(db, group_ids, criticality_rules, catalog)
+    catalog = ctx.catalog if ctx is not None else TelecomCatalog(get_telecom_profile(db))
+    if facts is not None:
+        criticality = _node_criticality_from_facts(facts, criticality_rules, catalog)
+        node_types = facts.node_types
+    else:
+        criticality = resolve_node_criticality_detail(db, group_ids, criticality_rules, catalog)
+        node_types = _group_node_types(db, group_ids)
     node_criticality = criticality.value
 
     # Compensating controls that cover this finding. The largest reduction applies.
     applied_controls = controls_mod.applicable_controls(
-        controls_mod.active_controls(db),
+        ctx.controls if ctx is not None else controls_mod.active_controls(db),
         controls_mod.FindingFacts(
-            node_types=_group_node_types(db, group_ids),
+            node_types=node_types,
             lobs={g.lob for g in groups if g.lob},
             cves=set(cve_list),
             plugin_ids=set(plugin_ids),
@@ -961,7 +1283,7 @@ def score_dedup_key(
         evidence = _evidence_set(signals, None, public_exploit_enabled)
         # The scanner's own exploit flag ("Exploit?" / "Exploit Ease: Exploits are available")
         # - the only exploit signal a finding without a CVE has.
-        if _scanner_reports_exploit(db, group_ids):
+        if facts.scanner_exploit if facts is not None else _scanner_reports_exploit(db, group_ids):
             evidence.add("scanner_exploit")
         # No CVSS (common for findings without a CVE): the scanner's severity stands in.
         rating_cvss_input = max_cvss_v3
@@ -969,8 +1291,12 @@ def score_dedup_key(
         if rating_cvss_input is None and normalized_severity in _SEVERITY_AS_CVSS:
             rating_cvss_input = _SEVERITY_AS_CVSS[normalized_severity]
             cvss_from_severity = normalized_severity.capitalize()
-        context = _context_facts(db, groups)
-        sla_days = _sla_days_for_node(db, node_criticality)
+        context = (
+            ctx.context_for(db, groups, facts) if facts is not None else _context_facts(db, groups)
+        )
+        sla_days = (
+            ctx.sla_days(node_criticality) if ctx is not None else _sla_days_for_node(db, node_criticality)
+        )
 
         with trace.step(
             "Weighted score",
@@ -1027,7 +1353,7 @@ def score_dedup_key(
         # detail view can show both and why one took precedence.
         catalog_view = criticality.catalog_entry
         if catalog_view is None:
-            for nt in sorted(_group_node_types(db, group_ids)):
+            for nt in sorted(node_types):
                 entry = catalog.match(nt)
                 if entry is not None:
                     catalog_view = {"id": entry.id, "name": entry.name, "domain": entry.domain,
@@ -1192,7 +1518,11 @@ def score_dedup_key(
     )
 
 
-def _apply_score_result(group: VulnerabilityGroup, result: ScoreResult) -> None:
+def _apply_score_result(
+    group: VulnerabilityGroup, result: ScoreResult, open_counts: tuple[int, int] | None = None
+) -> None:
+    """Writes a score onto one group. open_counts = (open, all) per-host state rows of this
+    group when the caller already has them (a chunked run); otherwise they are queried."""
     group.epss_score = result.epss_score
     group.is_kev = result.is_kev
     group.tags = list(result.tags) + [t for t in (group.user_tags or []) if t not in result.tags]
@@ -1214,6 +1544,9 @@ def _apply_score_result(group: VulnerabilityGroup, result: ScoreResult) -> None:
 
     from app.models.host_scan import VulnHostState
 
+    if open_counts is not None:
+        group.open_host_count = open_counts[0] if open_counts[1] else (group.host_count or 0)
+        return
     session = object_session(group)
     if session is not None:
         states = dict(
@@ -1257,49 +1590,6 @@ def _prewarm_feeds(db: Session, dedup_keys: set[str]) -> None:
         # NVD (CWE, exploit-tagged references) is rate-limited to ~6 s a request without a
         # key, so it is not fetched here either - the background enricher does it.
     logger.info("Pre-warmed intel caches for %d unique CVE(s)", len(cve_set))
-
-
-def _score_one_key(
-    session_factory: Callable[[], Session],
-    dedup_key: str,
-    ai_config: dict,
-    tiers: dict,
-    scoring_config: dict,
-    criticality_rules: dict,
-    open_only: bool = False,
-) -> bool:
-    """Score one dedup_key on this worker's OWN session, and commit it.
-
-    A SQLAlchemy Session is not thread-safe, so every worker opens and closes its own rather
-    than sharing the caller's. Each dedup_key is its own transaction, which is what makes a
-    cancelled or crashed run leave completed work persisted instead of rolling back the lot.
-    """
-    db = session_factory()
-    try:
-        groups = _groups_for_key(db, dedup_key, open_only)
-        if not groups:
-            return True
-        result = score_dedup_key(
-            db,
-            groups,
-            ai_config,
-            tiers=tiers,
-            scoring_config=scoring_config,
-            criticality_rules=criticality_rules,
-        )
-        for group in groups:
-            _apply_score_result(group, result)
-        db.commit()
-        return True
-    except Exception:
-        # One bad vulnerability must not abort a 40,000-key run. It is logged, left at its
-        # previous priority, and the run continues - the coverage panel is what surfaces
-        # anything that ended up unscored.
-        logger.exception("Scoring failed for dedup_key %r", dedup_key)
-        db.rollback()
-        return False
-    finally:
-        db.close()
 
 
 def _groups_for_key(db: Session, dedup_key: str, open_only: bool) -> list[VulnerabilityGroup]:
@@ -1353,6 +1643,12 @@ class _ProgressWriter:
             db.close()
 
 
+# Keys scored per chunk: the chunk's facts are fetched in a few set-based queries, its
+# scores written in one transaction. Big enough that per-chunk overhead is noise, small enough
+# that a chunk's groups and intel stay a few MB and an interrupted run loses little.
+SCORING_CHUNK_SIZE = 500
+
+
 @unscoped_fn
 def prioritize_dedup_keys(
     db: Session,
@@ -1367,19 +1663,29 @@ def prioritize_dedup_keys(
     """Scores every VulnerabilityGroup sharing each dedup_key, writing the same
     priority/tags onto all of them (they represent one vulnerability across LOBs/owners).
 
-    progress_cb, when given, is called (done_count, total_count) after each dedup_key is
-    scored - used by run_ingestion (and the global reprioritize job) to show live "N of M
-    groups prioritized" progress.
+    Keys are scored in chunks of SCORING_CHUNK_SIZE (see ScoringContext): each chunk's intel,
+    rule book and per-group facts are read set-based, its keys scored in memory and written in
+    one commit. A chunk that is committed stays scored, so a run that is stopped or crashes
+    keeps its finished work, and whatever is left unscored (risk_score null) is picked up by
+    score_unscored at the next start - the run is resumable.
+
+    progress_cb, when given, is called (done_count, total_count) after each chunk - used by
+    run_ingestion (and the global reprioritize job) to show live "N of M groups prioritized".
 
     Checks the cooperative cancel flag (app/settings_store.py::is_prioritization_cancelled)
-    once per dedup_key so a long run can be stopped from the UI - see
+    once per chunk so a long run can be stopped from the UI - see
     app/api/routes/vulnerability_groups.py's /reprioritize/stop. Returns False if stopped
     early, True if it ran to completion.
+
+    With a session_factory (background callers) the work runs on its own session, the live
+    progress bar is published and the public-intel enricher is started afterwards; without
+    one (in-request callers), or with max_workers / ai_scoring_workers of 1, it runs on `db`.
+    More workers no longer mean threads: the scoring is arithmetic over pre-fetched facts, so
+    one session is faster than a pool of threads contending for the interpreter lock.
 
     open_only=True scores and writes only the groups that are not resolved (the threat-intel
     refresh: new KEV/EPSS/CVSS facts change the priority of open work, not of closed history).
     """
-    ai_config: dict = {}  # no model is consulted; kept for the worker signatures
     tiers = get_prioritization_tiers(db)
     # Read once per run, not once per dedup_key: a 7k-group reprioritize would otherwise issue
     # 14k redundant settings queries, and a mid-run weight change would score the first half of
@@ -1391,103 +1697,135 @@ def prioritize_dedup_keys(
         return True
 
     workers = max(1, max_workers if max_workers is not None else settings.ai_scoring_workers)
-    # Without a factory there is no way to give each worker its own session, so stay
-    # sequential. Callers inside a request (rebuild-groups, scan upload) take this path.
-    if session_factory is None or workers == 1:
-        return _prioritize_sequentially(
-            db, dedup_keys, ai_config, tiers, scoring_config, criticality_rules, progress_cb,
-            open_only=open_only,
+    if workers == 1:
+        # One connection asked for (tests, single-connection deployments): stay on `db`.
+        session_factory = None
+    writer = None
+    if session_factory is not None:
+        writer = _ProgressWriter(session_factory, label, total)
+        _prewarm_feeds(db, dedup_keys)
+        writer.write(0, force=True)
+
+    def progress(done: int) -> None:
+        if progress_cb is not None:
+            progress_cb(done, total)
+        if writer is not None:
+            writer.write(done)
+
+    work = session_factory() if session_factory is not None else db
+    try:
+        done, cancelled = _score_in_chunks(
+            work, db, dedup_keys, tiers, scoring_config, criticality_rules, progress, open_only
         )
-
-    writer = _ProgressWriter(session_factory, label, total)
-    _prewarm_feeds(db, dedup_keys)
-    writer.write(0, force=True)
-
-    cancelled = False
-    done = 0
-    lock = threading.Lock()
-    # Cancellation is checked on the SUBMITTING thread, once per key, so it costs one query
-    # per key on one connection rather than one per worker. Already-submitted work finishes;
-    # that is the point of a cooperative stop.
-    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="score") as pool:
-        futures = {}
-        for dedup_key in dedup_keys:
-            if is_prioritization_cancelled(db):
-                cancelled = True
-                break
-            futures[
-                pool.submit(
-                    _score_one_key,
-                    session_factory,
-                    dedup_key,
-                    ai_config,
-                    tiers,
-                    scoring_config,
-                    criticality_rules,
-                    open_only,
-                )
-            ] = dedup_key
-
-        for _ in as_completed(futures):
-            with lock:
-                done += 1
-                current = done
-            if progress_cb is not None:
-                progress_cb(current, total)
-            writer.write(current)
+    finally:
+        if work is not db:
+            work.close()
 
     _refresh_exceptions_for(db, dedup_keys)
-    writer.write(done, status="cancelled" if cancelled else "complete", phase="Done", force=True)
-    if not cancelled and enrich:
-        start_public_enrichment(dedup_keys, session_factory)
-    logger.info(
-        "Prioritized %d/%d dedup_key(s) across %d worker(s)%s",
-        done,
-        total,
-        workers,
-        " (cancelled)" if cancelled else "",
-    )
+    if writer is not None:
+        writer.write(done, status="cancelled" if cancelled else "complete", phase="Done", force=True)
+        if not cancelled and enrich:
+            start_public_enrichment(dedup_keys, session_factory)
+    logger.info("Prioritized %d/%d dedup_key(s)%s", done, total, " (cancelled)" if cancelled else "")
     return not cancelled
 
 
-def _prioritize_sequentially(
-    db: Session,
+def _score_in_chunks(
+    work: Session,
+    control: Session,
     dedup_keys: set[str],
+    tiers: dict,
+    scoring_config: dict,
+    criticality_rules: dict,
+    progress: Callable[[int], None],
+    open_only: bool,
+) -> tuple[int, bool]:
+    keys = sorted(dedup_keys)
+    ctx = ScoringContext(work, criticality_rules)
+    done = 0
+    for start in range(0, len(keys), SCORING_CHUNK_SIZE):
+        if is_prioritization_cancelled(control):
+            logger.info("Prioritization cancelled after %d/%d dedup_key(s)", done, len(keys))
+            return done, True
+        chunk = keys[start:start + SCORING_CHUNK_SIZE]
+        by_key: dict[str, list[VulnerabilityGroup]] = {}
+        try:
+            query = work.query(VulnerabilityGroup).filter(VulnerabilityGroup.dedup_key.in_(chunk))
+            if open_only:
+                from app.models.solution_status import RESOLVED
+
+                query = query.filter(VulnerabilityGroup.solution_status != RESOLVED)
+            for group in query.order_by(VulnerabilityGroup.group_key):
+                by_key.setdefault(group.dedup_key, []).append(group)
+            ctx.load_chunk(work, by_key)
+            for key in chunk:
+                groups = by_key.get(key)
+                if not groups:
+                    continue
+                try:
+                    result = score_dedup_key(
+                        work, groups, {}, tiers=tiers, scoring_config=scoring_config,
+                        criticality_rules=criticality_rules, ctx=ctx,
+                    )
+                except Exception:
+                    # One bad vulnerability must not abort a 40,000-key run: it keeps its
+                    # previous priority and the coverage panel shows what stayed unscored.
+                    logger.exception("Scoring failed for dedup_key %r", key)
+                    continue
+                for group in groups:
+                    _apply_score_result(group, result, ctx.open_by_group_key.get(group.group_key, (0, 0)))
+            work.commit()
+            ctx.record_lookups(work)
+        except Exception:
+            # A database error mid-chunk: nothing of the chunk was written. Score its keys one
+            # at a time, each in its own transaction, so one bad row costs one key.
+            logger.exception("Scoring chunk at %d failed; retrying its keys one by one", start)
+            work.rollback()
+            for key in chunk:
+                _score_one_key_in(work, key, tiers, scoring_config, criticality_rules, open_only)
+        done += len(chunk)
+        progress(done)
+    return done, False
+
+
+def _score_one_key_in(
+    db: Session, dedup_key: str, tiers: dict, scoring_config: dict, criticality_rules: dict,
+    open_only: bool = False,
+) -> bool:
+    """Score one dedup_key with per-key queries and commit it; a failure is logged and rolled
+    back (the key keeps its previous priority)."""
+    try:
+        groups = _groups_for_key(db, dedup_key, open_only)
+        if not groups:
+            return True
+        result = score_dedup_key(
+            db, groups, {}, tiers=tiers, scoring_config=scoring_config, criticality_rules=criticality_rules,
+        )
+        for group in groups:
+            _apply_score_result(group, result)
+        db.commit()
+        return True
+    except Exception:
+        logger.exception("Scoring failed for dedup_key %r", dedup_key)
+        db.rollback()
+        return False
+
+
+def _score_one_key(
+    session_factory: Callable[[], Session],
+    dedup_key: str,
     ai_config: dict,
     tiers: dict,
     scoring_config: dict,
     criticality_rules: dict,
-    progress_cb: Callable[[int, int], None] | None,
     open_only: bool = False,
 ) -> bool:
-    """The original one-at-a-time path, kept for in-request callers that have no session
-    factory to hand and for `ai_scoring_workers = 1`."""
-    total = len(dedup_keys)
-    for done, dedup_key in enumerate(dedup_keys, start=1):
-        if is_prioritization_cancelled(db):
-            logger.info("Prioritization cancelled after %d/%d dedup_key(s)", done - 1, total)
-            return False
-
-        groups = _groups_for_key(db, dedup_key, open_only)
-        if groups:
-            result = score_dedup_key(
-                db,
-                groups,
-                ai_config,
-                tiers=tiers,
-                scoring_config=scoring_config,
-                criticality_rules=criticality_rules,
-            )
-            for group in groups:
-                _apply_score_result(group, result)
-            db.commit()
-
-        if progress_cb is not None:
-            progress_cb(done, total)
-
-    _refresh_exceptions_for(db, dedup_keys)
-    logger.info("Prioritized %d dedup_key(s)", total)
-    return True
+    """Score one dedup_key on its own session (kept for callers that score a single key)."""
+    db = session_factory()
+    try:
+        return _score_one_key_in(db, dedup_key, tiers, scoring_config, criticality_rules, open_only)
+    finally:
+        db.close()
 
 
 def _refresh_exceptions_for(db: Session, dedup_keys: set[str]) -> None:

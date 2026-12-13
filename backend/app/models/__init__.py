@@ -13,11 +13,14 @@ from app.models.threat_intel import (
     CrowdStrikeCve,
     CrowdStrikeLookup,
     EpssCache,
+    EpssHistory,
     ExploitRef,
     GreyNoiseCache,
     IntelFeedStatus,
     IntelLookup,
+    IntelMiss,
     KevEntry,
+    ScannerKbEntry,
 )
 from app.models.notification_log import NotificationLog
 from app.models.line_of_business import LineOfBusiness
@@ -45,6 +48,9 @@ __all__ = [
     "CrowdStrikeCve",
     "CrowdStrikeLookup",
     "EpssCache",
+    "EpssHistory",
+    "IntelMiss",
+    "ScannerKbEntry",
     "KevEntry",
     "ExploitRef",
     "GreyNoiseCache",

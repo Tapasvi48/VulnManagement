@@ -217,6 +217,35 @@ class JiraClient:
         return issues[:max_results]
 
 
+    def statuses(self, keys: list[str], batch: int = 100) -> dict[str, str]:
+        """{issue key: status name} for many issues, one JQL search per `batch` keys instead
+        of one GET per issue. A batch Jira rejects (a key that no longer exists or is not
+        visible makes the whole JQL fail) is split in halves until the bad key is alone, so one
+        deleted issue costs a few extra searches, not a GET per issue. Keys missing from the
+        result (deleted, moved to another project) are absent and the caller falls back to
+        get_status, which reports the real error."""
+        wanted = sorted({str(k).strip().upper() for k in keys if _ISSUE_KEY_RE.match(str(k).strip())})
+        found: dict[str, str] = {}
+        for start in range(0, len(wanted), batch):
+            self._status_chunk(wanted[start:start + batch], found)
+        return found
+
+    def _status_chunk(self, chunk: list[str], found: dict[str, str]) -> None:
+        try:
+            issues = self.search("key in (" + ",".join(chunk) + ")", max_results=len(chunk))
+        except JiraError:
+            if len(chunk) > 1:
+                half = len(chunk) // 2
+                self._status_chunk(chunk[:half], found)
+                self._status_chunk(chunk[half:], found)
+            return
+        for issue in issues:
+            key = str(issue.get("key") or "").upper()
+            status = ((issue.get("fields") or {}).get("status") or {}).get("name")
+            if key and status is not None:
+                found[key] = str(status)
+
+
 def _plain_to_adf(text: str) -> dict:
     """Wrap plain text as an Atlassian Document Format document (one paragraph per line)."""
     lines = [ln for ln in (text or "").splitlines()]

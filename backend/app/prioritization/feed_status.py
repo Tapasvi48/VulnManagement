@@ -57,12 +57,18 @@ def record(
     item_count: int | None = None,
     cves_changed: int | None = None,
     vulns_rescored: int | None = None,
+    watermark: str | None = None,
+    etag: str | None = None,
+    last_modified: str | None = None,
+    details: dict | None = None,
 ) -> None:
     """Records one attempt to pull `feed`. A successful attempt (error None) moves
     last_success_at and clears the error; a failed one keeps the previous success time and
     counts. `warning` is for an attempt that worked in part (some EPSS batches failed, NVD
     throttled half-way): it counts as a success but its text is shown as the last error.
-    Fields passed as None are left as they are. Does not commit."""
+    Fields passed as None are left as they are. watermark / etag / last_modified are the
+    incremental-sync state; a caller only passes them on a successful pull, so a failed
+    attempt never moves a watermark. Does not commit."""
     now = datetime.now(timezone.utc)
     problem = error or warning
     values: dict = {
@@ -76,6 +82,11 @@ def record(
                        ("vulns_rescored", vulns_rescored)):
         if value is not None:
             values[key] = int(value)
+    for key, value in (("watermark", watermark), ("etag", etag), ("last_modified", last_modified)):
+        if value is not None:
+            values[key] = str(value)[:64] if key != "etag" else str(value)[:500]
+    if details is not None:
+        values["details"] = details
     stmt = insert(IntelFeedStatus).values(feed=feed, **values)
     db.execute(stmt.on_conflict_do_update(index_elements=[IntelFeedStatus.feed], set_=values))
     # The ORM may hold a stale copy of the row from an earlier read in this session.

@@ -58,14 +58,22 @@ INTEGRATIONS_TICK_SECONDS = 300
 
 def _integrations(db) -> None:
     """Every few minutes: Jira channel sync, ticket sync with ServiceNow / Jira, CrowdStrike
-    Spotlight ingestion and the Teams watch (KEV, criticals, SLA breaches) - each only when
-    configured, enabled and due. Each step is independent."""
+    Spotlight ingestion, the scanner API importers (Tenable.io, Qualys, Rapid7), intel for new
+    CVEs and the Teams watch (KEV, criticals, SLA breaches) - each only when configured,
+    enabled and due. Each step is independent."""
     from app.ingestion.crowdstrike_spotlight import ingest_if_due as cs_ingest_if_due
     from app.notifications.teams import watch as teams_watch
     from app.remediation.external_tickets import sync_if_due as tickets_sync_if_due
     from app.remediation.jira_sync import jira_sync_if_due
+    from app.ingestion.importers.scheduler import importers_sync_if_due
+    from app.prioritization.intel_refresh import enrich_new_cves_if_any
 
-    for step in (jira_sync_if_due, tickets_sync_if_due, cs_ingest_if_due, teams_watch):
+    def new_cve_intel(db) -> None:
+        # Intel for CVEs an import just brought (EPSS / NVD lookups for those CVEs only).
+        enrich_new_cves_if_any(db, session_factory=SessionLocal)
+
+    for step in (jira_sync_if_due, tickets_sync_if_due, cs_ingest_if_due, importers_sync_if_due,
+                 new_cve_intel, teams_watch):
         try:
             step(db)
         except Exception:  # noqa: BLE001 - one failing step must not stop the others

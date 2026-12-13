@@ -73,16 +73,20 @@ def record_intel_lookups(
     if not rows:
         return
 
-    stmt = insert(IntelLookup).values(rows)
+    _upsert(db, rows)
+    db.commit()
+
+
+def _upsert(db: Session, rows: list[dict]) -> None:
+    """One statement shape executed for many rows (cached and batched by the driver), not one
+    giant VALUES list compiled afresh for every run - which cost seconds per 10,000 CVEs."""
+    stmt = insert(IntelLookup)
     stmt = stmt.on_conflict_do_update(
         index_elements=["source_id", "cve_id"],
-        set_={
-            "hit": stmt.excluded.hit,
-            "last_seen_at": func.now(),
-        },
+        set_={"hit": stmt.excluded.hit, "last_seen_at": func.now()},
     )
-    db.execute(stmt)
-    db.commit()
+    for start in range(0, len(rows), 5000):
+        db.execute(stmt, rows[start:start + 5000])
 
 
 def record_crowdstrike_lookups(db: Session, cve_list: list[str], covered: list[str]) -> None:
@@ -93,12 +97,5 @@ def record_crowdstrike_lookups(db: Session, cve_list: list[str], covered: list[s
     if not unique:
         return
     hits = {c.upper() for c in covered}
-    stmt = insert(IntelLookup).values(
-        [{"source_id": "crowdstrike", "cve_id": cve, "hit": cve in hits} for cve in unique]
-    )
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["source_id", "cve_id"],
-        set_={"hit": stmt.excluded.hit, "last_seen_at": func.now()},
-    )
-    db.execute(stmt)
+    _upsert(db, [{"source_id": "crowdstrike", "cve_id": cve, "hit": cve in hits} for cve in unique])
     db.commit()

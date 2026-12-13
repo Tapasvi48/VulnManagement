@@ -20,12 +20,13 @@ Dates come from the per-host scan replay (app/remediation/lifecycle.py), so "new
 means first detected by a scan in July, not uploaded in July.
 """
 
-from collections import defaultdict
-from datetime import date, datetime, time, timedelta, timezone
+from collections import Counter, defaultdict
+from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy.orm import Session
+from sqlalchemy import case, func
+from sqlalchemy.orm import Session, load_only
 
 from app.api.deps import get_db
 from app.models.host_scan import VulnHostState
@@ -107,12 +108,22 @@ def _auto_interval(start: date, end: date) -> str:
     return "day" if days <= 31 else "week" if days <= 183 else "month"
 
 
-def _ts(d: date, end_of_day: bool = False) -> datetime:
-    return datetime.combine(d, time.max if end_of_day else time.min, tzinfo=timezone.utc)
+def _day(ts: datetime | None) -> date | None:
+    """The UTC date of a timestamp - all the period arithmetic needs (see analytics())."""
+    if ts is None:
+        return None
+    if ts.tzinfo is None:
+        ts = ts.replace(tzinfo=timezone.utc)
+    return ts.astimezone(timezone.utc).date()
 
 
 def _filtered_groups(db: Session, priority, status, lob, oem, node_type) -> list[VulnerabilityGroup]:
-    query = db.query(VulnerabilityGroup)
+    G = VulnerabilityGroup
+    # Only the columns the counts read: the full rows carry score breakdowns and text.
+    query = db.query(G).options(load_only(
+        G.id, G.group_key, G.priority_bucket, G.solution_status, G.lob, G.oem_vendor, G.node_type,
+        G.first_seen_at, G.resolved_at, G.host_count, G.cve_list,
+    ))
     if lob:
         query = query.filter(VulnerabilityGroup.lob.in_(lob))
     if node_type:
@@ -168,54 +179,67 @@ def analytics(
     groups = _filtered_groups(db, priority, status, lob, oem_vendor, node_type)
     by_key = {g.group_key: g for g in groups}
 
+    # Every boundary is a UTC day (a period runs from 00:00 to 23:59:59.999999), so each
+    # timestamp only matters by its UTC date: counting dates lets lakhs of host pairs - each
+    # host scanned at its own minute - fold into a few rows per vulnerability.
     def resolved_at(g: VulnerabilityGroup):
-        return g.resolved_at if g.solution_status == RESOLVED else None
+        return _day(g.resolved_at) if g.solution_status == RESOLVED else None
 
-    # Events per unit: (attribute, started, ended) where ended = remediated time or None.
-    pairs: list[tuple[str, datetime | None, datetime | None]] = []
+    # Events per unit: (attribute, started, ended) where ended = remediated time or None,
+    # kept as a count per distinct event: host pairs share their scan times, so lakhs of
+    # pairs fold into a few rows per vulnerability (summed in SQL, never loaded one by one).
+    pairs: Counter = Counter()
     seen_keys = set()
     if by_key:
-        for st in db.query(VulnHostState).filter(VulnHostState.group_key.in_(list(by_key))).all():
-            g = by_key[st.group_key]
-            seen_keys.add(st.group_key)
-            ended = st.fixed_at if st.status == "fixed" else resolved_at(g)
-            pairs.append((_attr(g, split_by), st.first_seen_at or g.first_seen_at, ended))
+        S = VulnHostState
+        is_fixed = S.status == "fixed"
+        first_day = func.date(func.timezone("UTC", S.first_seen_at))
+        fixed_day = case((is_fixed, func.date(func.timezone("UTC", S.fixed_at))), else_=None)
+        query = db.query(S.group_key, first_day, fixed_day, is_fixed, func.count(S.id))
+        if lob:
+            query = query.filter(S.lob.in_(lob))
+        for key, first, fixed_at, fixed, n in query.group_by(S.group_key, first_day, fixed_day, is_fixed):
+            g = by_key.get(key)
+            if g is None:
+                continue
+            seen_keys.add(key)
+            ended = fixed_at if fixed else resolved_at(g)
+            pairs[(_attr(g, split_by), first or _day(g.first_seen_at), ended)] += n
     for g in groups:  # vulnerabilities with no per-host history: count their hosts
         if g.group_key not in seen_keys:
-            for _ in range(max(1, g.host_count or 0)):
-                pairs.append((_attr(g, split_by), g.first_seen_at, resolved_at(g)))
+            pairs[(_attr(g, split_by), _day(g.first_seen_at), resolved_at(g))] += max(1, g.host_count or 0)
 
-    uniques = [(_attr(g, split_by), g.first_seen_at, resolved_at(g)) for g in groups]
+    uniques = Counter((_attr(g, split_by), _day(g.first_seen_at), resolved_at(g)) for g in groups)
 
     cve_groups: dict[tuple[str, str], list[VulnerabilityGroup]] = defaultdict(list)
     for g in groups:
         for cve in {c.upper() for c in (g.cve_list or [])}:
             cve_groups[(cve, _attr(g, split_by))].append(g)
-    cves = []
+    cves: Counter = Counter()
     for (_cve, attr), gs in cve_groups.items():
-        starts = [g.first_seen_at for g in gs if g.first_seen_at]
+        starts = [_day(g.first_seen_at) for g in gs if g.first_seen_at]
         ends = [resolved_at(g) for g in gs]
-        cves.append((attr, min(starts) if starts else None, None if any(e is None for e in ends) else max(ends)))
+        cves[(attr, min(starts) if starts else None, None if any(e is None for e in ends) else max(ends))] += 1
 
     data = {"vulnerabilities": pairs, "unique": uniques, "cves": cves}
 
     # The headline totals never depend on the split: a CVE carried by a critical and a high
     # vulnerability is one CVE, even though the split chart shows it under both.
-    unsplit_cves = []
+    unsplit_cves: Counter = Counter()
     cve_all: dict[str, list[VulnerabilityGroup]] = defaultdict(list)
     for g in groups:
         for cve in {c.upper() for c in (g.cve_list or [])}:
             cve_all[cve].append(g)
     for gs in cve_all.values():
-        starts = [g.first_seen_at for g in gs if g.first_seen_at]
+        starts = [_day(g.first_seen_at) for g in gs if g.first_seen_at]
         ends = [resolved_at(g) for g in gs]
-        unsplit_cves.append(("All", min(starts) if starts else None,
-                             None if any(e is None for e in ends) else max(ends)))
+        unsplit_cves[("All", min(starts) if starts else None,
+                      None if any(e is None for e in ends) else max(ends))] += 1
     totals_data = {"vulnerabilities": pairs, "unique": uniques, "cves": unsplit_cves}
 
-    def count(items, start: datetime, end: datetime) -> dict[str, int]:
+    def count(items, start: date, end: date) -> dict[str, int]:
         out: dict[str, int] = defaultdict(int)
-        for attr, began, ended in items:
+        for (attr, began, ended), weight in items.items():
             if measure == "new":
                 hit = began is not None and start <= began <= end
             elif measure == "remediated":
@@ -223,18 +247,18 @@ def analytics(
             else:  # open at the end of the period
                 hit = began is not None and began <= end and (ended is None or ended > end)
             if hit:
-                out[attr] += 1
+                out[attr] += weight
         return out
 
     points = []
     keys: set[str] = set()
     for p_start, p_end in periods:
-        values = dict(count(data[unit], _ts(p_start), _ts(p_end, True)))
+        values = dict(count(data[unit], p_start, p_end))
         keys.update(values)
         points.append(SeriesPoint(period_start=p_start, period_end=p_end, values=values,
                                   total=sum(values.values())))
 
-    range_start, range_end = _ts(date_from), _ts(date_to, True)
+    range_start, range_end = date_from, date_to
     if measure == "open":
         totals = {u: sum(count(totals_data[u], range_end, range_end).values()) for u in UNITS}
         by_series = dict(count(data[unit], range_end, range_end))

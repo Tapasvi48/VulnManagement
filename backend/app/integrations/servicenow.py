@@ -422,6 +422,28 @@ class ServiceNowClient:
                                      "sysparm_display_value": "all", "sysparm_exclude_reference_link": "true"})
         return body.get("result") or {}
 
+    def get_records(self, sys_ids: list[str], batch: int = 100) -> dict[str, dict]:
+        """{sys_id: record} for many records, one Table API query per `batch` ids
+        (sys_idIN...), instead of one GET per record. Ids that are not well-formed are skipped;
+        records the query does not return (deleted, no read access) are simply absent, and
+        the caller falls back to get_record for them, which reports the real error."""
+        ids = sorted({str(i or "").strip().lower() for i in sys_ids} - {""})
+        ids = [i for i in ids if _SYS_ID_RE.match(i)]
+        found: dict[str, dict] = {}
+        for start in range(0, len(ids), batch):
+            chunk = ids[start:start + batch]
+            body = self._request("GET", f"/api/now/table/{self.table}",
+                                 params={"sysparm_query": "sys_idIN" + ",".join(chunk),
+                                         "sysparm_fields": "sys_id,number,state,short_description,sys_updated_on",
+                                         "sysparm_limit": str(len(chunk)),
+                                         "sysparm_display_value": "all",
+                                         "sysparm_exclude_reference_link": "true"})
+            for record in body.get("result") or []:
+                sys_id, _ = field_parts(record.get("sys_id"))
+                if sys_id:
+                    found[sys_id.lower()] = record
+        return found
+
     def add_work_note(self, sys_id: str, text: str) -> None:
         self._request("PATCH", self._record_path(sys_id), json={"work_notes": text[:4000]})
 

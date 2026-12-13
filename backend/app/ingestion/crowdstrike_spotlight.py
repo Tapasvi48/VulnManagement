@@ -21,7 +21,13 @@ How it works
    reported by Falcon closes the finding. Policy name "CrowdStrike Falcon Spotlight" keeps
    that closing logic to CrowdStrike's own findings (a Nessus scan never closes them and
    vice versa).
-4. LOB: one import per LOB. Hosts are routed by ip_range rules (first match) and otherwise
+4. Incremental: after a full run, the next runs ask Spotlight only for detections whose
+   updated_timestamp moved since the previous run started (minus an hour), whatever their
+   status - a closed detection is an update too. Only the hosts (aids) those detections belong
+   to are re-read (their open detections, `aid:[...]` in batches) and ingested; every other
+   host is left as it is. A full snapshot still runs every `full_sync_days` (default 7), when
+   the change list hits max_rows, or when there is no watermark yet.
+5. LOB: one import per LOB. Hosts are routed by ip_range rules (first match) and otherwise
    go to the default LOB; with no default LOB, unrouted hosts are skipped and counted.
 
 Coverage (compute_coverage) matches sensor hosts against the asset inventory on host name,
@@ -75,7 +81,10 @@ DEFAULTS = {
     "rules": [],               # [{"field": "ip_range", "value": "10.0.0.0/8", "lob_id": "..."}]
     "device_filter": "",       # optional FQL on devices, e.g. platform_name:'Linux'
     "max_rows": 500000,        # safety cap on detections per run
+    "full_sync_days": 7,       # a full snapshot at least this often; incremental in between
 }
+_CHANGE_OVERLAP = timedelta(hours=1)
+_AID_BATCH = 50
 
 
 # ---------------------------------------------------------------------------
@@ -90,7 +99,7 @@ def get_settings(db: Session) -> dict:
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["default_lob_id"] = str(cfg["default_lob_id"] or "")
     cfg["device_filter"] = str(cfg["device_filter"] or "").strip()
-    for key, low, high in (("interval_hours", 1, 168), ("max_rows", 1000, 5_000_000)):
+    for key, low, high in (("interval_hours", 1, 168), ("max_rows", 1000, 5_000_000), ("full_sync_days", 0, 90)):
         try:
             cfg[key] = max(low, min(high, int(cfg[key])))
         except (TypeError, ValueError):
@@ -198,6 +207,40 @@ def iter_vulnerabilities(client, fql: str = _OPEN_FILTER, max_rows: int | None =
         after = ((body.get("meta") or {}).get("pagination") or {}).get("after")
         if not ids or not after:
             return
+
+
+def _fql_time(moment: datetime) -> str:
+    return moment.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def changed_aids(client, since: datetime, max_rows: int) -> set[str] | None:
+    """Hosts with a detection updated (opened, reopened, closed, re-scored) since `since`;
+    None when the change list is longer than max_rows (then a full run is cheaper)."""
+    capped: dict = {}
+    aids = {str(r.get("aid")) for r in iter_vulnerabilities(
+        client, fql=f"updated_timestamp:>'{_fql_time(since)}'", max_rows=max_rows, capped=capped) if r.get("aid")}
+    return None if capped.get("hit") else aids
+
+
+def iter_open_for_hosts(client, aids: list[str]) -> Iterator[dict]:
+    """Every open detection of the given hosts (FQL: status AND aid in [...], in batches)."""
+    for start in range(0, len(aids), _AID_BATCH):
+        chunk = ",".join(f"'{a}'" for a in aids[start:start + _AID_BATCH] if "'" not in a)
+        yield from iter_vulnerabilities(client, fql=f"{_OPEN_FILTER}+aid:[{chunk}]")
+
+
+def _mode(cfg: dict, previous: dict, started: datetime) -> tuple[str, datetime | None]:
+    """("full", None) or ("incremental", since)."""
+    mark, full_at = previous.get("watermark"), previous.get("full_sync_at")
+    if not mark or not full_at or not cfg["full_sync_days"]:
+        return "full", None
+    try:
+        mark_at, full = datetime.fromisoformat(mark), datetime.fromisoformat(full_at)
+    except ValueError:
+        return "full", None
+    if started - full >= timedelta(days=cfg["full_sync_days"]):
+        return "full", None
+    return "incremental", mark_at - _CHANGE_OVERLAP
 
 
 # ---------------------------------------------------------------------------
@@ -494,7 +537,11 @@ def ingest(db: Session, session_factory=None) -> dict:
 
     session_factory = session_factory or SessionLocal
     started = datetime.now(timezone.utc)
-    set_setting(db, INGEST_STATE_KEY, {"status": "running", "started_at": started.isoformat()})
+    previous = get_state(db) or {}
+    set_setting(db, INGEST_STATE_KEY, {"status": "running", "started_at": started.isoformat(),
+                                       **{k: previous[k] for k in ("watermark", "full_sync_at") if previous.get(k)}})
+    mode = "full"
+    changed: set[str] | None = None
     imports: list[dict] = []
     notes: list[str] = []
     try:
@@ -509,7 +556,15 @@ def ingest(db: Session, session_factory=None) -> dict:
         with cs._open_client(db) as client:
             devices = fetch_devices(client, cfg["device_filter"])
             with_findings: set[str] = set()
-            for resource in iter_vulnerabilities(client, max_rows=cfg["max_rows"], capped=capped):
+            mode, since = _mode(cfg, previous, started)
+            if mode == "incremental":
+                changed = changed_aids(client, since, cfg["max_rows"])
+                if changed is None:
+                    mode = "full"
+                    notes.append("More changed detections than max_rows since the last run: full snapshot.")
+            stream = (iter_vulnerabilities(client, max_rows=cfg["max_rows"], capped=capped) if mode == "full"
+                      else iter_open_for_hosts(client, sorted(changed)))
+            for resource in stream:
                 aid = str(resource.get("aid") or "")
                 if cfg["device_filter"] and aid not in devices:
                     continue  # outside the configured device filter
@@ -527,7 +582,7 @@ def ingest(db: Session, session_factory=None) -> dict:
         # the detection list was capped - a missing row would then not mean "fixed".
         if not capped.get("hit"):
             for aid, device in devices.items():
-                if aid in with_findings:
+                if aid in with_findings or (mode == "incremental" and aid not in changed):
                     continue
                 lob_id = route_lob(device.get("local_ip"), cfg["rules"], cfg["default_lob_id"])
                 if lob_id in lob_names:
@@ -568,13 +623,21 @@ def ingest(db: Session, session_factory=None) -> dict:
         set_setting(db, COVERAGE_KEY, coverage)
         failed = [i for i in imports if i["status"] == "failed"]
         state = {"status": "failed" if failed and len(failed) == len(imports) else "complete",
-                 "sensor_hosts": len(devices), "detections": detections, "imports": imports, "notes": notes}
+                 "sensor_hosts": len(devices), "detections": detections, "imports": imports, "notes": notes,
+                 "mode": mode, "changed_hosts": len(changed) if mode == "incremental" else None}
         if failed:
             state["error"] = f"{len(failed)} LOB import(s) failed"
+            state.update({k: previous[k] for k in ("watermark", "full_sync_at") if previous.get(k)})
+        else:
+            # The next run picks up from here; a capped full run is no full snapshot.
+            state["watermark"] = started.isoformat()
+            full_done = mode == "full" and not capped.get("hit")
+            state["full_sync_at"] = started.isoformat() if full_done else previous.get("full_sync_at")
     except Exception as exc:  # noqa: BLE001 - see docstring
         db.rollback()
         logger.warning("CrowdStrike ingestion failed: %s", cs._safe_error(exc))
-        state = {"status": "failed", "error": cs._safe_error(exc), "imports": imports, "notes": notes}
+        state = {"status": "failed", "error": cs._safe_error(exc), "imports": imports, "notes": notes,
+                 **{k: previous[k] for k in ("watermark", "full_sync_at") if previous.get(k)}}
     state.update(started_at=started.isoformat(), finished_at=datetime.now(timezone.utc).isoformat())
     set_setting(db, INGEST_STATE_KEY, state)
     if state["status"] == "failed" or state.get("error"):

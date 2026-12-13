@@ -64,15 +64,42 @@ def run_followups(db: Session = Depends(get_db)) -> dict:
 
 
 def _host_counts(db: Session, group_keys: list[str] | None = None) -> dict[str, tuple[int, int]]:
-    """group_key -> (hosts open, hosts fixed)."""
-    query = db.query(VulnHostState.group_key, VulnHostState.status)
+    """group_key -> (hosts open, hosts fixed), counted in SQL (lakhs of pairs at scale)."""
+    from sqlalchemy import func
+
+    S = VulnHostState
+    query = db.query(
+        S.group_key, func.count(S.id).filter(S.status == "open"), func.count(S.id).filter(S.status != "open"),
+    )
     if group_keys is not None:
-        query = query.filter(VulnHostState.group_key.in_(group_keys))
-    counts: dict[str, list[int]] = {}
-    for key, status in query.all():
-        pair = counts.setdefault(key, [0, 0])
-        pair[0 if status == "open" else 1] += 1
-    return {k: (v[0], v[1]) for k, v in counts.items()}
+        query = query.filter(S.group_key.in_(group_keys))
+    return {k: (n_open, n_fixed) for k, n_open, n_fixed in query.group_by(S.group_key)}
+
+
+def _groups_for_tracking(query) -> list[VulnerabilityGroup]:
+    """The groups of `query` without their large JSON / text columns, which the estate-wide
+    deadline and CISO views never show. Of score_breakdown only the node criticality is read
+    (deadlines.sla_days_for), so only that value is fetched and put in place - as the
+    loaded state, so nothing is ever written back."""
+    from sqlalchemy.orm import defer
+    from sqlalchemy.orm.attributes import set_committed_value
+
+    G = VulnerabilityGroup
+    value = G.score_breakdown["node_criticality"]["value"]
+    rows = (
+        query.options(defer(G.score_breakdown), defer(G.exploit_links), defer(G.remediation),
+                      defer(G.priority_rationale), defer(G.ai_rank_rationale))
+        .add_columns(value)
+        .all()
+    )
+    groups = []
+    for group, criticality in rows:
+        set_committed_value(
+            group, "score_breakdown",
+            {"node_criticality": {"value": criticality}} if criticality is not None else {},
+        )
+        groups.append(group)
+    return groups
 
 
 def _tracking_fields(
@@ -283,7 +310,7 @@ def list_deadlines(
     query = db.query(VulnerabilityGroup)
     if lob:
         query = query.filter(VulnerabilityGroup.lob == lob)
-    rows = [(g, _tracking_fields(g, policy, now, index, host_counts)) for g in query.all()]
+    rows = [(g, _tracking_fields(g, policy, now, index, host_counts)) for g in _groups_for_tracking(query)]
 
     counts = {s: 0 for s in deadlines.STATES}
     status_counts = {s: 0 for s in SOLUTION_STATUS_VALUES}
@@ -396,18 +423,23 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
     query = db.query(VulnerabilityGroup)
     if lob:
         query = query.filter(VulnerabilityGroup.lob == lob)
-    groups = query.all()
+    groups = _groups_for_tracking(query)
     dims = _dimensions(db, groups)
     if by not in {d.key for d in dims}:
         by = "lob"
     index = ExceptionIndex(db, now)
 
     group_by_key = {g.group_key: g for g in groups}
+    from sqlalchemy import func
+
+    S = VulnHostState
+    # (vulnerability, fixed at, how many hosts): the fixed pairs share their scan times, so
+    # lakhs of pairs fold into a few rows per vulnerability.
     fixed_pairs = [
-        (key, fixed_at)
-        for key, fixed_at in db.query(VulnHostState.group_key, VulnHostState.fixed_at)
-        .filter(VulnHostState.status == "fixed", VulnHostState.fixed_at.isnot(None))
-        .all()
+        (key, fixed_at, n)
+        for key, fixed_at, n in db.query(S.group_key, S.fixed_at, func.count(S.id))
+        .filter(S.status == "fixed", S.fixed_at.isnot(None))
+        .group_by(S.group_key, S.fixed_at)
         if key in group_by_key
     ]
 
@@ -446,7 +478,7 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
                     1 for g in groups
                     if g.solution_status == RESOLVED and g.resolved_at and start <= g.resolved_at < end
                 ),
-                hosts_fixed=sum(1 for _k, f in fixed_pairs if start <= f < end),
+                hosts_fixed=sum(n for _k, f, n in fixed_pairs if start <= f < end),
             )
         )
 
@@ -483,9 +515,9 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
                       "solution_not_available": "no_solution", "no_remark": "no_remark"}
         if g.solution_status in status_col:
             row[status_col[g.solution_status]] += 1
-    for key, fixed_at in fixed_pairs:
+    for key, fixed_at, n in fixed_pairs:
         if fixed_at >= month_start:
-            bucket(_dimension_value(group_by_key[key], by))["hosts_fixed_this_month"] += 1
+            bucket(_dimension_value(group_by_key[key], by))["hosts_fixed_this_month"] += n
 
     def count_state(name: str) -> int:
         return sum(1 for _, t in open_groups if t["state"] == name)
@@ -505,10 +537,10 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
     bucket_of = {g.group_key: (g.priority_bucket or "unscored") for g, _ in open_groups}
     pairs_by_priority = {b: 0 for b in ("critical", "high", "medium", "low", "unscored")}
     keys_with_pairs = set()
-    for key, status in db.query(VulnHostState.group_key, VulnHostState.status).all():
+    for key, n_open in db.query(S.group_key, func.count(S.id).filter(S.status == "open")).group_by(S.group_key):
         keys_with_pairs.add(key)
-        if status == "open" and key in bucket_of:
-            pairs_by_priority[bucket_of[key]] += 1
+        if n_open and key in bucket_of:
+            pairs_by_priority[bucket_of[key]] += n_open
     for g, _ in open_groups:
         if g.group_key not in keys_with_pairs:
             pairs_by_priority[g.priority_bucket or "unscored"] += g.host_count or 0
@@ -543,8 +575,8 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
         verified_this_month=sum(
             1 for g in groups if closed_since(g, month_start) and g.closed_reason == "not_seen_in_scan"
         ),
-        hosts_fixed_this_week=sum(1 for _k, f in fixed_pairs if f >= week_ago),
-        hosts_fixed_this_month=sum(1 for _k, f in fixed_pairs if f >= month_start),
+        hosts_fixed_this_week=sum(n for _k, f, n in fixed_pairs if f >= week_ago),
+        hosts_fixed_this_month=sum(n for _k, f, n in fixed_pairs if f >= month_start),
         remediation_rate=(
             round(100 * remediated_month / (remediated_month + len(open_groups)), 1)
             if (remediated_month + len(open_groups)) else None
