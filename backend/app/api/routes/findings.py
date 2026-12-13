@@ -198,7 +198,9 @@ def list_findings(
 
     # Page the ids first (the order is served by the (severity DESC, id) index), then load
     # only that page's rows: a deep page no longer drags every skipped row's columns along.
-    page = query.with_entities(RawFinding.id, RawFinding.severity).order_by(
+    # Unfiltered, the page comes from raw_finding alone - an index-only scan of
+    # (severity DESC, id), no join to normalized_finding for rows that are only skipped.
+    page = (query if filtered else db.query(RawFinding)).with_entities(RawFinding.id, RawFinding.severity).order_by(
         RawFinding.severity.desc(), RawFinding.id
     )
     if after:
@@ -279,3 +281,66 @@ def _decode_cursor(after: str):
         return int(severity), _uuid.UUID(ident)
     except (ValueError, AttributeError):
         raise HTTPException(status_code=400, detail="Invalid cursor") from None
+
+
+@router.get("/export.csv")
+def export_findings(
+    db: Session = Depends(get_db),
+    lob: str | None = None,
+    search: str | None = None,
+    severity: str | None = None,
+    cf: str | None = None,
+):
+    """Every finding of the current view - same filters and order as the table - as CSV.
+
+    Postgres writes the CSV itself (COPY (SELECT ...) TO STDOUT, parameters bound by the
+    driver) and the blocks are passed straight through: no Python row objects at all, so 10
+    lakh rows stream at disk / network speed with flat memory."""
+    from fastapi.responses import StreamingResponse
+    from sqlalchemy import func
+
+    columns = (
+        func.coalesce(RawFinding.host_fqdn, RawFinding.host_ip).label("Host"),
+        RawFinding.host_ip.label("IP"),
+        NormalizedFinding.vulnerability_name.label("Vulnerability"),
+        func.initcap(NormalizedFinding.normalized_severity).label("Severity"),
+        RawFinding.cvss_v3_score.label("CVSS v3"),
+        RawFinding.plugin_id.label("Plugin ID"),
+        NormalizedFinding.primary_cve.label("Primary CVE"),
+        func.array_to_string(RawFinding.cve_list, " ").label("CVEs"),
+        RawFinding.raw_row["port"].astext.label("Port"),
+        RawFinding.raw_row["protocol"].astext.label("Protocol"),
+        NormalizedFinding.oem_vendor.label("OEM"),
+        NormalizedFinding.software_product.label("Product"),
+        NormalizedFinding.software_version.label("Version"),
+        HostAsset.node_type.label("Node type"),
+        HostAsset.lob.label("LOB"),
+        HostAsset.owner.label("Owner"),
+    )
+    query = (
+        _findings_query(db, lob, search, severity, cf)
+        .with_entities(*columns)
+        .order_by(RawFinding.severity.desc(), RawFinding.id)
+    )
+    bind = db.get_bind()
+    compiled = query.statement.compile(dialect=bind.dialect)
+    sql = f"COPY ({compiled}) TO STDOUT WITH (FORMAT csv, HEADER)"
+    params = compiled.params
+    cursor = db.connection().connection.driver_connection.cursor()
+
+    def blocks():
+        piece = bytearray()
+        try:
+            with cursor.copy(sql, params) as copy:
+                for block in copy:
+                    piece += block
+                    if len(piece) >= 65536:
+                        yield bytes(piece)
+                        piece.clear()
+            if piece:
+                yield bytes(piece)
+        finally:
+            cursor.close()
+
+    return StreamingResponse(blocks(), media_type="text/csv",
+                             headers={"Content-Disposition": 'attachment; filename="findings.csv"'})

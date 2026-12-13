@@ -235,28 +235,13 @@ def rebuild_all_groups(db: Session) -> set[str]:
     return touched
 
 
-def _merge_aggregates(group: VulnerabilityGroup, normalized: NormalizedFinding, raw: RawFinding) -> None:
-    if _SEVERITY_RANK.get(normalized.normalized_severity, 0) > _SEVERITY_RANK.get(
-        group.max_severity, 0
-    ):
-        group.max_severity = normalized.normalized_severity
-    if raw.cvss_v3_score is not None and (
-        group.max_cvss_v3 is None or raw.cvss_v3_score > group.max_cvss_v3
-    ):
-        group.max_cvss_v3 = raw.cvss_v3_score
-    if raw.cvss_v2_score is not None and (
-        group.max_cvss_v2 is None or raw.cvss_v2_score > group.max_cvss_v2
-    ):
-        group.max_cvss_v2 = raw.cvss_v2_score
-    if raw.cve_list:
-        group.cve_list = sorted(set(group.cve_list) | set(raw.cve_list))
-
-
 # Findings read and instances written per round trip while grouping a scan.
 GROUPING_BATCH = 20000
 
 
-def group_scan_findings(db: Session, scan_import_id: uuid.UUID, changed: set[str] | None = None) -> set[str]:
+def group_scan_findings(
+    db: Session, scan_import_id: uuid.UUID, changed: set[str] | None = None, on_batch=None
+) -> set[str]:
     """Group every NormalizedFinding produced by one scan import into VulnerabilityGroups.
 
     Streamed, for scans of lakhs of findings: the scan's hosts are read once; its findings
@@ -270,6 +255,8 @@ def group_scan_findings(db: Session, scan_import_id: uuid.UUID, changed: set[str
     Idempotent: findings that already have a VulnerabilityGroupInstance (e.g. a retried run)
     are skipped for creation but still contribute their dedup_key to the returned set, so
     callers can decide whether to recompute prioritization.
+
+    `on_batch`, when given, is called after each batch (a job's cancel check raises there).
 
     `changed`, when given, receives the dedup_keys whose group this scan created or whose
     content (severity, CVSS, CVEs, template fields, owner) it changed - what a rescan needs to
@@ -346,6 +333,9 @@ def group_scan_findings(db: Session, scan_import_id: uuid.UUID, changed: set[str
             missing.update(k for k in part if k not in groups)
 
         instances = []
+        pending: dict[str, list] = {}  # group_key -> [severity rank, severity, max v3, max v2, CVEs]
+        befores: dict[str, tuple] = {}
+        custom_changed: set[str] = set()
         for (dedup_key, group_key, lob), row, host in keyed:
             (nf_id, name, severity, oem, product, version, cvss3, cvss2, cves, host_id, is_linked) = row
             node_type, _host_lob, owner, custom = host
@@ -377,15 +367,24 @@ def group_scan_findings(db: Session, scan_import_id: uuid.UUID, changed: set[str
                 if changed is not None:
                     changed.add(dedup_key)
             else:
-                before = (
-                    (group.max_severity, group.max_cvss_v3, group.max_cvss_v2, group.cve_list, group.owner)
-                    if changed is not None and dedup_key not in changed else None
-                )
-                _merge_aggregates(
-                    group,
-                    SimpleNamespace(normalized_severity=severity),
-                    SimpleNamespace(cvss_v3_score=cvss3, cvss_v2_score=cvss2, cve_list=cves),
-                )
+                if changed is not None and dedup_key not in changed and group_key not in befores:
+                    befores[group_key] = (dedup_key, (group.max_severity, group.max_cvss_v3, group.max_cvss_v2,
+                                                      list(group.cve_list or []), group.owner))
+                # Aggregated per batch in plain values and applied to the ORM row once (below):
+                # setting cve_list / max_* on the mapped object per finding cost a sorted set
+                # union and attribute event per row - most of grouping's time at 10 lakh rows.
+                agg = pending.get(group_key)
+                if agg is None:
+                    agg = pending[group_key] = [0, None, None, None, set()]
+                rank = _SEVERITY_RANK.get(severity, 0)
+                if rank > agg[0]:
+                    agg[0], agg[1] = rank, severity
+                if cvss3 is not None and (agg[2] is None or cvss3 > agg[2]):
+                    agg[2] = cvss3
+                if cvss2 is not None and (agg[3] is None or cvss2 > agg[3]):
+                    agg[3] = cvss2
+                if cves:
+                    agg[4].update(cves)
                 # Later hosts can contribute template fields the first host lacked.
                 if custom:
                     merged = dict(group.custom_fields or {})
@@ -396,15 +395,27 @@ def group_scan_findings(db: Session, scan_import_id: uuid.UUID, changed: set[str
                             changed_fields = True
                     if changed_fields:
                         group.custom_fields = merged
+                        custom_changed.add(group_key)
                 if group.owner is None and owner:
                     group.owner = owner
-                if before is not None and (
-                    before != (group.max_severity, group.max_cvss_v3, group.max_cvss_v2, group.cve_list, group.owner)
-                    or (custom and changed_fields)
-                ):
-                    changed.add(dedup_key)
             touched_group_ids.add(group.id)
             instances.append((uuid.uuid4(), group.id, nf_id, host_id))
+
+        for group_key, (rank, severity, cvss3, cvss2, cves) in pending.items():
+            group = groups[group_key]
+            if rank > _SEVERITY_RANK.get(group.max_severity, 0):
+                group.max_severity = severity
+            if cvss3 is not None and (group.max_cvss_v3 is None or cvss3 > group.max_cvss_v3):
+                group.max_cvss_v3 = cvss3
+            if cvss2 is not None and (group.max_cvss_v2 is None or cvss2 > group.max_cvss_v2):
+                group.max_cvss_v2 = cvss2
+            if cves:
+                group.cve_list = sorted(set(group.cve_list or ()) | cves)
+        for group_key, (dedup_key, before) in befores.items():
+            group = groups[group_key]
+            after = (group.max_severity, group.max_cvss_v3, group.max_cvss_v2, list(group.cve_list or []), group.owner)
+            if before != after or group_key in custom_changed:
+                changed.add(dedup_key)
 
         db.flush()  # groups exist before their instances reference them
         if instances:
@@ -417,6 +428,11 @@ def group_scan_findings(db: Session, scan_import_id: uuid.UUID, changed: set[str
                     copy.set_types(["uuid", "uuid", "uuid", "uuid"])
                     for inst in instances:
                         copy.write_row(inst)
+            from app import cache
+
+            cache.mark_dirty(db, "data")  # COPY bypasses the ORM's write tracking
+        if on_batch is not None:
+            on_batch()  # the job's cancel check (app/ingestion/jobs.py)
 
     # Host counts for every touched group, in one aggregate per 2,000 groups.
     ids = list(touched_group_ids)

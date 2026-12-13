@@ -106,6 +106,12 @@ def _fail_interrupted_jobs(db) -> None:
             set_setting(db, CROWDSTRIKE_SYNC_STATE_KEY, cs_sync)
             logger.warning("Marked interrupted CrowdStrike sync as failed")
 
+        # Scan imports a stopped process left mid-run become "interrupted" (resumable).
+        from app.ingestion.jobs import mark_interrupted
+
+        if mark_interrupted(db):
+            logger.warning("Marked interrupted scan imports as resumable")
+
         from app.prioritization import telecom_intel
 
         telecom_intel.ensure_seeded(db)
@@ -266,6 +272,58 @@ net_guard.install_extra_cas()
 net_guard.install()
 
 app = FastAPI(title="Vulnerability Management Platform", version="0.1.0", lifespan=lifespan)
+
+
+class _ApiReadTimeout:
+    """GET requests (not file exports) run their queries under SET LOCAL statement_timeout
+    (settings.api_statement_timeout_ms) - see app/db/session.py."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        from app.config import settings as _settings
+        from app.db.session import api_read_timeout_ms
+
+        if (scope["type"] == "http" and scope["method"] == "GET" and _settings.api_statement_timeout_ms > 0
+                and not scope["path"].endswith((".csv", ".pdf", ".xlsx"))):
+            token = api_read_timeout_ms.set(_settings.api_statement_timeout_ms)
+            try:
+                return await self.inner(scope, receive, send)
+            finally:
+                api_read_timeout_ms.reset(token)
+        return await self.inner(scope, receive, send)
+
+
+class _UploadLimit:
+    """Refuse an upload whose declared size is over settings.max_upload_mb before reading it
+    (Starlette spools a multipart body to a temp file before the route runs)."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        if scope["type"] == "http" and scope["method"] == "POST" and scope["path"].endswith("/upload"):
+            from app.config import settings as _settings
+
+            length = dict(scope.get("headers") or []).get(b"content-length")
+            limit = _settings.max_upload_mb * 1024 * 1024
+            if length is not None and length.isdigit() and int(length) > limit + 1024 * 1024:
+                response = JSONResponse(
+                    {"detail": f"File is larger than the {_settings.max_upload_mb} MB upload limit."}, status_code=413)
+                return await response(scope, receive, send)
+        return await self.inner(scope, receive, send)
+
+
+from fastapi.responses import JSONResponse  # noqa: E402
+
+from app.cache import ResponseCacheMiddleware  # noqa: E402
+
+# Innermost first: the timeout wraps the routes, the response cache sits outside it (a hit
+# runs no query) and inside the sign-in middleware below (so it knows the user's LOB scope).
+app.add_middleware(_ApiReadTimeout)
+app.add_middleware(ResponseCacheMiddleware)
+app.add_middleware(_UploadLimit)
 
 app.add_middleware(
     CORSMiddleware,

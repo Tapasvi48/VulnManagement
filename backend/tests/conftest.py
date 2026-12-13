@@ -11,6 +11,9 @@ import os
 
 os.environ.setdefault("DISABLE_BACKGROUND_JOBS", "1")  # no startup/scheduler threads in tests
 os.environ.setdefault("AUTH_DISABLED", "1")  # auth has its own tests; the rest exercise the API directly
+# One process, one rolled-back transaction per test: the cache's per-process counters are all
+# it needs (the shared counters live in the application database, which tests never touch).
+os.environ.setdefault("CACHE_SHARED_VERSION", "0")
 
 
 import os
@@ -77,6 +80,11 @@ def engine():
 
 @pytest.fixture()
 def db(engine) -> Generator[Session, None, None]:
+    # Every test starts with an empty cache: versions are per process, and each test's data is
+    # rolled back, so a value cached by one test could otherwise match the next one's key.
+    from app import cache
+
+    cache.reset_for_tests()
     connection = engine.connect()
     transaction = connection.begin()
     # create_savepoint: the code under test commits and rolls back (a failed sync rolls back

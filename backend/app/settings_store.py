@@ -7,6 +7,7 @@ to the env-driven Settings in app/config.py.
 
 from sqlalchemy.orm import Session
 
+from app.cache import memo
 from app.config import settings
 from app.models.app_setting import AppSetting
 from app.models.template import VulnFieldDefinition
@@ -79,6 +80,8 @@ DEFAULT_DEDUP_FIELDS = ["node_type", "oem_vendor"]
 BUILTIN_DEDUP_FIELDS = {"node_type", "oem_vendor", "software_product"}
 
 
+# Read on every scoring run and many API requests; cached per settings version (app/cache.py).
+@memo(namespaces=("settings",))
 def get_valid_dedup_fields(db: Session) -> set[str]:
     """Built-ins plus every admin-defined custom template field (system fields like
     owner/status/solution_status are workflow/assignment, not identity, so they're excluded
@@ -139,6 +142,8 @@ def get_reprioritize_progress(db: Session) -> dict | None:
     return None
 
 
+# Read on every scoring run and many API requests; cached per settings version (app/cache.py).
+@memo(namespaces=("settings",))
 def get_dedup_fields(db: Session) -> list[str]:
     row = db.get(AppSetting, DEDUP_FIELDS_KEY)
     if row is not None and row.value:
@@ -160,6 +165,8 @@ PRIORITIZATION_TIERS_KEY = "prioritization_tiers"
 DEFAULT_PRIORITIZATION_TIERS = {"sop": True, "public_exploit": True, "ai_reasoning": True}
 
 
+# Read on every scoring run and many API requests; cached per settings version (app/cache.py).
+@memo(namespaces=("settings",))
 def get_prioritization_tiers(db: Session) -> dict[str, bool]:
     row = db.get(AppSetting, PRIORITIZATION_TIERS_KEY)
     if row is not None and row.value:
@@ -223,6 +230,8 @@ def get_prioritization_test_result(db: Session) -> dict | None:
 NODE_TYPE_CRITICALITY_KEY = "node_type_criticality"
 
 
+# Read on every scoring run and many API requests; cached per settings version (app/cache.py).
+@memo(namespaces=("settings",))
 def get_criticality_rules(db: Session) -> dict[str, dict[str, int]]:
     """The stored criticality rules, normalized to the {field_key: {value: weight}} shape.
 
@@ -246,6 +255,8 @@ def set_criticality_rules(db: Session, rules: dict[str, dict[str, int]]) -> None
 TELECOM_PROFILE_KEY = "telecom_criticality_profile"
 
 
+# Read on every scoring run and many API requests; cached per settings version (app/cache.py).
+@memo(namespaces=("settings",))
 def get_telecom_profile(db: Session) -> dict:
     from app.prioritization.telecom_catalog import normalize_profile
 
@@ -320,6 +331,8 @@ def get_crowdstrike_sync_state(db: Session) -> dict | None:
 SCORING_CONFIG_KEY = "scoring_config"
 
 
+# Read on every scoring run and many API requests; cached per settings version (app/cache.py).
+@memo(namespaces=("settings",))
 def get_scoring_config(db: Session) -> dict:
     """The stored config merged over the defaults in app/prioritization/scoring.py.
 

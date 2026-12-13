@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import Boolean, DateTime, ForeignKey, Index, Integer, String, UniqueConstraint, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -52,13 +52,22 @@ class VulnHostState(Base):
     """Current state of one vulnerability on one host - rebuilt by replay, never edited."""
 
     __tablename__ = "vuln_host_state"
-    __table_args__ = (UniqueConstraint("group_key", "host_asset_id", name="uq_vuln_host_state"),)
+    # Indexes as migrations 0047/0048 leave them: composite ones only (each single-column
+    # index they replace was a left prefix of one of these), plus the open-pairs partial index.
+    __table_args__ = (
+        UniqueConstraint("group_key", "host_asset_id", name="uq_vuln_host_state"),
+        Index("ix_vuln_host_state_lob_status", "lob", "status"),
+        Index("ix_vhs_group_status", "group_key", "status"),
+        Index("ix_vuln_host_state_host_status", "host_asset_id", "status"),
+        Index("ix_vhs_open_group", "group_key", postgresql_include=["host_asset_id"],
+              postgresql_where=text("status = 'open'")),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
-    lob: Mapped[str] = mapped_column(String(128), index=True)
-    group_key: Mapped[str] = mapped_column(String(1088), index=True)
+    lob: Mapped[str] = mapped_column(String(128))
+    group_key: Mapped[str] = mapped_column(String(1088))
     host_asset_id: Mapped[uuid.UUID] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("host_asset.id", ondelete="CASCADE"), index=True
+        UUID(as_uuid=True), ForeignKey("host_asset.id", ondelete="CASCADE")
     )
     status: Mapped[str] = mapped_column(String(8))
     first_seen_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

@@ -12,6 +12,31 @@ class Settings(BaseSettings):
     # restores the old strictly-sequential behaviour.
     ai_scoring_workers: int = 8
     upload_dir: str = "/data/uploads"
+    # Largest accepted upload (MB). A 10-lakh-finding .nessus export is about 1.2 GB; uploads
+    # stream to disk in 1 MB chunks, so the limit is about disk, not memory.
+    max_upload_mb: int = 4096
+
+    # --- Database pool and timeouts (app/db/session.py) ---------------------
+    # 0 = size the pool from the scoring workers (max(10, ai_scoring_workers + 5)).
+    db_pool_size: int = 0
+    db_max_overflow: int = 20
+    db_pool_timeout_seconds: int = 30
+    db_pool_recycle_seconds: int = 1800
+    # Statement timeout for API reads (GET requests, not exports or background jobs): a
+    # runaway filter fails fast instead of holding a connection. 0 turns it off.
+    api_statement_timeout_ms: int = 30000
+    # Per-transaction work_mem for API reads: the list filters' bitmap scans and the
+    # dashboards' hash aggregates stay in memory instead of going lossy / spilling to disk.
+    api_work_mem_mb: int = 32
+    # Postgres JIT compiles each query (~20 ms here) before running it - a loss for the
+    # short, frequent queries of this app. Off for the app's connections unless set to true.
+    db_jit: bool = False
+
+    # --- Cache (app/cache.py) ----------------------------------------------
+    # In-process TTL+LRU by default; REDIS_URL (with the redis client installed) shares it
+    # between workers. CACHE_DISABLED=1 turns every cache off. See docs/architecture.md.
+    cache_max_entries: int = 5000
+    cache_max_mb: int = 256
 
     anthropic_api_key: str = ""  # legacy, no longer used - see app/prioritization/ollama_scorer.py
     ai_provider: str = "ollama"

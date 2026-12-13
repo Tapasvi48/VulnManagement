@@ -17,3 +17,11 @@ class ScanImportOut(BaseModel):
     groups_total: int | None = None
     groups_prioritized: int | None = None
     uploaded_at: datetime
+    # Job control (additive): live progress, resume point, cancel flag and timing.
+    host_count: int | None = None
+    progress: dict | None = None
+    rows_committed: int | None = None
+    cancel_requested: bool | None = None
+    attempts: int | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None

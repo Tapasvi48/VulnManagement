@@ -26,8 +26,10 @@ def _new_cve_intel() -> None:
     after_ingestion(SessionLocal)
 
 
-# Upload size limit (MB); a 10-lakh-finding .nessus export is about 1.2 GB.
-MAX_UPLOAD_BYTES = int(os.environ.get("MAX_UPLOAD_MB", "4096")) * 1024 * 1024
+# Upload size limit (settings.max_upload_mb / MAX_UPLOAD_MB); a 10-lakh-finding .nessus export
+# is about 1.2 GB. A request that declares a larger body is refused before it is read
+# (app/main.py), one that does not is cut off when it passes the limit while streaming.
+MAX_UPLOAD_BYTES = settings.max_upload_mb * 1024 * 1024
 _UPLOAD_CHUNK = 1024 * 1024
 
 _SUPPORTED_EXTENSIONS = {".nessus": "nessus_xml", ".csv": "tenable_csv", ".xlsx": "tenable_xlsx"}
@@ -89,6 +91,48 @@ async def upload_scan(
     # Hook (threat-intel integration): CVEs this scan brought get NVD / EPSS / KEV intel at once.
     background_tasks.add_task(_new_cve_intel)
 
+    return ScanImportOut.model_validate(scan_import)
+
+
+@router.post("/{scan_id}/cancel", response_model=ScanImportOut)
+def cancel_scan(scan_id: uuid.UUID, db: Session = Depends(get_db)) -> ScanImportOut:
+    """Ask a running import to stop at its next batch (within a few seconds). What it has
+    committed stays; it can be resumed (POST /resume) or deleted. A job still waiting for its
+    LOB is cancelled as soon as it would start."""
+    from app.ingestion.jobs import ACTIVE_STATUSES
+
+    scan_import = db.get(ScanImport, scan_id)
+    if scan_import is None:
+        raise HTTPException(status_code=404, detail="Scan import not found")
+    if scan_import.status not in ACTIVE_STATUSES and not (
+        scan_import.status == "complete" and (scan_import.progress or {}).get("stage") == "scoring"
+    ):
+        raise HTTPException(status_code=409, detail=f"Nothing to cancel: the import is {scan_import.status}.")
+    scan_import.cancel_requested = True
+    db.commit()
+    db.refresh(scan_import)
+    return ScanImportOut.model_validate(scan_import)
+
+
+@router.post("/{scan_id}/resume", response_model=ScanImportOut)
+def resume_scan(
+    scan_id: uuid.UUID, background_tasks: BackgroundTasks, db: Session = Depends(get_db)
+) -> ScanImportOut:
+    """Continue a cancelled, failed or interrupted import from its last committed batch."""
+    from app.ingestion.jobs import RESUMABLE_STATUSES
+
+    scan_import = db.get(ScanImport, scan_id)
+    if scan_import is None:
+        raise HTTPException(status_code=404, detail="Scan import not found")
+    if scan_import.status not in RESUMABLE_STATUSES:
+        raise HTTPException(status_code=409, detail=f"Only a cancelled, failed or interrupted import can be resumed (this one is {scan_import.status}).")
+    if not Path(scan_import.storage_path).exists():
+        raise HTTPException(status_code=410, detail="The uploaded file is no longer on disk; upload it again.")
+    scan_import.status = "pending"
+    scan_import.cancel_requested = False
+    db.commit()
+    db.refresh(scan_import)
+    background_tasks.add_task(run_ingestion, scan_id, scan_import.storage_path, SessionLocal, True)
     return ScanImportOut.model_validate(scan_import)
 
 

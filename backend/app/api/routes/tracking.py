@@ -466,21 +466,37 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
     ]
 
     this_monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
-    trend = []
-    for i in range(11, -1, -1):
-        start = this_monday - timedelta(weeks=i)
-        end = start + timedelta(weeks=1)
-        trend.append(
-            TrendPoint(
-                week_start=start.date().isoformat(),
-                opened=sum(1 for g in groups if g.first_seen_at and start <= g.first_seen_at < end),
-                closed=sum(
-                    1 for g in groups
-                    if g.solution_status == RESOLVED and g.resolved_at and start <= g.resolved_at < end
-                ),
-                hosts_fixed=sum(n for _k, f, n in fixed_pairs if start <= f < end),
-            )
+    # One pass over the groups and fixed pairs (not 12 x N), bucketed by week index.
+    first_week = this_monday - timedelta(weeks=11)
+    opened_w = [0] * 12
+    closed_w = [0] * 12
+    fixed_w = [0] * 12
+
+    def week_of(ts) -> int:
+        if ts is None or ts < first_week:
+            return -1
+        i = int((ts - first_week).total_seconds() // 604800)
+        return i if i < 12 else -1
+
+    for g in groups:
+        i = week_of(g.first_seen_at)
+        if i >= 0:
+            opened_w[i] += 1
+        if g.solution_status == RESOLVED:
+            i = week_of(g.resolved_at)
+            if i >= 0:
+                closed_w[i] += 1
+    for _k, f, n in fixed_pairs:
+        i = week_of(f)
+        if i >= 0:
+            fixed_w[i] += n
+    trend = [
+        TrendPoint(
+            week_start=(first_week + timedelta(weeks=i)).date().isoformat(),
+            opened=opened_w[i], closed=closed_w[i], hosts_fixed=fixed_w[i],
         )
+        for i in range(12)
+    ]
 
     buckets: dict[str, dict] = {}
 

@@ -1,14 +1,14 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
-from sqlalchemy.dialects.postgresql import UUID
+from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
 
-# scan_import.status lifecycle: pending -> parsing -> normalizing -> deduping
-# -> prioritizing -> complete | failed
+# scan_import.status lifecycle: pending -> queued -> parsing -> normalizing -> deduping
+# -> complete | failed | cancelled | interrupted   (see app/ingestion/jobs.py)
 
 
 class ScanImport(Base):
@@ -45,3 +45,14 @@ class ScanImport(Base):
     uploaded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+
+    # --- Background job control (app/ingestion/jobs.py) -------------------------------
+    # Live progress (stage, rows, bytes read/total, percent, per-stage seconds).
+    progress: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    # Parsed rows already committed; a resumed run skips this many rows of the file.
+    rows_committed: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    cancel_requested: Mapped[bool] = mapped_column(Boolean, default=False, server_default="false")
+    attempts: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

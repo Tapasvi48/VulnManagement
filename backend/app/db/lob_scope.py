@@ -85,16 +85,15 @@ def _add_scope_criteria(state) -> None:
     from app.models.ticket import Ticket
     from app.models.vulnerability_group import VulnerabilityGroup
 
-    names = tuple(scope)
-    lob_ids = select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)).scalar_subquery()
+    names = tuple(sorted(scope))
+    # The scope's LOB, scan and inventory ids, resolved once per data version (app/cache.py)
+    # instead of as nested sub-selects in every statement of the request.
+    lob_id_list, scan_id_list, inventory_id_list = _scope_ids(state.session, names)
+    lob_ids = list(lob_id_list)
     # Scan- and inventory-level rows carry the LOB only through their import.
-    scan_ids = select(ScanImport.id).where(ScanImport.lob_id.in_(
-        select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)))).scalar_subquery()
-    raw_ids = select(RawFinding.id).where(RawFinding.scan_import_id.in_(
-        select(ScanImport.id).where(ScanImport.lob_id.in_(
-            select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)))))).scalar_subquery()
-    inventory_ids = select(InventoryImport.id).where(InventoryImport.lob_id.in_(
-        select(LineOfBusiness.id).where(LineOfBusiness.name.in_(names)))).scalar_subquery()
+    scan_ids = list(scan_id_list)
+    raw_ids = select(RawFinding.id).where(RawFinding.scan_import_id.in_(scan_ids)).scalar_subquery()
+    inventory_ids = list(inventory_id_list)
     state.statement = state.statement.options(
         with_loader_criteria(VulnerabilityGroup, VulnerabilityGroup.lob.in_(names), include_aliases=True),
         with_loader_criteria(HostAsset, HostAsset.lob.in_(names), include_aliases=True),
@@ -110,6 +109,26 @@ def _add_scope_criteria(state) -> None:
         with_loader_criteria(InventoryRecord, InventoryRecord.inventory_import_id.in_(inventory_ids),
                              include_aliases=True),
     )
+
+
+from app.cache import memo as _memo  # noqa: E402
+
+
+@_memo(namespaces=("data",), copy_result=False)
+def _scope_ids(db: Session, names: tuple[str, ...]) -> tuple[tuple, tuple, tuple]:
+    """(LOB ids, scan import ids, inventory import ids) of these LOB names - read unscoped."""
+    from app.models.inventory_import import InventoryImport
+    from app.models.line_of_business import LineOfBusiness
+    from app.models.scan_import import ScanImport
+
+    with unscoped():
+        lob_ids = tuple(r[0] for r in db.query(LineOfBusiness.id).filter(LineOfBusiness.name.in_(names)))
+        if not lob_ids:
+            return (), (), ()
+        scan_ids = tuple(r[0] for r in db.query(ScanImport.id).filter(ScanImport.lob_id.in_(lob_ids)))
+        inventory_ids = tuple(
+            r[0] for r in db.query(InventoryImport.id).filter(InventoryImport.lob_id.in_(lob_ids)))
+    return lob_ids, scan_ids, inventory_ids
 
 
 def get_scoped(db: Session, model, ident):

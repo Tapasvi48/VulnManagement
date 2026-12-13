@@ -360,6 +360,9 @@ def tracked_cves_sql() -> str:
 def _copy_rows(db: Session, table: str, rows: list[tuple[str, float, float]], score_date: date) -> None:
     """Bulk-loads rows into a temp table with COPY (psycopg 3) - one round trip for 250k rows.
     Falls back to batched INSERTs on another driver."""
+    from app import cache
+
+    cache.mark_dirty(db, "intel")  # COPY bypasses the ORM's write tracking
     raw = db.connection().connection.driver_connection
     cursor_factory = getattr(raw, "cursor", None)
     if cursor_factory is not None:

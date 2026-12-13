@@ -1,5 +1,13 @@
 # Architecture for lakhs of vulnerabilities
 
+> Earlier notes, kept for the score and read-path tables. The current architecture,
+> covering jobs, caching, indexes and scaling limits, is in [architecture.md](architecture.md).
+> The measured numbers at 10 lakh findings are in [scalability.md](scalability.md). Some
+> statements below are superseded:
+> - Ingestion now uses COPY in batches of 5,000.
+> - Scoring runs chunked on one session, not a thread pool.
+> - Host ranking is cached per data version.
+
 How the platform stays fast when scans bring hundreds of thousands of findings. It runs on
 PostgreSQL plus the FastAPI backend, with no queue or search service. Every heavy step is a
 set-based SQL operation, and the browser only ever holds one page of rows.

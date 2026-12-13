@@ -7,6 +7,7 @@ Runs inside a FastAPI BackgroundTasks job, so it owns its own DB session
 import logging
 import time
 import uuid
+from datetime import datetime, timezone
 from collections.abc import Callable, Iterator
 
 from sqlalchemy import String, text
@@ -28,6 +29,25 @@ logger = logging.getLogger(__name__)
 BATCH_SIZE = 5000
 # Imports at least this large refresh the planner statistics before the set-based stages.
 ANALYZE_AFTER_FINDINGS = 20000
+
+def _vacuum_finding_tables(db) -> None:
+    """VACUUM (ANALYZE) the tables COPY just filled: besides fresh statistics it sets the
+    visibility map, without which the index-only scans the finding list relies on (count,
+    severity order, deep pages) fetch every heap page - a deep page went from ~90 ms to
+    ~450-700 ms right after a 10-lakh import. VACUUM cannot run in a transaction, so it needs
+    its own autocommit connection; with a session bound to a connection (tests) plain
+    ANALYZE is used instead. Takes a few seconds at 10 lakh rows."""
+    from sqlalchemy.engine import Engine
+
+    bind = db.get_bind()
+    tables = "raw_finding, normalized_finding, vulnerability_group_instance"
+    if isinstance(bind, Engine):
+        with bind.connect().execution_options(isolation_level="AUTOCOMMIT") as conn:
+            conn.execute(text(f"VACUUM (ANALYZE) {tables}"))
+    else:
+        db.execute(text(f"ANALYZE {tables}"))
+        db.commit()
+
 
 # Wall time per stage of the last run_ingestion in this process (seconds) - logged at the end
 # of every run and read by scripts/scale_benchmark.py.
@@ -149,6 +169,9 @@ class _FindingWriter:
                 copy.set_types(list(_NORM_TYPES))
                 for row in norm_rows:
                     copy.write_row(row)
+        from app import cache
+
+        cache.mark_dirty(self.db, "data")  # COPY bypasses the ORM's write tracking
         self.written += len(self.rows)
         self.rows = []
         self.db.commit()
@@ -172,24 +195,85 @@ class _Stages:
 
 @unscoped_fn
 def run_ingestion(
-    scan_import_id: uuid.UUID, file_path: str, session_factory: Callable[[], Session]
+    scan_import_id: uuid.UUID, file_path: str, session_factory: Callable[[], Session], resume: bool = False
 ) -> None:
+    """The background job for one scan: parse -> normalize -> host matching -> insert ->
+    grouping -> lifecycle -> scoring, with progress, cancel and resume (app/ingestion/jobs.py).
+
+    Runs under its LOB's heavy-job lock (queued while another job holds it). Every batch
+    commits the findings together with the job's resume point (rows_committed), so a
+    cancelled, failed or interrupted run continues where it stopped when resumed
+    (resume=True): parsed rows already written are skipped, grouping and the lifecycle are
+    idempotent, and scoring is redone for the scan's vulnerabilities."""
+    from app.ingestion import jobs
+
     db: Session = session_factory()
     try:
         scan_import = db.get(ScanImport, scan_import_id)
         if scan_import is None:
             logger.error("scan_import %s not found, aborting ingestion", scan_import_id)
             return
-
-        parse_file = _PARSERS.get(scan_import.file_format)
-        if parse_file is None:
+        if _PARSERS.get(scan_import.file_format) is None:
             raise ValueError(f"Unsupported file_format '{scan_import.file_format}'")
 
-        scan_import.status = "parsing"
-        db.commit()
+        def _queued() -> None:
+            scan_import.status = "queued"
+            scan_import.progress = {**(scan_import.progress or {}), "stage": "queued",
+                                    "waiting_for": "another job in this LOB"}
+            db.commit()
 
-        stages = _Stages()
-        finding_count = 0
+        with jobs.lob_job_lock(db, str(scan_import.lob_id or "unassigned"), on_wait=_queued):
+            db.refresh(scan_import)
+            if scan_import.cancel_requested:
+                raise jobs.JobCancelled()
+            _run_ingestion(db, scan_import, file_path, resume=resume)
+    except jobs.JobCancelled:
+        logger.info("Ingestion cancelled for scan_import=%s", scan_import_id)
+        db.rollback()
+        scan_import = db.get(ScanImport, scan_import_id)
+        if scan_import is not None:
+            scan_import.status = "cancelled"
+            scan_import.cancel_requested = False
+            scan_import.finished_at = datetime.now(timezone.utc)
+            scan_import.error_message = (
+                f"Cancelled after {scan_import.rows_committed or 0} rows. Resume to continue, or delete the scan."
+            )
+            db.commit()
+    except Exception as exc:
+        logger.exception("Ingestion failed for scan_import=%s", scan_import_id)
+        db.rollback()
+        scan_import = db.get(ScanImport, scan_import_id)
+        if scan_import is not None:
+            scan_import.status = "failed"
+            scan_import.error_message = str(exc)[:2000]
+            scan_import.finished_at = datetime.now(timezone.utc)
+            db.commit()
+    finally:
+        db.close()
+
+
+def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume: bool) -> None:
+    from app.ingestion import jobs
+
+    scan_import_id = scan_import.id
+    parse_file = _PARSERS[scan_import.file_format]
+    progress = jobs.Progress(scan_import, file_path)
+    parsed_already = resume and bool((scan_import.progress or {}).get("parsed"))
+    skip = (scan_import.rows_committed or 0) if resume and not parsed_already else 0
+    if not resume:
+        scan_import.rows_committed = 0
+    scan_import.attempts = (scan_import.attempts or 0) + 1
+    scan_import.started_at = scan_import.started_at or datetime.now(timezone.utc)
+    scan_import.finished_at = None
+    scan_import.error_message = None
+    scan_import.status = "parsing"
+    progress.update("parsing", rows=skip, resumed_from=skip or None)
+    db.commit()
+
+    stages = _Stages()
+    finding_count = 0
+    hosts_seen: dict = {}
+    if not parsed_already:
         writer = _FindingWriter(db, scan_import_id)
 
         # Assets are resolved per LOB on every identifier the scanner reports, and every host
@@ -207,7 +291,12 @@ def run_ingestion(
             # A .nessus file is the scanner's full result; a CSV export may be filtered.
             complete_by_default=scan_import.file_format in _COMPLETE_FORMATS,
         )
-        hosts_seen: dict = {}
+        if skip:
+            # A resumed run: host_scan rows are only written after the whole file is read, so
+            # any left by a run that died exactly then are rebuilt here.
+            from app.models.host_scan import HostScan
+
+            db.query(HostScan).filter(HostScan.scan_import_id == scan_import_id).delete(synchronize_session=False)
         stages.mark("setup")
         # Batches commit as they go; the assets and the scan row stay loaded across those
         # commits instead of being re-read one by one after each.
@@ -217,6 +306,7 @@ def run_ingestion(
         columns_seen: list[str] = []
         clock = time.perf_counter
         t_parse = t_match = t_write = 0.0
+        consumed = 0
         items = iter(parse_file(file_path))
         while True:
             t0 = clock()
@@ -225,6 +315,7 @@ def run_ingestion(
             t_parse += t1 - t0
             if item is None:
                 break
+            consumed += 1
             if item.plugin_name == f"Plugin {item.plugin_id}":
                 unnamed += 1
                 if not columns_seen:
@@ -236,16 +327,24 @@ def run_ingestion(
             t_match += t2 - t1
             if item.host_only:
                 continue
-            writer.add(host.id, item)
             finding_count += 1
+            if consumed <= skip:
+                continue  # written by the earlier attempt
+            writer.add(host.id, item)
             if writer.full():
                 if scan_import.status != "normalizing":
                     scan_import.status = "normalizing"
                 scan_import.finding_count = finding_count
-                writer.flush()
+                scan_import.rows_committed = consumed
+                progress.stage_seconds.update(parse=round(t_parse, 1), host_matching=round(t_match, 1),
+                                              insert=round(t_write, 1))
+                progress.update("inserting", rows=consumed, findings=finding_count)
+                writer.flush()  # commits the batch and the resume point together
                 t_write += clock() - t2
+                jobs.check_cancel(db, scan_import_id)
 
         t2 = clock()
+        scan_import.rows_committed = consumed
         writer.flush()
         t_write += clock() - t2
         stages.add("parse", t_parse)
@@ -262,133 +361,144 @@ def run_ingestion(
                 "Expected a column such as 'Vulnerability Name', 'Plugin Name' or 'Name'. "
                 f"Columns in the file: {', '.join(columns_seen[:25]) or 'none detected'}."
             )[:2000]
+        scan_import.finding_count = finding_count
+        progress.update("grouping", rows=consumed, findings=finding_count, parsed=True)
+    else:
+        finding_count = scan_import.finding_count or 0
+        progress.update("grouping", resumed_at="grouping")
 
-        scan_import.status = "deduping"
-        db.commit()
-        stages.mark("_status")
-        content_changed: set[str] = set()
-        touched_dedup_keys = group_scan_findings(db, scan_import_id, changed=content_changed)
-        stages.mark("grouping")
-        if finding_count >= ANALYZE_AFTER_FINDINGS:
-            # A large import changes the tables' shape faster than autovacuum notices; the
-            # set-based lifecycle and scoring queries that follow plan on fresh statistics.
-            try:
-                db.execute(text(
-                    "ANALYZE raw_finding, normalized_finding, vulnerability_group_instance, "
-                    "vulnerability_group, host_asset, host_scan, vuln_host_state"
-                ))
-                db.commit()
-            except Exception:
-                logger.warning("ANALYZE after import failed", exc_info=True)
-                db.rollback()
-            stages.mark("analyze")
-
-        # This scan's step in the LOB's history: per-host open/fixed, auto-close, reopen, and
-        # first-seen dates - see app/remediation/lifecycle.py. A rescan is applied
-        # incrementally (only changed pairs written, fixed pairs closed in one UPDATE); an
-        # out-of-order or pre-upgrade history is replayed in full.
+    scan_import.status = "deduping"
+    db.commit()
+    stages.mark("_status")
+    content_changed: set[str] = set()
+    touched_dedup_keys = group_scan_findings(
+        db, scan_import_id, changed=content_changed, on_batch=lambda: jobs.check_cancel(db, scan_import_id)
+    )
+    stages.mark("grouping")
+    if finding_count >= ANALYZE_AFTER_FINDINGS:
+        # A large import changes the tables' shape faster than autovacuum notices; the
+        # set-based lifecycle and scoring queries that follow plan on fresh statistics.
         try:
-            from sqlalchemy import func as _f
+            db.execute(text("ANALYZE vulnerability_group, host_asset, host_scan, vuln_host_state"))
+            db.commit()
+            _vacuum_finding_tables(db)
+        except Exception:
+            logger.warning("ANALYZE after import failed", exc_info=True)
+            db.rollback()
+        stages.mark("analyze")
+    jobs.check_cancel(db, scan_import_id)
+    progress.stage_seconds.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
+    progress.update("lifecycle")
+    db.commit()
 
-            from app.models.host_scan import VulnHostState
-            from app.models.vulnerability_group import VulnerabilityGroup
-            from app.remediation.lifecycle import refresh_after_scan
+    # This scan's step in the LOB's history: per-host open/fixed, auto-close, reopen, and
+    # first-seen dates - see app/remediation/lifecycle.py. A rescan is applied
+    # incrementally (only changed pairs written, fixed pairs closed in one UPDATE); an
+    # out-of-order or pre-upgrade history is replayed in full.
+    try:
+        from sqlalchemy import func as _f
 
-            def _open_sets() -> dict:
-                # Count plus an order-independent hash of the open hosts: a rescan that fixes
-                # one host and opens another keeps the count but changes the set.
-                return {
-                    k: (n, h) for k, n, h in db.query(
-                        VulnHostState.group_key, _f.count(VulnHostState.id),
-                        _f.sum(_f.hashtext(_f.cast(VulnHostState.host_asset_id, String))),
-                    ).filter(VulnHostState.status == "open").group_by(VulnHostState.group_key)
+        from app.models.host_scan import VulnHostState
+        from app.models.vulnerability_group import VulnerabilityGroup
+        from app.remediation.lifecycle import refresh_after_scan
+
+        def _open_sets() -> dict:
+            # Count plus an order-independent hash of the open hosts: a rescan that fixes
+            # one host and opens another keeps the count but changes the set.
+            return {
+                k: (n, h) for k, n, h in db.query(
+                    VulnHostState.group_key, _f.count(VulnHostState.id),
+                    _f.sum(_f.hashtext(_f.cast(VulnHostState.host_asset_id, String))),
+                ).filter(VulnHostState.status == "open").group_by(VulnHostState.group_key)
+            }
+
+        result = refresh_after_scan(db, scan_import_id, before_full_replay=_open_sets)
+        changed = result.get("changed")
+        if changed is None and result.get("before") is not None:
+            before, after = result["before"], _open_sets()
+            changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
+        # Blast radius = open hosts: a rescan that closed (or reopened) hosts of OTHER
+        # vulnerabilities changes their score too, so they are rescored with this scan's.
+        if changed:
+            changed = list(changed)
+            for start in range(0, len(changed), 5000):
+                touched_dedup_keys |= {
+                    row[0] for row in db.query(VulnerabilityGroup.dedup_key)
+                    .filter(VulnerabilityGroup.group_key.in_(changed[start:start + 5000])).distinct()
                 }
+    except Exception:
+        logger.exception("Post-scan reconcile failed for scan_import=%s", scan_import_id)
+        db.rollback()
 
-            result = refresh_after_scan(db, scan_import_id, before_full_replay=_open_sets)
-            changed = result.get("changed")
-            if changed is None and result.get("before") is not None:
-                before, after = result["before"], _open_sets()
-                changed = {k for k in set(before) | set(after) if before.get(k) != after.get(k)}
-            # Blast radius = open hosts: a rescan that closed (or reopened) hosts of OTHER
-            # vulnerabilities changes their score too, so they are rescored with this scan's.
-            if changed:
-                changed = list(changed)
-                for start in range(0, len(changed), 5000):
-                    touched_dedup_keys |= {
-                        row[0] for row in db.query(VulnerabilityGroup.dedup_key)
-                        .filter(VulnerabilityGroup.group_key.in_(changed[start:start + 5000])).distinct()
-                    }
-        except Exception:
-            logger.exception("Post-scan reconcile failed for scan_import=%s", scan_import_id)
-            db.rollback()
+    stages.mark("lifecycle")
+    # Tickets: a rescan that closed (or reopened) their vulnerabilities verifies (or reopens) them.
+    try:
+        from app.remediation.ticketing import refresh_verification
 
-        stages.mark("lifecycle")
-        # Tickets: a rescan that closed (or reopened) their vulnerabilities verifies (or reopens) them.
-        try:
-            from app.remediation.ticketing import refresh_verification
+        refresh_verification(db)
+    except Exception:
+        logger.exception("Ticket verification after scan failed")
+        db.rollback()
+    stages.mark("ticket_verification")
 
-            refresh_verification(db)
-        except Exception:
-            logger.exception("Ticket verification after scan failed")
-            db.rollback()
-        stages.mark("ticket_verification")
+    # The findings and unique vulnerabilities are complete and visible now; scoring
+    # follows. It used to run first, so on a network where the public intel sites are slow
+    # or blocked the upload sat in "deduping" until scoring finished.
+    scan_import = db.get(ScanImport, scan_import_id)
+    progress.scan = scan_import
+    scan_import.finding_count = finding_count
+    scan_import.groups_total = len(touched_dedup_keys)
+    scan_import.status = "complete"
+    progress.stage_seconds.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
+    progress.update("scoring", scored=0, to_score=len(touched_dedup_keys))
+    db.commit()
 
-        # The findings and unique vulnerabilities are complete and visible now; scoring
-        # follows. It used to run first, so on a network where the public intel sites are slow
-        # or blocked the upload sat in "deduping" until scoring finished.
-        scan_import.finding_count = finding_count
-        scan_import.groups_total = len(touched_dedup_keys)
-        scan_import.status = "complete"
-        db.commit()
+    # Score at upload. This was disabled while scoring made one model call per
+    # vulnerability; the score is now arithmetic over cached intel, so a new scan is
+    # prioritized - and gets its deadlines - without anyone pressing Rescore.
+    prioritized = 0
+    try:
+        from app.db.session import SessionLocal
+        from app.prioritization.pipeline import prioritize_dedup_keys
 
-        # Score at upload. This was disabled while scoring made one model call per
-        # vulnerability; the score is now arithmetic over cached intel, so a new scan is
-        # prioritized - and gets its deadlines - without anyone pressing Rescore.
-        prioritized = 0
-        try:
-            from app.db.session import SessionLocal
-            from app.prioritization.pipeline import prioritize_dedup_keys
+        def _progress(done: int, _total: int) -> None:
+            # Per scored chunk: the scan shows "N of M scored" while scoring runs.
+            # The last chunk is reported when the whole run (exception flags too) is done.
+            nonlocal prioritized
+            prioritized = min(done, _total - 1)
+            scan_import.groups_prioritized = prioritized
+            progress.update("scoring", scored=done, to_score=_total)
+            db.commit()
+            jobs.check_cancel(db, scan_import_id)
 
-            def _progress(done: int, _total: int) -> None:
-                # Per scored chunk: the scan shows "N of M scored" while scoring runs.
-                # The last chunk is reported when the whole run (exception flags too) is done.
-                nonlocal prioritized
-                prioritized = min(done, _total - 1)
-                scan_import.groups_prioritized = prioritized
-                db.commit()
-
-            if touched_dedup_keys and prioritize_dedup_keys(
-                db, touched_dedup_keys, session_factory=SessionLocal,
-                label=f"Scoring {scan_import.filename}", progress_cb=_progress,
-            ):
-                prioritized = len(touched_dedup_keys)
-        except Exception:
-            logger.exception("Scoring at upload failed for scan_import=%s", scan_import_id)
-            db.rollback()
-            scan_import = db.get(ScanImport, scan_import_id)
-        stages.mark("scoring")
-
-        scan_import.finding_count = finding_count
-        scan_import.groups_total = len(touched_dedup_keys)
-        scan_import.groups_prioritized = prioritized
-        scan_import.status = "complete"
-        db.commit()
-        LAST_STAGE_TIMINGS.clear()
-        LAST_STAGE_TIMINGS.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
-        logger.info(
-            "Ingestion complete for scan_import=%s, %d findings, %d groups; stage seconds %s",
-            scan_import_id,
-            finding_count,
-            len(touched_dedup_keys),
-            LAST_STAGE_TIMINGS,
-        )
-    except Exception as exc:
-        logger.exception("Ingestion failed for scan_import=%s", scan_import_id)
+        if touched_dedup_keys and prioritize_dedup_keys(
+            db, touched_dedup_keys, session_factory=SessionLocal,
+            label=f"Scoring {scan_import.filename}", progress_cb=_progress,
+        ):
+            prioritized = len(touched_dedup_keys)
+    except jobs.JobCancelled:
+        raise
+    except Exception:
+        logger.exception("Scoring at upload failed for scan_import=%s", scan_import_id)
         db.rollback()
         scan_import = db.get(ScanImport, scan_import_id)
-        if scan_import is not None:
-            scan_import.status = "failed"
-            scan_import.error_message = str(exc)[:2000]
-            db.commit()
-    finally:
-        db.close()
+        progress.scan = scan_import
+    stages.mark("scoring")
+
+    scan_import.finding_count = finding_count
+    scan_import.groups_total = len(touched_dedup_keys)
+    scan_import.groups_prioritized = prioritized
+    scan_import.status = "complete"
+    scan_import.finished_at = datetime.now(timezone.utc)
+    progress.stage_seconds.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
+    progress.update("done", scored=prioritized, to_score=len(touched_dedup_keys))
+    db.commit()
+    LAST_STAGE_TIMINGS.clear()
+    LAST_STAGE_TIMINGS.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
+    logger.info(
+        "Ingestion complete for scan_import=%s, %d findings, %d groups; stage seconds %s",
+        scan_import_id,
+        finding_count,
+        len(touched_dedup_keys),
+        LAST_STAGE_TIMINGS,
+    )

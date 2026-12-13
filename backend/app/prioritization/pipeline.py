@@ -809,13 +809,20 @@ class ScoringContext:
         cves = _upper_unique(c for g in groups for c in (g.cve_list or []))
         # Intel for every CVE in the chunk, one call per feed. Results are per CVE, so a key
         # reads its own slice of them (see epss_for / intel_for / enrichment_for).
-        self.epss = get_epss_scores(db, cves) if cves else {}
-        self.intel = get_exploit_intel(db, cves, fetch_missing=False) if cves else {}
-        self.enrichment = get_cve_enrichment(db, cves, fetch_missing=False) if cves else {}
-        self.cs_covered = (
-            {r[0] for r in db.query(CrowdStrikeCve.cve_id).filter(CrowdStrikeCve.cve_id.in_(cves)).all()}
-            if cves else set()
-        )
+        # Per-CVE cache (app/cache.py, "intel" version): a CVE already read by an earlier
+        # chunk or run is not read again until an intel table changes; the rest are loaded in
+        # one bulk call per feed. Values are shared, read-only.
+        from app import cache
+
+        self.epss = cache.per_item(db, "epss", cves, lambda m: get_epss_scores(db, m)) if cves else {}
+        self.intel = cache.per_item(
+            db, "exploit_intel", cves, lambda m: get_exploit_intel(db, m, fetch_missing=False)) if cves else {}
+        self.enrichment = cache.per_item(
+            db, "cve_enrichment", cves, lambda m: get_cve_enrichment(db, m, fetch_missing=False)) if cves else {}
+        self.cs_covered = set(cache.per_item(
+            db, "cs_covered", cves,
+            lambda m: {r[0]: True for r in db.query(CrowdStrikeCve.cve_id).filter(CrowdStrikeCve.cve_id.in_(m))},
+        )) if cves else set()
         self.campaigns = telecom_intel.campaign_hits(db, cves) if cves else []
         self._chunk_cves = cves
         if ids:

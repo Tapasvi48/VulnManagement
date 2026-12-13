@@ -320,22 +320,40 @@ def time_endpoints(client, repeat: int = 3, only=None) -> dict:
         "analytics": ("/api/analytics", {}),
         "remediation_deadlines": ("/api/remediation/deadlines", {}),
         "export_csv": ("/api/vulnerabilities/export.csv", {}),
+        "findings_export_csv": ("/api/findings/export.csv", {}),
     }
     out: dict = {}
     for name, (path, params) in calls.items():
         if only and name not in only:
             continue
-        times, status, size = [], None, 0
-        for _ in range(repeat if not name.endswith("csv") else 1):
+        n = repeat if not name.endswith("csv") else 1
+
+        def timed(headers):
             t0 = time.perf_counter()
             try:
-                r = client.get(path, params=params, timeout=600)
-                status, size = r.status_code, len(r.content)
+                r = client.get(path, params=params, timeout=600, headers=headers)
+                return (time.perf_counter() - t0) * 1000, r.status_code, len(r.content), r.headers
             except Exception as exc:  # noqa: BLE001
-                status = type(exc).__name__
-            times.append((time.perf_counter() - t0) * 1000)
-        times.sort()
-        out[name] = {"ms": round(times[len(times) // 2]), "status": status, "kb": round(size / 1024)}
+                return (time.perf_counter() - t0) * 1000, type(exc).__name__, 0, {}
+
+        # Cold: every cache emptied first (response bodies and the in-process memos such as
+        # the host ranking and LOB scope), so the route computes from Postgres alone.
+        client.post("/api/system/cache/clear")
+        cold_ms, status, size, _h = timed({"Cache-Control": "no-cache"})
+        # Recompute: the response cache bypassed, the inner memos warm (what a request costs
+        # right after another endpoint warmed the shared pieces).
+        rec = sorted(timed({"Cache-Control": "no-cache"}) for _ in range(n))
+        ms = rec[len(rec) // 2][0]
+        row = {"cold_ms": round(cold_ms), "ms": round(ms), "status": status, "kb": round(size / 1024)}
+        # Warm: served from the response cache where the endpoint is cached.
+        warm = sorted(timed({}) for _ in range(n))
+        row["warm_ms"] = round(warm[len(warm) // 2][0], 1)
+        row["x_cache"] = warm[-1][3].get("x-cache") if warm[-1][3] else None
+        etag = warm[-1][3].get("etag") if warm[-1][3] else None
+        if etag:
+            t304 = timed({"If-None-Match": etag})
+            row["etag_304_ms"] = round(t304[0], 1) if t304[1] == 304 else f"status {t304[1]}"
+        out[name] = row
     return out
 
 

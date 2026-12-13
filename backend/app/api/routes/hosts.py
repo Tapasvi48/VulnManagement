@@ -3,6 +3,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.cache import memo
 from app.db.lob_scope import get_scoped
 from app.api.deps import get_db
 from app.models.host_asset import CRITICALITY_RANK, HostAsset
@@ -10,6 +11,7 @@ from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGrou
 from app.schemas.dashboard import CountBucket
 from app.schemas.hosts import HostDetailOut, HostListResponse, HostScanOut, HostSummaryOut, HostUpdate
 from app.schemas.vulnerability_groups import VulnerabilityGroupOut
+from app.settings_store import get_criticality_rules, get_telecom_profile
 from app.vulnerability_groups.queries import get_severity_counts_by_host
 
 router = APIRouter(prefix="/api/hosts", tags=["hosts"])
@@ -132,24 +134,12 @@ def list_hosts(
         )
 
     # Ranked: most critical node first, then the worst open findings, so the asset list and
-    # the LOB workspace read as a to-do list rather than an alphabetical inventory.
-    from app.prioritization.pipeline import host_node_criticality
-    from app.prioritization.telecom_catalog import TelecomCatalog
-    from app.settings_store import get_criticality_rules, get_telecom_profile
-
-    rules = get_criticality_rules(db)
-    catalog = TelecomCatalog(get_telecom_profile(db))
-    # The ranking needs every matching host, but only these columns of it - the full rows
-    # (properties, custom fields, scan details) are loaded for the returned page alone.
-    ranked = query.with_entities(
-        HostAsset.id, HostAsset.criticality, HostAsset.node_type, HostAsset.custom_fields, HostAsset.host_key
-    ).all()
-    total = len(ranked)
-    crit = {h.id: host_node_criticality(h, rules, catalog) for h in ranked}
-    worst = _worst_counts(db, query, filtered=len(ranked) != _host_count(db))
-    none = (0, 0, 0, 0)
-    ranked.sort(key=lambda h: (-crit[h.id].value, tuple(-n for n in worst.get(h.id, none)), h.host_key))
-    page_ids = [h.id for h in ranked[offset: offset + limit]]
+    # the LOB workspace read as a to-do list rather than an alphabetical inventory. The whole
+    # ranking is cached per (filters, LOB scope, data + settings version) - app/cache.py - so
+    # paging through it, or coming back to it, costs one page load.
+    ranked_ids, crit = _ranking(db, (lob, node_type, owner, criticality, search, scanned, exposed, edr, cf))
+    total = len(ranked_ids)
+    page_ids = ranked_ids[offset: offset + limit]
     loaded = {h.id: h for h in db.query(HostAsset).filter(HostAsset.id.in_(page_ids))} if page_ids else {}
     counts_by_host = get_severity_counts_by_host(db, page_ids)
 
@@ -157,14 +147,84 @@ def list_hosts(
     return HostListResponse(total=total, items=items)
 
 
-def _host_count(db: Session) -> int:
-    from sqlalchemy import func
+@memo(namespaces=("data", "settings"), ttl=600, scoped=True, copy_result=False)
+def _ranking(db: Session, filters: tuple) -> tuple[list, dict]:
+    """(host ids in rank order, {id: NodeCriticality}) for one filter combination."""
+    from sqlalchemy import func, literal
 
-    return db.query(func.count(HostAsset.id)).scalar() or 0
+    from app.prioritization.pipeline import host_node_criticality
+
+    lob, node_type, owner, criticality, search, scanned, exposed, edr, cf = filters
+    query = _host_filters(db.query(HostAsset), cf)
+    if lob is not None:
+        query = query.filter(HostAsset.lob == lob)
+    if node_type is not None:
+        query = query.filter(HostAsset.node_type == node_type)
+    if owner is not None:
+        query = query.filter(HostAsset.owner == owner)
+    if criticality is not None:
+        query = query.filter(HostAsset.criticality == criticality)
+    if exposed is not None:
+        query = query.filter(HostAsset.internet_exposed.is_(True) if exposed else HostAsset.internet_exposed.isnot(True))
+    if edr is not None:
+        query = query.filter(HostAsset.edr_installed.is_(True) if edr else HostAsset.edr_installed.isnot(True))
+    if scanned == "yes":
+        query = query.filter((HostAsset.scan_count > 0) | HostAsset.last_scanned_at.isnot(None))
+    elif scanned == "no":
+        query = query.filter(
+            ((HostAsset.scan_count == 0) | HostAsset.scan_count.is_(None))
+            & HostAsset.last_scanned_at.is_(None)
+        )
+    if search:
+        like = f"%{search}%"
+        query = query.filter(
+            (HostAsset.host_ip.ilike(like))
+            | (HostAsset.host_fqdn.ilike(like))
+            | (HostAsset.netbios_name.ilike(like))
+        )
+
+    rules = get_criticality_rules(db)
+    catalog = telecom_catalog(db)
+    # Only the custom fields the criticality rules read, not every host's whole JSON.
+    rule_fields = sorted(k for k in rules if k != "node_type")
+    custom = (
+        func.jsonb_build_object(*[x for k in rule_fields for x in (literal(k), HostAsset.custom_fields[k])])
+        if rule_fields else literal(None)
+    )
+    ranked = query.with_entities(
+        HostAsset.id, HostAsset.criticality, HostAsset.node_type, custom, HostAsset.host_key
+    ).all()
+    # Criticality depends only on (label, node type, rule fields): worked out once per
+    # distinct combination, not once per host.
+    from types import SimpleNamespace
+
+    by_combo: dict = {}
+    crit: dict = {}
+    for h in ranked:
+        combo = (h[1], h[2], repr(sorted((h[3] or {}).items())))
+        value = by_combo.get(combo)
+        if value is None:
+            value = by_combo[combo] = host_node_criticality(
+                SimpleNamespace(criticality=h[1], node_type=h[2], custom_fields=h[3] or {}), rules, catalog)
+        crit[h[0]] = value
+    worst = _worst_counts(db)
+    none = (0, 0, 0, 0)
+    ranked.sort(key=lambda h: (-crit[h[0]].value, tuple(-n for n in worst.get(h[0], none)), h[4]))
+    return [h[0] for h in ranked], crit
 
 
-def _worst_counts(db: Session, host_query, filtered: bool) -> dict:
-    """Per host: distinct vulnerabilities at (critical, high, medium, low), in one aggregate.
+@memo(namespaces=("settings",), copy_result=False)
+def telecom_catalog(db: Session):
+    """The telecom node catalog built from the stored profile, once per settings version."""
+    from app.prioritization.telecom_catalog import TelecomCatalog
+
+    return TelecomCatalog(get_telecom_profile(db))
+
+
+@memo(namespaces=("data",), ttl=600, scoped=True, copy_result=False)
+def _worst_counts(db: Session) -> dict:
+    """Per host: distinct vulnerabilities at (critical, high, medium, low), in one aggregate
+    for every host in scope, cached per data version and shared by every filter.
 
     The same numbers as get_severity_counts_by_host, but only the four the ranking reads and
     without an IN list of every host id (20k ids at a 10-lakh-finding estate)."""
@@ -180,8 +240,6 @@ def _worst_counts(db: Session, host_query, filtered: bool) -> dict:
         .join(G, G.id == VGI.vulnerability_group_id)
         .group_by(VGI.host_asset_id)
     )
-    if filtered:
-        query = query.where(VGI.host_asset_id.in_(host_query.with_entities(HostAsset.id).subquery().select()))
     rows = db.execute(query).all()
     return {r[0]: tuple(r[1:]) for r in rows}
 
@@ -225,10 +283,8 @@ def update_host(
 
 def _criticality(db: Session, host: HostAsset):
     from app.prioritization.pipeline import host_node_criticality
-    from app.prioritization.telecom_catalog import TelecomCatalog
-    from app.settings_store import get_criticality_rules, get_telecom_profile
 
-    return host_node_criticality(host, get_criticality_rules(db), TelecomCatalog(get_telecom_profile(db)))
+    return host_node_criticality(host, get_criticality_rules(db), telecom_catalog(db))
 
 
 def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:

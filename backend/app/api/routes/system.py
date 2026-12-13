@@ -307,3 +307,20 @@ def set_public_ssl(payload: dict, db: Session = Depends(get_db)) -> dict:
     # A source marked unreachable because of the certificate should be retried at once.
     net_guard._state.clear()
     return {"verify": verify}
+
+
+@router.get("/cache")
+def cache_status() -> dict:
+    """Cache layer state: backend, hit/miss counters, data versions, size (app/cache.py)."""
+    from app import cache
+
+    return cache.stats()
+
+
+@router.post("/cache/clear")
+def cache_clear() -> dict:
+    """Empty the cache (entries only; versions are untouched). Viewers cannot POST."""
+    from app import cache
+
+    cache.clear()
+    return cache.stats()
