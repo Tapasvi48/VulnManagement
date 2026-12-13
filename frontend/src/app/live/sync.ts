@@ -214,24 +214,45 @@ export const loadRawFindings = () => track("findings", async () => {
 }, (x) => x);
 
 /**
- * Unified vulnerability details: the affected host ids and each finding (host, plugin, port, state).
- * The list endpoint carries neither, so the details are fetched a few at a time.
+ * Unified vulnerability details: each finding (host, plugin, port, state), the scanner text and the
+ * full breakdown. Newer backends serve them in bulk (`POST /api/vulnerabilities/details`, 500 a
+ * request: the whole seed in two requests); older ones only per vulnerability, fetched a few at a time.
  */
 export const DETAIL_CAP = 1500;
+const BULK_DETAILS = 250;
+/** null until the first bulk call says whether the backend has it. */
+let bulkDetails: boolean | null = null;
+async function fetchDetails(ids: string[]): Promise<{ got: api.UniqueVulnerabilityDetail[]; failed: number; lastErr: string }> {
+  const got: api.UniqueVulnerabilityDetail[] = [];
+  let failed = 0; let lastErr = "";
+  if (bulkDetails !== false && ids.length) {
+    const chunks: string[][] = [];
+    for (let i = 0; i < ids.length; i += BULK_DETAILS) chunks.push(ids.slice(i, i + BULK_DETAILS));
+    try {
+      const out = await Promise.all(chunks.map((c) => api.vulns.details(c)));
+      bulkDetails = true;
+      out.forEach((r) => got.push(...r.items));
+      return { got, failed: 0, lastErr: "" };
+    } catch (e) {
+      // 404 / 405: an older backend without the bulk route; fall back to one call per vulnerability.
+      if (!(e instanceof api.LiveError) || (e.status !== 404 && e.status !== 405)) throw e;
+      bulkDetails = false;
+    }
+  }
+  await pool(ids, 8, async (id) => {
+    try { got.push(await api.vulns.detail(id)); } catch (e) { failed++; lastErr = errText(e); }
+  });
+  return { got, failed, lastErr };
+}
+
 export async function loadDetails(ids?: string[]) {
   return track("details", async () => {
     const want = (ids ?? vulnsSlice.get().filter((v) => !v.live?.hostsLoaded).map((v) => v.id)).slice(0, DETAIL_CAP);
-    const found: Finding[] = [];
+    const { got: list, failed, lastErr } = await fetchDetails(want);
+    const prevById = new Map(vulnsSlice.get().map((v) => [v.id, v]));
     const got = new Map<string, Vulnerability>();
-    let failed = 0; let lastErr = "";
-    await pool(want, 8, async (id) => {
-      try {
-        const d = await api.vulns.detail(id);
-        const prev = vulnsSlice.get().find((v) => v.id === id);
-        got.set(id, mapVuln(d, prev));
-        found.push(...findingsOf(d));
-      } catch (e) { failed++; lastErr = errText(e); }
-    });
+    const found: Finding[] = [];
+    for (const d of list) { got.set(d.id, mapVuln(d, prevById.get(d.id))); found.push(...findingsOf(d)); }
     vulnsSlice.set((l) => l.map((v) => got.get(v.id) ?? v));
     const touched = new Set(got.keys());
     findingsSlice.set((l) => [...l.filter((f) => !touched.has(f.vulnId)), ...found]);
@@ -263,12 +284,12 @@ export function loadAll(): Promise<void> {
 
 /** After a write: re-read the vulnerabilities touched (list fields + detail) and the numbers. */
 export async function refreshVulns(ids: string[]) {
-  await Promise.all(ids.slice(0, 50).map(async (id) => {
-    try {
-      const d = await api.vulns.detail(id);
-      vulnsSlice.set((l) => l.map((v) => (v.id === id ? mapVuln(d, v) : v)));
-    } catch { /* keep the optimistic value; the write's own error was reported */ }
-  }));
+  try {
+    const { got } = await fetchDetails(ids.slice(0, 500));
+    const byId = new Map(got.map((d) => [d.id, d]));
+    vulnsSlice.set((l) => l.map((v) => { const d = byId.get(v.id); return d ? mapVuln(d, v) : v; }));
+    if (got.length) findingsSlice.set((l) => [...l.filter((f) => !byId.has(f.vulnId)), ...got.flatMap(findingsOf)]);
+  } catch { /* keep the optimistic value; the write's own error was reported */ }
   void loadCounts();
   void loadDashboard();
 }

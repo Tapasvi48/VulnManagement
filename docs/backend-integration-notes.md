@@ -265,7 +265,8 @@ against a backend without it.
   (566 calls, ~11 s for the whole load on the seed; refetched only when a scan touches the
   vulnerability). `GET /api/findings` rows carry neither the host id nor the vulnerability id, so
   they cannot replace those calls. Expected: `vulnerability_group_id` and `host_id` on
-  `/api/findings` rows (or `occurrences` behind a list flag).
+  `/api/findings` rows (or `occurrences` behind a list flag). **Closed:** see "Slow live first
+  load" below (bulk `POST /api/vulnerabilities/details`).
 - Item 2 (exception scope): **used.** Requests send `vulnerability_ids`; the check asserts the
   stored `group_keys` and that another vulnerability sharing the CVE is not covered.
 - Item 3 (ticket delete): **used** by the check's cleanup (falls back to `verified` on a 405).
@@ -288,3 +289,24 @@ against a backend without it.
   owner); the check asserts the rescore shows in the queue and restores the host. LOB moves, org
   units and asset tags stay in the browser (no backend field; the drawer's LOB field is read-only
   in live mode).
+
+### Slow live first load: per-vulnerability detail calls replaced by a bulk endpoint
+
+The open part of item 1 above is closed. The console's first load spent most of its time fetching
+`GET /api/vulnerabilities/{id}` once per vulnerability for the per-host occurrences (566 calls on
+the seed), because `/api/findings` rows name neither the host nor the vulnerability.
+
+- **Backend:** new `POST /api/vulnerabilities/details` with `{"ids": [...], "plugin_output": false}`
+  (at most 500 ids, else 422). Each item is exactly what `GET /{id}` returns (hosts, occurrences,
+  scanner text, full `score_breakdown`, last notification), in request order; unknown ids and ids
+  outside the caller's LOB scope are left out. `plugin_output` (up to 4 KB per occurrence) is
+  omitted unless asked for; `GET /{id}` still returns it. Both routes now share one batched
+  builder (`_build_details`), so the query count is fixed for any number of ids. Test:
+  `test_bulk_details_match_the_detail_endpoint_with_a_fixed_query_count` (same payload as
+  `GET /{id}`, constant queries for 2 vs 12 ids, two hosts sharing an IP stay two hosts, 422 over
+  500 ids, LOB scope).
+- **Console:** `loadDetails` (and `refreshVulns` after a write) calls the bulk route in chunks of
+  250 ids, in parallel; on a 404/405 (older backend) it falls back to the per-row calls.
+- Measured on the seed (566 vulnerabilities, 1,041 occurrences, API on one local worker): the
+  details step went from 8.7 s (566 calls, 8 at a time) to 0.5 s (3 calls, 3.4 MB); the whole
+  `loadAll` is 2.2 s and 29 requests, with every vulnerability's hosts and findings loaded.

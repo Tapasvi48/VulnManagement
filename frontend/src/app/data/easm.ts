@@ -7,13 +7,12 @@
  * attribution candidates, validation campaigns, scan policies and settings.
  *
  * Demo mode (no EASM server URL): deterministic seed data in slices, with a scan simulator.
- * Connected mode: the main lists and actions go to the real /api/easm routes with a timeout (see easmFetch / useColl).
+ * Connected mode: live/easm.ts maps the real /api/easm routes onto these types (pages/easm/store.ts picks the source).
  *
  * Host identity is (surface, LOB, IP) for internal seeds and the IP for external ones. Console assets are linked by
  * IP *within the host's LOB*; assets are never merged by IP, and an IP that maps to several assets is shown as ambiguous.
  */
-import { useEffect } from "react";
-import { createSlice, uid, type Slice } from "./store";
+import { createSlice, uid } from "./store";
 import { mulberry32, pick, int, chance, sample, NOW, DAY, daysAgo, daysFromNow, type Rng } from "./rng";
 import { assetsSlice, LOBS_SEED, type Asset } from "./core";
 
@@ -30,6 +29,8 @@ export interface EaTarget {
   enabled: boolean; scheduleMinutes: number; maxIps: number; profile: ScanProfile; surface: "external" | "internal";
   scannerId?: string; note: string; createdAt: string; createdBy: string; scopeSize: number;
   lastScanAt?: string; lastScanId?: string; lastScanStatus?: string; expandedFrom?: string;
+  /** Rapid7-style seed state: an allowed seed is scanned; a blocked seed is kept (with a reason) and never receives packets. */
+  status?: "allowed" | "blocked"; blockReason?: string; source?: "manual" | "attribution" | "asn" | "import" | "api";
 }
 export interface ScanPhase { key: PhaseKey; label: string; status: "pending" | "running" | "done" | "skipped" | "failed"; engines: string[]; durationMs?: number; found?: number }
 export interface ScanLog { at: string; phase: PhaseKey; level: "info" | "warn" | "error"; text: string }
@@ -52,11 +53,14 @@ export interface HostIntel {
   rdap?: { netname: string; handle: string; registry: string; range: string; abuse: string; updated: string };
   bgp?: { prefix: string; asn: string; holder: string; peers: number; visible: boolean };
 }
+export type TestingStatus = "approved" | "not-reviewed" | "rejected" | "not-approved" | "saas" | "unknown";
+export type Validation = "validated" | "likely" | "unvalidated" | "false-positive";
 export type Attribution = "owned" | "third-party" | "out-of-scope" | "unverified";
 export interface EaHost {
   id: string; ip: string; targetId: string; surface: "external" | "internal"; hostname: string; os: string; up: boolean;
   firstSeen: string; lastSeen: string; risk: number; asn: string; asnHolder: string; netname: string; country: string; org: string;
   cloud?: string; cdn?: string; watched: boolean; owner?: string; lob?: string; tags: string[]; attribution: Attribution; intel: HostIntel; role: string;
+  testing?: TestingStatus; criticality?: number;
 }
 export interface EaPort {
   id: string; hostId: string; ip: string; port: number; proto: "tcp" | "udp" | "sctp"; service: string; product: string; version: string;
@@ -65,7 +69,7 @@ export interface EaPort {
 export interface EaWeb {
   id: string; hostId: string; ip: string; port: number; scheme: "http" | "https"; url: string; status: number; title: string; server: string;
   tech: string[]; headers: string[]; missingHeaders: string[]; tlsGrade?: Grade; cdn?: string; waf?: string; shot: number; firstSeen: string; lastSeen: string;
-  pages: { url: string; title: string; status: number }[]; api?: boolean;
+  pages: { url: string; title: string; status: number }[]; api?: boolean; login?: boolean;
 }
 export type Grade = "A+" | "A" | "B" | "C" | "D" | "F";
 export interface EaCert {
@@ -80,19 +84,20 @@ export interface EaFinding {
   category: Category; engines: string[]; verdict: "Active" | "Passive"; status: Triage; baselined: boolean; firstSeen: string; lastSeen: string;
   evidence: { matched: string; request?: string; response?: string; output: string }; remediation: string; remark?: string; ticketId?: string;
   telco?: string; cwe?: string; references: string[];
+  validation?: Validation; validationLog?: { at: string; by: string; text: string }[]; exploit?: "Weaponized" | "PoC" | "Unproven"; owner?: string; dueAt?: string; pushedAt?: string;
 }
 export type ChangeKind = "new_port" | "closed_port" | "service_change" | "new_host" | "host_down" | "new_vuln" | "fixed_vuln" | "cert_expiry" | "new_subdomain" | "new_cert";
 export interface EaChange { id: string; at: string; hostId?: string; ip: string; port?: number; kind: ChangeKind; severity: EaSev; detail: string; before?: string; after?: string; scanId?: string; acknowledged: boolean }
 export interface AlertDelivery { channel: string; status: "sent" | "failed" | "skipped"; detail: string }
 export interface EaAlert { id: string; at: string; kind: ChangeKind; severity: EaSev; hostId?: string; ip: string; port?: number; title: string; detail: string; status: "open" | "ack" | "closed"; changeId?: string; ackedAt?: string; remark?: string; delivery: AlertDelivery[] }
 export interface EaChannel { id: string; kind: "webhook" | "teams" | "splunk"; name: string; url: string; enabled: boolean; minSeverity: EaSev; token?: string; index?: string; sourcetype?: string; verifyTls: boolean; lastTest?: { at: string; ok: boolean; detail: string } }
-export interface EaDomain { id: string; domain: string; targetId?: string; registrar: string; created: string; expires: string; nameservers: string[]; status: string[]; dnssec: boolean; lob: string }
-export interface EaSubdomain { id: string; host: string; domainId: string; ips: string[]; source: string[]; cname?: string; firstSeen: string; lastSeen: string; attribution: Attribution; live: boolean }
+export interface EaDomain { id: string; domain: string; targetId?: string; registrar: string; created: string; expires: string; nameservers: string[]; status: string[]; dnssec: boolean; lob: string; registrant?: string; spf?: string; dmarc?: string; testing?: TestingStatus }
+export interface EaSubdomain { id: string; host: string; domainId: string; ips: string[]; source: string[]; cname?: string; firstSeen: string; lastSeen: string; attribution: Attribution; live: boolean; testing?: TestingStatus }
 export interface EaDns { id: string; host: string; type: "A" | "AAAA" | "CNAME" | "MX" | "TXT" | "NS"; value: string; lastSeen: string }
 export interface EaTakeover { id: string; host: string; cname: string; service: string; severity: EaSev; fingerprint: "confirmed" | "likely" | "dns-only"; confidence: "high" | "medium" | "low"; state: "open" | "acknowledged" | "resolved" | "ignored"; evidence: string; firstSeen: string; lastSeen: string }
 export interface AttributionCandidate { id: string; kind: "domain" | "ip" | "netblock" | "subdomain"; value: string; reason: string; signals: string[]; confidence: number; seed: string; status: "pending" | "accepted" | "rejected"; proposedAt: string; lob?: string }
 export interface EaIdentity { id: string; value: string; type: "email" | "account"; source: string; context: string; privileged: boolean; firstSeen: string; domain: string }
-export interface LeakedCred { id: string; account: string; domain: string; source: string; breachDate: string; firstSeen: string }
+export interface LeakedCred { id: string; account: string; domain: string; source: string; breachDate: string; firstSeen: string; status?: "new" | "reset" | "ignored"; privileged?: boolean; exposure?: "plaintext" | "hash" | "cookie" | "unknown" }
 export interface ReconEvent { id: string; type: "CODE_REPOSITORY" | "STORAGE_BUCKET" | "SOCIAL" | "MOBILE_APP" | "AZURE_TENANT" | "EMAIL_ADDRESS" | "DNS_NAME_SISTER"; value: string; source: string; at: string; note: string }
 export interface RemediationItem { sig: string; owner: string; status: "open" | "in-progress" | "done"; dueAt?: string; note: string; updatedAt: string }
 export interface Campaign {
@@ -821,34 +826,34 @@ export function tickDemoScans() {
 }
 
 /* =========================================================================================== slices */
-let WORLD: World | null = null;
-const W = () => (WORLD ??= genWorld());
-export const targetsSlice = createSlice<EaTarget[]>("easm.targets", () => W().targets);
-export const scansSlice = createSlice<EaScan[]>("easm.scans", () => W().scans);
-export const failuresSlice = createSlice<EngineFailure[]>("easm.failures", () => W().failures);
-export const nodesSlice = createSlice<ScannerNode[]>("easm.nodes", () => W().nodes);
-export const hostsSlice = createSlice<EaHost[]>("easm.hosts", () => W().hosts);
-export const portsSlice = createSlice<EaPort[]>("easm.ports", () => W().ports);
-export const webSlice = createSlice<EaWeb[]>("easm.web", () => W().web);
-export const certsSlice = createSlice<EaCert[]>("easm.certs", () => W().certs);
-export const findingsSlice = createSlice<EaFinding[]>("easm.findings", () => W().findings);
-export const changesSlice = createSlice<EaChange[]>("easm.changes", () => W().changes);
-export const alertsSlice = createSlice<EaAlert[]>("easm.alerts", () => W().alerts);
-export const channelsSlice = createSlice<EaChannel[]>("easm.channels", () => W().channels);
-export const domainsSlice = createSlice<EaDomain[]>("easm.domains", () => W().domains);
-export const subdomainsSlice = createSlice<EaSubdomain[]>("easm.subdomains", () => W().subdomains);
-export const dnsSlice = createSlice<EaDns[]>("easm.dns", () => W().dns);
-export const takeoversSlice = createSlice<EaTakeover[]>("easm.takeovers", () => W().takeovers);
-export const candidatesSlice = createSlice<AttributionCandidate[]>("easm.candidates", () => W().candidates);
-export const identitiesSlice = createSlice<EaIdentity[]>("easm.identities", () => W().identities);
-export const leakedSlice = createSlice<LeakedCred[]>("easm.leaked", () => W().leaked);
-export const reconSlice = createSlice<ReconEvent[]>("easm.recon", () => W().recon);
-export const campaignsSlice = createSlice<Campaign[]>("easm.campaigns", () => W().campaigns);
-export const historySlice = createSlice<Snapshot[]>("easm.history", () => W().history);
-export const auditSlice = createSlice<AuditEntry[]>("easm.audit", () => W().audit);
-export const remediationSlice = createSlice<Record<string, RemediationItem>>("easm.remediation", () => ({}));
-export const baselineSlice = createSlice<{ at: string; by: string }>("easm.baseline", () => ({ at: daysAgo(21), by: "tapasvi@telecomsec.io" }));
-export const tagLibrarySlice = createSlice<string[]>("easm.tags", () => ["priority", "telecom", "cloud", "pci", "decommission", "shadow-it", "partner"]);
+let WORLD: World2 | null = null;
+const W = (): World2 => (WORLD ??= extendWorld(genWorld()));
+export const targetsSlice = createSlice<EaTarget[]>("easm3.targets", () => W().targets);
+export const scansSlice = createSlice<EaScan[]>("easm3.scans", () => W().scans);
+export const failuresSlice = createSlice<EngineFailure[]>("easm3.failures", () => W().failures);
+export const nodesSlice = createSlice<ScannerNode[]>("easm3.nodes", () => W().nodes);
+export const hostsSlice = createSlice<EaHost[]>("easm3.hosts", () => W().hosts);
+export const portsSlice = createSlice<EaPort[]>("easm3.ports", () => W().ports);
+export const webSlice = createSlice<EaWeb[]>("easm3.web", () => W().web);
+export const certsSlice = createSlice<EaCert[]>("easm3.certs", () => W().certs);
+export const findingsSlice = createSlice<EaFinding[]>("easm3.findings", () => W().findings);
+export const changesSlice = createSlice<EaChange[]>("easm3.changes", () => W().changes);
+export const alertsSlice = createSlice<EaAlert[]>("easm3.alerts", () => W().alerts);
+export const channelsSlice = createSlice<EaChannel[]>("easm3.channels", () => W().channels);
+export const domainsSlice = createSlice<EaDomain[]>("easm3.domains", () => W().domains);
+export const subdomainsSlice = createSlice<EaSubdomain[]>("easm3.subdomains", () => W().subdomains);
+export const dnsSlice = createSlice<EaDns[]>("easm3.dns", () => W().dns);
+export const takeoversSlice = createSlice<EaTakeover[]>("easm3.takeovers", () => W().takeovers);
+export const candidatesSlice = createSlice<AttributionCandidate[]>("easm3.candidates", () => W().candidates);
+export const identitiesSlice = createSlice<EaIdentity[]>("easm3.identities", () => W().identities);
+export const leakedSlice = createSlice<LeakedCred[]>("easm3.leaked", () => W().leaked);
+export const reconSlice = createSlice<ReconEvent[]>("easm3.recon", () => W().recon);
+export const campaignsSlice = createSlice<Campaign[]>("easm3.campaigns", () => W().campaigns);
+export const historySlice = createSlice<Snapshot[]>("easm3.history", () => W().history);
+export const auditSlice = createSlice<AuditEntry[]>("easm3.audit", () => W().audit);
+export const remediationSlice = createSlice<Record<string, RemediationItem>>("easm3.remediation", () => ({}));
+export const baselineSlice = createSlice<{ at: string; by: string }>("easm3.baseline", () => ({ at: daysAgo(21), by: "tapasvi@telecomsec.io" }));
+export const tagLibrarySlice = createSlice<string[]>("easm3.tags", () => ["priority", "telecom", "cloud", "pci", "decommission", "shadow-it", "partner"]);
 
 export function logEa(action: string, target: string, actor = "tapasvi@telecomsec.io", ok = true) {
   auditSlice.set((l) => [{ id: uid("au"), at: new Date().toISOString(), actor, action, target, ok }, ...l].slice(0, 500));
@@ -928,7 +933,7 @@ export const SETTINGS: SettingDef[] = [
   { key: "artifact_retention_days", group: "Artifacts", label: "Keep artifacts (days)", help: "", type: "number", min: 1, max: 365, def: 30 },
 ];
 export type SettingsMap = Record<string, string | number | boolean>;
-export const settingsSlice = createSlice<SettingsMap>("easm.settings", () => Object.fromEntries(SETTINGS.map((s) => [s.key, s.def])));
+export const settingsSlice = createSlice<SettingsMap>("easm3.settings", () => Object.fromEntries(SETTINGS.map((s) => [s.key, s.def])));
 
 /* ---------------------------------------------------------------- scan policies */
 export interface PolicyStep { key: string; label: string; type: "bool" | "tools" | "ports" | "deep"; tools?: string[]; what: string }
@@ -949,11 +954,11 @@ export const POLICY_STEPS: PolicyStep[] = [
 export type PolicyValue = boolean | string | string[];
 export type Policy = Record<string, PolicyValue>;
 const POLICY_DEFAULT: Policy = { passive: ["internetdb", "crtsh", "reputation", "subfinder", "dnsx", "takeover", "osint"], ports: "full", engines: ["masscan"], verify: true, udp: true, katana: true, nuclei: true, web: ["httpx", "tlsx", "sslscan", "testssl", "nikto", "wafw00f"], mirror: true, identity: true, bbot: false, deep: "due" };
-export const policiesSlice = createSlice<{ ondemand: Policy; weekly: Policy; updatedAt: string; updatedBy: string }>("easm.policies", () => ({ ondemand: { ...POLICY_DEFAULT }, weekly: { ...POLICY_DEFAULT, ports: "auto" }, updatedAt: daysAgo(12), updatedBy: "tapasvi@telecomsec.io" }));
+export const policiesSlice = createSlice<{ ondemand: Policy; weekly: Policy; updatedAt: string; updatedBy: string }>("easm3.policies", () => ({ ondemand: { ...POLICY_DEFAULT }, weekly: { ...POLICY_DEFAULT, ports: "auto" }, updatedAt: daysAgo(12), updatedBy: "tapasvi@telecomsec.io" }));
 export const POLICY_DEFAULTS = POLICY_DEFAULT;
 
 /* ---------------------------------------------------------------- queries, lists, workflows */
-export const savedQueriesSlice = createSlice<SavedQuery[]>("easm.queries", () => [
+export const savedQueriesSlice = createSlice<SavedQuery[]>("easm3.queries", () => [
   { id: "q-1", name: "Telecom signalling on the internet", type: "Services", conditions: [{ field: "telecom", op: "is", value: "yes" }, { field: "surface", op: "is", value: "external" }], by: "system", shipped: true },
   { id: "q-2", name: "Remote admin exposed (RDP / Telnet / SSH)", type: "Services", conditions: [{ field: "port", op: "in list", value: "Remote admin ports" }], by: "system", shipped: true },
   { id: "q-3", name: "KEV findings still open", type: "Findings", conditions: [{ field: "kev", op: "is", value: "yes" }, { field: "status", op: "is", value: "open" }], by: "system", shipped: true },
@@ -961,13 +966,13 @@ export const savedQueriesSlice = createSlice<SavedQuery[]>("easm.queries", () =>
   { id: "q-5", name: "Web apps missing HSTS", type: "Web apps", conditions: [{ field: "missing_header", op: "contains", value: "Strict-Transport-Security" }], by: "system", shipped: true },
   { id: "q-6", name: "Core LOB hosts with risk ≥ 70", type: "Hosts", conditions: [{ field: "lob", op: "is", value: "lob-core" }, { field: "risk", op: ">=", value: "70" }], by: "priya.nair@telecomsec.io" },
 ]);
-export const refListsSlice = createSlice<RefList[]>("easm.reflists", () => [
+export const refListsSlice = createSlice<RefList[]>("easm3.reflists", () => [
   { id: "rl-1", name: "Remote admin ports", type: "Port", values: ["22", "23", "3389", "5900", "5985"], description: "Ports that should only be reachable through the bastion.", updatedAt: daysAgo(30) },
   { id: "rl-2", name: "Approved CDN edges", type: "IP", values: ["192.0.2.3", "192.0.2.4", "192.0.2.9"], description: "Third-party edges we accept as fronting our apps.", updatedAt: daysAgo(12) },
   { id: "rl-3", name: "Roaming partner signalling peers", type: "IP", values: ["198.51.100.200", "198.51.100.201"], description: "The only sources allowed to reach SIGTRAN / Diameter.", updatedAt: daysAgo(60) },
   { id: "rl-4", name: "Brand domains", type: "Domain", values: ["telecomsec.example", "mytelco.example"], description: "Registered brand domains.", updatedAt: daysAgo(90) },
 ]);
-export const workflowsSlice = createSlice<Workflow[]>("easm.workflows", () => [
+export const workflowsSlice = createSlice<Workflow[]>("easm3.workflows", () => [
   { id: "wf-1", name: "Ticket new KEV findings", description: "Creates a remediation ticket for every open KEV finding without one.", types: ["Findings"], action: "ticket", param: "High", enabled: true, shipped: true, runs: [{ at: daysAgo(2), items: 3, detail: "3 tickets created" }] },
   { id: "wf-2", name: "Notify SOC on telecom exposure", description: "Sends telecom-plane exposures to the SecOps webhook.", types: ["Services"], action: "notify", param: "chn-webhook", enabled: true, shipped: true, runs: [] },
   { id: "wf-3", name: "Tag shadow IT", description: "Tags hosts that are not linked to a console asset as shadow-it.", types: ["Hosts"], action: "tag", param: "shadow-it", enabled: false, runs: [] },
@@ -977,15 +982,11 @@ export const workflowsSlice = createSlice<Workflow[]>("easm.workflows", () => [
 /* =========================================================================================== derived analytics */
 export const daysLeft = (iso: string) => Math.round((new Date(iso).getTime() - Date.now()) / DAY);
 export const isOpen = (f: EaFinding) => f.status === "open" || f.status === "in-progress";
-export function surfaceScore(findings: EaFinding[], certs: EaCert[], takeovers: EaTakeover[], ports: EaPort[], hosts: EaHost[]) {
-  const open = findings.filter(isOpen);
+export function surfaceScore(findings: EaFinding[], certs: EaCert[], takeovers: EaTakeover[], ports: EaPort[], hosts: EaHost[], leaked: LeakedCred[] = []) {
   const ext = new Set(hosts.filter((h) => h.surface === "external").map((h) => h.id));
-  const telco = open.filter((f) => f.telco && ext.has(f.hostId)).length;
-  const pen = open.reduce((s, f) => s + (f.severity === "critical" ? 1.6 : f.severity === "high" ? 0.6 : f.severity === "medium" ? 0.15 : 0.03) + (f.kev ? 1.2 : 0), 0)
-    + certs.filter((c) => daysLeft(c.notAfter) < 0).length * 1.2 + takeovers.filter((t) => t.state === "open").length * 1.5 + telco * 0.6
-    + ports.filter((p) => p.risk >= 70 && ext.has(p.hostId)).length * 0.15;
-  const score = Math.max(0, Math.min(100, Math.round(100 - pen * 0.9)));
-  return { score, grade: score >= 90 ? "A" : score >= 80 ? "B" : score >= 65 ? "C" : score >= 50 ? "D" : "F", telco };
+  const telco = findings.filter((f) => isOpen(f) && f.telco && ext.has(f.hostId)).length;
+  const { score, grade } = scoreBreakdown(findings, certs, takeovers, ports, hosts, leaked);
+  return { score, grade, telco };
 }
 /** Priority used for the KEV-first fix list: KEV first, then EPSS × CVSS, exposure and asset criticality. */
 export function priorityOf(f: EaFinding, h?: EaHost) {
@@ -1004,121 +1005,324 @@ export function linkAssets(host: EaHost, targetLob: string | undefined, assets: 
   return { state: matches.length === 1 ? "linked" : matches.length > 1 ? "ambiguous" : "unlinked", lob, matches, elsewhere };
 }
 
-/* =========================================================================================== EASM server connection */
-export interface EasmConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string }; lastSync?: string }
-export const easmConnSlice = createSlice<EasmConn>("easm.conn", () => ({ baseUrl: "", timeoutSec: 15 }));
-let easmToken = "";
-export function setEasmToken(t: string) { easmToken = t.trim(); }
-export const hasEasmToken = () => !!easmToken;
-export const easmBase = () => easmConnSlice.get().baseUrl.trim().replace(/\/+$/, "");
-export const isRemote = () => !!easmBase();
-export interface EaResult<T = unknown> { ok: boolean; status: number; data?: T; error?: string; ms?: number }
-export async function easmFetch<T = unknown>(path: string, init: { method?: string; body?: unknown } = {}): Promise<EaResult<T>> {
-  const base = easmBase();
-  if (!base) return { ok: false, status: 0, error: "Demo mode: no EASM server connected" };
-  if (!/^https?:\/\/[^\s/]+/i.test(base)) return { ok: false, status: 0, error: `"${base}" is not an http(s) URL` };
-  const { timeoutSec } = easmConnSlice.get();
-  const ctrl = new AbortController();
-  const started = Date.now();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutSec) * 1000);
-  try {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (init.body !== undefined) headers["Content-Type"] = "application/json";
-    if (easmToken) headers.Authorization = `Bearer ${easmToken}`;
-    const res = await fetch(base + "/api/easm" + path, { method: init.method ?? "GET", headers, body: init.body !== undefined ? JSON.stringify(init.body) : undefined, signal: ctrl.signal, credentials: "include" });
-    const text = await res.text();
-    let data: unknown;
-    try { data = text ? JSON.parse(text) : undefined; } catch { data = text; }
-    const ms = Date.now() - started;
-    if (!res.ok) {
-      const d = data && typeof data === "object" && "detail" in (data as object) ? (data as { detail: unknown }).detail : data;
-      return { ok: false, status: res.status, data: data as T, ms, error: `HTTP ${res.status} from /api/easm${path}: ${typeof d === "string" ? d.slice(0, 300) : JSON.stringify(d ?? res.statusText).slice(0, 300)}` };
-    }
-    return { ok: true, status: res.status, data: data as T, ms };
-  } catch (e) {
-    const aborted = e instanceof DOMException && e.name === "AbortError";
-    return { ok: false, status: 0, ms: Date.now() - started, error: aborted ? `Timed out after ${timeoutSec}s waiting for ${base}/api/easm${path}` : `${e instanceof Error ? e.message : String(e)} (${base}/api/easm${path}). Check the URL, that the server is running and that it allows this origin (CORS).` };
-  } finally { clearTimeout(timer); }
+
+/* =========================================================================================== rebuild: extended model
+ * Everything below extends the scan-derived world with what an operator needs on top of raw scan data: testing status,
+ * cloud resources, finding validation, attack paths, alert rules, exposure policies, reports, tickets, saved views,
+ * pushes to the vulnerability module and a 90-day daily history. All of it is optional on the server side: in connected
+ * mode these collections are kept locally (see live/easm.ts) unless the server has a matching route. */
+export interface CloudResource {
+  id: string; provider: "AWS" | "Azure" | "Google Cloud" | "Cloudflare"; kind: "Storage bucket" | "Load balancer" | "CDN distribution" | "Kubernetes API" | "Function URL" | "Database endpoint" | "VM public IP" | "Tenant";
+  name: string; account: string; region: string; public: boolean; sanctioned: boolean; lob: string; hostId?: string; ip?: string; url?: string;
+  firstSeen: string; lastSeen: string; risk: number; issue?: string; source: string;
 }
-export async function checkEasm() {
-  const r = await easmFetch<{ status?: string; version?: string }>("/health");
-  easmConnSlice.set((c) => ({ ...c, lastCheck: { at: new Date().toISOString(), ok: r.ok, detail: r.ok ? `Healthy${r.data?.version ? " · v" + r.data.version : ""} (${r.ms} ms)` : r.error ?? "failed" } }));
-  return r;
+export interface PathStep { label: string; tactic: string; technique: string; evidence: string; findingId?: string; hostId?: string; kind: "entry" | "pivot" | "impact" }
+export interface AttackPath {
+  id: string; name: string; summary: string; steps: PathStep[]; impact: string; score: number; likelihood: "high" | "medium" | "low";
+  status: "open" | "validating" | "validated" | "mitigated"; lob: string; campaignId?: string; firstSeen: string; breakAt: number; fix: string;
+}
+export type RuleTrigger = "new_port" | "new_host" | "new_vuln" | "kev" | "telco" | "takeover" | "cert_expiry" | "new_subdomain" | "leaked_cred" | "policy";
+export interface AlertRule { id: string; name: string; trigger: RuleTrigger; minSeverity: EaSev; lob: string; channels: string[]; enabled: boolean; throttleMin: number; fired: number; lastFired?: string; createTicket: boolean; shipped?: boolean }
+export interface ExposurePolicy { id: string; name: string; framework: "PCI DSS 4.0" | "ISO 27001" | "NIS2" | "GSMA FS.11" | "CIS" | "Internal"; control: string; description: string; check: PolicyCheck; severity: EaSev; enabled: boolean; lob: string }
+export type PolicyCheck = "no_telco_internet" | "no_remote_admin" | "tls_modern" | "cert_valid" | "hsts" | "no_kev" | "no_takeover" | "dmarc_enforced" | "no_public_bucket" | "no_db_internet" | "mgmt_not_public" | "no_file_sharing";
+export interface ReportDef { id: string; name: string; kind: "executive" | "technical" | "delta" | "telecom" | "compliance"; scope: string; schedule: "none" | "daily" | "weekly" | "monthly"; recipients: string[]; format: "PDF" | "HTML" | "CSV"; lastRun?: string; createdBy: string }
+export interface ReportRun { id: string; reportId: string; at: string; by: string; status: "ready" | "failed" | "sent"; pages: number; detail: string }
+export interface EaTicket { id: string; system: "jira" | "servicenow"; key: string; url: string; refKind: "finding" | "takeover" | "host" | "path"; refId: string; title: string; severity: EaSev; status: "Open" | "In Progress" | "Resolved" | "Closed"; createdAt: string; syncedAt: string; auto: boolean; assignee?: string; error?: string }
+export type AssetType = "domain" | "subdomain" | "ip" | "netblock" | "asn" | "cloud" | "webapp" | "service" | "technology" | "certificate";
+export interface SavedView { id: string; type: AssetType; name: string; q: string; filters: Record<string, string[]>; locked?: boolean; by: string; createdAt: string }
+export interface VmPush { id: string; at: string; by: string; findingIds: string[]; created: number; updated: number; mode: "demo" | "live"; detail: string }
+export interface DailyPoint { at: string; score: number; assets: number; exposures: number; critical: number; kev: number; newAssets: number; fixed: number }
+export interface Integration { id: "jira" | "servicenow" | "teams" | "vm" | "splunk" | "webhook"; enabled: boolean; url: string; project?: string; user?: string; token?: string; extra?: Record<string, string>; lastTest?: { at: string; ok: boolean; detail: string } }
+
+interface World2 extends World {
+  cloud: CloudResource[]; paths: AttackPath[]; rules: AlertRule[]; exposurePolicies: ExposurePolicy[]; reports: ReportDef[]; reportRuns: ReportRun[];
+  tickets: EaTicket[]; views: SavedView[]; daily: DailyPoint[];
 }
 
-/* ---------------------------------------------------------------- remote collections (connected mode) */
-type AnyRow = Record<string, any>; // eslint-disable-line @typescript-eslint/no-explicit-any
-const rowsOf = (d: unknown): AnyRow[] => (Array.isArray(d) ? d : d && typeof d === "object" && Array.isArray((d as AnyRow).rows) ? (d as AnyRow).rows : []);
-const str = (v: unknown, f = "") => (v == null ? f : String(v));
-const num = (v: unknown, f = 0) => (v == null || v === "" || Number.isNaN(Number(v)) ? f : Number(v));
-const sev = (v: unknown): EaSev => { const s = str(v).toLowerCase(); return (SEVS as string[]).includes(s) ? (s as EaSev) : s === "unknown" ? "info" : "info"; };
-const json = (v: unknown): AnyRow => { if (v && typeof v === "object") return v as AnyRow; try { return JSON.parse(str(v) || "{}"); } catch { return {}; } };
-const cat = (v: unknown, vid: string, port?: number): Category => {
-  const c = str(v);
-  if ((CATEGORIES as readonly string[]).includes(c)) return c as Category;
-  if (/takeover/i.test(c + vid)) return "Subdomain takeover";
-  if (/tls|ssl|cipher|cert|crypto/i.test(c + vid)) return "Weak cryptography";
-  if (/header/i.test(c + vid)) return "Security headers";
-  if (/disclos|exposure|banner|listing|info/i.test(c)) return "Information disclosure";
-  if (/telecom|exposed|service/i.test(c) || (port && [23, 3389, 6379, 9200].includes(port))) return "Exposed service/interface";
-  if (/^CVE-/i.test(vid) || /outdated|end-of-life|eol/i.test(c)) return "Outdated software";
-  return "Misconfiguration";
-};
-export const REMOTE_MAP = {
-  targets: { path: "/targets", map: (d: unknown): EaTarget[] => rowsOf(d).map((t) => ({ id: str(t.id), label: str(t.label || t.value), kind: (str(t.kind) || "ip") as TargetKind, value: str(t.value), owner: str(t.owner), lob: str(t.lob), tags: str(t.tags).split(",").map((x) => x.trim()).filter(Boolean),
-    enabled: !!num(t.enabled, 1), scheduleMinutes: num(t.schedule_minutes), maxIps: num(t.max_ips, 1024), profile: (str(t.profile) || "standard") as ScanProfile, surface: t.surface === "internal" ? "internal" : "external", scannerId: t.scanner_id ? str(t.scanner_id) : undefined,
-    note: str(t.note), createdAt: str(t.created_at), createdBy: str(t.created_by), scopeSize: num(t.scope_size, 1), lastScanAt: t.last_scan_finished ?? t.last_scan_at ?? undefined, lastScanId: t.last_scan_id ? str(t.last_scan_id) : undefined, lastScanStatus: t.last_scan_status ?? undefined })) },
-  hosts: { path: "/hosts?size=2000", map: (d: unknown): EaHost[] => rowsOf(d).map((h) => ({ id: hostIdFor(str(h.ip)), ip: str(h.ip), targetId: str(h.target_id), surface: "external", hostname: str(h.hostname), os: str(h.os_guess), up: !!num(h.up, 1), firstSeen: str(h.first_seen), lastSeen: str(h.last_seen),
-    risk: num(h.risk), asn: str(h.asn), asnHolder: str(h.asn_holder), netname: str(h.netname), country: str(h.country), org: str(h.org), watched: !!num(h.watched), owner: h.owner || undefined, lob: h.lob || undefined, tags: Array.isArray(h.tags) ? h.tags : str(h.tags).split(",").filter(Boolean),
-    attribution: (str(h.attribution) || "owned") as Attribution, intel: {}, role: "" })) },
-  ports: { path: "/ports?state=open&size=5000", map: (d: unknown): EaPort[] => rowsOf(d).map((p, i) => { const tls = json(p.tls), http = json(p.http); return { id: `rp-${p.ip}-${p.port}-${p.proto}-${i}`, hostId: hostIdFor(str(p.ip)), ip: str(p.ip), port: num(p.port), proto: (str(p.proto) || "tcp") as EaPort["proto"], service: str(p.service), product: str(p.product), version: str(p.version),
-    state: p.state === "closed" ? "closed" : "open", firstSeen: str(p.first_seen), lastSeen: str(p.last_seen), baselined: !!num(p.baselined), risk: num(p.risk), tls: !!Object.keys(tls).length, title: http.title }; }) },
-  web: { path: "/web?size=2000", map: (d: unknown): EaWeb[] => rowsOf(d).map((w, i) => ({ id: `rw-${w.ip}-${w.port}-${i}`, hostId: hostIdFor(str(w.ip)), ip: str(w.ip), port: num(w.port), scheme: w.scheme === "http" ? "http" : "https", url: str(w.url), status: num(w.status), title: str(w.title), server: str(w.server),
-    tech: Array.isArray(w.tech) ? w.tech : str(w.tech).split(",").filter(Boolean), headers: Array.isArray(w.headers) ? w.headers : [], missingHeaders: Array.isArray(w.missing_headers) ? w.missing_headers : str(w.missing_headers).split(",").filter(Boolean), tlsGrade: (w.tls_grade || undefined) as Grade | undefined,
-    cdn: w.cdn || undefined, waf: w.waf || undefined, shot: i % 6, firstSeen: str(w.first_seen), lastSeen: str(w.last_seen), pages: [] })) },
-  findings: { path: "/vulns?status=all&size=5000", map: (d: unknown): EaFinding[] => rowsOf(d).map((v) => { const info = json(v.info); const vid = str(v.vuln_id); return { id: str(v.id), hostId: hostIdFor(str(v.ip)), ip: str(v.ip), port: v.port ?? undefined, vulnId: vid, name: str(v.name || vid), severity: sev(v.severity), cvss: num(v.cvss), epss: num(v.epss), kev: !!num(v.kev),
-    category: cat(v.category, vid, v.port), engines: str(v.source).split(/[,+ ]/).filter(Boolean), verdict: /internetdb|passive/i.test(str(v.source)) ? "Passive" : "Active", status: (["open", "in-progress", "accepted", "fixed"].includes(str(v.status)) ? v.status : "open") as Triage, baselined: !!num(v.baselined),
-    firstSeen: str(v.first_seen), lastSeen: str(v.last_seen), evidence: { matched: str(info.matched_at || info.url || `${v.ip}:${v.port ?? ""}`), output: str(info.output || info.extracted || (typeof v.info === "string" ? v.info : JSON.stringify(info))).slice(0, 2000), request: info.request, response: info.response }, remediation: str(v.remediation || info.remediation), remark: v.remark || undefined, references: vid.startsWith("CVE-") ? [`https://nvd.nist.gov/vuln/detail/${vid}`] : [] }; }) },
-  changes: { path: "/changes?size=1000", map: (d: unknown): EaChange[] => rowsOf(d).map((c) => ({ id: str(c.id), at: str(c.at), hostId: c.ip ? hostIdFor(str(c.ip)) : undefined, ip: str(c.ip, "—"), port: c.port ?? undefined, kind: (str(c.kind) || "new_port") as ChangeKind, severity: sev(c.severity), detail: str(c.detail), scanId: c.scan_id ? str(c.scan_id) : undefined, acknowledged: !!num(c.acknowledged) })) },
-  alerts: { path: "/alerts?size=1000", map: (d: unknown): EaAlert[] => rowsOf(d).map((a) => ({ id: str(a.id), at: str(a.at), kind: (str(a.kind) || "new_port") as ChangeKind, severity: sev(a.severity), hostId: a.ip ? hostIdFor(str(a.ip)) : undefined, ip: str(a.ip, "—"), port: a.port ?? undefined, title: str(a.title), detail: str(a.detail), status: (a.status === "ack" || a.status === "closed" ? a.status : "open") as EaAlert["status"], ackedAt: a.acked_at ?? undefined, remark: a.remark ?? undefined, delivery: [] })) },
-  scans: { path: "/scan/status", map: (d: unknown): EaScan[] => { const o = (d ?? {}) as AnyRow; const runs = Array.isArray(o.runs) ? o.runs : []; const jobs = Array.isArray(o.jobs) ? o.jobs : [];
-    const fromRun = (s: AnyRow): EaScan => ({ id: str(s.id), num: num(s.id), targetId: s.target_id ? str(s.target_id) : undefined, scope: str(s.scope), mode: (str(s.kind) || "full") as ScanMode, deep: false, policy: (str(s.policy) || "ondemand") as EaScan["policy"], trigger: (str(s.trigger) || "manual") as EaScan["trigger"],
-      status: (["running", "completed", "failed", "cancelled", "queued"].includes(str(s.status)) ? s.status : str(s.status) === "done" ? "completed" : "completed") as EaScan["status"], startedAt: str(s.started_at), finishedAt: s.finished_at ?? undefined, progress: s.finished_at ? 100 : 50,
-      phases: PHASES.map((p) => ({ key: p.key, label: p.label, status: s.finished_at ? "done" : "pending", engines: p.engines })), ipsTotal: num(s.ips_total), ipsUp: num(s.ips_up), portsFound: num(s.ports_found), vulnsFound: num(s.vulns_found), changes: num(s.changes), nodeId: "local", message: str(s.message), skipped: [], logs: [], artifacts: [] });
-    const live = jobs.filter((j: AnyRow) => j.running).map((j: AnyRow): EaScan => { const total = num(j.total, 1), done = num(j.done); const phaseIdx = Math.max(0, PHASES.findIndex((p) => str(j.phase).toLowerCase().includes(p.key.slice(0, 4))));
-      return { ...fromRun({ id: j.scan_id ?? j.job_id, scope: j.target ?? j.scope, status: "running", started_at: j.started_at }), id: `job-${j.job_id}`, status: "running", progress: Math.round((done / Math.max(1, total)) * 100), message: str(j.message || j.phase),
-        phases: PHASES.map((p, i) => ({ key: p.key, label: p.label, engines: p.engines, status: i < phaseIdx ? "done" : i === phaseIdx ? "running" : "pending" })), portsFound: num(j.found_ports), vulnsFound: num(j.found_vulns) }; });
-    return [...runs.map(fromRun).reverse(), ...live]; } },
-  nodes: { path: "/nodes", map: (d: unknown): ScannerNode[] => rowsOf(d).map((n) => ({ id: str(n.id), name: str(n.name), status: (["online", "busy", "offline"].includes(str(n.status)) ? n.status : "offline") as ScannerNode["status"], version: str(n.version, "—"), lastSeen: n.last_seen_at ?? undefined, lastIp: n.last_ip ?? undefined, tokenHint: str(n.token_hint, "—"),
-    createdAt: str(n.created_at), createdBy: str(n.created_by), queue: num(n.queued ?? n.queue), site: str(n.note), note: str(n.note), os: "—", cpu: 0, maxConcurrent: 1 })) },
-  takeovers: { path: "/takeovers", map: (d: unknown): EaTakeover[] => rowsOf(d).map((t) => ({ id: str(t.id), host: str(t.host), cname: str(t.cname), service: str(t.service), severity: sev(t.severity), fingerprint: (t.status === "confirmed" || t.status === "vulnerable" ? "confirmed" : t.status === "likely" ? "likely" : "dns-only") as EaTakeover["fingerprint"], confidence: (str(t.confidence) || "medium") as EaTakeover["confidence"],
-    state: (str(t.state) || "open") as EaTakeover["state"], evidence: typeof t.evidence === "string" ? t.evidence : JSON.stringify(t.evidence ?? ""), firstSeen: str(t.first_seen), lastSeen: str(t.last_seen) })) },
-  subdomains: { path: "/subdomains", map: (d: unknown): EaSubdomain[] => rowsOf(d).map((s, i) => ({ id: `rs-${i}`, host: str(s.host), domainId: str(s.target_id), ips: str(s.ips).split(",").filter(Boolean), source: str(s.source).split(",").filter(Boolean), firstSeen: str(s.first_seen), lastSeen: str(s.last_seen), attribution: (s.attribution || "unverified") as Attribution, live: !!str(s.ips) })) },
-  domains: { path: "/domains", map: (d: unknown): EaDomain[] => rowsOf(d).map((x, i) => ({ id: `rd-${i}`, domain: str(x.domain || x.value || x.host), targetId: x.target_id ? str(x.target_id) : undefined, registrar: str(x.registrar, "—"), created: str(x.created), expires: str(x.expires || x.domain_expiry), nameservers: [], status: [], dnssec: false, lob: str(x.lob) })) },
-} as const;
-export type CollKey = keyof typeof REMOTE_MAP;
-type CollRow<K extends CollKey> = ReturnType<(typeof REMOTE_MAP)[K]["map"]>;
-const DEMO: { [K in CollKey]: Slice<CollRow<K>> } = { targets: targetsSlice, hosts: hostsSlice, ports: portsSlice, web: webSlice, findings: findingsSlice, changes: changesSlice, alerts: alertsSlice, scans: scansSlice, nodes: nodesSlice, takeovers: takeoversSlice, subdomains: subdomainsSlice, domains: domainsSlice };
-interface RemoteState { rows?: unknown[]; error?: string; loading?: boolean; at?: string; base?: string }
-export const remoteSlice = createSlice<Record<string, RemoteState>>("easm.remote", () => ({}), { persist: false });
-export async function loadRemote(k: CollKey) {
-  const base = easmBase();
-  remoteSlice.set((s) => ({ ...s, [k]: { ...s[k], loading: true, base } }));
-  const res = await easmFetch(REMOTE_MAP[k].path);
-  let rows: unknown[] | undefined; let error = res.ok ? undefined : res.error;
-  if (res.ok) { try { rows = REMOTE_MAP[k].map(res.data); } catch (e) { error = `Could not read the ${k} response: ${e instanceof Error ? e.message : String(e)}`; } }
-  remoteSlice.set((s) => ({ ...s, [k]: { rows: rows ?? s[k]?.rows ?? [], error, loading: false, at: new Date().toISOString(), base } }));
-  if (res.ok) easmConnSlice.set((c) => ({ ...c, lastSync: new Date().toISOString() }));
+const ROLE_CRIT: Record<string, number> = { stp: 5, pgw: 5, upf: 5, sbc: 5, smsc: 4, bgp: 5, oss: 4, bmc: 4, acs: 4, admin: 4, db: 4, k8s: 4, vpn: 4, mail: 3, dns: 4, "web-edge": 3, apps: 2, "web-modern": 2 };
+
+function extendWorld(w: World): World2 {
+  const r = mulberry32(90210);
+  const tmap = new Map(w.targets.map((t) => [t.id, t]));
+  for (const t of w.targets) { t.status = t.id === "tg-lab" ? "blocked" : "allowed"; t.blockReason = t.id === "tg-lab" ? "Lab rebuild — no scanning until the change window closes" : undefined; t.source = t.expandedFrom ? "asn" : "manual"; }
+  for (const h of w.hosts) {
+    h.criticality = ROLE_CRIT[h.role] ?? 3;
+    h.testing = h.attribution === "third-party" ? "saas" : h.attribution === "unverified" ? "not-reviewed" : h.attribution === "out-of-scope" ? "not-approved" : "approved";
+    if (h.surface === "external" && !h.owner) h.owner = tmap.get(h.targetId)?.owner;
+  }
+  for (const s of w.subdomains) s.testing = s.cname && !s.live ? "not-reviewed" : s.attribution === "third-party" ? "saas" : "approved";
+  w.domains[0].registrant = "TelecomSec Ltd"; w.domains[0].spf = "-all"; w.domains[0].dmarc = "quarantine";
+  w.domains[1].registrant = "TelecomSec Ltd"; w.domains[1].spf = "~all"; w.domains[1].dmarc = "none";
+  w.domains[2].registrant = "Redacted for privacy"; w.domains[2].spf = "missing"; w.domains[2].dmarc = "missing";
+  w.domains.forEach((d) => (d.testing = d.id === "d-3" ? "not-reviewed" : "approved"));
+  for (const x of w.web) x.login = /sign in|log ?in|login|vpn|owa|ilo|idrac|enm|netact|grafana|jenkins/i.test(x.title + x.server + x.url);
+  w.leaked.forEach((l, i) => { l.status = i === 0 ? "reset" : "new"; l.privileged = /devops|noc|admin|root/.test(l.account); l.exposure = /stealer/i.test(l.source) ? "cookie" : /combolist/i.test(l.source) ? "plaintext" : "hash"; });
+  w.leaked.push(
+    { id: "lc-5", account: "svc-oss-backup@telecomsec.example", domain: "telecomsec.example", source: "Stealer log (Lumma)", breachDate: daysAgo(9).slice(0, 10), firstSeen: daysAgo(6), status: "new", privileged: true, exposure: "cookie" },
+    { id: "lc-6", account: "lena.hoffmann@mytelco.example", domain: "mytelco.example", source: "Paste site", breachDate: daysAgo(70).slice(0, 10), firstSeen: daysAgo(65), status: "ignored", privileged: false, exposure: "hash" },
+  );
+
+  // findings: validation state, exploit maturity, owner and due date (SLA by severity)
+  const SLA: Record<EaSev, number> = { critical: 7, high: 30, medium: 90, low: 180, info: 365 };
+  for (const f of w.findings) {
+    const h = w.hosts.find((x) => x.id === f.hostId);
+    f.exploit = f.kev ? "Weaponized" : f.epss >= 0.1 || /git-config|directory-listing|snmp-public/.test(f.vulnId) ? "PoC" : "Unproven";
+    f.validation = f.status === "false-positive" ? "false-positive" : f.kev || f.telco || f.category === "Subdomain takeover" && f.name.includes("Azure") ? "validated" : f.verdict === "Active" ? "likely" : "unvalidated";
+    f.validationLog = f.validation === "validated" ? [{ at: f.lastSeen, by: f.kev ? "nuclei (network template)" : "nmap handshake", text: f.kev ? "Version and a safe template response both match; no exploit was attempted." : "Listener answered the protocol handshake from an internet vantage point." }] : [];
+    f.owner = h?.owner ?? tmap.get(h?.targetId ?? "")?.owner;
+    f.dueAt = new Date(new Date(f.firstSeen).getTime() + SLA[f.severity] * DAY).toISOString();
+  }
+
+  // cloud resources (sanctioned accounts vs unknown ones = shadow IT)
+  const cloudHosts = w.hosts.filter((h) => h.cloud);
+  const C = (provider: CloudResource["provider"], kind: CloudResource["kind"], name: string, account: string, region: string, pub: boolean, sanctioned: boolean, lob: string, risk: number, issue?: string, h?: EaHost, url?: string): CloudResource =>
+    ({ id: `cl-${name.replace(/\W+/g, "-")}`, provider, kind, name, account, region, public: pub, sanctioned, lob, hostId: h?.id, ip: h?.ip, url, firstSeen: daysAgo(int(r, 10, 300)), lastSeen: daysAgo(r()), risk, issue, source: sanctioned ? `${provider} connector` : "Passive DNS + bucket enumeration" });
+  const cloud: CloudResource[] = [
+    C("AWS", "Load balancer", "selfcare-prod-alb", "111122223333 (prod)", "us-east-1", true, true, "lob-bss", 35, undefined, cloudHosts[1], "https://app.mytelco.example"),
+    C("AWS", "Kubernetes API", "eks-digital-prod", "111122223333 (prod)", "us-east-1", true, true, "lob-cloud", 82, "API server endpoint is public (0.0.0.0/0)", cloudHosts.find((h) => h.role === "k8s")),
+    C("AWS", "Storage bucket", "telecomsec-cdr-archive", "111122223333 (prod)", "eu-central-1", false, true, "lob-core", 20, undefined, undefined, "s3://telecomsec-cdr-archive"),
+    C("AWS", "Storage bucket", "mytelco-assets-old", "unknown", "us-east-1", true, false, "lob-bss", 88, "Bucket deleted but still referenced by a CNAME — takeover risk", undefined, "s3://mytelco-assets-old"),
+    C("AWS", "Function URL", "otp-relay-lambda", "444455556666 (marketing)", "eu-west-1", true, false, "lob-it", 64, "Unauthenticated function URL; account not onboarded", undefined, "https://abc123.lambda-url.eu-west-1.on.aws"),
+    C("AWS", "Database endpoint", "reporting-rds", "111122223333 (prod)", "us-east-1", true, true, "lob-cloud", 71, "Publicly accessible flag set", cloudHosts.find((h) => h.role === "db")),
+    C("Azure", "Storage bucket", "tsecbackup/public", "Sub: Corp-IT", "westeurope", true, false, "lob-it", 90, "Container allows anonymous listing"),
+    C("Azure", "Tenant", "telecomsec.onmicrosoft.example", "Tenant", "global", true, true, "lob-it", 10),
+    C("Azure", "VM public IP", "promo-app-svc", "Sub: Marketing (unknown owner)", "northeurope", true, false, "lob-it", 76, "App Service deleted; DNS still points to it"),
+    C("Google Cloud", "Load balancer", "partner-api-gw", "tsec-partners", "europe-west3", true, true, "lob-core", 42, undefined, undefined, "https://partners.telecomsec.example"),
+    C("Google Cloud", "Storage bucket", "tsec-ml-training", "tsec-analytics-sandbox", "us-central1", true, false, "lob-cloud", 58, "Project not in the asset register"),
+    C("Cloudflare", "CDN distribution", "www.telecomsec.example", "TelecomSec account", "global", true, true, "lob-it", 12, undefined, w.hosts.find((h) => h.cdn), "https://www.telecomsec.example"),
+    C("Cloudflare", "CDN distribution", "static.mytelco.example", "TelecomSec account", "global", true, true, "lob-bss", 15),
+  ];
+
+  // attack paths, chained from real findings in the world
+  const F = (pred: (f: EaFinding) => boolean) => w.findings.find((f) => pred(f) && isOpen(f));
+  const H = (id?: string) => w.hosts.find((h) => h.id === id);
+  const paths: AttackPath[] = [];
+  const P = (id: string, name: string, summary: string, steps: PathStep[], impact: string, score: number, status: AttackPath["status"], lob: string, fix: string, breakAt: number, campaignId?: string) =>
+    paths.push({ id, name, summary, steps, impact, score, likelihood: score >= 80 ? "high" : score >= 55 ? "medium" : "low", status, lob, fix, breakAt, campaignId, firstSeen: daysAgo(int(r, 2, 40)) });
+  const kevVpn = F((f) => f.kev && /vpn|sslvpn|remote/.test(H(f.hostId)?.hostname ?? "")) ?? F((f) => f.kev);
+  if (kevVpn) P("ap-1", "KEV on remote-access edge → internal network", "A CISA KEV version on the VPN edge is reachable from the internet; leaked staff credentials make post-exploitation sign-in likely.", [
+    { kind: "entry", label: `${kevVpn.name}`, tactic: "Initial Access", technique: "T1190 Exploit Public-Facing Application", evidence: kevVpn.evidence.output, findingId: kevVpn.id, hostId: kevVpn.hostId },
+    { kind: "pivot", label: "Valid accounts from a stealer log (devops@)", tactic: "Credential Access", technique: "T1078 Valid Accounts", evidence: "devops@telecomsec.example appears in a 2024 stealer log with session cookies." },
+    { kind: "pivot", label: "VPN pool routes to the OSS management VRF", tactic: "Lateral Movement", technique: "T1133 External Remote Services", evidence: "VPN split-tunnel config lists 10.0.0.0/10." },
+    { kind: "impact", label: "Control of RAN element managers", tactic: "Impact", technique: "T1565 Data Manipulation", evidence: "ENM / NetAct reachable from the VPN pool." },
+  ], "Network-wide RAN configuration change", 94, "validated", "lob-it", "Patch the VPN appliance to the fixed release and force a credential reset for the leaked accounts.", 0, "cp-2");
+  const sig = F((f) => f.telco === "ss7" || f.telco === "diameter") ?? F((f) => !!f.telco);
+  if (sig) P("ap-2", "Signalling interface exposed to the internet", "A signalling listener answers from the internet instead of only from roaming partners.", [
+    { kind: "entry", label: sig.name, tactic: "Initial Access", technique: "T1190 Exploit Public-Facing Application", evidence: sig.evidence.output, findingId: sig.id, hostId: sig.hostId },
+    { kind: "pivot", label: "Unfiltered message types (no signalling firewall rule)", tactic: "Discovery", technique: "T1046 Network Service Discovery", evidence: "Partner allow-list missing on the border ACL (GSMA FS.11 category 1)." },
+    { kind: "impact", label: "Subscriber location tracking and SMS interception", tactic: "Collection", technique: "T1430 Location Tracking", evidence: "Category 1–3 messages would be processed without origin checks." },
+  ], "Subscriber privacy and fraud", 88, "open", "lob-core", "Restrict the listener to the roaming-partner reference list and enable signalling-firewall screening.", 0, "cp-1");
+  const to = w.takeovers.find((t) => t.fingerprint === "confirmed");
+  if (to) P("ap-3", `Dangling CNAME ${to.host} → session theft`, "An unclaimed third-party resource can be registered by anyone and served under the brand domain.", [
+    { kind: "entry", label: `Claim ${to.cname}`, tactic: "Resource Development", technique: "T1584.001 Compromise Infrastructure: Domains", evidence: to.evidence },
+    { kind: "pivot", label: "Serve content on a trusted sub-domain", tactic: "Initial Access", technique: "T1566.002 Phishing: Link", evidence: "Parent domain cookies are scoped to .telecomsec.example." },
+    { kind: "impact", label: "Customer credential and session theft", tactic: "Credential Access", technique: "T1539 Steal Web Session Cookie", evidence: "Self-care portal sets a domain-wide session cookie." },
+  ], "Customer account takeover", 81, "validating", "lob-it", "Delete the dangling CNAME, then scope session cookies to the exact host.", 0, "cp-3");
+  const k8s = F((f) => f.vulnId === "exposed-kubernetes" || /Kubernetes|kubelet/i.test(f.name));
+  if (k8s) P("ap-4", "Public Kubernetes API → cloud account", "The cluster API answers from the internet and the cluster runs with a node role that can read secrets.", [
+    { kind: "entry", label: k8s.name, tactic: "Initial Access", technique: "T1133 External Remote Services", evidence: k8s.evidence.output, findingId: k8s.id, hostId: k8s.hostId },
+    { kind: "pivot", label: "Anonymous discovery endpoints enabled", tactic: "Discovery", technique: "T1613 Container and Resource Discovery", evidence: "/version and /api answer without a token." },
+    { kind: "impact", label: "Read workload secrets (billing DB credentials)", tactic: "Credential Access", technique: "T1552.007 Container API", evidence: "Cloud inventory: eks-digital-prod endpoint public." },
+  ], "Billing data exposure", 72, "open", "lob-cloud", "Make the EKS endpoint private or restrict it to the corporate egress ranges.", 0);
+  const bmc = F((f) => f.telco === "bmc");
+  if (bmc) P("ap-5", "Server management controller on the internet", "An out-of-band controller login page is public; these controllers carry KEV history and default-credential risk.", [
+    { kind: "entry", label: bmc.name, tactic: "Initial Access", technique: "T1078.001 Default Accounts", evidence: bmc.evidence.output, findingId: bmc.id, hostId: bmc.hostId },
+    { kind: "impact", label: "Power and console control of the OSS server", tactic: "Impact", technique: "T1529 System Shutdown/Reboot", evidence: "Controller manages the RAN OSS DMZ server." },
+  ], "OSS outage", 67, "open", "lob-ran", "Move the controller to the management VLAN and remove the public NAT.", 0);
+  const git = F((f) => f.vulnId === "git-config-exposure");
+  if (git) P("ap-6", "Exposed .git → secrets in history", "The web root serves the repository metadata, so the full history (and any committed secrets) can be cloned.", [
+    { kind: "entry", label: git.name, tactic: "Reconnaissance", technique: "T1593.003 Code Repositories", evidence: git.evidence.output, findingId: git.id, hostId: git.hostId },
+    { kind: "impact", label: "API keys and DB passwords from commit history", tactic: "Credential Access", technique: "T1552.001 Credentials In Files", evidence: "Public repo github.com/telecomsec-example/oss-scripts shows the same layout." },
+  ], "Credential disclosure", 58, "mitigated", "lob-it", "Block /.git at the web server and rotate anything ever committed.", 0);
+
+  const rules: AlertRule[] = [
+    { id: "ar-1", name: "Telecom plane reachable from the internet", trigger: "telco", minSeverity: "high", lob: "", channels: ["chn-teams", "chn-webhook"], enabled: true, throttleMin: 0, fired: 6, lastFired: daysAgo(1.2), createTicket: true, shipped: true },
+    { id: "ar-2", name: "New KEV finding", trigger: "kev", minSeverity: "high", lob: "", channels: ["chn-teams", "chn-splunk"], enabled: true, throttleMin: 0, fired: 4, lastFired: daysAgo(3), createTicket: true, shipped: true },
+    { id: "ar-3", name: "New open port on a seed", trigger: "new_port", minSeverity: "medium", lob: "", channels: ["chn-webhook"], enabled: true, throttleMin: 60, fired: 22, lastFired: daysAgo(0.3), createTicket: false, shipped: true },
+    { id: "ar-4", name: "Subdomain takeover candidate", trigger: "takeover", minSeverity: "medium", lob: "", channels: ["chn-teams"], enabled: true, throttleMin: 0, fired: 3, lastFired: daysAgo(4), createTicket: true },
+    { id: "ar-5", name: "Certificates expiring (billing)", trigger: "cert_expiry", minSeverity: "medium", lob: "lob-bss", channels: ["chn-webhook"], enabled: true, throttleMin: 1440, fired: 9, lastFired: daysAgo(0.8), createTicket: false },
+    { id: "ar-6", name: "Leaked staff credential", trigger: "leaked_cred", minSeverity: "high", lob: "", channels: ["chn-teams"], enabled: true, throttleMin: 0, fired: 2, lastFired: daysAgo(6), createTicket: true },
+    { id: "ar-7", name: "New sub-domain", trigger: "new_subdomain", minSeverity: "low", lob: "", channels: ["chn-splunk"], enabled: false, throttleMin: 240, fired: 0, createTicket: false },
+  ];
+  const exposurePolicies: ExposurePolicy[] = [
+    { id: "ep-1", name: "No signalling or user-plane interfaces on the internet", framework: "GSMA FS.11", control: "Cat. 1 screening", description: "SIGTRAN, Diameter, GTP-C/U, PFCP and SIP trunks only answer roaming and interconnect partners.", check: "no_telco_internet", severity: "critical", enabled: true, lob: "" },
+    { id: "ep-2", name: "No remote administration exposed", framework: "CIS", control: "12.2", description: "RDP, Telnet, VNC and WinRM are never internet-facing; SSH only on bastions.", check: "no_remote_admin", severity: "high", enabled: true, lob: "" },
+    { id: "ep-3", name: "Strong TLS on public services", framework: "PCI DSS 4.0", control: "4.2.1", description: "Only TLS 1.2+ with strong ciphers on services that carry customer data.", check: "tls_modern", severity: "high", enabled: true, lob: "" },
+    { id: "ep-4", name: "Valid certificates", framework: "ISO 27001", control: "A.8.24", description: "No expired, self-signed or SHA-1 certificates on internet services.", check: "cert_valid", severity: "medium", enabled: true, lob: "" },
+    { id: "ep-5", name: "HSTS on HTTPS web apps", framework: "Internal", control: "WEB-03", description: "Every HTTPS application sends Strict-Transport-Security.", check: "hsts", severity: "low", enabled: true, lob: "" },
+    { id: "ep-6", name: "No known-exploited vulnerabilities", framework: "NIS2", control: "Art. 21(2)(e)", description: "Nothing on the external surface carries a CISA KEV-listed CVE.", check: "no_kev", severity: "critical", enabled: true, lob: "" },
+    { id: "ep-7", name: "No dangling DNS", framework: "Internal", control: "DNS-02", description: "Every CNAME to a third-party service points to a claimed resource.", check: "no_takeover", severity: "high", enabled: true, lob: "" },
+    { id: "ep-8", name: "DMARC enforced on brand domains", framework: "NIS2", control: "Art. 21(2)(j)", description: "DMARC policy is quarantine or reject.", check: "dmarc_enforced", severity: "medium", enabled: true, lob: "" },
+    { id: "ep-9", name: "No public storage buckets", framework: "ISO 27001", control: "A.8.3", description: "Buckets and containers never allow anonymous listing.", check: "no_public_bucket", severity: "high", enabled: true, lob: "" },
+    { id: "ep-10", name: "No databases on the internet", framework: "PCI DSS 4.0", control: "1.4.4", description: "Data stores (Redis, Elasticsearch, MySQL, PostgreSQL, MongoDB) are not internet-facing.", check: "no_db_internet", severity: "high", enabled: true, lob: "" },
+    { id: "ep-11", name: "Network-element management not public", framework: "GSMA FS.11", control: "OAM separation", description: "EMS/OSS, BMC and NETCONF/SNMP management stays on the OAM network.", check: "mgmt_not_public", severity: "high", enabled: true, lob: "" },
+    { id: "ep-12", name: "No file sharing on the internet", framework: "CIS", control: "4.8", description: "FTP, TFTP, SMB, NFS, rsync and portmapper are never internet-facing.", check: "no_file_sharing", severity: "high", enabled: true, lob: "" },
+  ];
+  const reports: ReportDef[] = [
+    { id: "rp-1", name: "Weekly attack-surface summary", kind: "executive", scope: "All seeds", schedule: "weekly", recipients: ["ciso-office@telecomsec.example"], format: "PDF", lastRun: daysAgo(2), createdBy: "maria.lopez@telecomsec.io" },
+    { id: "rp-2", name: "Telecom exposure (GSMA FS.11)", kind: "telecom", scope: "Mobile core peering, RAN OSS DMZ", schedule: "monthly", recipients: ["core-security@telecomsec.example"], format: "PDF", lastRun: daysAgo(12), createdBy: "priya.nair@telecomsec.io" },
+    { id: "rp-3", name: "Changes since last week", kind: "delta", scope: "All seeds", schedule: "weekly", recipients: ["soc@telecomsec.example"], format: "HTML", lastRun: daysAgo(2), createdBy: "tapasvi@telecomsec.io" },
+    { id: "rp-4", name: "PCI DSS external scope", kind: "compliance", scope: "Billing portal", schedule: "monthly", recipients: ["pci@telecomsec.example"], format: "PDF", lastRun: daysAgo(20), createdBy: "lena.hoffmann@telecomsec.io" },
+    { id: "rp-5", name: "Technical findings export", kind: "technical", scope: "All seeds", schedule: "none", recipients: [], format: "CSV", createdBy: "sam.chen@telecomsec.io" },
+  ];
+  const reportRuns: ReportRun[] = reports.filter((x) => x.lastRun).flatMap((x, i) => [0, 1, 2].map((k) => ({ id: `rr-${x.id}-${k}`, reportId: x.id, at: daysAgo((x.schedule === "monthly" ? 30 : 7) * k + (i % 3) + 2), by: k ? "scheduler" : x.createdBy, status: (i === 2 && k === 1 ? "failed" : x.recipients.length ? "sent" : "ready") as ReportRun["status"], pages: x.kind === "executive" ? 6 : 14 + k, detail: i === 2 && k === 1 ? "SMTP relay refused the attachment size" : x.recipients.length ? `Sent to ${x.recipients.join(", ")}` : "Ready to download" })));
+  const tickets: EaTicket[] = [];
+  const kevs = w.findings.filter((f) => f.kev && isOpen(f)).slice(0, 4);
+  kevs.forEach((f, i) => { const key = i % 2 ? `INC00${41230 + i}` : `SECOPS-${812 + i}`; const sys = i % 2 ? "servicenow" : "jira"; f.ticketId = key;
+    tickets.push({ id: `tk-${i}`, system: sys, key, url: sys === "jira" ? `https://jira.example.com/browse/${key}` : `https://servicenow.example.com/nav_to.do?uri=incident.do?sysparm_query=number=${key}`, refKind: "finding", refId: f.id, title: f.name, severity: f.severity, status: i === 0 ? "In Progress" : "Open", createdAt: daysAgo(4 - i), syncedAt: daysAgo(0.2), auto: i > 1, assignee: f.owner }); });
+  const tk = w.takeovers[0];
+  tickets.push({ id: "tk-to", system: "jira", key: "SECOPS-830", url: "https://jira.example.com/browse/SECOPS-830", refKind: "takeover", refId: tk.id, title: `Dangling CNAME ${tk.host}`, severity: tk.severity, status: "Open", createdAt: daysAgo(1), syncedAt: daysAgo(0.2), auto: true });
+  const views: SavedView[] = [
+    { id: "sv-1", type: "ip", name: "Watchlist", q: "", filters: { watch: ["yes"] }, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-2", type: "ip", name: "High risk (70+)", q: "risk>=70", filters: {}, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-3", type: "ip", name: "Not linked to an asset", q: "", filters: { link: ["unlinked"] }, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-4", type: "service", name: "Telecom planes", q: "", filters: { telco: ["yes"] }, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-5", type: "service", name: "Remote admin", q: "port:22,23,3389,5900", filters: {}, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-6", type: "certificate", name: "Expiring in 30 days", q: "", filters: { expiry: ["30"] }, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-7", type: "webapp", name: "Login pages", q: "", filters: { login: ["yes"] }, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-8", type: "subdomain", name: "Dangling CNAMEs", q: "", filters: { live: ["no"] }, locked: true, by: "system", createdAt: daysAgo(300) },
+    { id: "sv-9", type: "ip", name: "Core LOB · external", q: "", filters: { lob: ["lob-core"], surface: ["external"] }, by: "priya.nair@telecomsec.io", createdAt: daysAgo(20) },
+  ];
+  // 90 days of daily points that end at today's real values
+  const openNow = w.findings.filter(isOpen);
+  const end = { score: surfaceScore(w.findings, w.certs, w.takeovers, w.ports, w.hosts, w.leaked).score, assets: w.hosts.length + w.subdomains.length + w.web.length, exposures: openNow.length, critical: openNow.filter((f) => f.severity === "critical").length, kev: openNow.filter((f) => f.kev).length };
+  const daily: DailyPoint[] = Array.from({ length: 90 }, (_, i) => {
+    const k = 89 - i, f = k / 89, wob = Math.sin(i / 5) * 1.5;
+    return { at: daysAgo(k), score: Math.max(0, Math.min(100, Math.round(end.score - 14 * f + wob + (r() * 2 - 1)))), assets: Math.round(end.assets * (1 - 0.12 * f) + r() * 2), exposures: Math.round(end.exposures * (1 + 0.35 * f) + wob), critical: Math.max(0, Math.round(end.critical * (1 + 0.5 * f) + (r() * 2 - 1))), kev: Math.max(0, Math.round(end.kev * (1 + 0.4 * f))), newAssets: chance(r, 0.35) ? int(r, 1, 4) : 0, fixed: chance(r, 0.4) ? int(r, 1, 5) : 0 };
+  });
+  daily[89] = { ...daily[89], ...end };
+  return { ...w, cloud, paths, rules, exposurePolicies, reports, reportRuns, tickets, views, daily };
 }
-export function reloadAll() { (Object.keys(REMOTE_MAP) as CollKey[]).forEach((k) => { if (remoteSlice.get()[k]) void loadRemote(k); }); }
-/** A collection: seed data in demo mode, the server's rows when an EASM server URL is set. */
-export function useColl<K extends CollKey>(k: K): { rows: CollRow<K>; remote: boolean; loading: boolean; error?: string; at?: string; reload: () => void } {
-  const demo = (DEMO[k] as Slice<CollRow<K>>).use();
-  const conn = easmConnSlice.use();
-  const st = remoteSlice.useSelect((s) => s[k]);
-  const base = conn.baseUrl.trim().replace(/\/+$/, "");
-  const remote = !!base;
-  useEffect(() => { if (remote && (!st || st.base !== base) && !st?.loading) void loadRemote(k); }, [remote, base, k, st]);
-  if (!remote) return { rows: demo, remote: false, loading: false, reload: () => {} };
-  return { rows: (st?.base === base ? (st?.rows ?? []) : []) as CollRow<K>, remote: true, loading: !st || !!st.loading, error: st?.error, at: st?.at, reload: () => void loadRemote(k) };
+
+export const cloudSlice = createSlice<CloudResource[]>("easm3.cloud", () => W().cloud);
+export const pathsSlice = createSlice<AttackPath[]>("easm3.paths", () => W().paths);
+export const rulesSlice = createSlice<AlertRule[]>("easm3.rules", () => W().rules);
+export const exposurePoliciesSlice = createSlice<ExposurePolicy[]>("easm3.exposurePolicies", () => W().exposurePolicies);
+export const reportsSlice = createSlice<ReportDef[]>("easm3.reports", () => W().reports);
+export const reportRunsSlice = createSlice<ReportRun[]>("easm3.reportRuns", () => W().reportRuns);
+export const eaTicketsSlice = createSlice<EaTicket[]>("easm3.tickets", () => W().tickets);
+export const viewsSlice = createSlice<SavedView[]>("easm3.views", () => W().views);
+export const dailySlice = createSlice<DailyPoint[]>("easm3.daily", () => W().daily);
+export const vmPushSlice = createSlice<VmPush[]>("easm3.vmpush", () => []);
+export const integrationsSlice = createSlice<Integration[]>("easm3.integrations", (): Integration[] => [
+  { id: "jira", enabled: true, url: "https://jira.example.com", project: "SECOPS", user: "easm-bot@telecomsec.io", token: "", extra: { issueType: "Bug", priorityMap: "critical=Highest,high=High,medium=Medium,low=Low" }, lastTest: { at: daysAgo(3), ok: true, detail: "Authenticated as easm-bot · project SECOPS" } },
+  { id: "servicenow", enabled: true, url: "https://servicenow.example.com", project: "incident", user: "svc_easm", token: "", extra: { assignmentGroup: "Network Security" }, lastTest: { at: daysAgo(3), ok: true, detail: "Table API reachable · incident" } },
+  { id: "teams", enabled: true, url: "https://teams.example.com/webhook/attack-surface", extra: {}, lastTest: { at: daysAgo(9), ok: true, detail: "200 OK in 655 ms" } },
+  { id: "vm", enabled: true, url: "", extra: { lob: "lob-it", minSeverity: "medium", auto: "off" } },
+  { id: "splunk", enabled: true, url: "https://splunk.example.com:8088", extra: { index: "easm", sourcetype: "easm:alert" }, lastTest: { at: daysAgo(1), ok: false, detail: "HTTP 503 Server is busy" } },
+  { id: "webhook", enabled: true, url: "https://hooks.example.com/easm/secops", extra: {} },
+]);
+
+/* ---------------------------------------------------------------- derived: score breakdown, priority, aggregates */
+export interface ScoreFactor { key: string; label: string; count: number; points: number; to: string }
+/** Exposure score 0–100 (higher is safer) with the penalties that explain it. */
+export function scoreBreakdown(findings: EaFinding[], certs: EaCert[], takeovers: EaTakeover[], ports: EaPort[], hosts: EaHost[], leaked: LeakedCred[] = []): { score: number; grade: string; factors: ScoreFactor[] } {
+  const ext = new Set(hosts.filter((h) => h.surface === "external").map((h) => h.id));
+  const open = findings.filter(isOpen);
+  // Each kind of problem has a ceiling and its penalty approaches it with diminishing returns, so one noisy category
+  // cannot zero the score by itself, and fixing the first items of a category moves the score the most.
+  const f = (key: string, label: string, count: number, per: number, to: string, cap: number): ScoreFactor => ({ key, label, count, points: Math.round(cap * (1 - Math.exp((-count * per) / cap))), to });
+  const factors = [
+    f("kev", "Known-exploited (KEV) findings", open.filter((x) => x.kev).length, 2.8, "/easm/exposures?kev=1", 18),
+    f("crit", "Critical findings", open.filter((x) => x.severity === "critical" && !x.kev).length, 1.6, "/easm/exposures?sev=critical", 12),
+    f("high", "High findings", open.filter((x) => x.severity === "high" && !x.kev).length, 0.6, "/easm/exposures?sev=high", 10),
+    f("telco", "Telecom planes on the internet", open.filter((x) => x.telco && ext.has(x.hostId)).length, 0.6, "/easm/exposures?tab=telecom", 10),
+    f("takeover", "Open takeover candidates", takeovers.filter((t) => t.state === "open").length, 1.5, "/easm/exposures?tab=takeover", 7),
+    f("expired", "Expired certificates", certs.filter((c) => daysLeft(c.notAfter) < 0).length, 1.2, "/easm/assets?type=certificate&expiry=expired", 5),
+    f("risky", "Risky open ports", ports.filter((p) => p.risk >= 70 && ext.has(p.hostId)).length, 0.15, "/easm/assets?type=service&risky=1", 5),
+    f("medium", "Medium / low findings", open.filter((x) => (x.severity === "medium" || x.severity === "low") && !x.kev).length, 0.1, "/easm/exposures?sev=medium,low", 4),
+    f("leaked", "Unreset leaked credentials", leaked.filter((l) => l.status === "new").length, 0.8, "/easm/shadow?tab=leaked", 7),
+  ].filter((x) => x.count > 0 && x.points > 0).sort((a, b) => b.points - a.points);
+  const score = Math.max(0, Math.min(100, Math.round(100 - factors.reduce((s, x) => s + x.points, 0))));
+  return { score, grade: score >= 90 ? "A" : score >= 80 ? "B" : score >= 65 ? "C" : score >= 50 ? "D" : "F", factors };
 }
+export interface PriorityFactor { label: string; points: number }
+/** Explainable priority 0–100 for an exposure: severity, exploitation, exposure, asset criticality and validation. */
+export function findingPriority(f: EaFinding, h?: EaHost): { score: number; factors: PriorityFactor[] } {
+  const fs: PriorityFactor[] = [];
+  fs.push({ label: `Severity ${f.severity}${f.cvss ? ` (CVSS ${f.cvss.toFixed(1)})` : ""}`, points: Math.round((f.cvss || SEV_RANK[f.severity] * 1.8) * 3.2) });
+  if (f.kev) fs.push({ label: "Listed in CISA KEV", points: 22 });
+  else if (f.epss >= 0.1) fs.push({ label: `EPSS ${(f.epss * 100).toFixed(0)}%`, points: Math.round(f.epss * 20) });
+  if (f.exploit === "PoC" && !f.kev) fs.push({ label: "Public proof of concept", points: 5 });
+  if (h?.surface === "external") fs.push({ label: "Internet-facing", points: 8 });
+  if (f.telco) fs.push({ label: "Telecom plane exposure", points: 12 });
+  if (h?.criticality) fs.push({ label: `Asset criticality ${h.criticality}/5`, points: (h.criticality - 3) * 3 });
+  if (f.validation === "validated") fs.push({ label: "Validated reachable", points: 6 });
+  if (f.validation === "unvalidated") fs.push({ label: "Not yet validated (passive)", points: -4 });
+  if (f.status === "accepted") fs.push({ label: "Risk accepted", points: -25 });
+  const score = Math.max(0, Math.min(100, fs.reduce((s, x) => s + x.points, 0)));
+  return { score, factors: fs.filter((x) => x.points !== 0) };
+}
+export interface TechRow { id: string; name: string; vendor?: string; category: string; versions: string[]; hosts: string[]; services: number; webapps: number; findings: number; kev: number; outdated: boolean }
+const TECH_CAT: [RegExp, string][] = [[/nginx|apache|iis|httpd|tomcat|jetty|openresty|varnish|envoy|caddy/i, "Web server"], [/openssh|dropbear/i, "Remote access"], [/fortios|pulse|ivanti|globalprotect|citrix|netscaler|anyconnect|vpn/i, "VPN / edge"],
+  [/exchange|postfix|exim|smtp/i, "Mail"], [/bind|dnsmasq|powerdns|unbound/i, "DNS"], [/redis|elastic|mysql|postgres|mongo/i, "Data store"], [/kubernetes|kubelet|k8s|docker/i, "Container platform"],
+  [/react|angular|jquery|bootstrap|vue/i, "Frontend library"], [/php|java|spring|node|\.net/i, "Language / framework"], [/cloudflare|akamai|cloudfront/i, "CDN"], [/ericsson|nokia|huawei|zte|samsung|mavenir|oracle|amdocs|kamailio|opensips|sbc|diameter|sigtran|gtp/i, "Telecom"], [/ilo|idrac|xclarity|bmc/i, "Server management"], [/grafana|jenkins|confluence|jira|gitlab/i, "DevOps / tools"]];
+const TECH_ALIAS: Record<string, string> = { apache: "Apache httpd", "apache http server": "Apache httpd", httpd: "Apache httpd", iis: "Microsoft IIS", "microsoft-iis": "Microsoft IIS", "microsoft iis httpd": "Microsoft IIS", openssh: "OpenSSH" };
+export function technologies(ports: EaPort[], web: EaWeb[], findings: EaFinding[]): TechRow[] {
+  const m = new Map<string, TechRow>();
+  const where = new Map<string, Set<string>>(); // tech id -> "hostId:port" it runs on
+  const add = (raw: string, version: string, hostId: string, port: number, kind: "svc" | "web") => {
+    const base = raw.replace(/\s+\d[\w.\-]*$/, "").trim();
+    const name = TECH_ALIAS[base.toLowerCase()] ?? base;
+    if (!name || name === "—" || name.length < 2) return;
+    const id = name.toLowerCase();
+    const t = m.get(id) ?? { id, name, category: TECH_CAT.find(([re]) => re.test(name))?.[1] ?? "Other", versions: [], hosts: [], services: 0, webapps: 0, findings: 0, kev: 0, outdated: false };
+    if (version && !t.versions.includes(version)) t.versions.push(version);
+    if (!t.hosts.includes(hostId)) t.hosts.push(hostId);
+    if (kind === "svc") t.services++; else t.webapps++;
+    m.set(id, t);
+    const w = where.get(id) ?? new Set<string>(); w.add(`${hostId}:${port}`); where.set(id, w);
+  };
+  for (const p of ports) if (p.state === "open" && p.product) add(p.product, p.version, p.hostId, p.port, "svc");
+  for (const w of web) for (const t of w.tech) { const mm = t.match(/^(.*?)[ /]v?(\d[\w.]*)$/); add(mm ? mm[1] : t, mm ? mm[2] : "", w.hostId, w.port, "web"); }
+  for (const t of m.values()) {
+    // A finding belongs to a technology when it is on a host:port where that technology runs and names it.
+    const on = where.get(t.id) ?? new Set<string>();
+    const token = new RegExp(`\\b${t.name.split(" ")[0].replace(/[^\w]/g, "")}`, "i");
+    const fs = findings.filter((f) => isOpen(f) && (f.category === "Outdated software" || f.kev) && (f.port === undefined || f.port === null ? t.hosts.includes(f.hostId) : on.has(`${f.hostId}:${f.port}`)) && token.test(`${f.name} ${f.evidence.output}`));
+    t.findings = fs.length; t.kev = fs.filter((f) => f.kev).length; t.outdated = fs.length > 0;
+  }
+  return [...m.values()].sort((a, b) => b.kev - a.kev || b.findings - a.findings || b.hosts.length - a.hosts.length);
+}
+export interface NetblockRow { id: string; cidr: string; asn: string; holder: string; netname: string; country: string; hosts: string[]; ports: number; risk: number; seed?: string; registry: string }
+export function netblocks(hosts: EaHost[], ports: EaPort[], targets: EaTarget[]): NetblockRow[] {
+  const m = new Map<string, NetblockRow>();
+  for (const h of hosts.filter((x) => x.surface === "external")) {
+    const cidr = h.intel.bgp?.prefix ?? `${h.ip.split(".").slice(0, 3).join(".")}.0/24`;
+    const n = m.get(cidr) ?? { id: cidr, cidr, asn: h.asn, holder: h.asnHolder, netname: h.netname, country: h.country, hosts: [], ports: 0, risk: 0, registry: h.intel.rdap?.registry ?? "—", seed: targets.find((t) => t.id === h.targetId)?.label };
+    n.hosts.push(h.id); n.ports += ports.filter((p) => p.hostId === h.id).length; n.risk = Math.max(n.risk, h.risk);
+    m.set(cidr, n);
+  }
+  return [...m.values()].sort((a, b) => b.risk - a.risk);
+}
+export interface AsnRow { id: string; asn: string; holder: string; country: string; prefixes: string[]; hosts: string[]; risk: number; seeded: boolean }
+export function asns(hosts: EaHost[], targets: EaTarget[]): AsnRow[] {
+  const m = new Map<string, AsnRow>();
+  for (const h of hosts.filter((x) => x.surface === "external" && x.asn && x.asn !== "—")) {
+    const a = m.get(h.asn) ?? { id: h.asn, asn: h.asn, holder: h.asnHolder, country: h.country, prefixes: [], hosts: [], risk: 0, seeded: targets.some((t) => t.expandedFrom === h.asn || t.value === h.asn) };
+    const pre = h.intel.bgp?.prefix; if (pre && !a.prefixes.includes(pre)) a.prefixes.push(pre);
+    a.hosts.push(h.id); a.risk = Math.max(a.risk, h.risk); m.set(h.asn, a);
+  }
+  return [...m.values()];
+}
+/** Exposure-policy evaluation: which assets break each policy right now. */
+export function evaluatePolicy(p: ExposurePolicy, d: { findings: EaFinding[]; ports: EaPort[]; certs: EaCert[]; web: EaWeb[]; hosts: EaHost[]; takeovers: EaTakeover[]; domains: EaDomain[]; cloud: CloudResource[] }): { id: string; label: string; hostId?: string }[] {
+  const ext = new Set(d.hosts.filter((h) => h.surface === "external" && (!p.lob || h.lob === p.lob || !h.lob)).map((h) => h.id));
+  const fx = (pred: (f: EaFinding) => boolean) => d.findings.filter((f) => isOpen(f) && ext.has(f.hostId) && pred(f)).map((f) => ({ id: f.id, label: `${f.ip}${f.port ? ":" + f.port : ""} · ${f.name}`, hostId: f.hostId }));
+  const px = (pred: (x: EaPort) => boolean) => d.ports.filter((x) => x.state === "open" && ext.has(x.hostId) && pred(x)).map((x) => ({ id: x.id, label: `${x.ip}:${x.port}/${x.proto} · ${x.product || x.service}`, hostId: x.hostId }));
+  switch (p.check) {
+    case "no_telco_internet": return fx((f) => !!f.telco && !["bmc", "ems"].includes(f.telco));
+    case "mgmt_not_public": return fx((f) => f.telco === "bmc" || f.telco === "ems" || f.vulnId === "snmp-public-community");
+    case "no_remote_admin": return px((x) => [23, 3389, 5900, 5985].includes(x.port));
+    case "no_db_internet": return px((x) => [6379, 9200, 3306, 5432, 27017].includes(x.port));
+    case "no_file_sharing": return px((x) => [21, 69, 111, 139, 445, 873, 2049].includes(x.port));
+    case "tls_modern": return d.certs.filter((c) => ext.has(c.hostId) && c.protocols.some((v) => v === "TLSv1.0" || v === "TLSv1.1")).map((c) => ({ id: c.id, label: `${c.cn}:${c.port} · ${c.protocols.join(", ")}`, hostId: c.hostId }));
+    case "cert_valid": return d.certs.filter((c) => ext.has(c.hostId) && (daysLeft(c.notAfter) < 0 || c.selfSigned || c.sigAlg.startsWith("sha1"))).map((c) => ({ id: c.id, label: `${c.cn}:${c.port} · ${daysLeft(c.notAfter) < 0 ? "expired" : c.selfSigned ? "self-signed" : "SHA-1"}`, hostId: c.hostId }));
+    case "hsts": return d.web.filter((w) => ext.has(w.hostId) && w.scheme === "https" && w.missingHeaders.includes("Strict-Transport-Security")).map((w) => ({ id: w.id, label: w.url, hostId: w.hostId }));
+    case "no_kev": return fx((f) => f.kev);
+    case "no_takeover": return d.takeovers.filter((t) => t.state === "open").map((t) => ({ id: t.id, label: `${t.host} → ${t.service}` }));
+    case "dmarc_enforced": return d.domains.filter((x) => !["quarantine", "reject"].includes(x.dmarc ?? "")).map((x) => ({ id: x.id, label: `${x.domain} · DMARC ${x.dmarc ?? "unknown"}` }));
+    case "no_public_bucket": return d.cloud.filter((c) => c.kind === "Storage bucket" && c.public).map((c) => ({ id: c.id, label: `${c.provider} · ${c.name}` }));
+  }
+}
+export const dateOnly = (iso: string) => iso.slice(0, 10);

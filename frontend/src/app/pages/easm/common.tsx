@@ -3,11 +3,16 @@ import { Icon } from "../../ui/icons";
 import { cx, copyText, toCsv, useToast, Select, Popover } from "../../ui/kit";
 import { BrandIcon } from "../../ui/brands";
 import { createSlice } from "../../data/store";
-import { CATEGORIES, type Category, lobName, lobColor, SEVS, telcoClassify, type EaSev, type EaHost, type EaTarget, type Grade, type ScanPhase, type ScanLog, type Triage, type EaFinding } from "../../data/easm";
+import { CATEGORIES, type Category, lobName, lobColor, SEVS, telcoClassify, type EaSev, type EaHost, type EaTarget, type Grade, type ScanPhase, type ScanLog, type Triage, type EaFinding, type AssetType, type TestingStatus, type Validation } from "../../data/easm";
 
 /* ---------------------------------------------------------------- UI state shared by every EASM page */
-export const eaUi = createSlice<{ host: string | null; finding: string | null; asset: string | null }>("easm.ui", () => ({ host: null, finding: null, asset: null }), { persist: false });
-export const openHost = (id: string) => eaUi.set((s) => ({ ...s, host: id }));
+export interface EntityRef { type: AssetType; id: string }
+export const eaUi = createSlice<{ entity: EntityRef | null; back: EntityRef[]; finding: string | null; asset: string | null }>("easm3.ui", () => ({ entity: null, back: [], finding: null, asset: null }), { persist: false });
+/** Open an entity in the drawer; opening from inside the drawer keeps a back stack. */
+export const openEntity = (type: AssetType, id: string) => eaUi.set((s) => ({ ...s, back: s.entity && (s.entity.type !== type || s.entity.id !== id) ? [...s.back, s.entity].slice(-8) : s.back, entity: { type, id } }));
+export const closeEntity = () => eaUi.set((s) => ({ ...s, entity: null, back: [] }));
+export const backEntity = () => eaUi.set((s) => ({ ...s, entity: s.back[s.back.length - 1] ?? null, back: s.back.slice(0, -1) }));
+export const openHost = (id: string) => openEntity("ip", id);
 export const openFinding = (id: string) => eaUi.set((s) => ({ ...s, finding: id }));
 export const openAsset = (id: string) => eaUi.set((s) => ({ ...s, asset: id }));
 
@@ -249,3 +254,19 @@ export function Brand({ name, children, size = 14, title }: { name?: string; chi
   if (!name) return <span className="ea-cell" title={title}>{label}</span>;
   return <span className="ea-brand" title={title ?? (typeof label === "string" ? label : name)}><BrandIcon name={name} size={size} title={name} /><span className="ellipsis">{label}</span></span>;
 }
+
+/* ---------------------------------------------------------------- rebuild: shared pills */
+export const TESTING_LABEL: Record<TestingStatus, string> = { approved: "Approved for testing", "not-reviewed": "Not reviewed", rejected: "Rejected", "not-approved": "Not approved", saas: "SaaS / third party", unknown: "Unknown" };
+const TESTING_TONE: Record<TestingStatus, string> = { approved: "live", "not-reviewed": "demo", rejected: "bad", "not-approved": "bad", saas: "violet", unknown: "" };
+export function TestingPill({ s }: { s: TestingStatus }) { return <span className={cx("ea-pill", TESTING_TONE[s])} title="Testing status: whether active testing of this asset is approved">{TESTING_LABEL[s]}</span>; }
+export const VALIDATION_LABEL: Record<Validation, string> = { validated: "Validated", likely: "Likely", unvalidated: "Unvalidated", "false-positive": "False positive" };
+const VALIDATION_TONE: Record<Validation, string> = { validated: "bad", likely: "demo", unvalidated: "", "false-positive": "" };
+export function ValidationPill({ v }: { v: Validation }) {
+  return <span className={cx("ea-pill", VALIDATION_TONE[v])} title={v === "validated" ? "Re-tested and confirmed reachable / matching" : v === "likely" ? "Active detection, not yet re-tested" : v === "unvalidated" ? "Passive source only" : "Dismissed after review"}>{v === "validated" && <Icon name="checkCircle" size={12} />}{VALIDATION_LABEL[v]}</span>;
+}
+export function PriorityPill({ v, title }: { v: number; title?: string }) {
+  const tone = v >= 80 ? "var(--crit)" : v >= 60 ? "var(--high)" : v >= 40 ? "var(--med-strong, #b45309)" : "var(--ink-3)";
+  return <span className="ea-prio" title={title ?? `Priority ${v}/100`} style={{ color: tone, borderColor: tone }}>{v}</span>;
+}
+export const ASSET_LABEL: Record<AssetType, string> = { domain: "Domains", subdomain: "Sub-domains", ip: "IP addresses", netblock: "Netblocks", asn: "ASNs", cloud: "Cloud resources", webapp: "Web apps", service: "Services", technology: "Technologies", certificate: "Certificates" };
+export const ASSET_ICON: Record<AssetType, string> = { domain: "globe", subdomain: "link", ip: "cpu", netblock: "layers", asn: "graph", cloud: "cloud", webapp: "laptop", service: "plug", technology: "package", certificate: "lock" };

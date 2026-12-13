@@ -4,16 +4,14 @@ import { PageHeader, Tabs, DataTable, Modal, Field, Toggle, ConfirmDialog, useTo
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
 import { personName } from "../../data/core";
-import {
-  useColl, certsSlice, savedQueriesSlice, refListsSlice, workflowsSlice, channelsSlice, hostsSlice, findingsSlice, telcoClassify, isOpen, daysLeft, linkAssets, logEa, lobName,
-  type QueryType, type QueryCond, type SavedQuery, type RefList, type Workflow, type EaHost, type EaTarget,
-} from "../../data/easm";
+import { certsSlice, savedQueriesSlice, refListsSlice, workflowsSlice, channelsSlice, hostsSlice, findingsSlice, telcoClassify, isOpen, daysLeft, linkAssets, logEa, lobName, type QueryType, type QueryCond, type SavedQuery, type RefList, type Workflow, type EaHost, type EaTarget } from "../../data/easm";
+import { useColl } from "./store";
 import { assetsSlice } from "../../data/core";
 import { EaFrame } from "./frame";
 import { ESelect, EaMenu, CopyMenu, Cell, agoShort, fmtN, openHost, openFinding, hostLob } from "./common";
 import { startScan } from "./actions";
 
-type Tab = "query" | "saved" | "lists" | "workflows" | "graph";
+type Tab = "query" | "saved" | "lists" | "workflows";
 type Row = Record<string, string | number | boolean>;
 const TYPES: QueryType[] = ["Hosts", "Services", "Web apps", "Certificates", "Findings", "Subdomains"];
 const OPS: QueryCond["op"][] = ["is", "is not", "contains", ">=", "<=", "in list", "not in list"];
@@ -102,24 +100,23 @@ export function parseNl(text: string): { type: QueryType; conds: QueryCond[]; no
   return { type, conds, note: conds.length ? `Understood as ${type} where ${conds.map((c) => `${c.field} ${c.op} ${c.value}`).join(" and ")}` : `No filters recognised — showing all ${type}` };
 }
 
-export function ExplorePage() {
+export function QueryPage() {
   const [sp, setSp] = useSearchParams();
-  const tab = (sp.get("tab") as Tab) || "query";
+  const tab = ((["query", "saved", "lists", "workflows"] as Tab[]).find((t) => t === sp.get("tab")) ?? "query") as Tab;
   const saved = savedQueriesSlice.use();
   const lists = refListsSlice.use();
   const wfs = workflowsSlice.use();
   return (
     <EaFrame wide>
-      <PageHeader title="Queries & automation" crumbs={[{ label: "External ASM", to: "/easm" }]} />
+      <PageHeader title="Query & automation" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Query" }]} />
       <Tabs value={tab} onChange={(t) => setSp(t === "query" ? {} : { tab: t })} tabs={[
         { value: "query", label: "Query builder" }, { value: "saved", label: "Saved queries", count: saved.length },
-        { value: "lists", label: "Reference lists", count: lists.length }, { value: "workflows", label: "Workflows", count: wfs.filter((w) => w.enabled).length }, { value: "graph", label: "Asset graph" },
+        { value: "lists", label: "Reference lists", count: lists.length }, { value: "workflows", label: "Workflows", count: wfs.filter((w) => w.enabled).length },
       ]} />
       {tab === "query" && <QueryBuilder key={sp.get("q") ?? ""} />}
       {tab === "saved" && <Saved />}
       {tab === "lists" && <Lists />}
       {tab === "workflows" && <Workflows />}
-      {tab === "graph" && <Graph />}
     </EaFrame>
   );
 }
@@ -200,7 +197,7 @@ function Saved() {
     { key: "r", header: "Results", align: "right", sort: (q) => runQuery(all, q.type, q.conditions, lists).length, render: (q) => <span className="mono">{runQuery(all, q.type, q.conditions, lists).length}</span> },
     { key: "by", header: "Owner", render: (q) => q.shipped ? <span className="ea-pill">built-in</span> : <span className="small">{personName(q.by)}</span> },
     { key: "act", header: "", width: 44, render: (q) => <EaMenu items={[
-      { label: "Open in builder", icon: "terminal", onClick: () => nav(`/easm/explore?q=${q.id}`) },
+      { label: "Open in builder", icon: "terminal", onClick: () => nav(`/easm/query?q=${q.id}`) },
       { label: "Duplicate", icon: "copy", onClick: () => { savedQueriesSlice.set((l) => [...l, { ...q, id: uid("q"), name: `${q.name} (copy)`, shipped: false, by: "tapasvi@telecomsec.io" }]); toast("Query duplicated"); } },
       { sep: true, label: "" },
       { label: "Delete", icon: "trash", danger: true, disabled: q.shipped, onClick: () => setDel(q) },
@@ -208,7 +205,7 @@ function Saved() {
   ];
   return (
     <>
-      <DataTable rows={saved} columns={cols} rowKey={(q) => q.id} onRowClick={(q) => nav(`/easm/explore?q=${q.id}`)} />
+      <DataTable rows={saved} columns={cols} rowKey={(q) => q.id} onRowClick={(q) => nav(`/easm/query?q=${q.id}`)} />
       <ConfirmDialog open={!!del} danger title="Delete saved query?" confirmLabel="Delete" body={`“${del?.name}” is removed for everyone. Workflows that used it keep running on their own copy.`} onClose={() => setDel(null)}
         onConfirm={() => { savedQueriesSlice.set((l) => l.filter((x) => x.id !== del?.id)); toast("Query deleted", "trash"); }} />
     </>
@@ -355,7 +352,7 @@ function WorkflowModal({ wf, onClose }: { wf: Workflow | null; onClose: () => vo
 }
 
 /* ---------------------------------------------------------------- asset graph */
-function Graph() {
+export function SeedMap() {
   const targets = useColl("targets").rows;
   const hosts = useColl("hosts").rows;
   const ports = useColl("ports").rows;
@@ -368,8 +365,8 @@ function Graph() {
   const W = 1000, rowH = 44, H = Math.max(240, hs.length * rowH + 40);
   const xSeed = 20, xAsn = 230, xHost = 450, xPort = 720;
   const yOf = (i: number, n: number) => 20 + ((H - 40) / Math.max(1, n)) * (i + 0.5);
-  const node = (x: number, y: number, w: number, label: string, sub: string | undefined, mono: boolean, onClick?: () => void, color?: string) => (
-    <g className="node" transform={`translate(${x},${y - 16})`} onClick={onClick}>
+  const node = (x: number, y: number, w: number, label: string, sub: string | undefined, mono: boolean, onClick?: () => void, color?: string, k?: string) => (
+    <g key={k} className="node" transform={`translate(${x},${y - 16})`} onClick={onClick}>
       <rect width={w} height={32} rx={8} style={color ? { stroke: color } : undefined} />
       <text x={10} y={sub ? 13 : 20} className={mono ? "m" : undefined}>{label.length > 26 ? label.slice(0, 25) + "…" : label}</text>
       {sub && <text x={10} y={26} style={{ fontSize: 10, fill: "var(--ink-4)" }}>{sub.length > 30 ? sub.slice(0, 29) + "…" : sub}</text>}
@@ -390,8 +387,8 @@ function Graph() {
             {hs.map((h, i) => edge(xAsn + 190, yOf(asns.indexOf(h.asn || "unknown"), asns.length), xHost, yOf(i, hs.length), `ah-${h.id}`))}
             {showPorts && hs.map((h, i) => { const ps = ports.filter((p) => p.hostId === h.id); return ps.length ? edge(xHost + 230, yOf(i, hs.length), xPort, yOf(i, hs.length), `hp-${h.id}`) : null; })}
             {node(xSeed, H / 2, 180, t.label, t.value, false)}
-            {asns.map((a, i) => node(xAsn, yOf(i, asns.length), 190, a, hs.find((h) => (h.asn || "unknown") === a)?.asnHolder, true))}
-            {hs.map((h, i) => node(xHost, yOf(i, hs.length), 230, h.ip, `${h.hostname || "no PTR"} · risk ${h.risk}`, true, () => openHost(h.id), h.risk >= 80 ? "var(--crit)" : h.risk >= 60 ? "var(--high)" : undefined))}
+            {asns.map((a, i) => node(xAsn, yOf(i, asns.length), 190, a, hs.find((h) => (h.asn || "unknown") === a)?.asnHolder, true, undefined, undefined, `a-${a}`))}
+            {hs.map((h, i) => node(xHost, yOf(i, hs.length), 230, h.ip, `${h.hostname || "no PTR"} · risk ${h.risk}`, true, () => openHost(h.id), h.risk >= 80 ? "var(--crit)" : h.risk >= 60 ? "var(--high)" : undefined, `h-${h.id}`))}
             {showPorts && hs.map((h, i) => { const ps = ports.filter((p) => p.hostId === h.id); if (!ps.length) return null; const tel = ps.some((p) => telcoClassify(p.port, p.proto, p.service, p.product, p.title));
               return <g key={`p-${h.id}`}>{node(xPort, yOf(i, hs.length), 260, ps.slice(0, 5).map((p) => `${p.port}/${p.proto}`).join(" ") + (ps.length > 5 ? ` +${ps.length - 5}` : ""), tel ? "telecom interface exposed" : ps.map((p) => p.service).slice(0, 3).join(", "), true, () => openHost(h.id), tel ? "var(--crit)" : undefined)}</g>; })}
           </svg>

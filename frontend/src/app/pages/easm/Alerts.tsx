@@ -3,30 +3,43 @@ import { useSearchParams } from "react-router-dom";
 import { PageHeader, DataTable, Tabs, SearchInput, Modal, Field, Toggle, ConfirmDialog, Drawer, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
-import { useColl, channelsSlice, settingsSlice, SETTINGS, SEV_RANK, isRemote, easmFetch, logEa, type EaAlert, type EaChannel, type EaSev } from "../../data/easm";
+import { rulesSlice, exposurePoliciesSlice, channelsSlice, settingsSlice, SETTINGS, SEV_RANK, logEa, type EaAlert, type EaChannel, type EaSev } from "../../data/easm";
+import { isRemote, easmFetch } from "../../live/easm";
+import { useColl } from "./store";
 import { EaFrame } from "./frame";
 import { BrandIcon } from "../../ui/brands";
 import { Sev, ESelect, EaMenu, CopyMenu, ChipX, agoShort, dateTime, openHost, cap, IpLink, Cell } from "./common";
 import { RemarkModal } from "./drawers";
 import { setAlertStatus, ackAllAlerts, testChannel, saveSettings, deliveryFor } from "./actions";
 import { KIND } from "./Changes";
+import { RulesTab, PoliciesTab } from "./alerting";
 import { SettingRow } from "./Settings";
 
-type Tab = "alerts" | "channels" | "rules";
+type Tab = "alerts" | "rules" | "policies" | "channels" | "delivery";
 const KIND_LABEL: Record<EaChannel["kind"], string> = { webhook: "Webhook", teams: "Microsoft Teams", splunk: "Splunk HEC" };
 
 export function AlertsPage() {
   const [sp, setSp] = useSearchParams();
-  const tab = (sp.get("tab") as Tab) || "alerts";
+  const tab = ((["alerts", "rules", "policies", "channels", "delivery"] as Tab[]).find((t) => t === sp.get("tab")) ?? "alerts") as Tab;
   const alerts = useColl("alerts").rows;
   const channels = channelsSlice.use();
+  const rules = rulesSlice.use();
+  const pols = exposurePoliciesSlice.use();
   return (
-    <EaFrame>
-      <PageHeader title="Alerts & channels" crumbs={[{ label: "External ASM", to: "/easm" }]} />
-      <Tabs value={tab} onChange={(t) => setSp(t === "alerts" ? {} : { tab: t })} tabs={[{ value: "alerts", label: "Alerts", count: alerts.filter((a) => a.status === "open").length }, { value: "channels", label: "Channels", count: channels.length }, { value: "rules", label: "Rules & integrations" }]} />
+    <EaFrame wide>
+      <PageHeader title="Alerts & policies" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Alerts" }]} />
+      <Tabs value={tab} onChange={(t) => setSp(t === "alerts" ? {} : { tab: t })} tabs={[
+        { value: "alerts", label: "Alerts", count: alerts.filter((a) => a.status === "open").length },
+        { value: "rules", label: "Alert rules", count: rules.filter((r) => r.enabled).length },
+        { value: "policies", label: "Exposure policies", count: pols.filter((p) => p.enabled).length },
+        { value: "channels", label: "Channels", count: channels.length },
+        { value: "delivery", label: "Delivery & jobs" },
+      ]} />
       {tab === "alerts" && <AlertList />}
+      {tab === "rules" && <RulesTab />}
+      {tab === "policies" && <PoliciesTab />}
       {tab === "channels" && <Channels />}
-      {tab === "rules" && <Rules />}
+      {tab === "delivery" && <Rules />}
     </EaFrame>
   );
 }

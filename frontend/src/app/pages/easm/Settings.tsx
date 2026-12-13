@@ -3,17 +3,11 @@ import { useSearchParams } from "react-router-dom";
 import { PageHeader, Tabs, Toggle, Field, ConfirmDialog, DataTable, SearchInput, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { personName } from "../../data/core";
-import {
-  SETTINGS, settingsSlice, easmConnSlice, remoteSlice, checkEasm, setEasmToken, hasEasmToken, loadRemote, reloadAll, isRemote, easmFetch, logEa,
-  tagLibrarySlice, auditSlice, scansSlice, failuresSlice, REMOTE_MAP, hostsSlice,
-  targetsSlice, portsSlice, webSlice, certsSlice, findingsSlice, changesSlice, alertsSlice, channelsSlice, domainsSlice, subdomainsSlice, dnsSlice, takeoversSlice,
-  candidatesSlice, identitiesSlice, leakedSlice, reconSlice, campaignsSlice, historySlice, nodesSlice, remediationSlice, baselineSlice, policiesSlice,
-  savedQueriesSlice, refListsSlice, workflowsSlice,
-  type SettingDef, type AuditEntry, type CollKey,
-} from "../../data/easm";
+import { rulesSlice, exposurePoliciesSlice, reportsSlice, reportRunsSlice, eaTicketsSlice, viewsSlice, integrationsSlice, vmPushSlice, cloudSlice, pathsSlice, dailySlice, SETTINGS, settingsSlice, logEa, tagLibrarySlice, auditSlice, scansSlice, failuresSlice, hostsSlice, targetsSlice, portsSlice, webSlice, certsSlice, findingsSlice, changesSlice, alertsSlice, channelsSlice, domainsSlice, subdomainsSlice, dnsSlice, takeoversSlice, candidatesSlice, identitiesSlice, leakedSlice, reconSlice, campaignsSlice, historySlice, nodesSlice, remediationSlice, baselineSlice, policiesSlice, savedQueriesSlice, refListsSlice, workflowsSlice, type SettingDef, type AuditEntry } from "../../data/easm";
+import { easmConnSlice, remoteSlice, checkEasm, setEasmToken, hasEasmToken, loadRemote, reloadAll, isRemote, easmFetch, REMOTE, type RemoteKey } from "../../live/easm";
 import { EaFrame } from "./frame";
 import { ESelect, CopyMenu, agoShort, dateTime, fmtN, Brand } from "./common";
-import { saveSettings } from "./actions";
+import { saveSettings, overlaySlice } from "./actions";
 
 type Tab = "server" | "pipeline" | "engines" | "osint" | "limits" | "connectors" | "data" | "tags" | "audit";
 const TABS: { value: Tab; label: string; group?: string }[] = [
@@ -123,7 +117,7 @@ function ServerTab() {
     } else toast("Demo mode: showing sample data", "check");
     setBusy(false);
   };
-  const keys = Object.keys(REMOTE_MAP) as CollKey[];
+  const keys = Object.keys(REMOTE) as RemoteKey[];
   return (
     <div className="ea-grid-2-1">
       <div className="col" style={{ gap: 16, minWidth: 0 }}>
@@ -156,7 +150,7 @@ function ServerTab() {
               <div className="ea-tbl-scroll"><table className="tbl">
                 <thead><tr><th>Collection</th><th>Route</th><th>Rows</th><th>Status</th><th>Loaded</th><th /></tr></thead>
                 <tbody>{keys.map((k) => { const st = remote[k]; return (
-                  <tr key={k}><td className="strong">{k}</td><td className="mono small">/api/easm{REMOTE_MAP[k].path.split("?")[0]}</td><td className="mono">{st?.rows ? fmtN(st.rows.length) : "—"}</td>
+                  <tr key={k}><td className="strong">{k}</td><td className="mono small">/api/easm{REMOTE[k].path.split("?")[0]}</td><td className="mono">{st?.rows ? fmtN(st.rows.length) : "—"}</td>
                     <td>{st?.loading ? <span className="ea-pill info">loading</span> : st?.error ? <span className="ea-pill bad" title={st.error}>error</span> : st ? <span className="ea-pill live">ok</span> : <span className="ea-pill">not loaded</span>}{st?.error && <div className="xs ellipsis" style={{ color: "var(--crit)", maxWidth: 320 }} title={st.error}>{st.error}</div>}</td>
                     <td className="small muted">{agoShort(st?.at)}</td><td><button className="btn sm ghost" onClick={() => void loadRemote(k)}>Load</button></td></tr>
                 ); })}</tbody>
@@ -224,7 +218,7 @@ function ConnectorsTab() {
 }
 
 /* ---------------------------------------------------------------- artifacts & data */
-const EASM_SLICES = [targetsSlice, scansSlice, failuresSlice, nodesSlice, hostsSlice, portsSlice, webSlice, certsSlice, findingsSlice, changesSlice, alertsSlice, channelsSlice, domainsSlice, subdomainsSlice, dnsSlice, takeoversSlice, candidatesSlice, identitiesSlice, leakedSlice, reconSlice, campaignsSlice, historySlice, auditSlice, remediationSlice, baselineSlice, tagLibrarySlice, settingsSlice, policiesSlice, savedQueriesSlice, refListsSlice, workflowsSlice];
+const EASM_SLICES = [rulesSlice, exposurePoliciesSlice, reportsSlice, reportRunsSlice, eaTicketsSlice, viewsSlice, integrationsSlice, vmPushSlice, cloudSlice, pathsSlice, dailySlice, overlaySlice, targetsSlice, scansSlice, failuresSlice, nodesSlice, hostsSlice, portsSlice, webSlice, certsSlice, findingsSlice, changesSlice, alertsSlice, channelsSlice, domainsSlice, subdomainsSlice, dnsSlice, takeoversSlice, candidatesSlice, identitiesSlice, leakedSlice, reconSlice, campaignsSlice, historySlice, auditSlice, remediationSlice, baselineSlice, tagLibrarySlice, settingsSlice, policiesSlice, savedQueriesSlice, refListsSlice, workflowsSlice];
 function DataTab() {
   const toast = useToast();
   const scans = scansSlice.use();
@@ -333,8 +327,8 @@ export function SettingsPage() {
   const tab = (TABS.some((t) => t.value === sp.get("tab")) ? sp.get("tab") : "server") as Tab;
   const def = TABS.find((t) => t.value === tab)!;
   return (
-    <EaFrame>
-      <PageHeader title="Settings" crumbs={[{ label: "External ASM", to: "/easm" }]} />
+    <EaFrame allowConnect>
+      <PageHeader title="Settings" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Settings" }]} />
       <Tabs value={tab} onChange={(t) => setSp(t === "server" ? {} : { tab: t })} tabs={TABS.map((t) => ({ value: t.value, label: t.label }))} />
       {tab === "server" && <ServerTab />}
       {tab === "connectors" && <ConnectorsTab />}

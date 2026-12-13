@@ -246,3 +246,86 @@ def test_aging_dashboard_does_not_query_once_per_ticket(client, db):
         event.remove(engine, "before_cursor_execute", count)
     assert len(body["tickets"]) == 30 and body["buckets"]["overdue"] > 0
     assert len(statements) < 15, len(statements)
+
+
+# --- many vulnerabilities' details in one request (the console's first load) ---------------------
+
+def _with_findings(db, g, hosts, port="443", output="evidence"):
+    from app.models.finding import NormalizedFinding, RawFinding
+    from app.models.scan_import import ScanImport
+
+    scan = ScanImport(filename=f"{g.vulnerability_name}.nessus", file_format="nessus_xml",
+                      storage_path="/dev/null", status="complete")
+    db.add(scan)
+    db.flush()
+    for h in hosts:
+        raw = RawFinding(scan_import_id=scan.id, host_asset_id=h.id, plugin_id="1001", plugin_name=g.vulnerability_name,
+                         severity=3, cve_list=[], plugin_output=output, description=f"{g.vulnerability_name} text",
+                         raw_row={"port": port, "protocol": "tcp"})
+        db.add(raw)
+        db.flush()
+        nf = NormalizedFinding(raw_finding_id=raw.id, vulnerability_name=g.vulnerability_name, normalized_severity="high")
+        db.add(nf)
+        db.flush()
+        db.add(VulnerabilityGroupInstance(vulnerability_group_id=g.id, normalized_finding_id=nf.id, host_asset_id=h.id))
+        db.add(VulnHostState(group_key=g.group_key, host_asset_id=h.id, lob=g.lob, status="open"))
+    db.flush()
+
+
+def test_bulk_details_match_the_detail_endpoint_with_a_fixed_query_count(client, db, monkeypatch):
+    groups = []
+    for i in range(12):
+        g = _group(db, f"Bulk {i}", score=40 + i)
+        _with_findings(db, g, [_host(db, f"b{i}a", ip="10.9.0.1"), _host(db, f"b{i}b", ip="10.9.0.1")])
+        groups.append(g)
+    ids = [str(g.id) for g in groups]
+
+    statements = []
+    engine = db.get_bind().engine
+
+    def count(*_a, **_k):
+        statements.append(1)
+
+    def run(n):
+        statements.clear()
+        event.listen(engine, "before_cursor_execute", count)
+        try:
+            r = client.post("/api/vulnerabilities/details", json={"ids": ids[:n]})
+        finally:
+            event.remove(engine, "before_cursor_execute", count)
+        assert r.status_code == 200, r.text
+        return r.json()["items"], len(statements)
+
+    few, q_few = run(2)
+    items, q_all = run(12)
+    assert len(few) == 2 and q_all == q_few, (q_few, q_all)  # no per-row queries
+
+    # Request order, same payload as GET /{id} (hosts, occurrences, full breakdown), minus the evidence text.
+    assert [x["id"] for x in items] == ids
+    for item in items:
+        one = client.get(f"/api/vulnerabilities/{item['id']}").json()
+        assert {h["id"] for h in item["hosts"]} == {h["id"] for h in one["hosts"]} and len(item["hosts"]) == 2
+        strip = lambda occ: [{k: v for k, v in o.items() if k != "plugin_output"} for o in occ]  # noqa: E731
+        assert strip(item["occurrences"]) == strip(one["occurrences"]) and len(item["occurrences"]) == 2
+        assert all(o["plugin_output"] is None for o in item["occurrences"])
+        assert all(o["plugin_output"] == "evidence" for o in one["occurrences"])
+        assert item["details"]["description"] == one["details"]["description"]
+        assert item["score_breakdown"] == one["score_breakdown"]
+    # Two hosts sharing one IP stay two hosts.
+    assert len({o["host_id"] for o in items[0]["occurrences"]}) == 2
+    with_output = client.post("/api/vulnerabilities/details", json={"ids": ids[:1], "plugin_output": True}).json()
+    assert with_output["items"][0]["occurrences"][0]["plugin_output"] == "evidence"
+
+    # Unknown ids are skipped; more than 500 ids is refused.
+    r = client.post("/api/vulnerabilities/details", json={"ids": [str(uuid.uuid4()), ids[0]]})
+    assert [x["id"] for x in r.json()["items"]] == [ids[0]]
+    assert client.post("/api/vulnerabilities/details", json={"ids": [str(uuid.uuid4()) for _ in range(501)]}).status_code == 422
+
+    # A LOB-scoped user gets only their LOB's rows.
+    monkeypatch.delenv("AUTH_DISABLED", raising=False)
+    other = _group(db, "Other LOB", lob="IT")
+    db.add(User(email="core2@x.local", name="C", role="analyst", lob_scope=["Core"], password_hash=auth.hash_password(PW)))
+    db.flush()
+    scoped = _login(client, "core2@x.local")
+    got = client.post("/api/vulnerabilities/details", json={"ids": [str(other.id), ids[0]]}, headers=scoped).json()
+    assert [x["id"] for x in got["items"]] == [ids[0]]

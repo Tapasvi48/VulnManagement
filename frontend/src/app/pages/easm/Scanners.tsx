@@ -3,7 +3,9 @@ import { PageHeader, Modal, Field, ConfirmDialog, useToast, copyText, Progress }
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
 import { personName } from "../../data/core";
-import { useColl, nodesSlice, isRemote, easmFetch, loadRemote, logEa, easmBase, type ScannerNode } from "../../data/easm";
+import { nodesSlice, logEa, type ScannerNode } from "../../data/easm";
+import { isRemote, easmFetch, loadRemote, easmBase } from "../../live/easm";
+import { useColl } from "./store";
 import { EaFrame } from "./frame";
 import { agoShort, dateShort, EaMenu, CopyMenu, LobTag } from "./common";
 

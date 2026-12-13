@@ -86,6 +86,8 @@ export const vulns = {
   all: (f: UniqueVulnerabilityFilters & { breakdown?: "full" } = {}) => allPages((l, o) => vulns.list(f, l, o)),
   counts: (f: UniqueVulnerabilityFilters = {}) => get<VulnerabilityCounts>("/api/vulnerabilities/counts", { ...f }),
   detail: (id: string) => get<UniqueVulnerabilityDetail>(`/api/vulnerabilities/${id}`),
+  /** Up to 500 details in one request (hosts, occurrences, scanner text, full breakdown; no plugin output). Newer backends; older ones answer 404/405. */
+  details: (ids: string[]) => call<{ items: (UniqueVulnerabilityDetail & LiveRowExtras)[] }>("POST", "/api/vulnerabilities/details", { body: { ids }, timeoutSec: 120 }),
   /** `tags` replaces the analyst's own tags (system tags such as KEV are kept by the backend). */
   update: (id: string, patch: { solution_status?: string; assignee?: string | null; tags?: string[] }) => call<UniqueVulnerability & LiveRowExtras>("PATCH", `/api/vulnerabilities/${id}`, { body: patch }),
   bulk: (ids: string[], patch: { solution_status?: string; assignee?: string | null }) => call<BulkResult>("POST", "/api/vulnerabilities/bulk", { body: { ids, ...patch } }),

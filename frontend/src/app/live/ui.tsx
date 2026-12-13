@@ -81,7 +81,7 @@ const COVERAGE: [RegExp, Cover][] = [
   [/^\/remediation/, { local: "Remediation cases" }],
   [/^\/assets\/(sbom|smart-classes)/, { local: "This screen" }],
   [/^\/(assets|search)/, { live: ["assets", "vulns"], empty: { resource: "assets", title: "No assets yet.", body: "Hosts appear here once a scan is imported." } }],
-  [/^\/lobs/, { live: ["lobs", "assets", "vulns", "dashboard"] }],
+  [/^\/lobs/, { live: ["lobs", "assets", "vulns", "tickets", "dashboard"] }],
   [/^\/configure\/risk/, { live: ["scoring", "controls"] }],
   [/^\/configure\/jira/, { live: ["jira"] }],
   [/^\/configure\/users/, { live: ["users"] }],

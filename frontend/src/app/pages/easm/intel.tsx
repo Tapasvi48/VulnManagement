@@ -1,143 +1,19 @@
 import { useMemo, useState } from "react";
-import { useSearchParams, useNavigate } from "react-router-dom";
-import { PageHeader, Tabs, DataTable, SearchInput, Modal, Field, Seg, useToast, type Column } from "../../ui/kit";
+import { useSearchParams } from "react-router-dom";
+import { DataTable, SearchInput, Modal, Field, Seg, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { LOBS_SEED } from "../../data/core";
 import {
-  useColl, dnsSlice, candidatesSlice, identitiesSlice, leakedSlice, reconSlice, subdomainsSlice, asnPrefixes, isRemote, easmFetch, logEa, daysLeft, targetsSlice, scopeOverlap,
-  type EaDomain, type EaSubdomain, type EaDns, type EaTakeover, type AttributionCandidate, type EaIdentity, type LeakedCred, type ReconEvent, type Attribution,
+  dnsSlice, candidatesSlice, leakedSlice, asnPrefixes, logEa, targetsSlice, scopeOverlap,
+  type EaDns, type AttributionCandidate, type EaIdentity, type LeakedCred, type ReconEvent,
 } from "../../data/easm";
-import { EaFrame } from "./frame";
-import { Sev, Cell, ESelect, EaMenu, CopyMenu, ChipX, LobTag, agoShort, dateShort, fmtN, Brand, vendorOf } from "./common";
-import { setTakeoverState, decideCandidate, addTarget } from "./actions";
-
-type Tab = "domains" | "subdomains" | "dns" | "takeover" | "attribution" | "recon" | "identities" | "asn";
-const ATTR_TONE: Record<Attribution, string> = { owned: "live", "third-party": "info", "out-of-scope": "", unverified: "demo" };
-const AttrPill = ({ a }: { a: Attribution }) => <span className={`ea-pill ${ATTR_TONE[a]}`}>{a.replace("-", " ")}</span>;
-
-export function DomainsPage() {
-  const [sp, setSp] = useSearchParams();
-  const tab = (sp.get("tab") as Tab) || "domains";
-  const domains = useColl("domains").rows;
-  const subs = useColl("subdomains").rows;
-  const takeovers = useColl("takeovers").rows;
-  const dns = dnsSlice.use();
-  const cands = candidatesSlice.use();
-  const recon = reconSlice.use();
-  const ids = identitiesSlice.use();
-  const leaked = leakedSlice.use();
-  return (
-    <EaFrame wide>
-      <PageHeader title="Domains & attribution" crumbs={[{ label: "External ASM", to: "/easm" }]} />
-      <Tabs value={tab} onChange={(t) => setSp(t === "domains" ? {} : { tab: t })} tabs={[
-        { value: "domains", label: "Domains", count: domains.length },
-        { value: "subdomains", label: "Sub-domains", count: subs.length },
-        { value: "dns", label: "DNS records", count: dns.length },
-        { value: "takeover", label: "Takeover risk", count: takeovers.filter((t) => t.state === "open").length },
-        { value: "attribution", label: "Attribution review", count: cands.filter((c) => c.status === "pending").length },
-        { value: "recon", label: "Recon intelligence", count: recon.length },
-        { value: "identities", label: "Identities & leaks", count: ids.length + leaked.length },
-        { value: "asn", label: "ASN & whois" },
-      ]} />
-      {tab === "domains" && <DomainsTab />}
-      {tab === "subdomains" && <SubdomainsTab />}
-      {tab === "dns" && <DnsTab />}
-      {tab === "takeover" && <TakeoverTab />}
-      {tab === "attribution" && <AttributionTab />}
-      {tab === "recon" && <ReconTab />}
-      {tab === "identities" && <IdentitiesTab />}
-      {tab === "asn" && <AsnTab />}
-    </EaFrame>
-  );
-}
-
-/* ---------------------------------------------------------------- domains */
-function DomainsTab() {
-  const toast = useToast();
-  const nav = useNavigate();
-  const dC = useColl("domains");
-  const subs = useColl("subdomains").rows;
-  const takeovers = useColl("takeovers").rows;
-  const [q, setQ] = useState("");
-  const [who, setWho] = useState<{ d: EaDomain; text: string } | null>(null);
-  const rows = dC.rows.filter((d) => !q || `${d.domain} ${d.registrar}`.toLowerCase().includes(q.toLowerCase()));
-  const whois = async (d: EaDomain) => {
-    if (isRemote()) { const r = await easmFetch<unknown>(`/whois?domain=${encodeURIComponent(d.domain)}`); if (!r.ok) return toast(r.error ?? "Lookup failed", "alert"); return setWho({ d, text: typeof r.data === "string" ? r.data : JSON.stringify(r.data, null, 2) }); }
-    setWho({ d, text: [`Domain Name: ${d.domain.toUpperCase()}`, `Registrar: ${d.registrar}`, `Creation Date: ${d.created.slice(0, 10)}`, `Registry Expiry Date: ${d.expires.slice(0, 10)}`, ...d.status.map((s) => `Domain Status: ${s}`), ...d.nameservers.map((n) => `Name Server: ${n.toUpperCase()}`), `DNSSEC: ${d.dnssec ? "signedDelegation" : "unsigned"}`, "", "(RDAP response — demo sample)"].join("\n") });
-  };
-  const cols: Column<EaDomain>[] = [
-    { key: "d", header: "Domain", sort: (d) => d.domain, render: (d) => <Cell sub={d.targetId ? "seed" : "discovered"} mono>{d.domain}</Cell>, width: 240 },
-    { key: "reg", header: "Registrar", sort: (d) => d.registrar, render: (d) => <Cell>{d.registrar}</Cell> },
-    { key: "exp", header: "Expires", sort: (d) => d.expires, render: (d) => { const n = daysLeft(d.expires); return <span className="row" style={{ gap: 6 }}><span className="small">{dateShort(d.expires)}</span><span className={`ea-pill ${n < 0 ? "bad" : n <= 30 ? "demo" : ""}`}>{n < 0 ? `expired ${-n}d` : `${n}d`}</span></span>; } },
-    { key: "ns", header: "Name servers", render: (d) => <Cell title={d.nameservers.join(", ")} mono>{d.nameservers.join(", ") || "—"}</Cell>, width: 220 },
-    { key: "sec", header: "DNSSEC", sort: (d) => Number(d.dnssec), render: (d) => <span className={`ea-pill ${d.dnssec ? "live" : "demo"}`}>{d.dnssec ? "signed" : "unsigned"}</span> },
-    { key: "subs", header: "Sub-domains", align: "right", sort: (d) => subs.filter((s) => s.domainId === d.id).length, render: (d) => <span className="mono">{subs.filter((s) => s.domainId === d.id || s.host.endsWith("." + d.domain)).length}</span> },
-    { key: "to", header: "Takeover", align: "right", render: (d) => { const n = takeovers.filter((t) => t.state === "open" && t.host.endsWith("." + d.domain)).length; return n ? <span className="ea-pill bad">{n}</span> : <span className="faint">0</span>; } },
-    { key: "lob", header: "LOB", sort: (d) => d.lob, render: (d) => <LobTag id={d.lob || undefined} /> },
-    { key: "act", header: "", width: 44, render: (d) => <EaMenu items={[
-      { label: "Whois / RDAP", icon: "search", onClick: () => void whois(d) },
-      { label: "Show sub-domains", icon: "globe", onClick: () => nav(`/easm/domains?tab=subdomains&q=${encodeURIComponent(d.domain)}`) },
-      { label: "Show DNS records", icon: "list", onClick: () => nav(`/easm/domains?tab=dns&q=${encodeURIComponent(d.domain)}`) },
-    ]} /> },
-  ];
-  const expiring = dC.rows.filter((d) => daysLeft(d.expires) <= 30);
-  return (
-    <>
-      {expiring.length > 0 && <div className="callout warn"><Icon name="alert" size={18} style={{ marginTop: 2 }} /><div className="small" style={{ color: "var(--ink-2)" }}><b>{expiring.length} domain{expiring.length === 1 ? "" : "s"} expired or expiring within 30 days:</b> {expiring.map((d) => d.domain).join(", ")}. A lapsed brand domain can be re-registered by anyone and used for phishing or to receive your mail.</div></div>}
-      <div className="ea-filters"><SearchInput value={q} onChange={setQ} placeholder="Domain or registrar" />{dC.error && <span className="ea-pill bad" title={dC.error}>Load failed</span>}<span className="spacer" />
-        <CopyMenu what="domains" rows={() => rows.map((d) => ({ domain: d.domain, registrar: d.registrar, created: d.created, expires: d.expires, nameservers: d.nameservers.join(" "), dnssec: d.dnssec }))} /></div>
-      <DataTable rows={rows} columns={cols} rowKey={(d) => d.id} onRowClick={(d) => void whois(d)} initialSort={{ key: "exp", dir: "asc" }} />
-      {who && <Modal open onClose={() => setWho(null)} title={`Whois · ${who.d.domain}`} size="wide"><pre className="ea-pre" style={{ maxHeight: 460 }}>{who.text}</pre></Modal>}
-    </>
-  );
-}
-
-/* ---------------------------------------------------------------- sub-domains */
-function SubdomainsTab() {
-  const toast = useToast();
-  const [sp] = useSearchParams();
-  const sC = useColl("subdomains");
-  const domains = useColl("domains").rows;
-  const [q, setQ] = useState(sp.get("q") ?? "");
-  const [attr, setAttr] = useState("");
-  const [fresh, setFresh] = useState(false);
-  const [live, setLive] = useState("");
-  const dmap = new Map(domains.map((d) => [d.id, d.domain]));
-  const rows = sC.rows.filter((s) => (!q || `${s.host} ${s.ips.join(" ")} ${s.cname ?? ""}`.toLowerCase().includes(q.toLowerCase())) && (!attr || s.attribution === attr)
-    && (!fresh || Date.now() - new Date(s.firstSeen).getTime() < 7 * 864e5) && (!live || (live === "live" ? s.live : !s.live)));
-  const setA = async (s: EaSubdomain, a: Attribution) => {
-    if (isRemote()) { const r = await easmFetch("/attribution", { method: "POST", body: { host: s.host, attribution: a } }); if (!r.ok) return toast(r.error ?? "Failed", "alert"); }
-    else subdomainsSlice.set((l) => l.map((x) => (x.id === s.id ? { ...x, attribution: a } : x)));
-    logEa("Set attribution", `${s.host} → ${a}`); toast(`${s.host} marked ${a.replace("-", " ")}`, "check");
-  };
-  const cols: Column<EaSubdomain>[] = [
-    { key: "h", header: "Sub-domain", sort: (s) => s.host, render: (s) => <Cell mono sub={dmap.get(s.domainId)}>{s.host}</Cell>, width: 280 },
-    { key: "ip", header: "Resolves to", render: (s) => s.cname ? <Cell mono title={`CNAME ${s.cname}`} sub="CNAME">{s.cname}</Cell> : <Cell mono>{s.ips.join(", ") || "—"}</Cell>, width: 220 },
-    { key: "src", header: "Sources", render: (s) => <span className="ea-chips">{s.source.map((x) => <span key={x} className="tag">{x}</span>)}</span> },
-    { key: "live", header: "Live", sort: (s) => Number(s.live), render: (s) => <span className={`ea-pill ${s.live ? "live" : ""}`}>{s.live ? "live" : "no answer"}</span> },
-    { key: "attr", header: "Attribution", sort: (s) => s.attribution, render: (s) => <AttrPill a={s.attribution} /> },
-    { key: "first", header: "First seen", sort: (s) => s.firstSeen, render: (s) => <span className="row" style={{ gap: 6 }}><span className="small">{agoShort(s.firstSeen)}</span>{Date.now() - new Date(s.firstSeen).getTime() < 7 * 864e5 && <span className="ea-pill info">new</span>}</span> },
-    { key: "act", header: "", width: 44, render: (s) => <EaMenu items={(["owned", "third-party", "out-of-scope", "unverified"] as Attribution[]).map((a) => ({ label: `Mark ${a.replace("-", " ")}`, icon: s.attribution === a ? "check" : "dot", onClick: () => void setA(s, a) }))} /> },
-  ];
-  return (
-    <>
-      <div className="ea-filters">
-        <SearchInput value={q} onChange={setQ} placeholder="Host, IP or CNAME" />
-        <ESelect value={attr} onChange={setAttr} placeholder="Any attribution" options={["owned", "third-party", "out-of-scope", "unverified"]} />
-        <ESelect value={live} onChange={setLive} placeholder="Live + dead" options={[{ value: "live", label: "Live only" }, { value: "dead", label: "Not answering" }]} />
-        <label className="row small" style={{ gap: 6 }}><input type="checkbox" className="checkbox" checked={fresh} onChange={(e) => setFresh(e.target.checked)} />Newly added (7 days)</label>
-        {(q || attr || fresh || live) && <ChipX label="Clear" onClear={() => { setQ(""); setAttr(""); setFresh(false); setLive(""); }} />}
-        {sC.error && <span className="ea-pill bad" title={sC.error}>Load failed</span>}
-        <span className="spacer" /><span className="small muted">{fmtN(rows.length)} shown</span>
-        <CopyMenu what="sub-domains" rows={() => rows.map((s) => ({ host: s.host, ips: s.ips.join(" "), cname: s.cname ?? "", sources: s.source.join(" "), live: s.live, attribution: s.attribution, first_seen: s.firstSeen }))} />
-      </div>
-      <DataTable rows={rows} columns={cols} rowKey={(s) => s.id} initialSort={{ key: "first", dir: "desc" }} />
-    </>
-  );
-}
+import { isRemote, easmFetch } from "../../live/easm";
+import { useColl } from "./store";
+import { Cell, ESelect, CopyMenu, LobTag, agoShort, fmtN, Brand, vendorOf } from "./common";
+import { decideCandidate, addTarget } from "./actions";
 
 /* ---------------------------------------------------------------- DNS */
-function DnsTab() {
+export function DnsTab() {
   const [sp] = useSearchParams();
   const dns = dnsSlice.use();
   const [q, setQ] = useState(sp.get("q") ?? "");
@@ -179,53 +55,10 @@ function DnsTab() {
   );
 }
 
-/* ---------------------------------------------------------------- takeover */
-function TakeoverTab() {
-  const toast = useToast();
-  const tC = useColl("takeovers");
-  const [state, setState] = useState("open");
-  const [ev, setEv] = useState<EaTakeover | null>(null);
-  const rows = tC.rows.filter((t) => !state || t.state === state);
-  const set = async (t: EaTakeover, s: EaTakeover["state"]) => { const r = await setTakeoverState(t.id, s); toast(r.message, r.ok ? "check" : "alert"); };
-  const cols: Column<EaTakeover>[] = [
-    { key: "sev", header: "Severity", sort: (t) => t.severity, render: (t) => <Sev s={t.severity} /> },
-    { key: "h", header: "Sub-domain", sort: (t) => t.host, render: (t) => <Cell mono sub={<span className="mono">→ {t.cname}</span>} title={`${t.host} → ${t.cname}`}>{t.host}</Cell>, width: 330 },
-    { key: "svc", header: "Service", sort: (t) => t.service, render: (t) => <Brand name={vendorOf(t.service) ?? t.service}>{t.service}</Brand> },
-    { key: "fp", header: "Fingerprint", sort: (t) => t.fingerprint, render: (t) => <span className={`ea-pill ${t.fingerprint === "confirmed" ? "bad" : t.fingerprint === "likely" ? "demo" : ""}`}>{t.fingerprint}</span> },
-    { key: "conf", header: "Confidence", render: (t) => <span className="small">{t.confidence}</span> },
-    { key: "st", header: "State", sort: (t) => t.state, render: (t) => <span className={`ea-pill ${t.state === "open" ? "bad" : t.state === "resolved" ? "live" : ""}`}>{t.state}</span> },
-    { key: "seen", header: "First seen", sort: (t) => t.firstSeen, render: (t) => <span className="small">{agoShort(t.firstSeen)}</span> },
-    { key: "act", header: "", width: 44, render: (t) => <EaMenu items={[
-      { label: "Show evidence", icon: "terminal", onClick: () => setEv(t) },
-      { sep: true, label: "" },
-      { label: "Acknowledge", icon: "eye", onClick: () => void set(t, "acknowledged"), disabled: t.state === "acknowledged" },
-      { label: "Mark resolved", icon: "checkCircle", onClick: () => void set(t, "resolved"), disabled: t.state === "resolved" },
-      { label: "Ignore", icon: "x", onClick: () => void set(t, "ignored"), disabled: t.state === "ignored" },
-      { label: "Reopen", icon: "reset", onClick: () => void set(t, "open"), disabled: t.state === "open" },
-    ]} /> },
-  ];
-  return (
-    <>
-      <div className="callout info"><Icon name="link" size={18} style={{ marginTop: 2 }} /><div className="small" style={{ color: "var(--ink-2)" }}>A dangling CNAME points at a third-party resource (cloud app, bucket, pages site) that no longer exists. Whoever claims that resource serves content on your sub-domain — with your cookies' scope and your brand. Remove the record or re-claim the resource.</div></div>
-      <div className="ea-filters">
-        <Seg size="sm" value={state || "all"} onChange={(v) => setState(v === "all" ? "" : v)} options={["open", "acknowledged", "resolved", "ignored", "all"].map((s) => ({ value: s, label: s === "all" ? "All" : s[0].toUpperCase() + s.slice(1) }))} />
-        {tC.error && <span className="ea-pill bad" title={tC.error}>Load failed</span>}
-        <span className="spacer" /><CopyMenu what="takeover candidates" rows={() => rows.map((t) => ({ host: t.host, cname: t.cname, service: t.service, fingerprint: t.fingerprint, severity: t.severity, state: t.state, evidence: t.evidence }))} />
-      </div>
-      <DataTable rows={rows} columns={cols} rowKey={(t) => t.id} onRowClick={setEv} initialSort={{ key: "sev", dir: "desc" }} empty={<div className="ea-empty-sm">No takeover candidates in this state.</div>} />
-      {ev && <Modal open onClose={() => setEv(null)} title={`Takeover evidence · ${ev.host}`} footer={<><div className="spacer" /><button className="btn" onClick={() => setEv(null)}>Close</button>{ev.state !== "resolved" && <button className="btn primary" onClick={() => { void set(ev, "resolved"); setEv(null); }}>Mark resolved</button>}</>}>
-        <div className="row wrap" style={{ gap: 8 }}><Sev s={ev.severity} /><span className="tag">{ev.service}</span><span className="ea-pill">{ev.fingerprint} · {ev.confidence} confidence</span></div>
-        <pre className="ea-pre">{`${ev.host}.  CNAME  ${ev.cname}.\n\n${ev.evidence}`}</pre>
-        <div className="small muted">Fix: delete the CNAME for {ev.host}, or create the {ev.service} resource named in it so nobody else can.</div>
-      </Modal>}
-    </>
-  );
-}
-
 /* ---------------------------------------------------------------- attribution review */
-function AttributionTab() {
+export function AttributionTab() {
   const toast = useToast();
-  const cands = candidatesSlice.use();
+  const cands = useColl("candidates").rows;
   const [st, setSt] = useState<"pending" | "accepted" | "rejected" | "all">("pending");
   const rows = cands.filter((c) => st === "all" || c.status === st).sort((a, b) => b.confidence - a.confidence);
   const decide = async (c: AttributionCandidate, s: "accepted" | "rejected") => {
@@ -269,8 +102,8 @@ const RECON_LABEL: Record<ReconEvent["type"], { l: string; icon: string }> = {
   CODE_REPOSITORY: { l: "Code repositories", icon: "git" }, STORAGE_BUCKET: { l: "Storage buckets", icon: "database" }, SOCIAL: { l: "Social profiles", icon: "users" },
   MOBILE_APP: { l: "Mobile apps", icon: "phone" }, AZURE_TENANT: { l: "Cloud tenants", icon: "cloud" }, EMAIL_ADDRESS: { l: "E-mail addresses", icon: "mail" }, DNS_NAME_SISTER: { l: "Sister domains", icon: "globe" },
 };
-function ReconTab() {
-  const recon = reconSlice.use();
+export function ReconTab() {
+  const recon = useColl("recon").rows;
   const groups = useMemo(() => [...recon.reduce((m, r) => m.set(r.type, [...(m.get(r.type) ?? []), r]), new Map<ReconEvent["type"], ReconEvent[]>())], [recon]);
   return (
     <>
@@ -295,10 +128,10 @@ function ReconTab() {
 }
 
 /* ---------------------------------------------------------------- identities + leaked credentials */
-function IdentitiesTab() {
+export function IdentitiesTab() {
   const toast = useToast();
-  const ids = identitiesSlice.use();
-  const leaked = leakedSlice.use();
+  const ids = useColl("identities").rows;
+  const leaked = useColl("leaked").rows;
   const [q, setQ] = useState("");
   const [imp, setImp] = useState(false);
   const leakedSet = new Set(leaked.map((l) => l.account.toLowerCase()));
@@ -328,7 +161,7 @@ function IdentitiesTab() {
     </>
   );
 }
-function LeakImport({ onClose, onDone }: { onClose: () => void; onDone: (n: number) => void }) {
+export function LeakImport({ onClose, onDone }: { onClose: () => void; onDone: (n: number) => void }) {
   const [text, setText] = useState("");
   const [source, setSource] = useState("");
   const [err, setErr] = useState("");
@@ -355,10 +188,11 @@ function LeakImport({ onClose, onDone }: { onClose: () => void; onDone: (n: numb
 }
 
 /* ---------------------------------------------------------------- ASN & whois */
-function AsnTab() {
+export function AsnTab() {
   const toast = useToast();
-  const targets = targetsSlice.use();
-  const [asn, setAsn] = useState("AS64500");
+  const targets = useColl("targets").rows;
+  const [sp] = useSearchParams();
+  const [asn, setAsn] = useState(sp.get("asn") ?? "AS64500");
   const [lob, setLob] = useState("lob-core");
   const [res, setRes] = useState<{ asn: string; holder: string; prefixes: { cidr: string; addresses: number }[] } | null>(null);
   const [pick, setPick] = useState<string[]>([]);

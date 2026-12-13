@@ -2,10 +2,13 @@ import { useMemo, useState } from "react";
 import { PageHeader, SearchInput, ConfirmDialog, useToast, Seg } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { personName } from "../../data/core";
-import { useColl, baselineSlice, changesSlice, isRemote, easmFetch, loadRemote, SEV_RANK, type EaChange, type ChangeKind } from "../../data/easm";
+import { baselineSlice, changesSlice, SEV_RANK, type EaChange, type ChangeKind } from "../../data/easm";
+import { isRemote, easmFetch, loadRemote } from "../../live/easm";
+import { useColl } from "./store";
 import { EaFrame } from "./frame";
 import { Sev, ESelect, CopyMenu, ChipX, agoShort, dateShort, dateTime, openHost, BarList, SEV_COLOR, fmtN } from "./common";
 import { acceptBaseline } from "./actions";
+import { SeriesChart } from "../insights/widgets";
 
 export const KIND: Record<ChangeKind, { label: string; icon: string; tone: string }> = {
   new_port: { label: "New open port", icon: "plus", tone: "var(--high)" },
@@ -47,11 +50,12 @@ export function ChangesPage() {
     toast(`${ids.length} change(s) ${v ? "marked reviewed" : "reopened"}`, "check");
   };
   return (
-    <EaFrame>
+    <EaFrame wide>
       <PageHeader title="Changes" crumbs={[{ label: "External ASM", to: "/easm" }]} actions={<>
         <CopyMenu what="changes" rows={() => rows.map((c) => ({ at: c.at, kind: c.kind, severity: c.severity, ip: c.ip, port: c.port ?? "", hostname: hmap.get(c.hostId ?? "")?.hostname ?? "", detail: c.detail, before: c.before ?? "", after: c.after ?? "", reviewed: c.acknowledged }))} />
         <button className="btn primary" onClick={() => setConfirm(true)}><Icon name="checkCircle" size={15} />Accept as baseline</button>
       </>} />
+      <DriftStrip changes={changes} days={Number(win) || 30} onKind={setKind} />
       <div className="ea-grid-2-1">
         <div className="col" style={{ gap: 12, minWidth: 0 }}>
           <div className="ea-filters">
@@ -107,5 +111,43 @@ export function ChangesPage() {
         body={`Every open port, service and finding seen now becomes known-good and ${unacked} unreviewed change(s) are marked reviewed. Future scans only report differences from this point. Findings stay open — accepting the baseline does not accept their risk.`}
         onConfirm={async () => { const r = await acceptBaseline(); toast(r.message, r.ok ? "check" : "alert"); }} />
     </EaFrame>
+  );
+}
+
+const ADDED: ChangeKind[] = ["new_port", "new_host", "new_vuln", "new_subdomain", "new_cert"];
+const REMOVED: ChangeKind[] = ["closed_port", "host_down", "fixed_vuln"];
+/** Drift per day (added / removed / changed) and the net difference over the window. */
+function DriftStrip({ changes, days, onKind }: { changes: EaChange[]; days: number; onKind: (k: string) => void }) {
+  const span = Math.min(Math.max(days, 7), 90);
+  const data = useMemo(() => {
+    const out: Record<string, string | number>[] = [];
+    const m = new Map<string, { a: number; r: number; c: number }>();
+    for (const c of changes) { const d = c.at.slice(0, 10); const e = m.get(d) ?? { a: 0, r: 0, c: 0 }; if (ADDED.includes(c.kind)) e.a++; else if (REMOVED.includes(c.kind)) e.r++; else e.c++; m.set(d, e); }
+    for (let i = span - 1; i >= 0; i--) { const d = new Date(Date.now() - i * 864e5).toISOString().slice(0, 10); const e = m.get(d) ?? { a: 0, r: 0, c: 0 }; out.push({ d: d.slice(5), added: e.a, removed: e.r, changed: e.c }); }
+    return out;
+  }, [changes, span]);
+  const since = Date.now() - span * 864e5;
+  const win = changes.filter((c) => new Date(c.at).getTime() >= since);
+  const n = (k: ChangeKind) => win.filter((c) => c.kind === k).length;
+  const tiles: { k: ChangeKind; l: string; v: string; tone: string }[] = [
+    { k: "new_host", l: "Hosts", v: `+${n("new_host")} / −${n("host_down")}`, tone: "var(--info)" },
+    { k: "new_port", l: "Open ports", v: `+${n("new_port")} / −${n("closed_port")}`, tone: "var(--high)" },
+    { k: "new_vuln", l: "Findings", v: `+${n("new_vuln")} / −${n("fixed_vuln")}`, tone: "var(--crit)" },
+    { k: "service_change", l: "Version changes", v: String(n("service_change")), tone: "var(--med)" },
+    { k: "new_subdomain", l: "New names & certs", v: String(n("new_subdomain") + n("new_cert")), tone: "var(--info)" },
+  ];
+  return (
+    <div className="card"><div className="card-body ea-drift">
+      <div className="ea-drift-tiles">{tiles.map((t) => (
+        <button key={t.k} className="ea-drift-tile" onClick={() => onKind(t.k)} title={`Show ${t.l.toLowerCase()} changes`}>
+          <span className="v" style={{ color: t.tone }}>{t.v}</span><span className="l">{t.l}</span>
+        </button>
+      ))}<span className="xs muted">Net difference, last {span} days</span></div>
+      <div className="minw0" style={{ flex: 1 }}>
+        <SeriesChart data={data} xKey="d" stacked height={150} series={[
+          { key: "added", label: "Added", color: "var(--high)", as: "bar" }, { key: "removed", label: "Removed / fixed", color: "var(--low)", as: "bar" }, { key: "changed", label: "Changed", color: "var(--med)", as: "bar" },
+        ]} />
+      </div>
+    </div></div>
   );
 }

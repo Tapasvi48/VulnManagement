@@ -1,17 +1,20 @@
-import { useMemo, useState } from "react";
-import { PageHeader, DataTable, Modal, Field, Toggle, SearchInput, ConfirmDialog, useToast, Seg, type Column } from "../../ui/kit";
+import { useEffect, useMemo, useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { DataTable, Modal, Field, Toggle, SearchInput, ConfirmDialog, useToast, Seg, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { PEOPLE, LOBS_SEED, personName } from "../../data/core";
-import { useColl, parseScope, scopeOverlap, SCHEDULES, scheduleLabel, lobName, settingsSlice, type EaTarget, type ScanMode, type ScanProfile } from "../../data/easm";
-import { EaFrame } from "./frame";
-import { Cell, LobTag, EaMenu, CopyMenu, ESelect, agoShort, fmtN, ChipX } from "./common";
+import { parseScope, scopeOverlap, SCHEDULES, scheduleLabel, lobName, settingsSlice, type EaTarget, type ScanMode, type ScanProfile } from "../../data/easm";
+import { useColl, emptyNote } from "./store";
+import { Cell, LobTag, EaMenu, CopyMenu, ESelect, agoShort, fmtN, ChipX, cap } from "./common";
+import { RemarkModal } from "./drawers";
 import { addTarget, editTarget, deleteTarget, startScan, type TargetInput } from "./actions";
 
 const KIND_LABEL: Record<string, string> = { cidr: "CIDR", range: "Range", ip: "IP", host: "Host", domain: "Domain", asn: "ASN" };
 const blank = (): TargetInput => ({ label: "", value: "", owner: "tapasvi@telecomsec.io", lob: "lob-it", tags: [], scheduleMinutes: 10080, maxIps: 1024, profile: "standard", surface: "external", scannerId: "", note: "", autoscan: true });
 
-export function ScopePage() {
+export function SeedsTab() {
   const toast = useToast();
+  const [sp] = useSearchParams();
   const targets = useColl("targets");
   const hosts = useColl("hosts").rows;
   const ports = useColl("ports").rows;
@@ -19,9 +22,12 @@ export function ScopePage() {
   const [q, setQ] = useState("");
   const [lob, setLob] = useState("");
   const [surface, setSurface] = useState("");
-  const [edit, setEdit] = useState<EaTarget | "new" | null>(null);
+  const [edit, setEdit] = useState<EaTarget | "new" | null>(sp.get("new") === "1" ? "new" : null);
+  const focusSeed = sp.get("seed");
+  useEffect(() => { const t = focusSeed ? targets.rows.find((x) => x.id === focusSeed) : undefined; if (t) setEdit(t); }, [focusSeed, targets.rows.length]); // eslint-disable-line react-hooks/exhaustive-deps
   const [scanFor, setScanFor] = useState<EaTarget | "all" | null>(null);
   const [del, setDel] = useState<EaTarget | null>(null);
+  const [block, setBlock] = useState<EaTarget | null>(null);
   const stats = useMemo(() => {
     const m = new Map<string, { up: number; ports: number }>();
     for (const t of targets.rows) {
@@ -34,6 +40,8 @@ export function ScopePage() {
   const rows = targets.rows.filter((t) => (!q || `${t.label} ${t.value} ${t.owner} ${t.tags.join(" ")}`.toLowerCase().includes(q.toLowerCase())) && (!lob || t.lob === lob) && (!surface || t.surface === surface));
   const cols: Column<EaTarget>[] = [
     { key: "label", header: "Seed", sort: (t) => t.label, render: (t) => <Cell sub={<span className="mono">{t.value}</span>} title={`${t.label} — ${t.value}`}>{t.label}{t.expandedFrom && <span className="faint small"> · {t.expandedFrom}</span>}</Cell>, width: 260 },
+    { key: "st", header: "Status", sort: (t) => t.status ?? "allowed", render: (t) => (t.status === "blocked" ? <span className="ea-pill bad" title={t.blockReason}>Blocked</span> : <span className="ea-pill live">Allowed</span>) },
+    { key: "src", header: "Source", sort: (t) => t.source ?? "manual", render: (t) => <span className="small muted">{cap(t.source ?? "manual")}</span> },
     { key: "kind", header: "Type", sort: (t) => t.kind, render: (t) => <span className="tag">{KIND_LABEL[t.kind]}</span> },
     { key: "surface", header: "Surface", sort: (t) => t.surface, render: (t) => <span className={`ea-pill ${t.surface === "internal" ? "violet" : "info"}`}>{t.surface}</span> },
     { key: "size", header: "Addresses", align: "right", sort: (t) => t.scopeSize, render: (t) => <span className="mono small">{t.kind === "host" || t.kind === "domain" ? "name" : fmtN(t.scopeSize)}</span> },
@@ -48,18 +56,16 @@ export function ScopePage() {
       { label: "Scan now…", icon: "play", onClick: () => setScanFor(t), disabled: !t.enabled },
       { label: "Edit seed", icon: "pencil", onClick: () => setEdit(t) },
       { label: t.enabled ? "Pause" : "Enable", icon: t.enabled ? "pinOff" : "check", onClick: async () => { const r = await editTarget(t.id, { enabled: !t.enabled }); toast(r.message); } },
+      t.status === "blocked"
+        ? { label: "Allow scanning", icon: "check", onClick: async () => { const r = await editTarget(t.id, { status: "allowed", blockReason: undefined }); toast(r.ok ? `${t.label} allowed` : r.message, r.ok ? "check" : "alert"); } }
+        : { label: "Block (never scan)…", icon: "x", onClick: () => setBlock(t) },
       { sep: true, label: "" },
       { label: "Delete seed and results", icon: "trash", danger: true, onClick: () => setDel(t) },
     ]} /> },
   ];
   const totals = { seeds: targets.rows.length, addrs: targets.rows.filter((t) => t.kind !== "host" && t.kind !== "domain").reduce((s, t) => s + Math.min(t.scopeSize, t.maxIps), 0), names: targets.rows.filter((t) => t.kind === "host" || t.kind === "domain").length };
   return (
-    <EaFrame>
-      <PageHeader title="Scope & targets" crumbs={[{ label: "External ASM", to: "/easm" }]} actions={<>
-        <CopyMenu what="seeds" rows={() => rows.map((t) => ({ label: t.label, value: t.value, kind: t.kind, surface: t.surface, lob: lobName(t.lob), owner: t.owner, schedule: scheduleLabel(t.scheduleMinutes), profile: t.profile, max_ips: t.maxIps, enabled: t.enabled, tags: t.tags.join(" "), last_scan: t.lastScanAt ?? "" }))} />
-        <button className="btn" onClick={() => setScanFor("all")}><Icon name="play" size={15} />Scan all</button>
-        <button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} />Add seed</button>
-      </>} />
+    <>
       <div className="callout info"><Icon name="info" size={18} style={{ marginTop: 2 }} /><div className="small" style={{ color: "var(--ink-2)" }}>
         Nothing is touched unless it is a seed here. {fmtN(totals.seeds)} seeds cover {fmtN(totals.addrs)} addresses (capped per seed) and {totals.names} names. Internal seeds only overlap-check within their LOB, because lines of business reuse private ranges; hosts found by them stay separate per LOB.
       </div></div>
@@ -70,14 +76,20 @@ export function ScopePage() {
         {(q || lob || surface) && <ChipX label="Clear filters" onClear={() => { setQ(""); setLob(""); setSurface(""); }} />}
         {targets.loading && <span className="small muted">Loading…</span>}
         {targets.error && <span className="ea-pill bad" title={targets.error}>Load failed</span>}
+        <span className="spacer" />
+        <CopyMenu what="seeds" rows={() => rows.map((t) => ({ label: t.label, value: t.value, kind: t.kind, surface: t.surface, lob: lobName(t.lob), owner: t.owner, schedule: scheduleLabel(t.scheduleMinutes), profile: t.profile, max_ips: t.maxIps, enabled: t.enabled, tags: t.tags.join(" "), last_scan: t.lastScanAt ?? "" }))} />
+        <button className="btn sm" onClick={() => setScanFor("all")}><Icon name="play" size={14} />Scan all</button>
+        <button className="btn sm primary" onClick={() => setEdit("new")}><Icon name="plus" size={14} />Add seed</button>
       </div>
-      <DataTable rows={rows} columns={cols} rowKey={(t) => t.id} onRowClick={(t) => setEdit(t)} initialSort={{ key: "label", dir: "asc" }} />
+      <DataTable rows={rows} columns={cols} rowKey={(t) => t.id} onRowClick={(t) => setEdit(t)} initialSort={{ key: "label", dir: "asc" }} empty={<div className="ea-empty-sm">{targets.rows.length ? "No seed matches these filters." : emptyNote(targets, "No seeds yet. Add a domain, range, ASN or host with Add seed.")}</div>} />
       {edit && <SeedModal target={edit === "new" ? null : edit} onClose={() => setEdit(null)} />}
       {scanFor && <ScanModal target={scanFor === "all" ? null : scanFor} onClose={() => setScanFor(null)} />}
+      {block && <RemarkModal title={`Block ${block.label}`} label="Why must this seed never be scanned? (shared hosting, partner network, legal hold…)" onClose={() => setBlock(null)}
+        onSubmit={async (r) => { const o = await editTarget(block.id, { status: "blocked", blockReason: r, enabled: false }); toast(o.ok ? `${block.label} blocked — the scanner will not send it packets` : o.message, o.ok ? "check" : "alert"); }} />}
       <ConfirmDialog open={!!del} title="Delete seed?" danger confirmLabel="Delete seed and results" onClose={() => setDel(null)}
         body={<>Deletes <b>{del?.label}</b> ({del?.value}) and every host, port, web service and finding only it discovered. Alerts and history stay. This cannot be undone.</>}
         onConfirm={async () => { if (!del) return; const r = await deleteTarget(del.id); toast(r.message, r.ok ? "trash" : "alert"); }} />
-    </EaFrame>
+    </>
   );
 }
 

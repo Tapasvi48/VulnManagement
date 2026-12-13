@@ -1,45 +1,49 @@
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { PageHeader, DataTable, Drawer, Tabs, Field, ConfirmDialog, SearchInput, useToast, Progress, copyText, type Column } from "../../ui/kit";
+import { PageHeader, DataTable, Drawer, Tabs, Field, ConfirmDialog, SearchInput, useToast, Progress, copyText, Seg, Toggle, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
-import {
-  useColl, scansSlice, failuresSlice, findingsSlice, hostsSlice, PHASES, isRemote, easmFetch, loadRemote, logEa, hostIdFor, CATEGORIES,
-  type EaScan, type ScanArtifact, type EngineFailure, type EaFinding, type EaSev, type PhaseKey, type Category,
-} from "../../data/easm";
+import { scansSlice, SCHEDULES, scheduleLabel, settingsSlice, lobName, findingsSlice, hostsSlice, PHASES, logEa, hostIdFor, CATEGORIES, type EaScan, type ScanArtifact, type EngineFailure, type EaFinding, type EaSev, type PhaseKey, type Category, type EaTarget } from "../../data/easm";
+import { isRemote, easmFetch, loadRemote } from "../../live/easm";
+import { useColl, emptyNote } from "./store";
 import { EaFrame } from "./frame";
-import { PhaseStrip, MiniPhases, LogView, EaMenu, CopyMenu, ESelect, agoShort, dateTime, fmtN, Cell, Sev, cap } from "./common";
-import { cancelScan, retryFailure } from "./actions";
-import { ScanModal } from "./Scope";
+import { PhaseStrip, MiniPhases, LogView, EaMenu, CopyMenu, ESelect, agoShort, dateTime, fmtN, Cell, Sev, cap, LobTag } from "./common";
+import { cancelScan, retryFailure, editTarget, startScan, saveSettings } from "./actions";
+import { PolicyEditor } from "./scanpolicy";
+import { ScanModal } from "./seeds";
 
-type Tab = "runs" | "artifacts" | "failures" | "import";
+type Tab = "runs" | "schedule" | "policies" | "artifacts" | "failures" | "import";
 const STATUS_TONE: Record<EaScan["status"], string> = { running: "info", queued: "", completed: "live", failed: "bad", cancelled: "" };
 const dur = (ms?: number) => (ms === undefined ? "—" : ms < 1000 ? `${ms} ms` : ms < 60000 ? `${(ms / 1000).toFixed(1)} s` : `${Math.floor(ms / 60000)} m ${Math.round((ms % 60000) / 1000)} s`);
 const scanDur = (s: EaScan) => (s.finishedAt ? new Date(s.finishedAt).getTime() - new Date(s.startedAt).getTime() : s.status === "running" ? Date.now() - new Date(s.startedAt).getTime() : undefined);
 
 export function ScansPage() {
   const [sp, setSp] = useSearchParams();
-  const tab = (sp.get("tab") as Tab) || "runs";
+  const tab = ((["runs", "schedule", "policies", "artifacts", "failures", "import"] as Tab[]).find((t) => t === sp.get("tab")) ?? "runs") as Tab;
   const scans = useColl("scans");
-  const failures = failuresSlice.use();
-  const [newScan, setNewScan] = useState(false);
+  const failures = useColl("failures").rows;
+  const [newScan, setNewScan] = useState(sp.get("new") === "1");
   const setTab = (t: Tab) => setSp(t === "runs" ? {} : { tab: t });
   const open = sp.get("scan");
   const shown = scans.rows.find((s) => s.id === open);
   const arts = scans.rows.reduce((n, s) => n + s.artifacts.length, 0);
   return (
-    <EaFrame>
+    <EaFrame wide>
       <PageHeader title="Scans" crumbs={[{ label: "External ASM", to: "/easm" }]} actions={<>
         <CopyMenu what="scan runs" rows={() => scans.rows.map((s) => ({ id: s.num, scope: s.scope, mode: s.mode, status: s.status, trigger: s.trigger, node: s.nodeId, started: s.startedAt, finished: s.finishedAt ?? "", hosts_up: s.ipsUp, ports: s.portsFound, findings: s.vulnsFound, changes: s.changes }))} />
         <button className="btn primary" onClick={() => setNewScan(true)}><Icon name="play" size={15} />New scan</button>
       </>} />
       <Tabs value={tab} onChange={setTab} tabs={[
         { value: "runs", label: "Runs", count: scans.rows.length },
+        { value: "schedule", label: "Schedule" },
+        { value: "policies", label: "Scan policies" },
         { value: "artifacts", label: "Command trail", count: arts },
         { value: "failures", label: "Engine failures", count: failures.filter((f) => f.status !== "resolved").length },
         { value: "import", label: "Import results" },
       ]} />
       {tab === "runs" && <Runs rows={scans.rows} loading={scans.loading} error={scans.error} onOpen={(id) => setSp({ scan: id })} />}
+      {tab === "schedule" && <Schedule />}
+      {tab === "policies" && <Policies />}
       {tab === "artifacts" && <Artifacts scans={scans.rows} />}
       {tab === "failures" && <Failures />}
       {tab === "import" && <ImportResults />}
@@ -92,7 +96,7 @@ function Runs({ rows, loading, error, onOpen }: { rows: EaScan[]; loading: boole
         {loading && <span className="small muted">Loading…</span>}
         {error && <span className="ea-pill bad" title={error}>Load failed</span>}
       </div>
-      <DataTable rows={list} columns={cols} rowKey={(s) => s.id} onRowClick={(s) => onOpen(s.id)} />
+      <DataTable rows={list} columns={cols} rowKey={(s) => s.id} onRowClick={(s) => onOpen(s.id)} empty={<div className="ea-empty-sm">{rows.length ? "No run matches these filters." : emptyNote({ loading, error }, "No scans yet. Start one with Run a scan.")}</div>} />
       <ConfirmDialog open={!!cancel} title="Cancel scan?" danger confirmLabel="Cancel scan" onClose={() => setCancel(null)}
         body={<>Stops run #{cancel?.num} ({cancel?.scope}). Results gathered so far are kept; ports not re-seen are not closed by a cancelled run.</>}
         onConfirm={async () => { if (!cancel) return; const r = await cancelScan(cancel.id); toast(r.message, r.ok ? "x" : "alert"); }} />
@@ -215,7 +219,7 @@ function Artifacts({ scans }: { scans: EaScan[] }) {
 
 function Failures() {
   const toast = useToast();
-  const list = failuresSlice.use();
+  const list = useColl("failures").rows;
   const [st, setSt] = useState("open");
   const rows = list.filter((f) => !st || (st === "open" ? f.status !== "resolved" : f.status === st));
   const cols: Column<EngineFailure>[] = [
@@ -331,5 +335,62 @@ function ImportResults() {
         ) : <div className="ea-empty-sm">Imported findings join the inventory with the engine set to the format ({cap(fmt)}), so you can filter them in Findings.</div>}
       </div></div>
     </div>
+  );
+}
+
+/* ---------------------------------------------------------------- schedule */
+interface Due { t: EaTarget; next?: number; overdue: boolean }
+function Schedule() {
+  const toast = useToast();
+  const targets = useColl("targets").rows;
+  const set = settingsSlice.use();
+  const auto = set.auto_scan !== false;
+  const weekly = !!set.weekly_scan_enabled;
+  const now = Date.now();
+  const rows: Due[] = targets.map((t) => {
+    if (!t.enabled || t.status === "blocked" || !t.scheduleMinutes) return { t, overdue: false };
+    const last = t.lastScanAt ? new Date(t.lastScanAt).getTime() : 0;
+    const next = last ? last + t.scheduleMinutes * 60000 : now;
+    return { t, next, overdue: next < now - 5 * 60000 };
+  });
+  const days = Array.from({ length: 7 }, (_, i) => { const d = new Date(now); d.setHours(0, 0, 0, 0); d.setDate(d.getDate() + i); return d; });
+  const runsOn = (t: EaTarget, d: Date) => {
+    if (!t.enabled || t.status === "blocked" || !t.scheduleMinutes) return 0;
+    const last = t.lastScanAt ? new Date(t.lastScanAt).getTime() : now;
+    const lo = Math.max(d.getTime(), now), hi = d.getTime() + 864e5;
+    if (hi <= now) return 0;
+    const step = t.scheduleMinutes * 60000;
+    const first = last + Math.max(1, Math.ceil((lo - last) / step)) * step;
+    return first >= hi ? 0 : Math.ceil((hi - first) / step);
+  };
+  const cols: Column<Due>[] = [
+    { key: "s", header: "Seed", sort: (r) => r.t.label, render: (r) => <Cell sub={<span className="mono">{r.t.value}</span>}>{r.t.label}</Cell>, width: 240 },
+    { key: "lob", header: "LOB", sort: (r) => lobName(r.t.lob), render: (r) => <LobTag id={r.t.lob} /> },
+    { key: "sch", header: "Repeat", sort: (r) => r.t.scheduleMinutes || 1e9, render: (r) => <span onClick={(e) => e.stopPropagation()}><ESelect size="sm" value={String(r.t.scheduleMinutes)} onChange={async (v) => { const o = await editTarget(r.t.id, { scheduleMinutes: Number(v) }); toast(o.ok ? `${r.t.label}: ${scheduleLabel(Number(v)).toLowerCase()}` : o.message, o.ok ? "check" : "alert"); }} options={SCHEDULES.map((x) => ({ value: String(x.value), label: x.label }))} /></span> },
+    { key: "last", header: "Last run", sort: (r) => r.t.lastScanAt ?? "", render: (r) => <span className="small muted">{agoShort(r.t.lastScanAt)}</span> },
+    { key: "next", header: "Next run", sort: (r) => r.next ?? 9e15, render: (r) => !r.t.enabled || r.t.status === "blocked" ? <span className="ea-pill">{r.t.status === "blocked" ? "Blocked" : "Paused"}</span> : !r.next ? <span className="faint">Manual</span> : r.overdue ? <span className="ea-pill demo" title="Waiting for a free scanner slot">Due now</span> : <span className="small">{dateTime(new Date(r.next).toISOString())}</span> },
+    { key: "w", header: "Next 7 days", render: (r) => <span className="ea-week">{days.map((d) => { const n = runsOn(r.t, d); return <span key={d.toISOString()} className={n ? "on" : ""} title={`${d.toDateString()}: ${n} run(s)`}>{n > 1 ? n : ""}</span>; })}</span> },
+    { key: "x", header: "", width: 90, render: (r) => <button className="btn sm" disabled={!r.t.enabled || r.t.status === "blocked"} onClick={async (e) => { e.stopPropagation(); const o = await startScan({ targetId: r.t.id, mode: "full", deep: false }); toast(o.message, o.ok ? "play" : "alert"); }}><Icon name="play" size={12} />Run</button> },
+  ];
+  return (
+    <>
+      <div className="card"><div className="card-body row wrap" style={{ gap: 18 }}>
+        <div className="row" style={{ gap: 8 }}><Toggle on={auto} label="Background scheduler" onChange={async (v) => { const r = await saveSettings({ auto_scan: v }); toast(r.ok ? (v ? "Scheduler on" : "Scheduler paused — only manual scans run") : r.message, r.ok ? "check" : "alert"); }} /><span className="small"><b>Background scheduler</b> runs each seed when its repeat interval is due</span></div>
+        <div className="row" style={{ gap: 8 }}><Toggle on={weekly} label="Weekly policy" onChange={async (v) => { const r = await saveSettings({ weekly_scan_enabled: v }); toast(r.message, r.ok ? "check" : "alert"); }} /><span className="small"><b>Weekly re-scan</b> of every enabled seed with the weekly scan policy</span></div>
+        <span className="spacer" />
+        <span className="small muted">{rows.filter((r) => r.overdue).length} due now · {rows.filter((r) => r.next && !r.overdue).length} scheduled · {rows.filter((r) => !r.next).length} manual or paused</span>
+      </div></div>
+      {!auto && <div className="callout warn small"><Icon name="alert" size={14} /> The scheduler is paused: no seed runs on its own until it is switched back on.</div>}
+      <DataTable rows={rows} columns={cols} rowKey={(r) => r.t.id} initialSort={{ key: "next", dir: "asc" }} empty={<div className="ea-empty-sm">No seeds yet. Add one in Discovery.</div>} />
+    </>
+  );
+}
+function Policies() {
+  const [which, setWhich] = useState<"ondemand" | "weekly">("ondemand");
+  return (
+    <>
+      <Seg size="sm" value={which} onChange={setWhich} options={[{ value: "ondemand", label: "On-demand & per-seed" }, { value: "weekly", label: "Weekly re-scan" }]} />
+      <PolicyEditor key={which} which={which} />
+    </>
   );
 }

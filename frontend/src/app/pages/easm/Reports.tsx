@@ -1,159 +1,134 @@
-import { useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { PageHeader, useToast, copyText, toCsv } from "../../ui/kit";
+import { useState } from "react";
+import { useSearchParams } from "react-router-dom";
+import { PageHeader, Tabs, DataTable, Modal, Field, ConfirmDialog, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { LOBS_SEED } from "../../data/core";
-import {
-  useColl, certsSlice, baselineSlice, surfaceScore, priorityOf, isOpen, daysLeft, telcoClassify, lobName, CATEGORIES, SEVS, isRemote, easmFetch, logEa,
-  type EaFinding, type EaHost, type EaPort,
-} from "../../data/easm";
+import { uid } from "../../data/store";
+import { personName } from "../../data/core";
+import { reportsSlice, reportRunsSlice, logEa, type ReportDef, type ReportRun } from "../../data/easm";
 import { EaFrame } from "./frame";
-import { Ring, Sev, Kev, Cvss, Epss, BarList, ESelect, EaMenu, SevStack, openFinding, openHost, hostLob, sevCounts, fmtN, dateShort, cap, SEV_COLOR, Brand, vendorOf } from "./common";
-import { deliveryFor } from "./actions";
+import { ESelect, EaMenu, agoShort, dateTime, cap } from "./common";
+import { runReport } from "./actions";
+import { AssessmentView } from "./assessment";
+
+type Tab = "library" | "preview" | "history";
+const KIND_LABEL: Record<ReportDef["kind"], string> = { executive: "Executive summary", technical: "Technical findings", delta: "Changes (delta)", telecom: "Telecom exposure", compliance: "Compliance evidence" };
+const KIND_ICON: Record<ReportDef["kind"], string> = { executive: "trending", technical: "bug", delta: "activity", telecom: "wifi", compliance: "shieldCheck" };
+const ME = "tapasvi@telecomsec.io";
 
 export function ReportsPage() {
-  const toast = useToast();
-  const nav = useNavigate();
-  const targets = useColl("targets").rows;
-  const hostsAll = useColl("hosts").rows;
-  const portsAll = useColl("ports").rows;
-  const findingsAll = useColl("findings").rows;
-  const changes = useColl("changes").rows;
-  const takeovers = useColl("takeovers").rows;
-  const certsAll = certsSlice.use();
-  const baseline = baselineSlice.use();
-  const [lob, setLob] = useState("");
-  const [surface, setSurface] = useState("external");
-  const tmap = useMemo(() => new Map(targets.map((t) => [t.id, t])), [targets]);
-  const hosts = hostsAll.filter((h) => (!surface || h.surface === surface) && (!lob || hostLob(h, tmap) === lob));
-  const hids = new Set(hosts.map((h) => h.id));
-  const hmap = new Map(hosts.map((h) => [h.id, h]));
-  const ports = portsAll.filter((p) => hids.has(p.hostId));
-  const findings = findingsAll.filter((f) => hids.has(f.hostId));
-  const certs = certsAll.filter((c) => hids.has(c.hostId));
-  const open = findings.filter(isOpen);
-  const sc = surfaceScore(findings, certs, takeovers, ports, hosts);
-  const counts = sevCounts(open);
-  const kev = open.filter((f) => f.kev);
-  const fixList = open.filter((f) => f.severity !== "info").map((f) => ({ f, h: hmap.get(f.hostId), p: priorityOf(f, hmap.get(f.hostId)) })).sort((a, b) => b.p - a.p).slice(0, 25);
-  const byCat = CATEGORIES.map((c) => ({ c, l: open.filter((f) => f.category === c) })).filter((x) => x.l.length);
-  const telco = ports.map((p) => ({ p, t: telcoClassify(p.port, p.proto, p.service, p.product, p.title), h: hmap.get(p.hostId) })).filter((x) => x.t);
-  const risky = ports.filter((p) => p.risk >= 60 && !telcoClassify(p.port, p.proto, p.service, p.product, p.title)).sort((a, b) => b.risk - a.risk).slice(0, 15);
-  const expiring = certs.filter((c) => daysLeft(c.notAfter) <= 30).sort((a, b) => a.notAfter.localeCompare(b.notAfter));
-  const drift = changes.filter((c) => new Date(c.at) > new Date(baseline.at) && (!c.hostId || hids.has(c.hostId)));
-  const openTo = takeovers.filter((t) => t.state === "open");
-  const scopeLabel = `${surface ? cap(surface) : "All"} surface${lob ? ` · ${lobName(lob)}` : ""}`;
-  const today = new Date().toISOString();
-
-  const fixRows = () => fixList.map(({ f, h }, i) => ({ rank: i + 1, vuln_id: f.vulnId, name: f.name, severity: f.severity, kev: f.kev ? "yes" : "no", cvss: f.cvss, epss: f.epss, ip: f.ip, port: f.port ?? "", hostname: h?.hostname ?? "", lob: lobName(h ? hostLob(h, tmap) : undefined), category: f.category, remediation: f.remediation }));
-  const svcRows = (list: EaPort[]) => list.map((p) => { const h = hmap.get(p.hostId); const t = telcoClassify(p.port, p.proto, p.service, p.product, p.title); return { ip: p.ip, port: p.port, proto: p.proto, service: p.service, product: `${p.product} ${p.version}`.trim(), hostname: h?.hostname ?? "", telecom: t?.short ?? "", risk: p.risk, guidance: t?.guidance ?? "" }; });
-  const asText = () => [
-    `EXTERNAL ATTACK SURFACE ASSESSMENT — ${scopeLabel}`, `Generated ${dateShort(today)} · TelecomSec External ASM`, "",
-    `Surface health: ${sc.score}/100 (grade ${sc.grade})`, `Live hosts: ${hosts.filter((h) => h.up).length} · exposed services: ${ports.length} · open findings: ${open.length} (${counts.critical} critical, ${counts.high} high) · KEV: ${kev.length}`,
-    `Telecom planes reachable: ${telco.length} · certificates expired or ≤30 days: ${expiring.length} · open takeover candidates: ${openTo.length} · drift since baseline: ${drift.length}`, "",
-    "FIX FIRST (KEV first, then EPSS × CVSS, telecom plane, exposure)",
-    ...fixList.map(({ f, h }, i) => `${String(i + 1).padStart(2)}. [${f.severity.toUpperCase()}${f.kev ? " · KEV" : ""}] ${f.name} (${f.vulnId}) — ${f.ip}${f.port ? ":" + f.port : ""} ${h?.hostname ?? ""}\n    Fix: ${f.remediation}`), "",
-    "BY CATEGORY", ...byCat.map(({ c, l }) => `- ${c}: ${l.length} open (${SEVS.map((s) => `${l.filter((f) => f.severity === s).length} ${s}`).filter((x) => !x.startsWith("0")).join(", ")})`), "",
-    "TELECOM INTERFACES EXPOSED", ...(telco.length ? telco.map(({ p, t, h }) => `- ${p.ip}:${p.port}/${p.proto} ${t!.short} on ${h?.hostname ?? "?"} — ${t!.guidance}`) : ["- none"]), "",
-    "OTHER RISKY SERVICES", ...(risky.length ? risky.map((p) => `- ${p.ip}:${p.port}/${p.proto} ${p.service} ${p.product} ${p.version} (risk ${p.risk}/100)`) : ["- none"]), "",
-    "CERTIFICATES EXPIRED OR EXPIRING ≤30 DAYS", ...(expiring.length ? expiring.map((c) => `- ${c.cn} on ${c.ip}:${c.port} — ${daysLeft(c.notAfter) < 0 ? `expired ${-daysLeft(c.notAfter)} days ago` : `${daysLeft(c.notAfter)} days left`} (grade ${c.grade})`) : ["- none"]),
-  ].join("\n");
-  const copy = async (what: "text" | "fix" | "services" | "telecom") => {
-    const ok = await copyText(what === "text" ? asText() : what === "fix" ? toCsv(fixRows()) : toCsv(svcRows(what === "telecom" ? telco.map((x) => x.p) : [...telco.map((x) => x.p), ...risky])));
-    toast(ok ? `Copied ${what === "text" ? "report as text" : what === "fix" ? "fix list as CSV" : "services as CSV"}` : "The browser blocked clipboard access", ok ? "copy" : "alert");
-  };
-  const send = async () => {
-    if (isRemote()) { const r = await easmFetch("/report/send", { method: "POST" }); return toast(r.ok ? "Report sent through the alert channels" : r.error ?? "Failed", r.ok ? "send" : "alert"); }
-    const ch = deliveryFor("info");
-    logEa("Sent assessment report", `${scopeLabel} → ${ch.join(", ") || "no channel"}`);
-    toast(ch.length ? `Report summary sent to ${ch.join(", ")} (demo)` : "No enabled alert channel — add one under Alerts & channels", ch.length ? "send" : "alert");
-  };
+  const [sp, setSp] = useSearchParams();
+  const tab = ((["library", "preview", "history"] as Tab[]).find((t) => t === sp.get("tab")) ?? "library") as Tab;
+  const reports = reportsSlice.use();
+  const runs = reportRunsSlice.use();
+  const openId = sp.get("report");
+  const rep = reports.find((r) => r.id === openId);
   return (
-    <EaFrame>
-      <PageHeader title="Assessment report" crumbs={[{ label: "External ASM", to: "/easm" }]} actions={<>
-        <EaMenu button="btn" icon="copy" label="Copy" width={230} items={[
-          { label: "Copy report as text", icon: "file", onClick: () => void copy("text") },
-          { label: "Copy fix list as CSV", icon: "table", onClick: () => void copy("fix") },
-          { label: "Copy exposed services as CSV", icon: "table", onClick: () => void copy("services") },
-          { label: "Copy telecom exposures as CSV", icon: "wifi", onClick: () => void copy("telecom") },
-        ]} />
-        <button className="btn primary" onClick={() => void send()}><Icon name="send" size={15} />Send to channels</button>
-      </>} />
-      <div className="ea-filters">
-        <ESelect value={surface} onChange={setSurface} placeholder="All surfaces" options={[{ value: "external", label: "External surface" }, { value: "internal", label: "Internal surface" }]} />
-        <ESelect value={lob} onChange={setLob} placeholder="All lines of business" options={LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))} />
-        <span className="spacer" /><span className="small muted">Scheduled reports: Alerts & channels → Rules & integrations</span>
-      </div>
-      <div className="ea-report">
-        <div className="card"><div className="card-body row wrap" style={{ gap: 24, alignItems: "center" }}>
-          <Ring value={sc.score} size={140} sub={`grade ${sc.grade}`} />
-          <div className="col grow minw0" style={{ gap: 6 }}>
-            <h2>External attack surface assessment</h2>
-            <div className="small muted">{scopeLabel} · generated {dateShort(today)} · baseline accepted {dateShort(baseline.at)}</div>
-            <p className="small">The surface scores <b>{sc.score}/100</b>. {kev.length ? <><b>{kev.length}</b> finding{kev.length === 1 ? " is" : "s are"} on CISA's Known Exploited Vulnerabilities list and should be fixed first. </> : "No KEV-listed vulnerability is open. "}
-              {telco.length ? <><b>{telco.length}</b> telecom signalling or management interface{telco.length === 1 ? " is" : "s are"} reachable, which should never be the case on the public internet. </> : ""}
-              {expiring.length ? <>{expiring.length} certificate{expiring.length === 1 ? " has" : "s have"} expired or expire within 30 days. </> : ""}{openTo.length ? <>{openTo.length} sub-domain{openTo.length === 1 ? " is" : "s are"} open to takeover.</> : ""}</p>
-            <div style={{ maxWidth: 420 }}><SevStack counts={counts} /></div>
-            <div className="row wrap small" style={{ gap: 14 }}>{SEVS.map((s) => <span key={s} className="row" style={{ gap: 5 }}><span className="status-dot" style={{ background: SEV_COLOR[s] }} />{counts[s]} {s}</span>)}</div>
-          </div>
-        </div></div>
-
-        <div className="grid g4">
-          {[{ n: hosts.filter((h) => h.up).length, l: "Live hosts" }, { n: ports.length, l: "Exposed services" }, { n: open.length, l: "Open findings" }, { n: kev.length, l: "KEV exposures", c: "var(--crit)" }].map((k) => (
-            <section key={k.l} className="card ea-kpi" style={{ cursor: "default" }}><span className="v" style={k.c ? { color: k.c } : undefined}>{fmtN(k.n)}</span><span className="l">{k.l}</span></section>
-          ))}
-        </div>
-
-        <div className="card"><div className="card-head"><h3>1. Fix first</h3><span className="small muted">KEV first, then EPSS × CVSS, telecom plane and internet exposure</span></div>
-          <div className="card-body" style={{ padding: 0 }}><div className="ea-tbl-scroll"><table className="tbl">
-            <thead><tr><th style={{ width: 36 }}>#</th><th>Finding</th><th>Asset</th><th>Sev</th><th>CVSS</th><th>EPSS</th><th>Fix</th></tr></thead>
-            <tbody>{fixList.map(({ f, h }, i) => (
-              <tr key={f.id} className="clickable" onClick={() => openFinding(f.id)}>
-                <td className="mono">{i + 1}</td>
-                <td><span className="ea-cell2"><span className="ea-cell" title={f.name}>{f.name}</span><span className="s"><span className="mono">{f.vulnId}</span> {f.kev && <Kev />}</span></span></td>
-                <td><span className="ea-cell2"><span className="mono small">{f.ip}{f.port ? `:${f.port}` : ""}</span><span className="s ellipsis" title={h?.hostname}>{h?.hostname}</span></span></td>
-                <td><Sev s={f.severity} /></td><td><Cvss v={f.cvss} /></td><td><Epss v={f.epss} /></td>
-                <td><span className="ea-cell small" title={f.remediation} style={{ maxWidth: 280 }}>{f.remediation}</span></td>
-              </tr>
-            ))}</tbody>
-          </table>{!fixList.length && <div className="ea-empty-sm">Nothing open in this scope.</div>}</div></div>
-        </div>
-
-        <div className="ea-grid-1-1">
-          <div className="card"><div className="card-head"><h3>2. Findings by category</h3></div><div className="card-body">
-            <BarList rows={byCat.map(({ c, l }) => ({ label: c, value: l.length, segs: SEVS.map((s) => ({ value: l.filter((f) => f.severity === s).length, color: SEV_COLOR[s] })), onClick: () => nav("/easm/findings") }))} />
-          </div></div>
-          <div className="card"><div className="card-head"><h3>3. Drift since baseline</h3><span className="small muted">{drift.length} change(s)</span></div><div className="card-body">
-            <BarList rows={[...drift.reduce((m, c) => m.set(c.kind, (m.get(c.kind) ?? 0) + 1), new Map<string, number>())].map(([k, n]) => ({ label: k.replace(/_/g, " "), value: n, color: "var(--info)", onClick: () => nav("/easm/changes") }))} />
-          </div></div>
-        </div>
-
-        <div className="card"><div className="card-head"><h3>4. Telecom interfaces exposed</h3><span className="small muted">{telco.length}</span></div><div className="card-body col" style={{ gap: 10 }}>
-          {!telco.length && <div className="ea-empty-sm">No signalling, mobile-core or OAM interface found in this scope.</div>}
-          {telco.map(({ p, t, h }) => (
-            <div key={p.id} className="ea-li" onClick={() => h && openHost(h.id)}>
-              <Sev s={t!.severity} />
-              <div className="main"><div className="t1">{t!.short} · {p.ip}:{p.port}/{p.proto} <span className="muted">{h?.hostname}</span></div><div className="t2" title={t!.guidance}>{t!.guidance}</div></div>
-              <span className="tag">{t!.plane}</span>
-            </div>
-          ))}
-        </div></div>
-
-        <div className="card"><div className="card-head"><h3>5. Other exposed services</h3><span className="small muted">risk ≥ 60/100</span></div><div className="card-body" style={{ padding: 0 }}><div className="ea-tbl-scroll"><table className="tbl">
-          <thead><tr><th>Service</th><th>Product</th><th>Host</th><th>LOB</th><th>Risk</th></tr></thead>
-          <tbody>{risky.map((p) => { const h: EaHost | undefined = hmap.get(p.hostId); return (
-            <tr key={p.id} className="clickable" onClick={() => h && openHost(h.id)}><td className="mono">{p.ip}:{p.port}/{p.proto} <span className="muted">{p.service}</span></td>
-              <td><Brand name={vendorOf(p.product, p.title)}>{`${p.product} ${p.version}`.trim()}</Brand></td><td><span className="ea-cell" title={h?.hostname}>{h?.hostname}</span></td><td className="small">{lobName(h ? hostLob(h, tmap) : undefined)}</td><td className="mono">{p.risk}</td></tr>
-          ); })}</tbody></table>{!risky.length && <div className="ea-empty-sm">No other high-risk services.</div>}</div></div></div>
-
-        <div className="card"><div className="card-head"><h3>6. Certificates</h3><span className="small muted">expired or ≤ 30 days</span></div><div className="card-body col" style={{ gap: 8 }}>
-          {!expiring.length && <div className="ea-empty-sm">No certificate expires within 30 days.</div>}
-          {expiring.map((c) => { const d = daysLeft(c.notAfter); return (
-            <div key={c.id} className="row small" style={{ gap: 10 }}><span className={`ea-pill ${d < 0 ? "bad" : "demo"}`}>{d < 0 ? `expired ${-d}d` : `${d}d left`}</span><span className="mono ellipsis grow" title={c.cn}>{c.cn}</span><span className="muted mono">{c.ip}:{c.port}</span></div>
-          ); })}
-        </div></div>
-        <div className="small faint">Scores and priorities are computed from the rows held for this scope. Findings marked risk-accepted or false positive are excluded: {findings.filter((f: EaFinding) => f.status === "accepted" || f.status === "false-positive").length} in this scope.</div>
-      </div>
+    <EaFrame wide>
+      <PageHeader title="Reports" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Reports" }]} />
+      <Tabs value={tab} onChange={(t) => setSp(t === "library" ? {} : { tab: t })} tabs={[
+        { value: "library", label: "Report library", count: reports.length },
+        { value: "preview", label: "Live assessment" },
+        { value: "history", label: "Run history", count: runs.length },
+      ]} />
+      {tab === "library" && <Library onOpen={(r) => setSp({ tab: "preview", report: r.id })} />}
+      {tab === "preview" && <AssessmentView key={openId ?? "live"} title={rep ? rep.name : "External attack surface assessment"} />}
+      {tab === "history" && <History onOpen={(r) => setSp({ tab: "preview", report: r.reportId })} />}
     </EaFrame>
   );
+}
+
+function Library({ onOpen }: { onOpen: (r: ReportDef) => void }) {
+  const toast = useToast();
+  const reports = reportsSlice.use();
+  const runs = reportRunsSlice.use();
+  const [edit, setEdit] = useState<ReportDef | "new" | null>(null);
+  const [del, setDel] = useState<ReportDef | null>(null);
+  const run = async (r: ReportDef, send: boolean) => { const o = await runReport(r, send); toast(o.message, o.ok ? (send ? "send" : "check") : "alert"); };
+  return (
+    <>
+      <div className="row"><span className="small muted">Saved reports run on their schedule and land in the recipients' inbox; open one to see it built from today's data.</span><span className="spacer" />
+        <button className="btn sm primary" onClick={() => setEdit("new")}><Icon name="plus" size={13} />New report</button></div>
+      <div className="ea-reports">
+        {reports.map((r) => {
+          const last = runs.find((x) => x.reportId === r.id);
+          return (
+            <section key={r.id} className="card ea-report-card">
+              <div className="card-body col" style={{ gap: 10 }}>
+                <div className="row" style={{ gap: 10 }}>
+                  <span className="ea-kp-ic"><Icon name={KIND_ICON[r.kind]} size={16} /></span>
+                  <div className="col grow minw0" style={{ gap: 2 }}><b className="ellipsis" title={r.name}>{r.name}</b><span className="xs muted">{KIND_LABEL[r.kind]} · {r.format}</span></div>
+                  <EaMenu items={[
+                    { label: "Open preview", icon: "eye", onClick: () => onOpen(r) },
+                    { label: "Generate now", icon: "play", onClick: () => void run(r, false) },
+                    { label: "Send now", icon: "send", onClick: () => void run(r, true), disabled: !r.recipients.length },
+                    { label: "Edit", icon: "pencil", onClick: () => setEdit(r) },
+                    { sep: true, label: "" },
+                    { label: "Delete", icon: "trash", danger: true, onClick: () => setDel(r) },
+                  ]} />
+                </div>
+                <div className="ea-kv">
+                  <div className="r"><span className="k">Scope</span><span className="v">{r.scope}</span></div>
+                  <div className="r"><span className="k">Schedule</span><span className="v">{r.schedule === "none" ? "On demand" : cap(r.schedule)}</span></div>
+                  <div className="r"><span className="k">Recipients</span><span className="v ellipsis" title={r.recipients.join(", ")}>{r.recipients.join(", ") || <span className="faint">none</span>}</span></div>
+                  <div className="r"><span className="k">Last run</span><span className="v">{last ? <><span className={`ea-pill ${last.status === "failed" ? "bad" : "live"}`}>{cap(last.status)}</span> <span className="small muted">{agoShort(last.at)}</span></> : <span className="faint">never</span>}</span></div>
+                </div>
+                <div className="row" style={{ gap: 6 }}>
+                  <button className="btn sm" onClick={() => onOpen(r)}><Icon name="eye" size={13} />Preview</button>
+                  <button className="btn sm" onClick={() => void run(r, true)} disabled={!r.recipients.length} title={r.recipients.length ? "" : "Add a recipient first"}><Icon name="send" size={13} />Send now</button>
+                </div>
+              </div>
+            </section>
+          );
+        })}
+        {!reports.length && <div className="card"><div className="ea-empty-sm">No saved reports. The live assessment is always available.</div></div>}
+      </div>
+      {edit && <ReportModal report={edit === "new" ? null : edit} onClose={() => setEdit(null)} />}
+      <ConfirmDialog open={!!del} danger title="Delete report?" confirmLabel="Delete" body={`“${del?.name}” stops being generated. Its run history is removed too.`} onClose={() => setDel(null)}
+        onConfirm={() => { if (!del) return; reportsSlice.set((l) => l.filter((x) => x.id !== del.id)); reportRunsSlice.set((l) => l.filter((x) => x.reportId !== del.id)); logEa("Deleted report", del.name); toast("Report deleted", "trash"); }} />
+    </>
+  );
+}
+
+function ReportModal({ report, onClose }: { report: ReportDef | null; onClose: () => void }) {
+  const toast = useToast();
+  const [d, setD] = useState<ReportDef>(report ?? { id: uid("rp"), name: "", kind: "executive", scope: "All seeds", schedule: "weekly", recipients: [], format: "PDF", createdBy: ME });
+  const [rcpt, setRcpt] = useState(d.recipients.join(", "));
+  const set = (c: Partial<ReportDef>) => setD((x) => ({ ...x, ...c }));
+  const emails = rcpt.split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean);
+  const bad = emails.filter((e) => !/^[^\s@]+@[^\s@]+\.[a-z]{2,}$/i.test(e));
+  const save = () => {
+    if (!d.name.trim()) return toast("Name the report", "alert");
+    if (bad.length) return toast(`Not an e-mail address: ${bad[0]}`, "alert");
+    const v = { ...d, name: d.name.trim(), recipients: emails };
+    reportsSlice.set((l) => (report ? l.map((x) => (x.id === report.id ? v : x)) : [...l, v]));
+    logEa(report ? "Edited report" : "Created report", v.name); toast("Report saved", "check"); onClose();
+  };
+  return (
+    <Modal open onClose={onClose} title={report ? "Edit report" : "New report"} footer={<><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={save}>Save</button></>}>
+      <Field label="Name"><input className="input" value={d.name} maxLength={120} onChange={(e) => set({ name: e.target.value })} placeholder="e.g. Monthly board summary" autoFocus /></Field>
+      <div className="grid g2">
+        <Field label="Type"><ESelect value={d.kind} onChange={(v) => set({ kind: v as ReportDef["kind"] })} options={(Object.keys(KIND_LABEL) as ReportDef["kind"][]).map((k) => ({ value: k, label: KIND_LABEL[k] }))} /></Field>
+        <Field label="Format"><ESelect value={d.format} onChange={(v) => set({ format: v as ReportDef["format"] })} options={["PDF", "HTML", "CSV"]} /></Field>
+        <Field label="Schedule"><ESelect value={d.schedule} onChange={(v) => set({ schedule: v as ReportDef["schedule"] })} options={[{ value: "none", label: "On demand" }, { value: "daily", label: "Daily" }, { value: "weekly", label: "Weekly" }, { value: "monthly", label: "Monthly" }]} /></Field>
+        <Field label="Scope"><input className="input" value={d.scope} maxLength={120} onChange={(e) => set({ scope: e.target.value })} placeholder="All seeds" /></Field>
+      </div>
+      <Field label="Recipients" hint="E-mail addresses, separated by commas"><input className="input" value={rcpt} onChange={(e) => setRcpt(e.target.value)} placeholder="ciso-office@example.com" /></Field>
+      {bad.length > 0 && <div className="small" style={{ color: "var(--crit)" }}>Not an e-mail address: {bad.join(", ")}</div>}
+    </Modal>
+  );
+}
+
+function History({ onOpen }: { onOpen: (r: ReportRun) => void }) {
+  const runs = reportRunsSlice.use();
+  const reports = reportsSlice.use();
+  const name = (id: string) => reports.find((r) => r.id === id)?.name ?? "Deleted report";
+  const cols: Column<ReportRun>[] = [
+    { key: "at", header: "When", sort: (r) => r.at, render: (r) => <span className="small">{dateTime(r.at)}</span> },
+    { key: "r", header: "Report", sort: (r) => name(r.reportId), render: (r) => <span className="small strong">{name(r.reportId)}</span> },
+    { key: "s", header: "Result", sort: (r) => r.status, render: (r) => <span className={`ea-pill ${r.status === "failed" ? "bad" : r.status === "sent" ? "live" : "info"}`}>{cap(r.status)}</span> },
+    { key: "d", header: "Detail", render: (r) => <span className="small muted ellipsis" title={r.detail}>{r.detail}</span> },
+    { key: "p", header: "Pages", align: "right", sort: (r) => r.pages, render: (r) => <span className="mono small">{r.pages || "—"}</span> },
+    { key: "by", header: "By", sort: (r) => r.by, render: (r) => <span className="small">{r.by === "scheduler" ? "Scheduler" : personName(r.by)}</span> },
+  ];
+  return <DataTable rows={runs} columns={cols} rowKey={(r) => r.id} onRowClick={onOpen} initialSort={{ key: "at", dir: "desc" }} empty={<div className="ea-empty-sm">No report has run yet.</div>} />;
 }
