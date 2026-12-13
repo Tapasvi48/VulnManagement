@@ -1,0 +1,201 @@
+/**
+ * Live mode API: thin, typed wrappers over the FastAPI routes the console uses. Every call goes
+ * through backendFetch (base URL from the backend connection or VITE_API_BASE_URL, bearer token,
+ * timeout, 401 → sign-out) and throws a LiveError carrying the server's own error text.
+ * Shapes mirror src/api/client.ts (the classic app), which is the reference for every endpoint.
+ */
+import { backendFetch } from "../data/platform";
+import type {
+  AuthStatus, AuthUser, UniqueVulnerability, UniqueVulnerabilityDetail, UniqueVulnerabilityFilters, VulnerabilityCounts,
+  AssetSummary, AssetDetail, LineOfBusiness, ScanImport, Finding as ApiFinding, FindingListResponse, TicketSummary, TicketDetail,
+  TicketList, RiskExceptionRecord, RiskExceptionInput, CompensatingControl, CompensatingControlInput, RemediationPolicy,
+  TrackingDetail, ScoringConfig, ScoringConfigUpdate, ScorePreview, ScorePreviewRequest, TelecomProfile, TelecomProfileUpdate,
+  SopRule, SopRuleCreate, SopRuleUpdate, DashboardMetrics, CisoOverview, DeadlineList, ReprioritizeStatus, PriorityPreview,
+  NodeCriticalitySettings, PrioritizationTiers, SystemNotifications, AttackSurface, PortalTicketDetail,
+} from "../../api/client";
+
+export type {
+  AuthStatus, AuthUser, UniqueVulnerability, UniqueVulnerabilityDetail, AssetSummary, AssetDetail, LineOfBusiness, ScanImport, ApiFinding,
+  TicketSummary, TicketDetail, RiskExceptionRecord, RiskExceptionInput, CompensatingControl, CompensatingControlInput, RemediationPolicy,
+  TrackingDetail, ScoringConfig, ScoringConfigUpdate, ScorePreview, ScorePreviewRequest, TelecomProfile, TelecomProfileUpdate, SopRule,
+  SopRuleCreate, SopRuleUpdate, DashboardMetrics, CisoOverview, DeadlineList, ReprioritizeStatus, VulnerabilityCounts, PortalTicketDetail,
+};
+
+export class LiveError extends Error {
+  status: number;
+  constructor(message: string, status: number) { super(message); this.status = status; this.name = "LiveError"; }
+}
+
+type Query = Record<string, string | number | boolean | string[] | null | undefined>;
+function qs(q?: Query): string {
+  if (!q) return "";
+  const p = new URLSearchParams();
+  for (const [k, v] of Object.entries(q)) {
+    if (v === undefined || v === null || v === "") continue;
+    if (Array.isArray(v)) v.forEach((x) => p.append(k, x)); else p.set(k, String(v));
+  }
+  const s = p.toString();
+  return s ? `?${s}` : "";
+}
+
+export async function call<T>(method: string, path: string, opts: { body?: unknown; query?: Query; timeoutSec?: number } = {}): Promise<T> {
+  const r = await backendFetch<T>(path + qs(opts.query), { method, body: opts.body, timeoutSec: opts.timeoutSec });
+  if (r.demo) throw new LiveError("No backend connected", 0);
+  if (!r.ok) throw new LiveError(r.error ?? `HTTP ${r.status} from ${path}`, r.status);
+  return r.data as T;
+}
+const get = <T>(path: string, query?: Query) => call<T>("GET", path, { query });
+
+/** Every page of a list endpoint (500 per request, the API maximum), up to `cap` rows. */
+export async function allPages<T>(page: (limit: number, offset: number) => Promise<{ total: number; items: T[] }>, cap = 20000): Promise<{ total: number; items: T[] }> {
+  const first = await page(500, 0);
+  const items = [...first.items];
+  const want = Math.min(first.total, cap);
+  for (let off = 500; off < want; off += 2000) {
+    const batch = await Promise.all([0, 500, 1000, 1500].map((d) => off + d).filter((o) => o < want).map((o) => page(500, o)));
+    batch.forEach((b) => items.push(...b.items));
+  }
+  return { total: first.total, items: items.slice(0, want) };
+}
+
+/* ------------------------------------------------------------------ auth */
+export const auth = {
+  status: () => get<AuthStatus>("/api/auth/status"),
+  setup: (p: { name: string; email: string; password: string }) => call<{ token: string; user: AuthUser }>("POST", "/api/auth/setup", { body: p }),
+  login: (p: { email: string; password: string; method: "local" | "ldap" }) => call<{ token: string; user: AuthUser }>("POST", "/api/auth/login", { body: p }),
+  changePassword: (p: { current_password?: string; new_password: string }) => call<unknown>("POST", "/api/auth/change-password", { body: p }),
+  users: () => get<AuthUser[]>("/api/users"),
+  createUser: (p: { email: string; name: string; role: string; organization?: string | null; lob_scope?: string[] | null; password?: string }) => call<AuthUser>("POST", "/api/users", { body: p }),
+  updateUser: (id: string, p: Partial<{ name: string; role: string; organization: string; lob_scope: string[]; is_active: boolean; password: string }>) => call<AuthUser>("PATCH", `/api/users/${id}`, { body: p }),
+};
+
+/* ------------------------------------------------------------------ vulnerabilities (unified groups) */
+export interface BulkResult { updated: number; changed: number }
+export const vulns = {
+  list: (f: UniqueVulnerabilityFilters = {}, limit = 500, offset = 0) => get<{ total: number; items: UniqueVulnerability[] }>("/api/vulnerabilities", { ...f, limit, offset }),
+  all: (f: UniqueVulnerabilityFilters = {}) => allPages((l, o) => vulns.list(f, l, o)),
+  counts: (f: UniqueVulnerabilityFilters = {}) => get<VulnerabilityCounts>("/api/vulnerabilities/counts", { ...f }),
+  detail: (id: string) => get<UniqueVulnerabilityDetail>(`/api/vulnerabilities/${id}`),
+  update: (id: string, patch: { solution_status?: string; assignee?: string | null }) => call<UniqueVulnerability>("PATCH", `/api/vulnerabilities/${id}`, { body: patch }),
+  bulk: (ids: string[], patch: { solution_status?: string; assignee?: string | null }) => call<BulkResult>("POST", "/api/vulnerabilities/bulk", { body: { ids, ...patch } }),
+  /** The current view as CSV text (same filters and tab as the table). */
+  exportCsv: (f: UniqueVulnerabilityFilters = {}) => call<string>("GET", "/api/vulnerabilities/export.csv", { query: { ...f } }),
+  reprioritize: (lob?: string) => call<ReprioritizeStatus>("POST", "/api/vulnerabilities/reprioritize", { query: { lob } }),
+  reprioritizeStatus: () => get<ReprioritizeStatus>("/api/vulnerabilities/reprioritize/status"),
+  previewPriority: (id: string) => call<PriorityPreview>("POST", `/api/vulnerabilities/${id}/preview-priority`, { timeoutSec: 120 }),
+  tracking: (id: string) => get<TrackingDetail>(`/api/vulnerabilities/${id}/tracking`),
+  setException: (id: string, p: { reference: string; reason?: string; approver?: string; expires_at?: string | null }) => call<TrackingDetail>("PUT", `/api/vulnerabilities/${id}/exception`, { body: p }),
+  removeException: (id: string) => call<TrackingDetail>("DELETE", `/api/vulnerabilities/${id}/exception`),
+};
+
+/* ------------------------------------------------------------------ assets */
+export const hosts = {
+  list: (f: Record<string, string> = {}, limit = 500, offset = 0) => get<{ total: number; items: AssetSummary[] }>("/api/hosts", { ...f, limit, offset }),
+  all: (f: Record<string, string> = {}) => allPages((l, o) => hosts.list(f, l, o)),
+  detail: (id: string) => get<AssetDetail>(`/api/hosts/${id}`),
+  setCriticality: (id: string, criticality: string | null) => call<AssetSummary>("PATCH", `/api/hosts/${id}`, { body: { criticality } }),
+  attackSurface: (id: string) => get<AttackSurface>(`/api/hosts/${id}/attack-surface`),
+};
+
+/* ------------------------------------------------------------------ LOBs */
+export const lobs = {
+  list: (includeInactive = false) => get<LineOfBusiness[]>("/api/lobs", { include_inactive: includeInactive }),
+  create: (p: { name: string; description?: string | null }) => call<LineOfBusiness>("POST", "/api/lobs", { body: p }),
+  update: (id: string, p: { name?: string; description?: string | null; is_active?: boolean }) => call<LineOfBusiness>("PATCH", `/api/lobs/${id}`, { body: p }),
+  remove: (id: string) => call<void>("DELETE", `/api/lobs/${id}`),
+};
+
+/* ------------------------------------------------------------------ findings, scans and imports */
+export const findings = {
+  list: (limit = 500, offset = 0, q: { lob?: string; search?: string; severity?: string } = {}) => get<FindingListResponse>("/api/findings", { limit, offset, ...q }),
+};
+export const scans = {
+  list: (lobId?: string) => get<ScanImport[]>("/api/scans", { lob_id: lobId }),
+  get: (id: string) => get<ScanImport>(`/api/scans/${id}`),
+  upload: (file: Blob, filename: string, lobId: string) => {
+    const form = new FormData();
+    form.append("file", file, filename);
+    form.append("lob_id", lobId);
+    return call<ScanImport>("POST", "/api/scans/upload", { body: form, timeoutSec: 300 });
+  },
+  remove: (id: string) => call<void>("DELETE", `/api/scans/${id}`),
+};
+
+/* ------------------------------------------------------------------ tickets */
+export type ApiTicketStatus = "open" | "in_progress" | "waiting_vendor" | "resolved" | "verified";
+export type ApiTicket = TicketSummary & { external_system?: string | null; external_url?: string | null; external_status?: string | null; external_synced_at?: string | null; external_error?: string };
+export type ApiTicketDetail = TicketDetail & ApiTicket;
+export const tickets = {
+  list: (p: { status?: string; lob?: string; search?: string; limit?: number; offset?: number } = {}) => get<TicketList & { items: ApiTicket[] }>("/api/tickets", { limit: 500, ...p }),
+  detail: (id: string) => get<ApiTicketDetail>(`/api/tickets/${id}`),
+  create: (p: { vulnerability_ids: string[]; title?: string; assignee?: string | null; due_date?: string | null; notes?: string | null; external_system?: "jira" | "servicenow" | null }) =>
+    call<ApiTicket>("POST", "/api/tickets", { body: p }),
+  update: (id: string, p: { status?: ApiTicketStatus; comment?: string; assignee?: string | null; due_date?: string | null; title?: string }) => call<ApiTicketDetail>("PATCH", `/api/tickets/${id}`, { body: p }),
+  /** Raise the ticket in Jira or ServiceNow and link it. */
+  pushExternal: (id: string, system: "jira" | "servicenow") => call<ApiTicketDetail>("POST", `/api/tickets/${id}/external`, { body: { system }, timeoutSec: 60 }),
+  syncExternal: (id: string) => call<Record<string, unknown>>("POST", `/api/tickets/${id}/external/sync`, { timeoutSec: 60 }),
+  forVulnerability: (groupId: string) => get<{ id: string; ref: string; title: string; status: string }[]>(`/api/tickets/for-vulnerability/${groupId}`),
+};
+
+/* ------------------------------------------------------------------ exceptions, controls, SLA */
+export const exceptions = {
+  list: () => get<RiskExceptionRecord[]>("/api/exceptions"),
+  save: (p: RiskExceptionInput) => call<RiskExceptionRecord>("PUT", "/api/exceptions", { body: p }),
+  remove: (id: string) => call<void>("DELETE", `/api/exceptions/${id}`),
+};
+export const controls = {
+  list: () => get<CompensatingControl[]>("/api/compensating-controls"),
+  options: () => get<{ node_types: string[]; lobs: string[] }>("/api/compensating-controls/options"),
+  save: (p: CompensatingControlInput, id?: string) => (id ? call<CompensatingControl>("PUT", `/api/compensating-controls/${id}`, { body: p }) : call<CompensatingControl>("POST", "/api/compensating-controls", { body: p })),
+  remove: (id: string) => call<void>("DELETE", `/api/compensating-controls/${id}`),
+};
+export const policy = {
+  get: () => get<RemediationPolicy>("/api/remediation-policy"),
+  save: (p: RemediationPolicy) => call<RemediationPolicy>("PUT", "/api/remediation-policy", { body: p }),
+  deadlines: (q: { state?: string; lob?: string; limit?: number; offset?: number } = {}) => get<DeadlineList>("/api/remediation/deadlines", { limit: 200, ...q }),
+  /** Every row of the deadlines register (paged). */
+  allDeadlines: (q: { state?: string; lob?: string } = {}) => allPages((limit, offset) => policy.deadlines({ ...q, limit, offset })),
+};
+
+/* ------------------------------------------------------------------ scoring and criticality */
+export const scoring = {
+  config: () => get<ScoringConfig>("/api/scoring/config"),
+  save: (p: ScoringConfigUpdate) => call<ScoringConfig>("PUT", "/api/scoring/config", { body: p }),
+  preview: (p: ScorePreviewRequest) => call<ScorePreview>("POST", "/api/scoring/preview", { body: p }),
+  tiers: () => get<PrioritizationTiers>("/api/settings/prioritization-tiers"),
+  nodeCriticality: () => get<NodeCriticalitySettings>("/api/settings/node-criticality"),
+  telecom: () => get<TelecomProfile>("/api/settings/telecom-criticality"),
+  saveTelecom: (p: TelecomProfileUpdate) => call<TelecomProfile>("PUT", "/api/settings/telecom-criticality", { body: p }),
+};
+export const sop = {
+  list: () => get<SopRule[]>("/api/sop-rules"),
+  create: (p: SopRuleCreate) => call<SopRule>("POST", "/api/sop-rules", { body: p }),
+  update: (id: string, p: SopRuleUpdate) => call<SopRule>("PATCH", `/api/sop-rules/${id}`, { body: p }),
+  remove: (id: string) => call<void>("DELETE", `/api/sop-rules/${id}`),
+};
+export interface JiraSettings {
+  server: string; email: string; project_key: string; issue_type: string; sync_interval_seconds: number; channel: string;
+  token: { configured: boolean; hint: string | null; source: string }; linked_issues: number; status_map: Record<string, string>; last_sync: Record<string, unknown> | null;
+}
+export const jira = {
+  settings: () => get<JiraSettings>("/api/jira/settings"),
+  /** Only the status mapping is written from the console; the token is never sent. */
+  saveStatusMap: (status_map: Record<string, string>) => call<JiraSettings>("PUT", "/api/jira/settings", { body: { status_map } }),
+};
+
+/* ------------------------------------------------------------------ dashboard */
+export const dashboard = {
+  metrics: (lob?: string) => get<DashboardMetrics>("/api/dashboard/metrics", { lob }),
+  ciso: (by = "lob", lob?: string) => get<CisoOverview>("/api/dashboard/ciso", { by, lob }),
+  notifications: () => get<SystemNotifications>("/api/system/notifications"),
+};
+
+/* ------------------------------------------------------------------ OEM / MSP portal */
+export const portal = {
+  tickets: (status = "") => get<{ organization: string; counts: Record<string, number>; items: TicketSummary[] }>("/api/portal/tickets", { status }),
+  ticket: (id: string) => get<PortalTicketDetail>(`/api/portal/tickets/${id}`),
+  updateTicket: (id: string, p: { status?: string; comment?: string }) => call<unknown>("PATCH", `/api/portal/tickets/${id}`, { body: p }),
+  updateVulnerability: (id: string, solution_status: string) => call<unknown>("PATCH", `/api/portal/vulnerabilities/${id}`, { body: { solution_status } }),
+};
+
+export type ApiFindingT = ApiFinding;

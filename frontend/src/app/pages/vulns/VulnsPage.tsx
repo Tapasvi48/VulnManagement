@@ -23,6 +23,8 @@ import { Sankey, type SankeyData } from "./Sankey";
 import { BrandIcon, hasBrand } from "../../ui/brands";
 import { AssignPopover, Person, RiskMeter, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
 import { Trends } from "./Trends";
+import { isLive } from "../../live/sync";
+import * as liveApi from "../../live/api";
 
 type Tab = "vulnerabilities" | "unified" | "prioritized" | "remediation" | "trends";
 const TABS: Tab[] = ["vulnerabilities", "unified", "prioritized", "remediation", "trends"];
@@ -325,12 +327,33 @@ export function VulnsPage() {
   const assigneeOpts = [{ value: "__none", label: "Unassigned" }, ...PEOPLE.map(([n, e]) => ({ value: e, label: n }))];
   const setFilter = (k: keyof Filters) => (v: string[]) => { setF({ ...f, [k]: v }); setSelected([]); };
 
+  const live = isLive();
+  /** Backend export: the tab, plus line of business / severity / search when one value is picked. */
+  const exportLive = async () => {
+    const q: Record<string, string> = {};
+    if (tab === "prioritized") q.tab = "prioritized";
+    else if (f.kev.includes("kev")) q.tab = "kev";
+    if (f.lob.length === 1) q.lob = f.lob[0];
+    if (f.severity.length === 1) q.severity = f.severity[0].toLowerCase();
+    if (f.search.trim()) q.search = f.search.trim();
+    try {
+      const csv = await liveApi.vulns.exportCsv(q);
+      const url = URL.createObjectURL(new Blob([csv], { type: "text/csv" }));
+      const a = document.createElement("a");
+      a.href = url; a.download = `vulnerabilities-${q.tab ?? "unified"}-${new Date().toISOString().slice(0, 10)}.csv`;
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 2000);
+      toast(`Exported ${Math.max(0, csv.trim().split("\n").length - 1)} vulnerabilities`, "download");
+    } catch (e) { toast(`Export failed: ${e instanceof Error ? e.message : String(e)}`, "alert"); }
+  };
   const tabCounts = { vulnerabilities: openFindings.length, unified: scored.length, prioritized: prioritizedAll.length, remediation: activeCases.length };
   const rowsShown = tab === "vulnerabilities" ? findingRows.length : tab === "remediation" ? caseRows.length : vulnRows.length;
 
   return (
     <div className="page vx-page">
       <PageHeader title="Vulnerabilities" actions={<>
+        {live && <button className="btn" onClick={() => nav("/vulnerabilities/imports")}><Icon name="upload" size={15} />Scan imports</button>}
+        {live && tab !== "trends" && <button className="btn" onClick={() => void exportLive()} title="Download the unified vulnerabilities of this tab from the backend (CSV)"><Icon name="download" size={15} />Export CSV</button>}
         {tab !== "trends" && <button className="btn" onClick={copyCsv}><Icon name="copy" size={15} />Copy as CSV</button>}
         <button className="btn" onClick={() => nav("/configure/risk")}><Icon name="sliders" size={15} />Risk settings</button>
       </>} />

@@ -13,6 +13,7 @@ import { NOW, DAY } from "../../data/rng";
 import { useInsightsCtx, lobRows, SEV_COLOR, PAL, OPENED_COLOR, FIXED_COLOR, RISK_COLOR, type SeriesDef } from "../insights/catalog";
 import { SeriesChart, Donut, HBars, RiskScore, tooltipProps } from "../insights/widgets";
 import "./home.css";
+import { LiveDashboard } from "../../live/Dashboard";
 
 function greeting(d = new Date()) {
   const h = d.getHours();
@@ -131,6 +132,8 @@ export function HomePage() {
           <div className="row xs muted" style={{ justifyContent: "space-between" }}><span>{m.h30[0]?.label}</span><span>Today</span></div>
         </div>
       </section>
+
+      <LiveDashboard />
 
       {/* ---------------------------------------------------------------- this month */}
       <section className="card hm-month">

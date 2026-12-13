@@ -16,7 +16,7 @@ def test_previous_test_was_rolled_back(db):
 def test_client_fixture_reaches_the_app(client):
     response = client.get("/api/health")
     assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+    assert response.json()["status"] == "ok" and response.json()["database"] == "ok"
 
 
 def test_engine_is_the_test_database(db):

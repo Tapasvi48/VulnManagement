@@ -1,0 +1,27 @@
+FQDN,IP Address,MAC Address,Node Type,OEM,Owner,Criticality,Internet Facing,EDR Agent,Host Type,Hypervisor,Environment,Site,OS,Profile
+ocs-01.bss.telecomsec.local,172.16.20.11,00:50:56:05:00:01,OCS,Ericsson,Charging,,No,No,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 7,linux java
+ocs-02.bss.telecomsec.local,172.16.20.12,00:50:56:05:00:02,OCS,Ericsson,Charging,,No,No,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 7,linux java
+pcrf-01.bss.telecomsec.local,172.16.21.11,00:50:56:05:00:03,PCRF,Oracle,Policy & Charging,,No,No,Bare metal,,Production,DC-North,Oracle Linux 7,linux java diameter
+pcrf-02.bss.telecomsec.local,172.16.21.12,00:50:56:05:00:04,PCRF,Oracle,Policy & Charging,,No,No,Bare metal,,Production,DC-North,Oracle Linux 7,linux java diameter
+billing-app-01.bss.telecomsec.local,172.16.22.11,00:50:56:05:00:05,Billing,Oracle,Billing,,No,Yes,Bare metal,,Production,DC-North,Oracle Linux 8,linux weblogic java
+billing-app-02.bss.telecomsec.local,172.16.22.12,00:50:56:05:00:06,Billing,Oracle,Billing,,No,Yes,Bare metal,,Production,DC-North,Oracle Linux 8,linux weblogic java
+billing-app-03.bss.telecomsec.local,172.16.22.13,00:50:56:05:00:07,Billing,Oracle,Billing,,No,Yes,Bare metal,,Production,DC-North,Oracle Linux 8,linux weblogic java
+mediation-01.bss.telecomsec.local,172.16.22.30,00:50:56:05:00:08,Mediation,Amdocs,Billing,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux java
+crm-01.bss.telecomsec.local,172.16.23.11,00:50:56:05:00:09,CRM,Salesforce,Customer Care,,Yes,Yes,Bare metal,,Production,DC-North,Ubuntu 20.04,linux web java tls
+crm-02.bss.telecomsec.local,172.16.23.12,00:50:56:05:00:0a,CRM,Salesforce,Customer Care,,No,Yes,Bare metal,,Production,DC-North,Ubuntu 20.04,linux web java tls
+crm-03.bss.telecomsec.local,172.16.23.13,00:50:56:05:00:0b,CRM,Salesforce,Customer Care,,No,Yes,Bare metal,,Production,DC-North,Ubuntu 20.04,linux web java tls
+bss-db-01.bss.telecomsec.local,172.16.24.11,00:50:56:05:00:0c,Database,PostgreSQL,Data Platform,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux database
+bss-db-02.bss.telecomsec.local,172.16.24.12,00:50:56:05:00:0d,Database,PostgreSQL,Data Platform,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux database
+bss-db-03.bss.telecomsec.local,172.16.24.13,00:50:56:05:00:0e,Database,PostgreSQL,Data Platform,,No,No,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux database
+selfcare-01.bss.telecomsec.local,172.16.25.11,00:50:56:05:00:0f,Self-care portal,In-house,Digital,,Yes,Yes,Bare metal,,Production,DC-North,Ubuntu 22.04,linux web java tls
+selfcare-02.bss.telecomsec.local,172.16.25.12,00:50:56:05:00:10,Self-care portal,In-house,Digital,,Yes,Yes,Bare metal,,Production,DC-North,Ubuntu 22.04,linux web java tls
+provisioning-01.bss.telecomsec.local,172.16.26.10,00:50:56:05:00:11,Provisioning,Ericsson,Charging,,No,No,Bare metal,,Production,DC-North,SUSE Linux Enterprise 12,linux java
+esb-01.bss.telecomsec.local,172.16.27.11,00:50:56:05:00:12,Server,Red Hat,Integration,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux java
+esb-02.bss.telecomsec.local,172.16.27.12,00:50:56:05:00:13,Server,Red Hat,Integration,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux java
+bss-fw-01.bss.telecomsec.local,172.16.28.1,00:50:56:05:00:14,Firewall,Fortinet,Security Ops,,No,No,Bare metal,,Production,DC-North,,fortinet tls
+bss-fw-02.bss.telecomsec.local,172.16.28.2,00:50:56:05:00:15,Firewall,Fortinet,Security Ops,,No,No,Bare metal,,Production,DC-North,,fortinet tls
+bss-jump-01.bss.telecomsec.local,172.16.29.10,00:50:56:05:00:16,Jump host,Microsoft,Billing,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2019,windows
+usage-etl-01.bss.telecomsec.local,172.16.30.21,00:50:56:05:00:17,Server,In-house,Billing,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 9,linux
+usage-etl-02.bss.telecomsec.local,172.16.30.22,00:50:56:05:00:18,Server,In-house,Billing,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 9,linux
+ocs-03.bss.telecomsec.local,172.16.20.13,00:50:56:05:00:19,OCS,Ericsson,Charging,,No,No,Bare metal,,Production,DC-North,,linux java
+crm-04.bss.telecomsec.local,172.16.23.14,00:50:56:05:00:1a,CRM,Salesforce,Customer Care,,No,No,Bare metal,,Production,DC-North,,linux web

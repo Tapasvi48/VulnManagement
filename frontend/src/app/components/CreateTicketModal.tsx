@@ -6,6 +6,7 @@ import { useEffect, useMemo, useState } from "react";
 import type { Ticket } from "../data/core";
 import { assetsSlice, casesSlice, ousSlice, usersSlice, vulnsSlice, workflowsSlice } from "../data/core";
 import { createTicket, PARTNER_ORGS } from "../data/remediation";
+import { isLive, liveCreateTicket } from "../live/writes";
 import { Modal, useToast } from "../ui/kit";
 import { BrandIcon } from "../ui/brands";
 import { RichTextEditor } from "../pages/remediation/RichText";
@@ -59,18 +60,36 @@ export function CreateTicketModal(p: CreateTicketProps) {
   const [assignee, setAssignee] = useState("");
   const [org, setOrg] = useState("");
   const [seedKey, setSeedKey] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
   const prefill = useMemo(() => (open ? buildPrefill(p) : null), // eslint-disable-next-line react-hooks/exhaustive-deps
     [open, p.caseId, (p.vulnIds ?? []).join(","), (p.assetIds ?? []).join(","), p.defaultTitle]);
 
   useEffect(() => {
     if (!open || !prefill) return;
-    setWorkflowId(prefill.workflowId); setTitle(prefill.title); setHtml(prefill.html); setAssignee(""); setOrg(""); setSeedKey((k) => k + 1);
+    setWorkflowId(prefill.workflowId); setTitle(prefill.title); setHtml(prefill.html); setAssignee(""); setOrg(""); setSeedKey((k) => k + 1); setError(""); setBusy(false);
   }, [open, prefill]);
 
   if (!open || !prefill) return null;
   const people = users.filter((u) => u.active && u.role !== "oem" && u.role !== "msp");
+  const live = isLive();
+  const orgName = org.replace(/\s*\((OEM|MSP)\)$/, "");
+  const submitLive = async () => {
+    setBusy(true); setError("");
+    try {
+      // The backend shares a ticket with a partner by making the partner's organization its assignee.
+      const { ticket, externalError } = await liveCreateTicket({ workflowId, title, descriptionHtml: html, assignee: org ? orgName : assignee || undefined, organization: org || undefined, caseId: prefill.caseId, vulnIds: prefill.vulnIds, assetIds: prefill.assetIds });
+      if (externalError) toast(`${ticket.id} created, but not in ${workflows.find((w) => w.id === workflowId)?.system ?? "the tracker"}: ${externalError}`, "alert");
+      else toast(`${ticket.id} created${ticket.externalRef ? ` as ${ticket.externalRef}` : ""}${org ? ` and shared with ${orgName}` : ""}`, "ticket");
+      onCreated?.(ticket);
+      onClose();
+    } catch (e) {
+      setError(e instanceof Error ? e.message : String(e));
+    } finally { setBusy(false); }
+  };
   const submit = () => {
     if (!title.trim()) return;
+    if (live) { void submitLive(); return; }
     const t = createTicket({ workflowId, title, descriptionHtml: html, assignee: assignee || undefined, organization: org || undefined, caseId: prefill.caseId, vulnIds: prefill.vulnIds, assetIds: prefill.assetIds });
     toast(`${t.id} created in ${workflows.find((w) => w.id === workflowId)?.name ?? "the workflow"}${org ? ` and shared with ${org}` : ""}`, "ticket");
     onCreated?.(t);
@@ -78,13 +97,15 @@ export function CreateTicketModal(p: CreateTicketProps) {
   };
   return (
     <Modal open={open} onClose={onClose} title="Create ticket"
-      footer={<><button className="btn lg" onClick={onClose}>Cancel</button><div className="spacer" /><button className="btn primary lg" disabled={!title.trim() || !workflowId} onClick={submit}>Create ticket</button></>}>
+      footer={<><button className="btn lg" onClick={onClose}>Cancel</button><div className="spacer" /><button className="btn primary lg" disabled={!title.trim() || !workflowId || busy} onClick={submit}>{busy ? "Creating…" : "Create ticket"}</button></>}>
       <div className="field">
         <label htmlFor="ct-wf" className="row" style={{ gap: 6 }}>Workflow{(() => { const sys = workflows.find((w) => w.id === workflowId)?.system; return sys ? <span className="faint xs row" style={{ gap: 5, marginLeft: "auto", fontWeight: 400 }}>{sys !== "Internal" && <BrandIcon name={sys} size={14} />}Creates an issue in {sys === "Internal" ? "the internal tracker" : sys}</span> : null; })()}</label>
         <select id="ct-wf" className="select lg rm-sel" value={workflowId} onChange={(e) => setWorkflowId(e.target.value)}>
           {workflows.map((w) => <option key={w.id} value={w.id}>{w.name} · {w.system}</option>)}
         </select>
       </div>
+      {error && <div className="lv-status error" role="alert"><span className="lv-status-msg"><b>Ticket not created.</b> {error}</span></div>}
+      {live && prefill.vulnIds.length === 0 && <div className="lv-status"><span className="lv-status-msg">Backend tickets are raised for vulnerabilities: open this from a vulnerability or a selection in the queue.</span></div>}
       <div className="field">
         <label htmlFor="ct-title">Title</label>
         <input id="ct-title" className="input lg" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="What needs to be fixed?" />
@@ -109,7 +130,7 @@ export function CreateTicketModal(p: CreateTicketProps) {
           </select>
         </div>
       </div>
-      {org && <div className="faint xs row" style={{ marginTop: -8, gap: 6, alignItems: "flex-start", flexWrap: "nowrap" }}><BrandIcon name={org.replace(/\s*\((OEM|MSP)\)$/, "")} size={14} /><span>{org} will see this ticket, its vulnerabilities and affected assets in the partner portal, and can report progress and vendor status.</span></div>}
+      {org && <div className="faint xs row" style={{ marginTop: -8, gap: 6, alignItems: "flex-start", flexWrap: "nowrap" }}><BrandIcon name={org.replace(/\s*\((OEM|MSP)\)$/, "")} size={14} /><span>{org} will see this ticket, its vulnerabilities and affected assets in the partner portal, and can report progress and vendor status.{live ? ` The ticket is assigned to ${orgName}.` : ""}</span></div>}
     </Modal>
   );
 }

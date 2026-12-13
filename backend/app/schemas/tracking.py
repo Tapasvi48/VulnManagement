@@ -130,6 +130,9 @@ class CisoOverview(BaseModel):
     open_instances_by_priority: dict[str, int] = {}
     cves_by_priority: dict[str, int] = {}
     open_by_priority: dict[str, int]
+    # Same definition as the vulnerability list's Prioritized tab and /api/vulnerabilities/counts:
+    # open, scored at or above the prioritize threshold, no in-force exception.
+    prioritized: int = 0
     unique_cves_open: int
     closed_this_week: int
     closed_this_month: int

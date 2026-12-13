@@ -1,5 +1,6 @@
 /** OWNER: vulnerabilities area. Vulnerability detail drawer (why prioritized, assets, fix). */
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { ensureDetail } from "../live/sync";
 import { casesSlice, findingsSlice, useAssetMap, useScoredVulns, ago, riskPct, CASE_STATUS_LABEL } from "../data/core";
 import { Icon } from "../ui/icons";
 import { Drawer, CvssPill, SeverityBadge, Badge, Tag, navigateTo, cx } from "../ui/kit";
@@ -24,6 +25,7 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
   const assetMap = useAssetMap();
   const [assetId, setAssetId] = useState<string | null>(null);
   const [showAll, setShowAll] = useState(false);
+  useEffect(() => { void ensureDetail(vulnId); }, [vulnId]);
   const kase = v.caseId ? cases.find((c) => c.id === v.caseId) : undefined;
   const assets = useMemo(() => {
     const fs = findings.filter((f) => f.vulnId === v.id);

@@ -1,0 +1,27 @@
+FQDN,IP Address,MAC Address,Node Type,OEM,Owner,Criticality,Internet Facing,EDR Agent,Host Type,Hypervisor,Environment,Site,OS,Profile
+kvm-host-01.cloud.telecomsec.local,10.40.0.11,00:50:56:04:00:01,NFVI,Red Hat,Cloud Ops,,No,Yes,KVM host,,Production,DC-North,Red Hat Enterprise Linux 9,linux bmc
+kvm-host-02.cloud.telecomsec.local,10.40.0.12,00:50:56:04:00:02,NFVI,Red Hat,Cloud Ops,,No,Yes,KVM host,,Production,DC-North,Red Hat Enterprise Linux 9,linux bmc
+kvm-host-03.cloud.telecomsec.local,10.40.0.13,00:50:56:04:00:03,NFVI,Red Hat,Cloud Ops,,No,Yes,KVM host,,Production,DC-North,Red Hat Enterprise Linux 9,linux bmc
+kvm-host-04.cloud.telecomsec.local,10.40.0.14,00:50:56:04:00:04,NFVI,Red Hat,Cloud Ops,,No,Yes,KVM host,,Production,DC-North,Red Hat Enterprise Linux 9,linux bmc
+vnf-epdg-01.cloud.telecomsec.local,10.40.0.11,00:50:56:04:00:05,ePDG,Nokia,Packet Core,,Yes,No,Virtual machine,kvm-host-01.cloud.telecomsec.local,Production,DC-North,Red Hat Enterprise Linux 8,linux java tls gtp
+vnf-pcrf-02.cloud.telecomsec.local,10.40.1.12,00:50:56:04:00:06,PCRF,Oracle,Policy & Charging,,No,No,Virtual machine,kvm-host-02.cloud.telecomsec.local,Production,DC-North,Oracle Linux 8,linux java
+vnf-pcrf-03.cloud.telecomsec.local,10.40.1.13,00:50:56:04:00:07,PCRF,Oracle,Policy & Charging,,No,No,Virtual machine,kvm-host-03.cloud.telecomsec.local,Production,DC-North,Oracle Linux 8,linux java
+k8s-node-01.cloud.telecomsec.local,10.40.2.11,00:50:56:04:00:08,Kubernetes,Red Hat,Cloud Ops,,No,Yes,Virtual machine,kvm-host-02.cloud.telecomsec.local,Production,DC-North,Red Hat CoreOS 4.14,linux k8s cache
+k8s-node-02.cloud.telecomsec.local,10.40.2.12,00:50:56:04:00:09,Kubernetes,Red Hat,Cloud Ops,,No,Yes,Virtual machine,kvm-host-03.cloud.telecomsec.local,Production,DC-North,Red Hat CoreOS 4.14,linux k8s cache
+k8s-node-03.cloud.telecomsec.local,10.40.2.13,00:50:56:04:00:0a,Kubernetes,Red Hat,Cloud Ops,,No,Yes,Virtual machine,kvm-host-04.cloud.telecomsec.local,Production,DC-North,Red Hat CoreOS 4.14,linux k8s cache
+k8s-node-04.cloud.telecomsec.local,10.40.2.14,00:50:56:04:00:0b,Kubernetes,Red Hat,Cloud Ops,,No,Yes,Virtual machine,kvm-host-01.cloud.telecomsec.local,Production,DC-North,Red Hat CoreOS 4.14,linux k8s cache
+k8s-node-05.cloud.telecomsec.local,10.40.2.15,00:50:56:04:00:0c,Kubernetes,Red Hat,Cloud Ops,,No,No,Virtual machine,kvm-host-02.cloud.telecomsec.local,Production,DC-North,Red Hat CoreOS 4.14,linux k8s cache
+k8s-node-06.cloud.telecomsec.local,10.40.2.16,00:50:56:04:00:0d,Kubernetes,Red Hat,Cloud Ops,,No,No,Virtual machine,kvm-host-03.cloud.telecomsec.local,Production,DC-North,Red Hat CoreOS 4.14,linux k8s cache
+nfvo-01.cloud.telecomsec.local,10.40.3.10,00:50:56:04:00:0e,NFVO,Ericsson,Cloud Ops,,No,Yes,Virtual machine,kvm-host-04.cloud.telecomsec.local,Production,DC-North,Ubuntu 22.04,linux java web
+vcenter-01.cloud.telecomsec.local,10.40.3.20,00:50:56:04:00:0f,VIM,VMware,Cloud Ops,,No,No,Virtual machine,kvm-host-02.cloud.telecomsec.local,Production,DC-North,VMware Photon OS 3,vcenter linux
+ceph-01.cloud.telecomsec.local,10.40.4.11,00:50:56:04:00:10,Storage,Red Hat,Cloud Ops,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 9,linux
+ceph-02.cloud.telecomsec.local,10.40.4.12,00:50:56:04:00:11,Storage,Red Hat,Cloud Ops,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 9,linux
+lb-01.cloud.telecomsec.local,10.40.5.11,00:50:56:04:00:12,Load balancer,F5,Cloud Ops,,Yes,No,Bare metal,,Production,DC-North,,f5 tls
+lb-02.cloud.telecomsec.local,10.40.5.12,00:50:56:04:00:13,Load balancer,F5,Cloud Ops,,Yes,No,Bare metal,,Production,DC-North,,f5 tls
+adc-01.cloud.telecomsec.local,10.40.5.20,00:50:56:04:00:14,Load balancer,Citrix,Cloud Ops,,Yes,No,Bare metal,,Production,DC-North,,adc tls
+bmc-kvm-01.cloud.telecomsec.local,10.40.9.11,00:50:56:04:00:15,BMC,HPE,Cloud Ops,,No,No,Bare metal,,Production,DC-North,,bmc netelement
+bmc-kvm-02.cloud.telecomsec.local,10.40.9.12,00:50:56:04:00:16,BMC,HPE,Cloud Ops,,No,No,Bare metal,,Production,DC-North,,bmc netelement
+bmc-kvm-03.cloud.telecomsec.local,10.40.9.13,00:50:56:04:00:17,BMC,HPE,Cloud Ops,,No,No,Bare metal,,Production,DC-North,,bmc netelement
+bmc-kvm-04.cloud.telecomsec.local,10.40.9.14,00:50:56:04:00:18,BMC,HPE,Cloud Ops,,No,No,Bare metal,,Production,DC-North,,bmc netelement
+redis-01.cloud.telecomsec.local,10.40.6.10,00:50:56:04:00:19,Cache,Redis,Cloud Ops,,No,No,Virtual machine,kvm-host-03.cloud.telecomsec.local,Production,DC-North,Debian 10,linux cache
+k8s-node-07.cloud.telecomsec.local,10.40.2.17,00:50:56:04:00:1a,Kubernetes,Red Hat,Cloud Ops,,No,Yes,Virtual machine,kvm-host-01.cloud.telecomsec.local,Production,DC-North,,linux k8s

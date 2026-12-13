@@ -15,6 +15,7 @@ import { Icon } from "../../ui/icons";
 import { Avatar, ConfirmDialog, Field, Menu, Modal, Seg, Select, copyText, cx, navigateTo, useToast } from "../../ui/kit";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
+import { LiveScoreBreakdown } from "../../live/ui";
 
 /* ------------------------------------------------------------------ small cells */
 export function VulnIcon({ v }: { v: Pick<Vulnerability, "kev" | "cve" | "severity"> }) {
@@ -101,6 +102,11 @@ function fmtFactor(x: unknown): string {
  * long explanation behind a Details toggle.
  */
 export function ScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskConfig; compact?: boolean }) {
+  // Live mode: the backend's own score and signal breakdown (cfg previews of local weights do not apply).
+  if (v.live && !cfg) return <LiveScoreBreakdown v={v} compact={compact} />;
+  return <LocalScoreBreakdown v={v} cfg={cfg} compact={compact} />;
+}
+function LocalScoreBreakdown({ v, cfg, compact }: { v: ScoredVuln; cfg?: RiskConfig; compact?: boolean }) {
   const live = riskSlice.use();
   const c = cfg ?? live;
   const [details, setDetails] = useState(false);

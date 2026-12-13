@@ -39,6 +39,7 @@ from app.models.line_of_business import LineOfBusiness
 from app.models.scan_import import ScanImport
 from app.models.solution_status import DEFAULT_SOLUTION_STATUS, RESOLVED
 from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance
+from app.db.lob_scope import unscoped_fn
 
 logger = logging.getLogger(__name__)
 
@@ -215,6 +216,7 @@ def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = Non
     return result
 
 
+@unscoped_fn
 def refresh_after_scan(db: Session, scan_import_id) -> dict:
     """Run after a scan is ingested and grouped."""
     scan = db.get(ScanImport, scan_import_id)
@@ -225,6 +227,7 @@ def refresh_after_scan(db: Session, scan_import_id) -> dict:
     return apply_lifecycle(db, lob)
 
 
+@unscoped_fn
 def refresh_lob(db: Session, lob_name: str) -> dict:
     rebuild_lob(db, lob_name)
     return apply_lifecycle(db, lob_name)

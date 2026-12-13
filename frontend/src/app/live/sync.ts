@@ -1,0 +1,294 @@
+/**
+ * Live mode data adapter: loads the backend into the console's slices (mapped to the console's
+ * own types, see map.ts) and keeps the backend-only data (scoring weights, SLA policy, SOP rules,
+ * Jira mapping, dashboard numbers…) in `liveDataSlice`. Each resource has a load state with the
+ * real error text, which the pages show (LiveStatus in ui.tsx).
+ */
+import { createSlice, setLiveMode, isLiveMode } from "../data/store";
+import {
+  DEFAULT_RISK, assetsSlice, findingsSlice, lobsSlice, riskSlice, sessionSlice, ticketsSlice, usersSlice, vulnsSlice, workflowsSlice,
+  type Finding, type Role, type Ticket, type TicketWorkflow, type Vulnerability,
+} from "../data/core";
+import { exceptionsSlice } from "../data/remediation";
+import { slaSlice } from "../data/governance";
+import { backendBase } from "../data/platform";
+import * as api from "./api";
+import { findingsOf, linkHypervisors, LIVE_WORKFLOWS, mapAsset, mapException, mapLob, mapTicket, mapUser, mapVuln } from "./map";
+
+/* ------------------------------------------------------------------ mode */
+/** Live mode = a backend URL is configured (connection settings, or VITE_API_BASE_URL at build time). */
+export function isLive(): boolean { return !!backendBase(); }
+
+const now = () => new Date().toISOString();
+const LIVE_WF: TicketWorkflow[] = [
+  { id: LIVE_WORKFLOWS.internal, name: "Remediation tickets", system: "Internal", project: "TKT", issueType: "Ticket", createdAt: now() },
+  { id: LIVE_WORKFLOWS.jira, name: "Jira", system: "Jira", project: "Jira", issueType: "Task", createdAt: now() },
+  { id: LIVE_WORKFLOWS.servicenow, name: "ServiceNow", system: "ServiceNow", project: "ServiceNow", issueType: "Incident", createdAt: now() },
+];
+
+/** Slices whose data comes from the backend: empty until loaded and never saved to localStorage. */
+const LIVE_SEEDS: Record<string, () => unknown> = {
+  vulns: () => [], assets: () => [], findings: () => [], tickets: () => [], lobs: () => [], users: () => [], cases: () => [],
+  rmExceptions: () => [], notifications: () => [], activity: () => [], workflows: () => LIVE_WF,
+  session: () => ({ userEmail: "", viewAs: "viewer" as Role, live: true }),
+  // Read from the backend (threshold, SLA days) so the local copies are not saved over the demo's.
+  "risk.v3": () => ({ ...DEFAULT_RISK }),
+  sla: () => ({ critical: 15, high: 30, medium: 60, low: 120, reminderDays: 3, escalateAfterDays: 7 }),
+};
+/** Switch the store before anything renders. Returns whether the console runs live. */
+export function initMode(): boolean {
+  const live = isLive();
+  if (live !== isLiveMode()) setLiveMode(live, LIVE_SEEDS);
+  return live;
+}
+
+/* ------------------------------------------------------------------ load state */
+export type Resource =
+  | "lobs" | "vulns" | "details" | "assets" | "findings" | "tickets" | "exceptions" | "controls" | "policy" | "scoring" | "telecom"
+  | "sop" | "jira" | "dashboard" | "scans" | "users" | "counts";
+export interface LoadState { state: "idle" | "loading" | "ready" | "error"; error?: string; at?: string; total?: number; note?: string }
+export const liveStatusSlice = createSlice<Partial<Record<Resource, LoadState>>>("live.status", () => ({}), { persist: false });
+
+export interface LiveData {
+  user?: api.AuthUser;
+  scoring?: api.ScoringConfig;
+  telecom?: api.TelecomProfile;
+  policy?: api.RemediationPolicy;
+  sop?: api.SopRule[];
+  jira?: api.JiraSettings;
+  controls?: api.CompensatingControl[];
+  exceptions?: api.RiskExceptionRecord[];
+  metrics?: api.DashboardMetrics;
+  ciso?: api.CisoOverview;
+  scans?: api.ScanImport[];
+  counts?: api.VulnerabilityCounts;
+  rawFindings?: { total: number; items: api.ApiFinding[] };
+  apiLobs?: api.LineOfBusiness[];
+  reprioritize?: api.ReprioritizeStatus;
+  /** Backend SLA deadline per unified vulnerability id. */
+  deadlines?: Record<string, { due: string | null; state: string; slaDays: number | null }>;
+}
+export const liveDataSlice = createSlice<LiveData>("live.data", () => ({}), { persist: false });
+export const setLiveData = (p: Partial<LiveData>) => liveDataSlice.set((d) => ({ ...d, ...p }));
+
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+function mark(r: Resource, s: LoadState) { liveStatusSlice.set((m) => ({ ...m, [r]: s })); }
+
+/** Run one resource load, recording loading / ready / error (with the server's message). */
+export async function track<T>(r: Resource, fn: () => Promise<T>, total?: (x: T) => number | undefined): Promise<T | undefined> {
+  mark(r, { ...(liveStatusSlice.get()[r] ?? {}), state: "loading", error: undefined });
+  try {
+    const out = await fn();
+    mark(r, { state: "ready", at: now(), total: total?.(out) });
+    return out;
+  } catch (e) {
+    mark(r, { state: "error", error: errText(e), at: now() });
+    return undefined;
+  }
+}
+
+/* ------------------------------------------------------------------ session */
+export function applyUser(u: api.AuthUser) {
+  setLiveData({ user: u });
+  sessionSlice.set({ userEmail: u.email, userName: u.name, viewAs: u.role as Role, organization: u.organization ?? undefined, lobScope: u.lob_scope ?? [], live: true });
+}
+
+/* ------------------------------------------------------------------ loaders */
+export async function loadLobs() {
+  return track("lobs", async () => {
+    const list = await api.lobs.list();
+    setLiveData({ apiLobs: list });
+    lobsSlice.set(list.map(mapLob));
+    return list;
+  }, (x) => x.length);
+}
+
+export async function loadScoring() {
+  return track("scoring", async () => {
+    const cfg = await api.scoring.config();
+    setLiveData({ scoring: cfg });
+    // The backend's prioritize threshold (0–100) is the console's threshold.
+    riskSlice.set((r) => ({ ...r, threshold: Math.max(0, Math.min(1, (cfg.options?.prioritize_threshold ?? 60) / 100)) }));
+    return cfg;
+  });
+}
+
+export async function loadVulns() {
+  return track("vulns", async () => {
+    const { items, total } = await api.vulns.all();
+    const prev = new Map(vulnsSlice.get().map((v) => [v.id, v]));
+    vulnsSlice.set(items.map((g) => mapVuln(g, prev.get(g.id))));
+    return { total, n: items.length };
+  }, (x) => x.total);
+}
+
+export async function loadCounts() {
+  return track("counts", async () => { const c = await api.vulns.counts(); setLiveData({ counts: c }); return c; });
+}
+
+export async function loadAssets() {
+  return track("assets", async () => {
+    const { items, total } = await api.hosts.all();
+    assetsSlice.set(linkHypervisors(items.map(mapAsset)));
+    return total;
+  }, (x) => x);
+}
+
+export async function loadTickets() {
+  return track("tickets", async () => {
+    const list = await api.tickets.list();
+    const prev = new Map(ticketsSlice.get().map((t) => [t.liveId, t]));
+    const mapped = list.items.map((t) => mapTicket(t, prev.get(t.id)));
+    ticketsSlice.set(mapped);
+    linkTicketsToVulns(mapped);
+    return list.total;
+  }, (x) => x);
+}
+
+/** Ticket details carry the linked vulnerabilities and the event log. */
+export async function loadTicketDetails(ids?: string[]) {
+  const list = ticketsSlice.get().filter((t) => t.liveId && (!ids || ids.includes(t.liveId)));
+  await pool(list, 6, async (t) => {
+    try {
+      const d = await api.tickets.detail(t.liveId!);
+      ticketsSlice.set((l) => l.map((x) => (x.liveId === d.id ? mapTicket(d, x) : x)));
+    } catch { /* the list row stays */ }
+  });
+  linkTicketsToVulns(ticketsSlice.get());
+}
+function linkTicketsToVulns(ts: Ticket[]) {
+  const byVuln = new Map<string, string[]>();
+  for (const t of ts) for (const v of t.vulnIds) byVuln.set(v, [...(byVuln.get(v) ?? []), t.id]);
+  vulnsSlice.set((l) => l.map((v) => { const ids = byVuln.get(v.id) ?? []; return ids.join() === v.ticketIds.join() ? v : { ...v, ticketIds: ids }; }));
+}
+
+export async function loadExceptions() {
+  return track("exceptions", async () => {
+    // The deadlines register carries each vulnerability's SLA due date and whether an exception is in force.
+    const [list, dl] = await Promise.all([api.exceptions.list(), api.policy.allDeadlines()]);
+    setLiveData({ exceptions: list, deadlines: Object.fromEntries(dl.items.map((t) => [t.group_id, { due: t.due_at, state: t.state, slaDays: t.sla_days }])) });
+    const inForce = new Map(dl.items.filter((t) => t.state === "exception").map((t) => [t.group_id, { ref: t.exception_ref ?? "", expiresAt: t.exception_expires_at, approver: t.exception_approver }]));
+    vulnsSlice.set((l) => l.map((v) => {
+      if (!v.live) return v;
+      const e = inForce.get(v.id) ?? null;
+      return (v.live.exception?.ref ?? null) === (e?.ref ?? null) ? v : { ...v, live: { ...v.live, exception: e } };
+    }));
+    exceptionsSlice.set(list.map((r) => mapException(r, vulnsSlice.get())));
+    return list.length;
+  }, (x) => x);
+}
+
+export const loadControls = () => track("controls", async () => { const c = await api.controls.list(); setLiveData({ controls: c }); return c.length; }, (x) => x);
+export const loadPolicy = () => track("policy", async () => {
+  const p = await api.policy.get();
+  setLiveData({ policy: p });
+  const d = p.sla_days ?? {};
+  slaSlice.set((s) => ({ ...s, critical: d.critical ?? s.critical, high: d.high ?? s.high, medium: d.medium ?? s.medium, low: d.low ?? s.low, reminderDays: p.followup_interval_days ?? s.reminderDays }));
+  return p;
+});
+export const loadTelecom = () => track("telecom", async () => { const t = await api.scoring.telecom(); setLiveData({ telecom: t }); return t.entries.length; }, (x) => x);
+export const loadSop = () => track("sop", async () => { const s = await api.sop.list(); setLiveData({ sop: s }); return s.length; }, (x) => x);
+export const loadJira = () => track("jira", async () => { const j = await api.jira.settings(); setLiveData({ jira: j }); return j; });
+export const loadScans = () => track("scans", async () => { const s = await api.scans.list(); setLiveData({ scans: s }); return s.length; }, (x) => x);
+export const loadDashboard = () => track("dashboard", async () => {
+  const [metrics, ciso] = await Promise.all([api.dashboard.metrics(), api.dashboard.ciso("lob")]);
+  setLiveData({ metrics, ciso });
+  return metrics;
+});
+export const loadUsers = () => track("users", async () => {
+  const role = liveDataSlice.get().user?.role;
+  if (role !== "admin") return 0; // user management is admin-only on the backend
+  const list = await api.auth.users();
+  usersSlice.set(list.map(mapUser));
+  return list.length;
+}, (x) => x);
+export const loadRawFindings = () => track("findings", async () => {
+  const r = await api.findings.list(500, 0);
+  setLiveData({ rawFindings: r });
+  return r.total;
+}, (x) => x);
+
+/**
+ * Unified vulnerability details: the affected host ids and each finding (host, plugin, port, state).
+ * The list endpoint carries neither, so the details are fetched a few at a time.
+ */
+export const DETAIL_CAP = 1500;
+export async function loadDetails(ids?: string[]) {
+  return track("details", async () => {
+    const want = (ids ?? vulnsSlice.get().filter((v) => !v.live?.hostsLoaded).map((v) => v.id)).slice(0, DETAIL_CAP);
+    const found: Finding[] = [];
+    const got = new Map<string, Vulnerability>();
+    let failed = 0; let lastErr = "";
+    await pool(want, 8, async (id) => {
+      try {
+        const d = await api.vulns.detail(id);
+        const prev = vulnsSlice.get().find((v) => v.id === id);
+        got.set(id, mapVuln(d, prev));
+        found.push(...findingsOf(d));
+      } catch (e) { failed++; lastErr = errText(e); }
+    });
+    vulnsSlice.set((l) => l.map((v) => got.get(v.id) ?? v));
+    const touched = new Set(got.keys());
+    findingsSlice.set((l) => [...l.filter((f) => !touched.has(f.vulnId)), ...found]);
+    if (failed && !got.size) throw new Error(lastErr);
+    return got.size;
+  }, (x) => x);
+}
+
+async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>) {
+  let i = 0;
+  await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
+}
+
+let loading: Promise<void> | undefined;
+let again: Promise<void> | undefined;
+/** Load everything the console shows. Safe to call again (Refresh): a call during a load runs once more after it, so it sees every write made before it. */
+export function loadAll(): Promise<void> {
+  if (loading) return (again ??= loading.then(() => { again = undefined; return loadAll(); }));
+  loading = (async () => {
+    await Promise.all([loadLobs(), loadScoring()]);
+    await Promise.all([loadVulns(), loadAssets(), loadCounts(), loadPolicy(), loadControls(), loadTelecom(), loadSop(), loadJira(), loadDashboard(), loadScans(), loadUsers(), loadRawFindings()]);
+    await Promise.all([loadTickets(), loadExceptions()]);
+    await loadDetails();
+    await loadTicketDetails();
+    await loadExceptions(); // re-map scopes now that group keys and hosts are known
+  })().finally(() => { loading = undefined; });
+  return loading;
+}
+
+/** After a write: re-read the vulnerabilities touched (list fields + detail) and the numbers. */
+export async function refreshVulns(ids: string[]) {
+  await Promise.all(ids.slice(0, 50).map(async (id) => {
+    try {
+      const d = await api.vulns.detail(id);
+      vulnsSlice.set((l) => l.map((v) => (v.id === id ? mapVuln(d, v) : v)));
+    } catch { /* keep the optimistic value; the write's own error was reported */ }
+  }));
+  void loadCounts();
+  void loadDashboard();
+}
+
+/** Forget everything loaded (sign-out). */
+export function clearLive() {
+  for (const k of [vulnsSlice, assetsSlice, findingsSlice, ticketsSlice, lobsSlice, usersSlice, exceptionsSlice]) (k as { reset(): void }).reset();
+  liveDataSlice.reset();
+  liveStatusSlice.reset();
+  sessionSlice.reset();
+  workflowsSlice.reset();
+}
+
+/** Make sure one vulnerability has its hosts, findings and full score breakdown (drawer / detail page). */
+const detailInFlight = new Set<string>();
+export async function ensureDetail(id: string) {
+  const v = vulnsSlice.get().find((x) => x.id === id);
+  if (!isLive() || !v?.live || v.live.hostsLoaded || detailInFlight.has(id)) return;
+  detailInFlight.add(id);
+  try {
+    const d = await api.vulns.detail(id);
+    vulnsSlice.set((l) => l.map((x) => (x.id === id ? mapVuln(d, x) : x)));
+    const fs = findingsOf(d);
+    findingsSlice.set((l) => [...l.filter((f) => f.vulnId !== id), ...fs]);
+  } catch (e) {
+    window.dispatchEvent(new CustomEvent("tsuvm-live-error", { detail: `Could not load the details of ${v.title}: ${errText(e)}` }));
+  } finally { detailInFlight.delete(id); }
+}

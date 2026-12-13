@@ -19,6 +19,8 @@ from app.models.finding import NormalizedFinding, RawFinding
 from app.prioritization.sop_matcher import find_matching_sop_rule, load_active_rules
 from app.models.host_asset import HostAsset
 from app.models.scan_import import ScanImport
+from app.db.lob_scope import unscoped_fn
+
 logger = logging.getLogger(__name__)
 
 BATCH_SIZE = 500
@@ -84,6 +86,7 @@ def _flush_batch(db: Session, batch: list[RawFinding]) -> None:
     db.commit()
 
 
+@unscoped_fn
 def run_ingestion(
     scan_import_id: uuid.UUID, file_path: str, session_factory: Callable[[], Session]
 ) -> None:

@@ -12,6 +12,8 @@ class LineOfBusinessOut(BaseModel):
     description: str | None
     is_active: bool
     sort_order: int
+    owner_email: str | None = None
+    tenable_repository: str | None = None
     created_at: datetime
 
 
@@ -19,6 +21,8 @@ class LineOfBusinessCreate(BaseModel):
     name: str
     description: str | None = None
     sort_order: int = 0
+    owner_email: str | None = None
+    tenable_repository: str | None = None
 
     @field_validator("name")
     @classmethod
@@ -34,3 +38,5 @@ class LineOfBusinessUpdate(BaseModel):
     description: str | None = None
     is_active: bool | None = None
     sort_order: int | None = None
+    owner_email: str | None = None
+    tenable_repository: str | None = None

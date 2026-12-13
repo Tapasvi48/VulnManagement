@@ -39,7 +39,9 @@ export function BackendModal({ open, onClose }: { open: boolean; onClose: () => 
   const [res, setRes] = useState<{ ok: boolean; detail: string } | null>(null);
   useEffect(() => { if (open) { setUrl(b.baseUrl); setTimeoutSec(String(b.timeoutSec)); setRes(null); setToken(""); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const bad = url.trim() && !isBackendUrl(url);
-  const apply = () => { backendSlice.set((x) => ({ ...x, baseUrl: url.trim().replace(/\/+$/, ""), timeoutSec: Math.min(120, Math.max(2, Number(timeout) || 15)) })); if (token.trim()) setBackendToken(token); };
+  const apply = () => { backendSlice.set((x) => ({ ...x, baseUrl: url.trim().replace(/\/+$/, ""), forceDemo: url.trim() ? false : x.forceDemo, timeoutSec: Math.min(120, Math.max(2, Number(timeout) || 15)) })); if (token.trim()) setBackendToken(token); };
+  /** Switching between demo and live data (or to another backend) starts the console over. */
+  const restartIfModeChanged = (before: string) => { if (backendBase() !== before) setTimeout(() => { try { window.location.reload(); } catch { /* not in a browser */ } }, 600); };
   const check = async () => {
     apply(); setBusy(true); setRes(null);
     const r = await checkBackend();
@@ -48,18 +50,18 @@ export function BackendModal({ open, onClose }: { open: boolean; onClose: () => 
   };
   return (
     <Modal open={open} onClose={onClose} title="Backend connection" footer={<>
-      {b.baseUrl && <button className="btn" onClick={() => { backendSlice.set((x) => ({ ...x, baseUrl: "", lastCheck: undefined })); setBackendToken(""); toast("Disconnected: back to demo mode", "info"); onClose(); }}>Use demo mode</button>}
+      {backendBase() && <button className="btn" onClick={() => { const before = backendBase(); backendSlice.set((x) => ({ ...x, baseUrl: "", forceDemo: true, lastCheck: undefined })); setBackendToken(""); toast("Disconnected: back to demo mode", "info"); onClose(); restartIfModeChanged(before); }}>Use demo mode</button>}
       <div className="spacer" />
       <button className="btn" onClick={onClose}>Cancel</button>
-      <button className="btn primary" disabled={!!bad} onClick={() => { apply(); toast(url.trim() ? "Backend URL saved" : "Demo mode: no backend connected", "plug"); onClose(); }}>Save</button>
+      <button className="btn primary" disabled={!!bad} onClick={() => { const before = backendBase(); apply(); toast(url.trim() ? "Backend URL saved: the console signs in to it and loads live data" : "Demo mode: no backend connected", "plug"); onClose(); restartIfModeChanged(before); }}>Save</button>
     </>}>
-      <p className="muted small" style={{ margin: 0 }}>Point the console at a running TelecomSec API to make <b>Test connection</b> and <b>Sync now</b> call the real Jira, ServiceNow and CrowdStrike routes. Leave it empty to keep the in-browser demo.</p>
+      <p className="muted small" style={{ margin: 0 }}>Point the console at a running TelecomSec API to run it on live data: you sign in, and vulnerabilities, prioritization, assets, tickets, exceptions and settings are read from and saved to the backend. Leave it empty to keep the in-browser demo.</p>
       <Field label="API base URL" hint={bad ? <span style={{ color: "var(--crit)" }}>Use an http:// or https:// URL, e.g. http://localhost:8000</span> : "The FastAPI server, e.g. http://localhost:8000. It must allow this page's origin (CORS_ORIGINS)."}>
         <input className="input mono" value={url} placeholder="http://localhost:8000" onChange={(e) => setUrl(e.target.value)} spellCheck={false} />
       </Field>
       <div className="grid g2">
         <Field label="Request timeout (seconds)"><input className="input" type="number" min={2} max={120} value={timeout} onChange={(e) => setTimeoutSec(e.target.value)} /></Field>
-        <Field label="Session token (optional)" hint={hasBackendToken() ? "A token is set for this browser session." : "Only needed once sign-in is enabled. Kept in memory, never saved."}>
+        <Field label="Session token (optional)" hint={hasBackendToken() ? "A token is set for this browser session." : "Not needed: the console signs in itself. Kept in this browser until sign-out."}>
           <input className="input mono" type="password" autoComplete="off" value={token} placeholder={hasBackendToken() ? "••••••••" : "Bearer token"} onChange={(e) => setToken(e.target.value)} />
         </Field>
       </div>

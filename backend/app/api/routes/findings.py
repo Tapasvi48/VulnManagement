@@ -165,7 +165,7 @@ def finding_facets(
 @router.get("", response_model=FindingListResponse)
 def list_findings(
     db: Session = Depends(get_db),
-    limit: int = Query(default=100, le=500),
+    limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
     lob: str | None = None,
     search: str | None = None,

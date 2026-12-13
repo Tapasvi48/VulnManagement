@@ -1,6 +1,7 @@
 /** OWNER: remediation area. Request a risk exception (SOD) for vulnerabilities. */
 import { useEffect, useMemo, useState } from "react";
-import { usersSlice, vulnsSlice } from "../data/core";
+import { sessionSlice, usersSlice, vulnsSlice } from "../data/core";
+import { isLive, liveRequestException } from "../live/writes";
 import { requestException } from "../data/remediation";
 import { CvssPill, Modal, SearchInput, SeverityBadge, useToast } from "../ui/kit";
 import { Icon } from "../ui/icons";
@@ -21,11 +22,14 @@ export function CreateExceptionModal({ open, onClose, vulnIds, onCreated }: Crea
   const [expiry, setExpiry] = useState("");
   const [approver, setApprover] = useState("");
   const [touched, setTouched] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const live = isLive();
   const approvers = users.filter((u) => u.active && (u.role === "admin" || u.role === "analyst"));
 
   useEffect(() => {
     if (!open) return;
-    setPicked(vulnIds); setQ(""); setJustification(""); setControl(""); setTouched(false);
+    setPicked(vulnIds); setQ(""); setJustification(""); setControl(""); setTouched(false); setError(""); setBusy(false);
     setExpiry(isoDay(new Date(Date.now() + 90 * 86_400_000)));
     setApprover(approvers.find((u) => u.email !== "tapasvi@telecomsec.io")?.email ?? "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -47,7 +51,17 @@ export function CreateExceptionModal({ open, onClose, vulnIds, onCreated }: Crea
     setTouched(true);
     if (!valid) return;
     const title = chosen.length === 1 ? `${chosen[0].cve} · ${chosen[0].title}` : `${chosen.length} vulnerabilities · ${[...new Set(chosen.map((v) => v.product))].slice(0, 2).join(", ")}`;
-    const e = requestException({ title, vulnIds: chosen.map((v) => v.id), assetIds, justification: justification.trim(), compensatingControl: control.trim(), approver, expiresAt: new Date(expiry + "T23:59:00").toISOString() });
+    const req = { title, vulnIds: chosen.map((v) => v.id), assetIds, justification: justification.trim(), compensatingControl: control.trim(), approver, expiresAt: new Date(expiry + "T23:59:00").toISOString() };
+    if (live) {
+      setBusy(true); setError("");
+      void liveRequestException(req, sessionSlice.get().userEmail ?? "").then((e) => {
+        toast(`${e.id} sent to ${users.find((u) => u.email === approver)?.name ?? approver} for approval`, "shieldCheck");
+        onCreated?.();
+        onClose();
+      }, (err) => setError(err instanceof Error ? err.message : String(err))).finally(() => setBusy(false));
+      return;
+    }
+    const e = requestException(req);
     toast(`${e.id} sent to ${users.find((u) => u.email === approver)?.name ?? approver} for approval`, "shieldCheck");
     onCreated?.();
     onClose();
@@ -55,8 +69,9 @@ export function CreateExceptionModal({ open, onClose, vulnIds, onCreated }: Crea
 
   return (
     <Modal open={open} onClose={onClose} title="Request risk exception"
-      footer={<><button className="btn lg" onClick={onClose}>Cancel</button><div className="spacer" /><button className="btn primary lg" onClick={submit} disabled={touched && !valid}>Request exception</button></>}>
+      footer={<><button className="btn lg" onClick={onClose}>Cancel</button><div className="spacer" /><button className="btn primary lg" onClick={submit} disabled={(touched && !valid) || busy}>{busy ? "Sending…" : "Request exception"}</button></>}>
       <div className="muted small" style={{ marginTop: -6 }}>
+        {error && <div className="lv-status error" role="alert" style={{ marginBottom: 8 }}><span className="lv-status-msg"><b>Exception not requested.</b> {error}</span></div>}
         Exceptions (segregation-of-duties approvals) accept the risk of leaving vulnerabilities unpatched until a date. Approved exceptions mark the vulnerabilities as risk accepted and sync to ServiceNow.
       </div>
       <div className="field">
@@ -105,10 +120,10 @@ export function CreateExceptionModal({ open, onClose, vulnIds, onCreated }: Crea
         </div>
         <div className="field">
           <label htmlFor="ex-appr">Approver</label>
-          <select id="ex-appr" className="select rm-sel" value={approver} onChange={(e) => setApprover(e.target.value)}>
+          {live && approvers.length === 0 ? <input id="ex-appr" className="input" type="email" value={approver} onChange={(e) => setApprover(e.target.value)} placeholder="Approver email" /> : <select id="ex-appr" className="select rm-sel" value={approver} onChange={(e) => setApprover(e.target.value)}>
             <option value="">Select approver…</option>
             {approvers.map((u) => <option key={u.id} value={u.email}>{u.name}</option>)}
-          </select>
+          </select>}
         </div>
       </div>
     </Modal>

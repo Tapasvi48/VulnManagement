@@ -46,6 +46,29 @@ export interface Vulnerability {
   assignee?: string;
   lob: string;
   tags: string[];
+  /** Live mode only: the backend's own score (0–100), bucket and factor breakdown for this unified vulnerability. */
+  live?: LiveVulnInfo;
+}
+
+/** What the backend says about a unified vulnerability (VulnerabilityGroup) beyond the console's fields. */
+export interface LiveVulnInfo {
+  /** Deterministic weighted score 0–100, null until the first prioritization run. */
+  score: number | null;
+  bucket: string | null;
+  source: string;
+  rationale: string | null;
+  nodeType: string;
+  owner: string | null;
+  hostCount: number;
+  solutionStatus: string;
+  breakdown: Record<string, unknown>;
+  exploitSources: string[];
+  groupKey: string;
+  cves: string[];
+  /** Host ids are loaded from the detail endpoint; false until then. */
+  hostsLoaded: boolean;
+  /** An approved, unexpired exception covers it (from the remediation deadlines register). */
+  exception?: { ref: string; expiresAt: string | null; approver: string | null } | null;
 }
 
 export interface Finding {
@@ -149,6 +172,12 @@ export interface Ticket {
   dueDate?: string;
   comments: TicketComment[];
   events: TicketEvent[];
+  /** Live mode: the backend ticket id (the console id is the ticket's reference, e.g. TKT-0012). */
+  liveId?: string;
+  externalSystem?: string | null;
+  externalRef?: string | null;
+  externalUrl?: string | null;
+  externalStatus?: string | null;
 }
 
 export interface TicketWorkflow {
@@ -668,7 +697,7 @@ export function logActivity(text: string, actor = "tapasvi@telecomsec.io", link?
 }
 
 /** The signed-in demo user and the role they are viewing as (admin by default). */
-export const sessionSlice = createSlice<{ userEmail: string; viewAs: Role; organization?: string }>("session", () => ({ userEmail: "tapasvi@telecomsec.io", viewAs: "admin" }));
+export const sessionSlice = createSlice<{ userEmail: string; viewAs: Role; organization?: string; /** Live mode: the signed-in user's display name and LOB scope. */ userName?: string; lobScope?: string[]; live?: boolean }>("session", () => ({ userEmail: "tapasvi@telecomsec.io", viewAs: "admin" }));
 
 /* ============================== risk ============================== */
 /**
@@ -886,13 +915,79 @@ export function scoreVuln(v: Vulnerability, assetsById: Map<string, Asset>, cfgI
 }
 
 export type ScoredVuln = Vulnerability & { score: RiskBreakdown };
+
+const LIVE_LAYER: Record<string, RiskFactor["layer"]> = {
+  exposure_adj: "context", edr: "controls",
+  exploit: "threat", exploitability: "threat", epss: "threat", cvss: "threat", kev: "threat", exprt: "threat", cve_risk: "threat", evidence: "threat", threat: "threat", intel: "threat",
+  node: "context", node_criticality: "context", criticality: "context", host_count: "context", hosts: "context", exposure: "context", blast: "context", lob: "context",
+  control: "controls", controls: "controls", compensating: "controls", exception: "controls",
+  age: "time", sla: "time",
+};
+const liveLayer = (key: string): RiskFactor["layer"] => LIVE_LAYER[key] ?? LIVE_LAYER[key.split("_")[0]] ?? (/control/.test(key) ? "controls" : /node|host|asset|crit/.test(key) ? "context" : /age|sla|time/.test(key) ? "time" : "threat");
+/**
+ * Live mode: the backend's score is the score. The local model still supplies the context fields the
+ * screens show (criticality, exposure, EDR), but risk, the prioritized flag and the factor list come
+ * from the backend's weighted signals (each signal's points out of 100).
+ */
+function liveBreakdown(v: Vulnerability, local: RiskBreakdown, cfg: RiskConfig): RiskBreakdown {
+  const live = v.live!;
+  const factors = liveFactors(live);
+  const risk = Math.max(0, Math.min(1, (live.score ?? 0) / 100));
+  const threatPts = factors.filter((f) => f.layer === "threat").reduce((s2, f) => s2 + f.effect, 0);
+  const bd = live.breakdown as { base_score?: number; node_criticality?: { value: number; source: string }; context?: { exposed_hosts?: number; edr_hosts?: number; affected_hosts?: number; sla_breached?: boolean; age_days?: number } };
+  const nc = bd.node_criticality;
+  const ctx = bd.context;
+  const base = typeof bd.base_score === "number" && bd.base_score > 0 ? bd.base_score : undefined;
+  return {
+    ...local,
+    risk,
+    // Same rule as the backend's prioritized tab: at or above the threshold, still open, not excepted.
+    prioritized: live.score !== null && risk >= cfg.threshold && v.status !== "resolved" && !live.exception,
+    threat: Math.max(0, Math.min(1, threatPts / 100)),
+    context: base && live.score !== null ? live.score / base : 1,
+    controls: 1,
+    time: 1,
+    criticality: nc ? Math.max(1, Math.min(5, Math.ceil(nc.value / 2))) : local.criticality,
+    criticalitySource: nc ? `${nc.source.replace(/_/g, " ")} · ${nc.value}/10` : local.criticalitySource,
+    nodeType: live.nodeType || local.nodeType,
+    exposed: ctx?.exposed_hosts !== undefined ? ctx.exposed_hosts > 0 : local.exposed,
+    edrAll: ctx?.edr_hosts !== undefined && ctx.affected_hosts ? ctx.edr_hosts >= ctx.affected_hosts : local.edrAll,
+    slaBreached: ctx?.sla_breached ?? local.slaBreached,
+    ageDays: ctx?.age_days ?? local.ageDays,
+    affectedAssets: Math.max(local.affectedAssets, live.hostCount),
+    factors,
+  };
+}
+/**
+ * The backend's score as factor lines in points: each weighted signal's points (they add up to the
+ * base score), then each applied adjustment (exposure, EDR, controls, SLA…) as the points its
+ * multiplier added or removed, then the 0–100 cap.
+ */
+export function liveFactors(live: LiveVulnInfo): RiskFactor[] {
+  const bd = live.breakdown as { contributions?: { key: string; label: string; points: number; detail: string; weight: number }[]; base_score?: number; adjustments?: { key: string; label: string; detail: string; factor: number; applied: boolean }[] };
+  const factors: RiskFactor[] = [];
+  let running = 0;
+  for (const c of bd.contributions ?? []) { factors.push({ key: c.key, label: c.label, value: c.detail || `${Math.round(c.points)} of ${Math.round(c.weight)} points`, effect: c.points, layer: liveLayer(c.key) }); running += c.points; }
+  if (typeof bd.base_score === "number") running = bd.base_score;
+  for (const a of bd.adjustments ?? []) {
+    if (!a.applied || a.factor === 1) { factors.push({ key: a.key, label: a.label, value: a.detail, effect: 0, layer: liveLayer(a.key) }); continue; }
+    const next = running * a.factor;
+    factors.push({ key: a.key, label: a.label, value: `${a.detail} · ×${a.factor.toFixed(2)}`, effect: next - running, layer: liveLayer(a.key) });
+    running = next;
+  }
+  if (live.score !== null && factors.length && Math.abs(running - live.score) >= 0.5) {
+    factors.push({ key: "cap", label: running > live.score ? "Score ceiling" : "Rounding", value: `${Math.round(running)} → ${Math.round(live.score)}`, effect: live.score - running, layer: "time" });
+  }
+  if (live.score === null) factors.push({ key: "unscored", label: "Not scored yet", value: "Run prioritization on the backend to score it", effect: 0, layer: "threat" });
+  return factors;
+}
 let scoredCache: { v: unknown; a: unknown; c: unknown; x: unknown; out: ScoredVuln[] } | undefined;
 export function scoreAll(vulns: Vulnerability[], assets: Asset[], cfg: RiskConfig): ScoredVuln[] {
   noteCritBaseline(assets);
   const ctx = getScoreContext();
   if (scoredCache && scoredCache.v === vulns && scoredCache.a === assets && scoredCache.c === cfg && scoredCache.x === ctx) return scoredCache.out;
   const byId = assetMapFor(assets);
-  const out = vulns.map((v) => ({ ...v, score: scoreVuln(v, byId, cfg, ctx) }));
+  const out = vulns.map((v) => ({ ...v, score: v.live ? liveBreakdown(v, scoreVuln(v, byId, cfg, ctx), cfg) : scoreVuln(v, byId, cfg, ctx) }));
   scoredCache = { v: vulns, a: assets, c: cfg, x: ctx, out };
   return out;
 }
@@ -944,5 +1039,5 @@ export const CASE_STATUS_LABEL: Record<CaseStatus, string> = { open: "Open", awa
 export const CLOSURE_LABEL: Record<ClosureReason, string> = { patched: "Patched", compensating_control: "Compensating control in place", accepted_risk: "Accepted risk", false_positive: "False positive" };
 
 /** Risk is kept as 0–1 internally; every screen shows it as a score out of 100. */
-export function riskPct(r: number): number { return Math.round(Math.max(0, Math.min(1, r)) * 100); }
+export function riskPct(r: number): number { return Math.round(Math.max(0, Math.min(1, r)) * 100 + 1e-9); } // epsilon: 0.565*100 is 56.4999…
 export function fmtRisk(r: number): string { return String(riskPct(r)); }

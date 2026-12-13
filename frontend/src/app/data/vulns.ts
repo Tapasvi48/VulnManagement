@@ -7,6 +7,7 @@ import {
   vulnsSlice, logActivity, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL,
   type Source, type Vulnerability, type VulnResolution, type VulnStatus,
 } from "./core";
+import { isLive, liveAssign, liveSetStatus } from "../live/writes";
 
 export interface VulnNote { id: string; vulnId: string; author: string; at: string; body: string }
 
@@ -36,6 +37,7 @@ function label(ids: string[]) {
 export function assignVulns(ids: string[], email: string | undefined) {
   const set = new Set(ids);
   vulnsSlice.set((l) => l.map((v) => (set.has(v.id) ? { ...v, assignee: email } : v)));
+  if (isLive()) void liveAssign(ids, email);
   logActivity(email ? `assigned ${label(ids)} to ${personName(email)}` : `unassigned ${label(ids)}`, ME, ids.length === 1 ? `/vulnerabilities/${ids[0]}` : "/vulnerabilities");
 }
 
@@ -47,6 +49,7 @@ export function setVulnStatus(ids: string[], status: VulnStatus, resolution?: Vu
     if (status === "resolved") return { ...v, status, resolution, solutionStatus: "resolved", lastSeen: v.lastSeen };
     return { ...v, status, resolution: undefined, solutionStatus: v.solutionStatus === "resolved" ? "solution_available" : v.solutionStatus };
   }));
+  if (isLive()) void liveSetStatus(ids, status);
   const what = status === "resolved" && resolution ? `${STATUS_LABEL[status]} (${RESOLUTION_LABEL[resolution]})` : STATUS_LABEL[status];
   logActivity(`set ${label(ids)} to ${what}`, ME, ids.length === 1 ? `/vulnerabilities/${ids[0]}` : "/vulnerabilities");
 }

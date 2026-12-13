@@ -5,13 +5,16 @@
 import { createSlice, uid } from "./store";
 import { DAY, NOW, daysAgo, daysFromNow } from "./rng";
 import {
-  assetsSlice, casesSlice, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
+  assetsSlice, casesSlice, sessionSlice, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
   type AppNotification, type CaseStatus, type ClosureReason, type RemediationCase, type Severity, type SolutionStatus,
   type Ticket, type TicketEvent, type TicketStatus, type VulnResolution, type Vulnerability,
 } from "./core";
 import { mappingFor } from "./settings";
 import type { SlaPolicy } from "./governance";
 import { completeStep } from "../shell/onboarding";
+import {
+  isLive, liveCreateTicket, liveDecideException, liveExtendException, liveMoveTicket, liveRequestException, liveTicketComment, liveTicketField, reportLiveError,
+} from "../live/writes";
 
 export const ME = "tapasvi@telecomsec.io";
 export const TICKET_STATUSES: TicketStatus[] = ["To Do", "In Progress", "Waiting on vendor", "In Review", "Done"];
@@ -38,6 +41,7 @@ export function patchTicket(id: string, fn: (t: Ticket) => Ticket) {
 }
 export function updateTicketField<K extends keyof Ticket>(id: string, key: K, value: Ticket[K], text: string) {
   patchTicket(id, (t) => addTicketEvent({ ...t, [key]: value }, text));
+  if (isLive()) { const t = ticketsSlice.get().find((x) => x.id === id); if (t) void liveTicketField(t, String(key), value); }
 }
 function patchVulns(ids: string[], fn: (v: Vulnerability) => Vulnerability) {
   const set = new Set(ids);
@@ -83,6 +87,11 @@ export function createTicket(n: NewTicket): Ticket {
     ],
   };
   ticketsSlice.set((l) => [t, ...l]);
+  if (isLive()) {
+    // Callers that cannot wait: the placeholder is replaced by the backend's ticket (or removed on failure).
+    void liveCreateTicket(n).then(({ ticket }) => ticketsSlice.set((l) => l.filter((x) => x.id !== t.id || x === ticket)), (e) => { ticketsSlice.set((l) => l.filter((x) => x.id !== t.id)); reportLiveError("Ticket not created", e); });
+    return t;
+  }
   if (c) { patchCase(c.id, { ticketId: t.id, status: c.status === "resolved" ? "open" : c.status }); addCaseEvent(c.id, `created ticket ${t.id} in ${workflowName(t.workflowId)}`); }
   const vset = new Set(vulnIds);
   vulnsSlice.set((l) => l.map((v) => (vset.has(v.id) ? { ...v, ticketIds: [...new Set([...v.ticketIds, t.id])], status: v.status === "resolved" ? v.status : "in_progress" } : v)));
@@ -105,6 +114,7 @@ export function moveTicket(id: string, status: TicketStatus, resolution?: string
   if (!t) return "";
   if (t.status === status && status !== "Done") return "";
   let summary = `${t.id} moved to ${status}`;
+  if (isLive()) void liveMoveTicket(t, status);
   patchTicket(id, (x) => addTicketEvent({ ...x, status, resolution: status === "Done" ? resolution : undefined }, `moved to ${status}${status === "Done" && resolution ? ` with resolution ${resolution}` : ""}`, actor));
   const c = t.caseId ? casesSlice.get().find((x) => x.id === t.caseId) : undefined;
   if (status === "Done") {
@@ -137,6 +147,7 @@ export function moveTicket(id: string, status: TicketStatus, resolution?: string
 }
 
 export function addTicketComment(id: string, body: string, author = ME) {
+  if (isLive()) { const t = ticketsSlice.get().find((x) => x.id === id); if (t) void liveTicketComment(t, body); }
   patchTicket(id, (t) => ({ ...t, updatedAt: new Date().toISOString(), comments: [...t.comments, { id: uid("c"), author, at: new Date().toISOString(), body }] }));
 }
 
@@ -195,6 +206,9 @@ export interface RiskException {
   snowId?: string;
   syncedAt?: string;
   history: TicketEvent[];
+  /** Live mode: the backend record id and where it came from (manual, upload, servicenow). */
+  liveId?: string;
+  liveSource?: string;
 }
 export const EXC_STATUS_LABEL: Record<ExceptionStatus, string> = { requested: "Requested", approved: "Approved", rejected: "Rejected", expired: "Expired" };
 export const EXC_TONE: Record<ExceptionStatus, string> = { requested: "info", approved: "low", rejected: "crit", expired: "neutral" };
@@ -250,6 +264,7 @@ function excEvent(e: RiskException, text: string, actor = ME): RiskException {
 export function requestException(x: Omit<RiskException, "id" | "status" | "createdAt" | "history" | "requester">): RiskException {
   const e: RiskException = { ...x, id: nextExceptionId(), status: "requested", requester: ME, createdAt: new Date().toISOString(), history: [{ id: uid("h"), at: new Date().toISOString(), actor: ME, text: "requested the exception" }] };
   exceptionsSlice.set((l) => [e, ...l]);
+  if (isLive()) void liveRequestException(e, sessionSlice.get().userEmail || ME).catch((err) => { exceptionsSlice.set((l) => l.filter((x) => x.id !== e.id)); reportLiveError("Exception not requested", err); });
   notify(`Exception ${e.id} requested`, `${personName(e.approver)} has been asked to approve ${e.vulnIds.length} vulnerabilit${e.vulnIds.length === 1 ? "y" : "ies"}.`, "/remediation/exceptions", "info");
   logActivity(`requested risk exception ${e.id}`, ME, "/remediation/exceptions");
   return e;
@@ -257,20 +272,23 @@ export function requestException(x: Omit<RiskException, "id" | "status" | "creat
 export function decideException(id: string, decision: "approved" | "rejected" | "revoked", note?: string) {
   const e = exceptionsSlice.get().find((x) => x.id === id);
   if (!e) return;
+  if (isLive()) void liveDecideException(id, decision, note);
   if (decision === "approved") {
     patchException(id, (x) => excEvent({ ...x, status: "approved", decidedAt: new Date().toISOString(), decisionNote: note }, `approved the request${note ? ` — “${note}”` : ""}`));
-    patchVulns(e.vulnIds, (v) => ({ ...v, status: "resolved", resolution: "risk_accepted" }));
+    // Live: the backend keeps the solution status; an approved exception takes the vulnerability out of the queue.
+    if (!isLive()) patchVulns(e.vulnIds, (v) => ({ ...v, status: "resolved", resolution: "risk_accepted" }));
     notify(`Exception ${id} approved`, `Risk accepted until ${new Date(e.expiresAt).toLocaleDateString()}.`, "/remediation/exceptions", "low");
   } else if (decision === "rejected") {
     patchException(id, (x) => excEvent({ ...x, status: "rejected", decidedAt: new Date().toISOString(), decisionNote: note }, `rejected the request${note ? ` — “${note}”` : ""}`));
     notify(`Exception ${id} rejected`, note || "Remediate the vulnerabilities instead.", "/remediation/exceptions", "high");
   } else {
     patchException(id, (x) => excEvent({ ...x, status: "rejected", decisionNote: note || "Revoked", expiresAt: new Date().toISOString() }, "revoked the exception"));
-    patchVulns(e.vulnIds, (v) => (v.resolution === "risk_accepted" ? { ...v, status: "open", resolution: undefined } : v));
+    if (!isLive()) patchVulns(e.vulnIds, (v) => (v.resolution === "risk_accepted" ? { ...v, status: "open", resolution: undefined } : v));
   }
   logActivity(`${decision} risk exception ${id}`, ME, "/remediation/exceptions");
 }
 export function extendException(id: string, days: number) {
+  if (isLive()) void liveExtendException(id, days);
   patchException(id, (x) => excEvent({ ...x, expiresAt: new Date(Math.max(Date.now(), new Date(x.expiresAt).getTime()) + days * DAY).toISOString(), status: x.status === "rejected" ? x.status : "approved" }, `extended the expiry by ${days} days`));
   logActivity(`extended risk exception ${id} by ${days} days`, ME, "/remediation/exceptions");
 }

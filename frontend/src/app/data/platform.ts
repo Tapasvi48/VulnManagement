@@ -740,17 +740,34 @@ export const AI_PLATFORMS = ["Anthropic", "AWS SageMaker", "Foqal Agent", "Inter
 
 /* =========================================================================================
    Backend connection (optional). Empty base URL = demo mode: every integration action is
-   simulated in the browser. When set, Test connection / Sync now call the real FastAPI routes.
-   The session token is kept in memory only (never persisted), and no credential is seeded.
+   simulated in the browser. When set (here, or VITE_API_BASE_URL at build time) the console
+   runs in live mode: it signs in and reads and writes the FastAPI backend (src/app/live).
+   The session token is kept in this browser (like the classic app) and dropped on a 401 or
+   sign-out. No credential is seeded.
    ========================================================================================= */
-export interface BackendConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string } }
+export interface BackendConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string }; /** Ignore VITE_API_BASE_URL and stay on demo data. */ forceDemo?: boolean }
 export const backendSlice = createSlice<BackendConn>("platform.backend", () => ({ baseUrl: "", timeoutSec: 15 }));
-let backendToken = "";
-export function setBackendToken(t: string) { backendToken = t.trim(); }
+const TOKEN_KEY = "tsuvm.live.token";
+let backendToken = (() => { try { return window.localStorage.getItem(TOKEN_KEY) ?? ""; } catch { return ""; } })();
+export function setBackendToken(t: string) {
+  backendToken = t.trim();
+  try { if (backendToken) window.localStorage.setItem(TOKEN_KEY, backendToken); else window.localStorage.removeItem(TOKEN_KEY); } catch { /* private mode */ }
+}
 export function hasBackendToken() { return !!backendToken; }
-export function backendBase(): string { return backendSlice.get().baseUrl.trim().replace(/\/+$/, ""); }
+export function getBackendToken() { return backendToken; }
+/** The build-time API URL (VITE_API_BASE_URL), if any. */
+export function envBackendUrl(): string {
+  try { return String((import.meta as { env?: Record<string, string | undefined> }).env?.VITE_API_BASE_URL ?? "").trim(); } catch { return ""; }
+}
+export function backendBase(): string {
+  const b = backendSlice.get();
+  const url = b.baseUrl.trim() || (b.forceDemo ? "" : envBackendUrl());
+  return url.replace(/\/+$/, "");
+}
 export function isBackendUrl(u: string) { return /^https?:\/\/[^\s/]+/i.test(u.trim()); }
 export const DEMO_NOTE = "Demo mode: no backend connected";
+/** Fired when the backend answers 401 to a signed-in call: the token is dropped and the console shows sign-in. */
+export const SIGNED_OUT_EVENT = "tsuvm-live-signed-out";
 
 export interface BackendResult<T = unknown> { ok: boolean; status: number; data?: T; error?: string; demo?: boolean; ms?: number }
 function fmtDetail(d: unknown): string {
@@ -759,19 +776,24 @@ function fmtDetail(d: unknown): string {
   try { return JSON.stringify(d); } catch { return String(d); }
 }
 /** Call the backend with a timeout. Never throws; `error` holds the real failure text. */
-export async function backendFetch<T = unknown>(path: string, init: { method?: string; body?: unknown } = {}): Promise<BackendResult<T>> {
+export async function backendFetch<T = unknown>(path: string, init: { method?: string; body?: unknown; timeoutSec?: number } = {}): Promise<BackendResult<T>> {
   const base = backendBase();
   if (!base) return { ok: false, status: 0, demo: true, error: DEMO_NOTE };
   if (!isBackendUrl(base)) return { ok: false, status: 0, error: `"${base}" is not an http(s) URL` };
-  const { timeoutSec } = backendSlice.get();
+  const timeoutSec = init.timeoutSec ?? backendSlice.get().timeoutSec;
   const ctrl = new AbortController();
   const started = Date.now();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutSec) * 1000);
   try {
     const headers: Record<string, string> = { Accept: "application/json" };
-    if (init.body !== undefined) headers["Content-Type"] = "application/json";
+    const form = typeof FormData !== "undefined" && init.body instanceof FormData;
+    if (init.body !== undefined && !form) headers["Content-Type"] = "application/json";
     if (backendToken) headers.Authorization = `Bearer ${backendToken}`;
-    const res = await fetch(base + path, { method: init.method ?? "GET", headers, body: init.body !== undefined ? JSON.stringify(init.body) : undefined, signal: ctrl.signal });
+    const res = await fetch(base + path, { method: init.method ?? "GET", headers, body: init.body === undefined ? undefined : form ? (init.body as FormData) : JSON.stringify(init.body), signal: ctrl.signal });
+    if (res.status === 401 && backendToken && !path.startsWith("/api/auth/")) {
+      setBackendToken("");
+      try { window.dispatchEvent(new Event(SIGNED_OUT_EVENT)); } catch { /* no window */ }
+    }
     const text = await res.text();
     let data: unknown = undefined;
     try { data = text ? JSON.parse(text) : undefined; } catch { data = text; }

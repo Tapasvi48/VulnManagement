@@ -4,9 +4,10 @@ per-vulnerability event log, and the estate-level numbers built from them."""
 import uuid
 from datetime import datetime, timedelta, timezone
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.db.lob_scope import get_scoped
 from app.api.deps import get_db
 from app.models.host_scan import VulnHostState
 from app.models.risk_context import RiskException
@@ -108,7 +109,7 @@ def _tracking_fields(
 
 
 def _get_group(db: Session, group_id: uuid.UUID) -> VulnerabilityGroup:
-    group = db.get(VulnerabilityGroup, group_id)
+    group = get_scoped(db, VulnerabilityGroup, group_id)
     if group is None:
         raise HTTPException(status_code=404, detail="Vulnerability not found")
     return group
@@ -219,6 +220,9 @@ def set_exception(
         + (f", until {exc.expires_at.date().isoformat()}" if exc.expires_at else ", no expiry"),
     )
     db.commit()
+    from app.remediation.exceptions import refresh_exception_flags
+
+    refresh_exception_flags(db)
     db.refresh(group)
     return _detail(db, group)
 
@@ -248,6 +252,9 @@ def remove_exception(group_id: uuid.UUID, db: Session = Depends(get_db)) -> Trac
         exc.status = "withdrawn"
     deadlines.log_event(db, group, "exception", f"Exception {exc.reference} withdrawn")
     db.commit()
+    from app.remediation.exceptions import refresh_exception_flags
+
+    refresh_exception_flags(db)
     db.refresh(group)
     return _detail(db, group)
 
@@ -263,8 +270,8 @@ def list_deadlines(
     search: str = "",
     priority: str = "",
     node_type: str = "",
-    limit: int = 200,
-    offset: int = 0,
+    limit: int = Query(default=200, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> DeadlineList:
     """Every vulnerability with its deadline state, most urgent first. `counts` covers the
@@ -380,6 +387,9 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
     Remediation rate = remediated this month / (remediated this month + still open).
     """
     policy = deadlines.get_policy(db)
+    from app.settings_store import get_scoring_config
+
+    threshold = get_scoring_config(db)["options"]["prioritize_threshold"]
     now = datetime.now(timezone.utc)
     week_ago = now - timedelta(days=7)
     month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
@@ -555,6 +565,11 @@ def ciso_overview(by: str = "lob", lob: str = "", db: Session = Depends(get_db))
             for s in SOLUTION_STATUS_VALUES if s != RESOLVED
         },
         exploited_open=sum(1 for g, _ in open_groups if _IN_THE_WILD_TAGS & set(g.tags or [])),
+        prioritized=sum(
+            1 for g, _ in open_groups
+            if g.risk_score is not None and g.risk_score >= threshold
+            and not (g.exception_ref and (g.exception_expires_at is None or g.exception_expires_at > now))
+        ),
         assets_total=len(hosts),
         assets_stale_30d=sum(1 for t, _c in hosts if t is None or t < stale_before),
         assets_uncredentialed=sum(1 for _t, c in hosts if c is False),

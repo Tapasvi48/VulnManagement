@@ -365,9 +365,10 @@ def _short(name) -> str:
 
 
 def compute_coverage(devices: list[dict], assets: list, now: datetime | None = None,
-                     stale_days: int = 7, sample: int = 200) -> dict:
-    """Matches sensor hosts with assets (host name, IP, MAC). `assets` need id, host_key,
-    host_ip, host_fqdn, netbios_name, mac_address, lob, node_type, identifiers."""
+                     stale_days: int = 7, sample: int = 200, covered_ids: set | None = None) -> dict:
+    """Matches sensor hosts with assets (host name or MAC - never the IP alone). `assets`
+    need id, host_key, host_ip, host_fqdn, netbios_name, mac_address, lob, node_type,
+    identifiers. `covered_ids`, when given, collects the ids of assets with a sensor."""
     now = now or datetime.now(timezone.utc)
     by_name: dict[str, dict] = {}
     by_ip: dict[str, dict] = {}
@@ -398,14 +399,17 @@ def compute_coverage(devices: list[dict], assets: list, now: datetime | None = N
     for a in assets:
         known = a.identifiers or {}
         names = {_short(v) for v in [a.netbios_name, a.host_fqdn, *known.get("fqdn", []), *known.get("netbios", [])] if v}
-        ips = {str(v).strip() for v in [a.host_ip, *known.get("ip", [])] if v}
         macs = {m for m in (_mac(v) for v in [a.mac_address, *known.get("mac", [])]) if m}
+        # Host name or MAC only. An IP alone never identifies the machine: a KVM host and
+        # its VMs share one, and LOBs reuse private ranges - matching on it would mark a VM
+        # protected because its hypervisor runs the sensor. The IP may confirm, not decide.
         hit = next((by_name[n] for n in names if n in by_name), None) \
-            or next((by_mac[m] for m in macs if m in by_mac), None) \
-            or next((by_ip[i] for i in ips if i in by_ip), None)
+            or next((by_mac[m] for m in macs if m in by_mac), None)
         if hit is not None:
             covered += 1
             matched_devices.add(str(hit.get("device_id")))
+            if covered_ids is not None:
+                covered_ids.add(a.id)
         elif len(uncovered) < sample:
             uncovered.append({"id": str(a.id), "host": a.host_fqdn or a.netbios_name or a.host_ip or a.host_key,
                               "ip": a.host_ip, "lob": a.lob, "node_type": a.node_type})
@@ -424,6 +428,22 @@ def compute_coverage(devices: list[dict], assets: list, now: datetime | None = N
     }
 
 
+def apply_edr_flags(db: Session, assets: list, covered_ids: set) -> int:
+    """Asset with a Falcon sensor -> edr_installed True. One without keeps an inventory's
+    answer (it may run another EDR) and is marked False only when nothing said otherwise.
+    Returns how many assets changed; scoring picks the flag up on the next rescore."""
+    changed = 0
+    for a in assets:
+        if a.id in covered_ids and a.edr_installed is not True:
+            a.edr_installed = True
+            changed += 1
+        elif a.id not in covered_ids and a.edr_installed is None:
+            a.edr_installed = False
+            changed += 1
+    db.commit()
+    return changed
+
+
 def refresh_coverage(db: Session) -> dict:
     """Pulls the sensor host list and recomputes coverage. Never raises; stores the result."""
     from app.models.host_asset import HostAsset
@@ -433,7 +453,10 @@ def refresh_coverage(db: Session) -> dict:
         cfg = get_settings(db)
         with cs._open_client(db) as client:
             devices = list(fetch_devices(client, cfg["device_filter"]).values())
-        result = {"status": "complete", **compute_coverage(devices, db.query(HostAsset).all())}
+        assets = db.query(HostAsset).all()
+        covered_ids: set = set()
+        result = {"status": "complete", **compute_coverage(devices, assets, covered_ids=covered_ids)}
+        apply_edr_flags(db, assets, covered_ids)
     except Exception as exc:  # noqa: BLE001 - reported, not raised
         db.rollback()
         result = {"status": "failed", "error": cs._safe_error(exc)}
@@ -536,8 +559,12 @@ def ingest(db: Session, session_factory=None) -> dict:
                             "findings": scan.finding_count, "hosts": scan.host_count,
                             "error": scan.error_message if scan.status == "failed" else None})
         # Coverage comes for free from the device list just pulled.
-        coverage = {"status": "complete", **compute_coverage(list(devices.values()), db.query(HostAsset).all()),
+        assets = db.query(HostAsset).all()
+        covered_ids: set = set()
+        coverage = {"status": "complete",
+                    **compute_coverage(list(devices.values()), assets, covered_ids=covered_ids),
                     "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat()}
+        apply_edr_flags(db, assets, covered_ids)
         set_setting(db, COVERAGE_KEY, coverage)
         failed = [i for i in imports if i["status"] == "failed"]
         state = {"status": "failed" if failed and len(failed) == len(imports) else "complete",

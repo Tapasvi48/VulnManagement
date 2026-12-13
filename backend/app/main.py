@@ -288,7 +288,8 @@ async def require_sign_in(request: Request, call_next):
     from app import auth
 
     path = request.url.path
-    if request.method == "OPTIONS" or not path.startswith("/api/") or path.startswith("/api/auth/") and not path.startswith("/api/auth/ldap"):
+    if (request.method == "OPTIONS" or not path.startswith("/api/") or path == "/api/health"
+            or path.startswith("/api/auth/") and not path.startswith("/api/auth/ldap")):
         return await call_next(request)
     import inspect
 
@@ -323,6 +324,8 @@ async def require_sign_in(request: Request, call_next):
     finally:
         auth.current_user.reset(reset)
 
+
+from app.db import lob_scope as _lob_scope  # noqa: E402,F401 - registers the per-user LOB scope criteria
 
 app.include_router(scans.router)
 app.include_router(findings.router)
@@ -362,6 +365,20 @@ app.include_router(servicenow.router)
 app.include_router(teams.router)
 
 
+from fastapi import Depends  # noqa: E402
+
+from app.api.deps import get_db  # noqa: E402
+
+
 @app.get("/api/health")
-def health() -> dict[str, str]:
-    return {"status": "ok"}
+def health(db=Depends(get_db)):
+    """Liveness + database reachability. Open without sign-in (load balancers, the UI's
+    connection check)."""
+    from sqlalchemy import text
+
+    try:
+        db.execute(text("SELECT 1"))
+        return {"status": "ok", "database": "ok", "version": app.version}
+    except Exception:  # noqa: BLE001
+        return JSONResponse({"status": "degraded", "database": "unreachable", "version": app.version},
+                            status_code=503)

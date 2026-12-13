@@ -88,10 +88,20 @@ def public_verify() -> bool:
     return _verify_public
 
 
+def offline() -> bool:
+    """PUBLIC_INTEL_OFFLINE=1: never call the public intel feeds (demo, CI, air-gapped
+    installs). Scoring then runs on what is cached - the demo seed fills those caches."""
+    import os
+
+    return os.environ.get("PUBLIC_INTEL_OFFLINE", "").strip().lower() in ("1", "true", "yes")
+
+
 def _guarded(self, request: httpx.Request) -> httpx.Response:
     host = request.url.host
     if not _public(host):
         return _original(self, request)
+    if offline():
+        raise httpx.ConnectError(f"{host} skipped: public intel is offline (PUBLIC_INTEL_OFFLINE)", request=request)
     with _lock:
         down = _state.get(host, {}).get("down_until", 0) > time.time()
     if down:

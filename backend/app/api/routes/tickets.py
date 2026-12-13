@@ -3,11 +3,12 @@
 import uuid
 from datetime import date
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from app.db.lob_scope import get_scoped
 from app.api.deps import get_db
 from app.models.solution_status import RESOLVED
 from app.models.ticket import TICKET_STATUS_LABELS, TICKET_STATUSES, Ticket, TicketEvent, TicketVulnerability
@@ -40,6 +41,8 @@ class TicketUpdate(BaseModel):
     due_date: date | None = None
     title: str | None = None
     external_ref: str | None = None
+    # Set by the worst linked vulnerability at creation; an analyst may override it.
+    priority: str | None = None
 
 
 def _summary(db: Session, t: Ticket, counts: dict | None = None) -> dict:
@@ -76,7 +79,7 @@ def _counts(db: Session, ticket_ids: list) -> dict:
 
 @router.get("")
 def list_tickets(status: str = "", assignee: str = "", search: str = "", lob: str = "",
-                 limit: int = 100, offset: int = 0, db: Session = Depends(get_db)) -> dict:
+                 limit: int = Query(default=100, ge=1, le=5000), offset: int = Query(default=0, ge=0), db: Session = Depends(get_db)) -> dict:
     svc.refresh_verification(db)
     base = db.query(Ticket)
     if lob:
@@ -133,7 +136,7 @@ def create_ticket(payload: TicketCreate, db: Session = Depends(get_db)) -> dict:
 
 
 def _get(db: Session, ticket_id: uuid.UUID) -> Ticket:
-    ticket = db.get(Ticket, ticket_id)
+    ticket = get_scoped(db, Ticket, ticket_id)
     if ticket is None:
         raise HTTPException(status_code=404, detail="Ticket not found")
     return ticket
@@ -181,6 +184,13 @@ def update_ticket(ticket_id: uuid.UUID, payload: TicketUpdate, db: Session = Dep
     if "due_date" in data and data["due_date"] != ticket.due_date:
         ticket.due_date = data["due_date"]
         svc.event(db, ticket, "due", f"Due {ticket.due_date.isoformat()}" if ticket.due_date else "Due date removed")
+    if data.get("priority") is not None:
+        priority = data["priority"].strip().lower()
+        if priority not in ("critical", "high", "medium", "low"):
+            raise HTTPException(status_code=422, detail="priority must be critical, high, medium or low")
+        if priority != ticket.priority:
+            svc.event(db, ticket, "priority", f"Priority {ticket.priority or 'none'} -> {priority}")
+            ticket.priority = priority
     for field in ("title", "external_ref"):
         if field in data and data[field] is not None:
             setattr(ticket, field, data[field].strip()[:300] or getattr(ticket, field))
@@ -188,13 +198,37 @@ def update_ticket(ticket_id: uuid.UUID, payload: TicketUpdate, db: Session = Dep
     return get_ticket(ticket.id, db)
 
 
+@router.delete("/{ticket_id}", status_code=204)
+def delete_ticket(ticket_id: uuid.UUID, db: Session = Depends(get_db)) -> None:
+    """Admins only (when sign-in is on). Removes the ticket, its links and its history; the
+    vulnerabilities themselves are untouched. Prefer moving a real ticket to a closed status -
+    this is for tickets raised by mistake or by tests."""
+    from app import auth
+
+    user = auth.current_user.get()
+    if user is not None and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only an admin can delete a ticket")
+    ticket = _get(db, ticket_id)
+    db.query(TicketEvent).filter(TicketEvent.ticket_id == ticket.id).delete(synchronize_session=False)
+    db.query(TicketVulnerability).filter(TicketVulnerability.ticket_id == ticket.id).delete(synchronize_session=False)
+    db.delete(ticket)
+    db.commit()
+
+
 @router.post("/{ticket_id}/vulnerabilities")
 def add_vulnerabilities(ticket_id: uuid.UUID, payload: dict, db: Session = Depends(get_db)) -> dict:
     ticket = _get(db, ticket_id)
     have = {r[0] for r in db.query(TicketVulnerability.vulnerability_group_id).filter(TicketVulnerability.ticket_id == ticket.id)}
+    try:
+        wanted = {uuid.UUID(str(gid)) for gid in payload.get("ids") or []}
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail="ids must be vulnerability UUIDs") from exc
+    # Only vulnerabilities that exist (and that this user can see): an unknown id was a 500.
+    existing = {r[0] for r in db.query(VulnerabilityGroup.id).filter(VulnerabilityGroup.id.in_(wanted))} if wanted else set()
+    if wanted - existing:
+        raise HTTPException(status_code=404, detail=f"{len(wanted - existing)} vulnerability id(s) not found")
     added = 0
-    for gid in payload.get("ids") or []:
-        gid = uuid.UUID(str(gid))
+    for gid in sorted(existing, key=str):
         if gid not in have:
             db.add(TicketVulnerability(ticket_id=ticket.id, vulnerability_group_id=gid))
             added += 1

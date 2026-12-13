@@ -1,0 +1,52 @@
+plugin_id,name,severity,cvss3,cves,port,protocol,svc,applies,family,solution
+156032,Apache Log4j < 2.15.0 Remote Code Execution (Log4Shell),4,10.0,CVE-2021-44228,8443,tcp,https,java,Misc.,Upgrade Apache Log4j to 2.17.1 or later.
+201218,OpenSSH < 9.8 Signal Handler Race Condition (regreSSHion),3,8.1,CVE-2024-6387,22,tcp,ssh,linux,Misc.,Upgrade OpenSSH to 9.8p1 or later.
+182307,Cisco IOS XE Software Web UI Privilege Escalation (cisco-sa-iosxe-webui-privesc-j22SaA4z),4,10.0,CVE-2023-20198;CVE-2023-20273,443,tcp,https,cisco,CISCO,Disable the HTTP Server feature and upgrade to a fixed IOS XE release.
+181307,Juniper Junos OS J-Web Remote Code Execution (JSA72300),4,9.8,CVE-2023-36845,443,tcp,https,juniper,Junos Local Security Checks,Upgrade Junos OS to a fixed release and disable J-Web.
+177276,Fortinet FortiOS SSL-VPN Heap Buffer Overflow (FG-IR-23-097),4,9.8,CVE-2023-27997,443,tcp,https,fortinet,Firewalls,Upgrade FortiOS to 7.2.5 / 7.0.12 or later.
+193146,Palo Alto Networks PAN-OS GlobalProtect Command Injection (CVE-2024-3400),4,10.0,CVE-2024-3400,443,tcp,https,paloalto,Palo Alto Local Security Checks,Upgrade PAN-OS to 11.1.2-h3 / 11.0.4-h1 / 10.2.9-h1 or later.
+97833,MS17-010: Security Update for Microsoft Windows SMB Server (ETERNALBLUE),4,8.1,CVE-2017-0144;CVE-2017-0145,445,tcp,cifs,windows,Windows,Apply the MS17-010 security update and disable SMBv1.
+151488,Windows Print Spooler Remote Code Execution (PrintNightmare),4,8.8,CVE-2021-34527,445,tcp,cifs,windows,Windows : Microsoft Bulletins,Apply the July 2021 cumulative update and disable the Print Spooler where unused.
+152926,Microsoft Exchange Server ProxyShell Remote Code Execution,4,9.8,CVE-2021-34473;CVE-2021-34523;CVE-2021-31207,443,tcp,https,exchange,Windows,Install the May 2021 (or later) Exchange cumulative and security updates.
+166555,OpenSSL 3.0.0 < 3.0.7 X.509 Email Address Buffer Overflow,3,7.5,CVE-2022-3602;CVE-2022-3786,0,tcp,general,linux,General,Upgrade OpenSSL to 3.0.7 or later.
+158483,Linux Kernel Local Privilege Escalation (Dirty Pipe),3,7.8,CVE-2022-0847,0,tcp,general,linux,Misc.,Upgrade the kernel to 5.16.11 / 5.15.25 / 5.10.102 or later.
+182433,GNU C Library ld.so Buffer Overflow (Looney Tunables),3,7.8,CVE-2023-4911,0,tcp,general,linux,Misc.,Update glibc to a patched release from the distribution vendor.
+145463,sudo Heap-Based Buffer Overflow (Baron Samedit),3,7.8,CVE-2021-3156,0,tcp,general,linux,Misc.,Update sudo to 1.9.5p2 or later.
+153953,Apache HTTP Server 2.4.49 Path Traversal and Remote Code Execution,3,7.5,CVE-2021-41773;CVE-2021-42013,80,tcp,www,web,Web Servers,Upgrade Apache HTTP Server to 2.4.51 or later.
+150802,nginx 1.20.0 Resolver Off-by-One Heap Write,3,7.7,CVE-2021-23017,80,tcp,www,web,Web Servers,Upgrade nginx to 1.20.1 / 1.21.0 or later.
+179985,PostgreSQL 11.x < 11.21 / 15.x < 15.4 Extension Script SQL Injection,3,8.8,CVE-2023-39417,5432,tcp,postgresql,database,Databases,Upgrade PostgreSQL to 15.4 / 14.9 / 13.12 / 12.16 / 11.21 or later.
+141810,Oracle WebLogic Server Console Remote Code Execution (Oct 2020 CPU),4,9.8,CVE-2020-14882;CVE-2020-14883,7001,tcp,http,weblogic,Misc.,Apply the Oracle October 2020 Critical Patch Update.
+146826,VMware vCenter Server vSphere Client Remote Code Execution (VMSA-2021-0002),4,9.8,CVE-2021-21972,443,tcp,https,vcenter,Misc.,Upgrade vCenter Server to 7.0 U1c / 6.7 U3l / 6.5 U3n or later.
+233512,Kubernetes ingress-nginx Admission Controller Remote Code Execution (IngressNightmare),4,9.8,CVE-2025-1974,8443,tcp,https,k8s,Misc.,Upgrade ingress-nginx to 1.12.1 / 1.11.5 or later.
+189724,runc < 1.1.12 Container Breakout (Leaky Vessels),3,8.6,CVE-2024-21626,0,tcp,general,k8s,Misc.,Upgrade runc to 1.1.12 or later.
+158563,Redis Lua Sandbox Escape and Remote Code Execution (Debian),4,10.0,CVE-2022-0543,6379,tcp,redis,cache,Databases,Upgrade the Debian redis package to a fixed release.
+41028,SNMP Agent Default Community Name (public),3,,,161,udp,snmp,netelement,SNMP,Disable the SNMP service or change the default community string.
+42263,Unencrypted Telnet Server,2,,,23,tcp,telnet,netelement,Misc.,Disable Telnet and use SSH instead.
+51192,SSL Certificate Cannot Be Trusted,2,,,443,tcp,https,tls,General,Purchase or generate a proper certificate for this service.
+42873,SSL Medium Strength Cipher Suites Supported (SWEET32),3,7.5,CVE-2016-2183,443,tcp,https,tls,General,Reconfigure the service to avoid medium strength ciphers.
+104743,TLS Version 1.0 Protocol Detection,2,6.5,,443,tcp,https,tls,Service detection,Enable TLS 1.2 and 1.3 and disable TLS 1.0.
+90317,SSH Weak Algorithms Supported,2,,,22,tcp,ssh,linux,Misc.,Disable the weak algorithms in the SSH server configuration.
+10264,SNMP Agent Default Community Names - Default Password 'private' for write access,4,,,161,udp,snmp,netelement_rw,SNMP,Change the SNMP write community and restrict SNMP to the management network.
+136929,Diameter Base Protocol Interface Exposed (unauthenticated peer accepted),3,,,3868,sctp,diameter,diameter,Misc.,Restrict Diameter peering to the DEA / signalling firewall and require TLS/IPsec.
+136930,GTP-C Interface Exposed to Untrusted Network,3,,,2123,udp,gtp-c,gtp,Misc.,Filter GTP-C at the GTP firewall; accept only roaming partner peers.
+136322,jQuery 1.2 < 3.5.0 Multiple XSS,2,6.1,CVE-2020-11022;CVE-2020-11023,443,tcp,https,web,CGI abuses : XSS,Upgrade jQuery to 3.5.0 or later.
+10114,ICMP Timestamp Request Remote Date Disclosure,1,2.1,CVE-1999-0524,0,icmp,general,any,General,Filter ICMP timestamp requests (13) and replies (14).
+103565,Cisco IOS SNMP Remote Code Execution (cisco-sa-20170629-snmp),3,8.8,CVE-2017-6742;CVE-2017-6736,161,udp,snmp,cisco,CISCO,Upgrade Cisco IOS to a fixed release or restrict SNMP access.
+125313,Microsoft RDP Remote Code Execution (BlueKeep),4,9.8,CVE-2019-0708,3389,tcp,msrdp,windows_old,Windows,Apply the May 2019 security update and enable Network Level Authentication.
+186356,Citrix NetScaler ADC Sensitive Information Disclosure (Citrix Bleed),4,9.4,CVE-2023-4966,443,tcp,https,adc,Misc.,Upgrade NetScaler ADC to 14.1-8.50 / 13.1-49.15 or later and kill active sessions.
+160926,F5 BIG-IP iControl REST Authentication Bypass (K23605346),4,9.8,CVE-2022-1388,443,tcp,https,f5,F5 Networks Local Security Checks,Upgrade BIG-IP to a fixed release and restrict management access.
+134862,Apache Tomcat AJP Connector Request Injection (Ghostcat),4,9.8,CVE-2020-1938,8009,tcp,ajp13,java,Web Servers,Upgrade Apache Tomcat to 9.0.31 / 8.5.51 / 7.0.100 or later.
+159374,Spring Framework < 5.3.18 Remote Code Execution (Spring4Shell),4,9.8,CVE-2022-22965,8443,tcp,https,java,Misc.,Upgrade Spring Framework to 5.3.18 / 5.2.20 or later.
+191113,Linux Kernel netfilter nf_tables Use-After-Free Privilege Escalation,3,7.8,CVE-2024-1086,0,tcp,general,linux,Misc.,Upgrade the kernel to a release with the nf_tables fix.
+57608,SMB Signing not required,2,5.3,,445,tcp,cifs,windows,Misc.,Enforce message signing in the host's configuration.
+108797,Unsupported Windows OS (remote),4,10.0,,0,tcp,general,windows_old,Windows,Upgrade to a version of Windows that is currently supported.
+45590,IPMI Cipher Suite Zero Authentication Bypass,4,,CVE-2013-4782,623,udp,asf-rmcp,bmc,Misc.,Disable cipher suite zero on the BMC and restrict IPMI to the management network.
+57582,SSL Self-Signed Certificate,2,6.5,,443,tcp,https,tls,General,Purchase or generate a proper SSL certificate for this service.
+35291,SSL Certificate Signed Using Weak Hashing Algorithm,2,7.5,,443,tcp,https,tls,General,Contact the Certificate Authority to have the SSL certificate reissued.
+65821,SSL RC4 Cipher Suites Supported (Bar Mitzvah),2,5.9,CVE-2015-2808,443,tcp,https,tls,General,Reconfigure the affected application to avoid use of RC4 ciphers.
+70658,SSH Server CBC Mode Ciphers Enabled,1,3.7,,22,tcp,ssh,linux netelement,Misc.,Disable CBC mode cipher encryption and enable CTR or GCM cipher mode encryption.
+71049,SSH Weak MAC Algorithms Enabled,1,,,22,tcp,ssh,linux netelement,Misc.,Disable MD5 and 96-bit MAC algorithms.
+11213,HTTP TRACE / TRACK Methods Allowed,2,5.3,CVE-2003-1567,80,tcp,www,web java,Web Servers,Disable these HTTP methods.
+97861,Network Time Protocol (NTP) Mode 6 Scanner,2,5.8,,123,udp,ntp,linux netelement,Misc.,Restrict NTP mode 6 queries.
+42880,SSL / TLS Renegotiation Handshakes MiTM Plaintext Data Injection,2,5.8,CVE-2009-3555,443,tcp,https,tls,General,Contact the vendor for specific patch information.
+26928,SSL Weak Cipher Suites Supported,2,5.9,,443,tcp,https,tls,General,Reconfigure the affected application to avoid use of weak ciphers.

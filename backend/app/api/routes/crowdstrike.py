@@ -9,7 +9,7 @@ crowdstrike_client._safe_error, which is built from status codes rather than req
 import logging
 import threading
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, Query
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
@@ -293,8 +293,8 @@ def list_cves(
     search: str = "",
     exprt: str = "",
     in_scans_only: bool = False,
-    limit: int = 100,
-    offset: int = 0,
+    limit: int = Query(default=100, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> CrowdStrikeCveListOut:
     """The local CrowdStrike knowledge base, most severe first."""

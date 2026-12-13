@@ -1,0 +1,32 @@
+FQDN,IP Address,MAC Address,Node Type,OEM,Owner,Criticality,Internet Facing,EDR Agent,Host Type,Hypervisor,Environment,Site,OS,Profile
+enb-001.ran.telecomsec.local,10.10.1.11,00:50:56:02:00:01,eNodeB,Nokia,RAN Ops,,No,No,Bare metal,,Production,Cell-101,,netelement tls
+enb-002.ran.telecomsec.local,10.10.1.12,00:50:56:02:00:02,eNodeB,Huawei,RAN Ops,,No,No,Bare metal,,Production,Cell-102,,netelement tls
+enb-003.ran.telecomsec.local,10.10.1.13,00:50:56:02:00:03,eNodeB,Ericsson,RAN Ops,,No,No,Bare metal,,Production,Cell-103,,netelement tls
+enb-004.ran.telecomsec.local,10.20.1.14,00:50:56:02:00:04,eNodeB,Nokia,RAN Ops,,No,No,Bare metal,,Production,Cell-104,,netelement tls
+enb-005.ran.telecomsec.local,10.20.1.15,00:50:56:02:00:05,eNodeB,Huawei,RAN Ops,,No,No,Bare metal,,Production,Cell-105,,netelement tls
+enb-006.ran.telecomsec.local,10.20.1.16,00:50:56:02:00:06,eNodeB,Ericsson,RAN Ops,,No,No,Bare metal,,Production,Cell-106,,netelement tls
+enb-007.ran.telecomsec.local,10.20.1.17,00:50:56:02:00:07,eNodeB,Nokia,RAN Ops,,No,No,Bare metal,,Production,Cell-107,,netelement tls
+enb-008.ran.telecomsec.local,10.20.1.18,00:50:56:02:00:08,eNodeB,Huawei,RAN Ops,,No,No,Bare metal,,Production,Cell-108,,netelement tls
+gnb-001.ran.telecomsec.local,10.20.2.11,00:50:56:02:00:09,gNodeB,Huawei,RAN Ops,,No,No,Bare metal,,Production,Cell-201,,netelement tls
+gnb-002.ran.telecomsec.local,10.20.2.12,00:50:56:02:00:0a,gNodeB,Ericsson,RAN Ops,,No,No,Bare metal,,Production,Cell-202,,netelement tls
+gnb-003.ran.telecomsec.local,10.20.2.13,00:50:56:02:00:0b,gNodeB,Nokia,RAN Ops,,No,No,Bare metal,,Production,Cell-203,,netelement tls
+gnb-004.ran.telecomsec.local,10.20.2.14,00:50:56:02:00:0c,gNodeB,Huawei,RAN Ops,,No,No,Bare metal,,Production,Cell-204,,netelement tls
+gnb-005.ran.telecomsec.local,10.20.2.15,00:50:56:02:00:0d,gNodeB,Ericsson,RAN Ops,,No,No,Bare metal,,Production,Cell-205,,netelement tls
+gnb-006.ran.telecomsec.local,10.20.2.16,00:50:56:02:00:0e,gNodeB,Nokia,RAN Ops,,No,No,Bare metal,,Production,Cell-206,,netelement tls
+segw-01.ran.telecomsec.local,10.20.0.11,00:50:56:02:00:0f,Security gateway,Nokia,RAN Ops,,Yes,No,Bare metal,,Production,DC-North,,netelement tls
+segw-02.ran.telecomsec.local,10.20.0.12,00:50:56:02:00:10,Security gateway,Nokia,RAN Ops,,Yes,No,Bare metal,,Production,DC-North,,netelement tls
+rnc-01.ran.telecomsec.local,10.20.0.30,00:50:56:02:00:11,RNC,Ericsson,RAN Ops,,No,No,Bare metal,,Production,DC-North,,netelement
+csr-01.ran.telecomsec.local,10.20.3.1,00:50:56:02:00:12,Cell-site router,Cisco,IP Transport,,No,No,Bare metal,,Production,DC-North,,cisco netelement
+csr-02.ran.telecomsec.local,10.20.3.2,00:50:56:02:00:13,Cell-site router,Cisco,IP Transport,,No,No,Bare metal,,Production,DC-North,,cisco netelement
+csr-03.ran.telecomsec.local,10.20.3.3,00:50:56:02:00:14,Cell-site router,Cisco,IP Transport,,No,No,Bare metal,,Production,DC-North,,cisco netelement
+csr-04.ran.telecomsec.local,10.20.3.4,00:50:56:02:00:15,Cell-site router,Cisco,IP Transport,,No,No,Bare metal,,Production,DC-North,,cisco netelement
+ric-01.ran.telecomsec.local,10.20.4.10,00:50:56:02:00:16,RIC,Nokia,RAN Automation,,No,No,Container host,,Production,DC-North,,linux k8s
+ran-ems-01.ran.telecomsec.local,10.20.5.11,00:50:56:02:00:17,EMS,Nokia,NOC,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux java web
+ran-ems-02.ran.telecomsec.local,10.20.5.12,00:50:56:02:00:18,EMS,Huawei,NOC,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux java web
+ptp-gm-01.ran.telecomsec.local,10.20.6.10,00:50:56:02:00:19,Timing,Microchip,IP Transport,,No,No,Bare metal,,Production,DC-North,,netelement
+mw-link-01.ran.telecomsec.local,10.20.7.11,00:50:56:02:00:1a,Microwave,Ericsson,IP Transport,,No,No,Bare metal,,Production,DC-North,,netelement
+mw-link-02.ran.telecomsec.local,10.20.7.12,00:50:56:02:00:1b,Microwave,Ericsson,IP Transport,,No,No,Bare metal,,Production,DC-North,,netelement
+agg-rtr-01.ran.telecomsec.local,10.20.8.1,00:50:56:02:00:1c,Aggregation router,Juniper,IP Transport,,No,No,Bare metal,,Production,DC-North,,juniper netelement
+agg-rtr-02.ran.telecomsec.local,10.20.8.2,00:50:56:02:00:1d,Aggregation router,Juniper,IP Transport,,No,No,Bare metal,,Production,DC-North,,juniper netelement
+agg-rtr-03.ran.telecomsec.local,10.20.8.3,00:50:56:02:00:1e,Aggregation router,Juniper,IP Transport,,No,No,Bare metal,,Production,DC-North,,juniper netelement
+gnb-007.ran.telecomsec.local,10.20.2.17,00:50:56:02:00:1f,gNodeB,Ericsson,RAN Ops,,No,No,Bare metal,,Production,Cell-207,,netelement

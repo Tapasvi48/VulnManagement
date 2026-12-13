@@ -1,7 +1,7 @@
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -237,8 +237,8 @@ def delete_inventory(inventory_id: uuid.UUID, db: Session = Depends(get_db)) -> 
 def list_records(
     inventory_id: uuid.UUID,
     matched: bool | None = None,
-    limit: int = 200,
-    offset: int = 0,
+    limit: int = Query(default=200, ge=1, le=5000),
+    offset: int = Query(default=0, ge=0),
     db: Session = Depends(get_db),
 ) -> list[InventoryRecordOut]:
     query = db.query(InventoryRecord).filter(

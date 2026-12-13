@@ -13,6 +13,8 @@ import { CommandPalette } from "./CommandPalette";
 import { AskAI } from "./AskAI";
 import { Tour, startTour } from "./Tour";
 import { onboardingSlice } from "./onboarding";
+import { LiveRouteBanner, useLiveSession } from "../live/ui";
+import { loadAll } from "../live/sync";
 
 import { RAIL, type RailItem } from "./rail";
 export { RAIL };
@@ -92,7 +94,8 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
 
   const area = areas.find((a) => a.Subnav && a.subnavPrefixes?.some((p) => loc.pathname === p || loc.pathname.startsWith(p + "/")));
   const Sub = area?.Subnav;
-  const me = PEOPLE.find((p) => p[1] === session.userEmail)?.[0] ?? "Tapasvi Arora";
+  const liveSession = useLiveSession();
+  const me = session.userName || PEOPLE.find((p) => p[1] === session.userEmail)?.[0] || (liveSession ? session.userEmail || "Signed in" : "Tapasvi Arora");
   const doneSteps = onboarding.steps.filter((s) => s.done).length;
   const roleLabel = (r: Role) => (r === "oem" ? "OEM partner" : r === "msp" ? "MSP partner" : r[0].toUpperCase() + r.slice(1));
 
@@ -158,8 +161,21 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
                 <div className="grow"><div className="strong ellipsis">{me}</div><div className="muted small ellipsis" title={session.userEmail}>{session.userEmail}</div></div>
               </div>
               <div className="menu-sep" />
-              <div className="subnav-group" style={{ paddingTop: 6 }}>View as</div>
-              {(["admin", "analyst", "viewer", "oem", "msp"] as Role[]).map((r) => (
+              {liveSession && (
+                <div className="col" style={{ gap: 4, padding: "6px 10px 8px" }}>
+                  <div className="row" style={{ gap: 6 }}><span className="badge tone-accent">{roleLabel(session.viewAs)}</span>{liveSession.user?.auth_source === "ldap" && <span className="badge tone-neutral">Active Directory</span>}</div>
+                  <div className="faint xs">{session.lobScope?.length ? `LOB scope: ${session.lobScope.join(", ")}` : "All lines of business"}</div>
+                </div>
+              )}
+              {liveSession && (
+                <>
+                  <button className="menu-item" onClick={() => { close(); void loadAll(); toast("Reloading from the backend", "refresh"); }}><Icon name="refresh" size={16} /> <span className="grow">Reload data</span></button>
+                  <button className="menu-item" onClick={() => { close(); liveSession.signOut(); }}><Icon name="logout" size={16} /> <span className="grow">Sign out</span></button>
+                  <div className="menu-sep" />
+                </>
+              )}
+              {!liveSession && <div className="subnav-group" style={{ paddingTop: 6 }}>View as</div>}
+              {!liveSession && (["admin", "analyst", "viewer", "oem", "msp"] as Role[]).map((r) => (
                 <button key={r} className="menu-item" aria-pressed={session.viewAs === r} onClick={() => {
                   sessionSlice.set((s) => ({ ...s, viewAs: r, organization: r === "oem" ? "Ericsson (OEM)" : r === "msp" ? "Accenture (MSP)" : undefined }));
                   close();
@@ -174,8 +190,8 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
               <button className="menu-item" onClick={() => { setMode(mode === "light" ? "dark" : "light"); close(); }}><Icon name={mode === "light" ? "moon" : "sun"} size={16} /> <span className="grow">{mode === "light" ? "Dark mode" : "Light mode"}</span></button>
               <button className="menu-item" onClick={() => { close(); nav("/vulnerabilities"); setTimeout(() => startTour(), 400); }}><Icon name="play" size={16} /> <span className="grow">Take the product tour</span></button>
               <button className="menu-item" onClick={() => { close(); setPalette(true); }}><Icon name="search" size={16} /> <span className="grow">Search everything</span><span className="kbd">⌘K</span></button>
-              <div className="menu-sep" />
-              <button className="menu-item danger" onClick={() => { resetAll(); close(); toast("Demo data reset"); }}><Icon name="reset" size={16} /> <span className="grow">Reset demo data</span></button>
+              {!liveSession && <div className="menu-sep" />}
+              {!liveSession && <button className="menu-item danger" onClick={() => { resetAll(); close(); toast("Demo data reset"); }}><Icon name="reset" size={16} /> <span className="grow">Reset demo data</span></button>}
             </div>
           )}
         </Popover>
@@ -197,7 +213,7 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
           <button className="btn sm pill ask-ai" onClick={() => setAi(true)} data-tour="ask-ai"><Icon name="sparkle" size={14} /> Ask AI</button>
         </header>
         <TopbarProvider value={topbar}>
-          <div className="content" ref={contentRef}>{children}</div>
+          <div className="content" ref={contentRef}><LiveRouteBanner />{children}</div>
         </TopbarProvider>
       </div>
       <CommandPalette open={palette} onClose={() => setPalette(false)} />

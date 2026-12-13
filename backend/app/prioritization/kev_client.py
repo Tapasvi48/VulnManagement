@@ -40,7 +40,9 @@ def get_kev_cve_set(db: Session) -> set[str]:
     Feed URL and TTL come from settings_store (Exploitability settings page), falling back
     to the env-driven defaults in app/config.py.
     """
-    if _is_refresh_due(db):
+    from app import net_guard
+
+    if not net_guard.offline() and _is_refresh_due(db):
         try:
             cve_ids = _fetch_kev_catalog(str(get_setting(db, "kev_feed_url")))
         except Exception:

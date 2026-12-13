@@ -1,4 +1,5 @@
 /** Lines of business: portfolio cards and create / edit / delete. */
+import { isLive, liveDeleteLob, liveSaveLob } from "../../live/writes";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { assetsSlice, lobsSlice, logActivity, personName, PEOPLE, riskPct, ticketsSlice, useScoredVulns, vulnsSlice, type Lob, type ScoredVuln, type Severity } from "../../data/core";
@@ -101,10 +102,11 @@ export function LobsPage() {
       )}
       {edit && <LobModal initial={edit === "new" ? undefined : edit} onClose={() => setEdit(null)} onCreated={(id) => nav(`/lobs/${id}`)} />}
       <ConfirmDialog open={!!del} onClose={() => setDel(null)} danger title={`Delete ${del?.lob.name}?`} confirmLabel="Delete line of business"
-        body={<>The {del?.assets} assets in this line of business become <b>Unassigned</b>. Vulnerabilities, tickets and upload history are kept.</>}
+        body={isLive() ? <>The line of business is deactivated on the backend and no longer listed. Its {del?.assets} assets, vulnerabilities, tickets and scan history are kept.</> : <>The {del?.assets} assets in this line of business become <b>Unassigned</b>. Vulnerabilities, tickets and upload history are kept.</>}
         onConfirm={() => {
           if (!del) return;
           const name = del.lob.name;
+          if (isLive()) { void liveDeleteLob(del.lob.id).then(() => toast(`${name} deactivated`), (e) => toast(`${name} not deleted: ${e instanceof Error ? e.message : String(e)}`, "alert")); return; }
           lobsSlice.set((l) => l.filter((x) => x.id !== del.lob.id));
           assetsSlice.set((l) => l.map((a) => (a.lob === name ? { ...a, lob: "Unassigned" } : a)));
           logActivity(`deleted line of business ${name}`);
@@ -192,6 +194,15 @@ export function LobModal({ initial, onClose, onCreated }: { initial?: Lob; onClo
   const clash = lobs.some((l) => l.name.toLowerCase() === name.trim().toLowerCase() && l.id !== initial?.id);
   const save = () => {
     const n = name.trim();
+    if (isLive()) {
+      // The backend keeps name and description; owner, colour and Tenable repository stay in this browser.
+      void liveSaveLob({ name: n, description: description.trim() }, initial?.id).then((l) => {
+        lobsSlice.set((list) => list.map((x) => (x.id === l.id ? { ...x, owner, color, tenableRepository: repo.trim() || undefined } : x)));
+        toast(initial ? `${n} saved` : `${n} created. Upload a scan to populate it.`);
+        onClose(); if (!initial) onCreated?.(l.id);
+      }, (e) => toast(`${n} not saved: ${e instanceof Error ? e.message : String(e)}`, "alert"));
+      return;
+    }
     if (initial) {
       lobsSlice.set((l) => l.map((x) => (x.id === initial.id ? { ...x, name: n, description: description.trim(), owner, color, tenableRepository: repo.trim() || undefined } : x)));
       if (n !== initial.name) {

@@ -19,6 +19,7 @@ from app.ingestion.inventory_parser import parse_inventory
 from app.models.host_asset import HostAsset
 from app.models.inventory_import import InventoryImport, InventoryRecord
 from app.models.line_of_business import LineOfBusiness
+from app.db.lob_scope import unscoped_fn
 
 logger = logging.getLogger(__name__)
 
@@ -66,7 +67,31 @@ def _new_inventory_host(db: Session, host_attr: str, identifier: str, lob_name: 
     return host
 
 
+_TRUE = {"yes", "y", "true", "1", "installed", "exposed", "internet", "public", "external", "protected"}
+_FALSE = {"no", "n", "false", "0", "not installed", "none", "internal", "private", "unprotected", "missing"}
+# Inventory wording for the per-asset criticality label -> the stored value.
+_CRITICALITY_WORDS = {
+    "critical": "critical", "very high": "critical", "5": "critical", "p1": "critical",
+    "high": "high", "4": "high", "p2": "high",
+    "medium": "medium", "moderate": "medium", "3": "medium", "p3": "medium",
+    "low": "low", "2": "low", "p4": "low",
+    "info": "info", "informational": "info", "1": "info", "none": "info",
+}
+
+
+def parse_flag(value) -> bool | None:
+    """An inventory yes/no cell (Yes / No / Installed / Internet-facing / true / 1 ...)."""
+    text = str(value or "").strip().lower()
+    if text in _TRUE or text.startswith("internet"):
+        return True
+    if text in _FALSE:
+        return False
+    return None
+
+
 def _apply_fields(host: HostAsset, mapped: dict[str, str], lob_name: str) -> None:
+    """node_type / owner / criticality / internet_exposed / edr_installed are asset columns
+    (scoring reads them); every other mapped field is kept in custom_fields."""
     custom = dict(host.custom_fields or {})
     for field_key, value in mapped.items():
         if value in (None, ""):
@@ -75,12 +100,44 @@ def _apply_fields(host: HostAsset, mapped: dict[str, str], lob_name: str) -> Non
             host.node_type = value
         elif field_key == "owner":
             host.owner = value
+        elif field_key == "criticality":
+            label = _CRITICALITY_WORDS.get(str(value).strip().lower())
+            if label is not None:
+                host.criticality = label
+            custom[field_key] = value
+        elif field_key in ("internet_exposed", "edr_installed"):
+            flag = parse_flag(value)
+            if flag is not None:
+                setattr(host, field_key, flag)
+            custom[field_key] = value
         else:
             custom[field_key] = value
     host.custom_fields = custom
     host.lob = lob_name
 
 
+def _disambiguate(hosts: list[HostAsset], row: dict[str, str], host_attr: str) -> list[HostAsset]:
+    """Several assets in this LOB share the row's identifier - by design for an IP (a KVM host
+    and its VMs, a server and its iLO). An IP alone never decides which machine a row
+    describes: the row must also carry a name / MAC / scanner id that one of them has.
+    Returns that one asset, or [] when the row cannot tell them apart (nothing is written)."""
+    if len(hosts) <= 1 or host_attr != "host_ip":
+        return hosts
+    cells = {str(v).strip().lower() for v in row.values() if v and str(v).strip()}
+    short = {c.split(".")[0] for c in cells}
+
+    def names(h: HostAsset) -> set[str]:
+        known = h.identifiers or {}
+        values = [h.host_fqdn, h.netbios_name, h.mac_address, h.scanner_uuid,
+                  *known.get("fqdn", []), *known.get("netbios", []), *known.get("mac", [])]
+        out = {str(v).strip().lower() for v in values if v}
+        return out | {v.split(".")[0] for v in out}
+
+    hits = [h for h in hosts if names(h) & (cells | short)]
+    return hits if len(hits) == 1 else []
+
+
+@unscoped_fn
 def run_inventory_match(
     inventory_import_id: uuid.UUID, session_factory: Callable[[], Session]
 ) -> None:
@@ -113,6 +170,7 @@ def run_inventory_match(
 
         matched = 0
         unmatched = 0
+        ambiguous = 0
         for row in rows:
             identifier = (row.get(host_id_column) or "").strip()
             mapped = {
@@ -120,7 +178,18 @@ def run_inventory_match(
                 for field_key, column in field_map.items()
                 if column
             }
-            hosts = host_index.get(identifier.lower(), []) if identifier else []
+            candidates = host_index.get(identifier.lower(), []) if identifier else []
+            hosts = _disambiguate(candidates, row, host_attr)
+            if candidates and not hosts:
+                # Shared IP and nothing else on the row to tell the assets apart: classify
+                # none of them rather than stamp one machine's node type onto another.
+                ambiguous += 1
+                unmatched += 1
+                db.add(InventoryRecord(
+                    inventory_import_id=inv.id, host_identifier=identifier or None,
+                    matched_host_asset_id=None, row=row, mapped_fields=mapped,
+                ))
+                continue
             # "Matched" = a scanned host has this identifier. The rest are not in any scan
             # yet: they still become assets, so the inventory is complete in Assets.
             scanned = [h for h in hosts if (h.scan_count or 0) > 0 or h.last_scanned_at]
@@ -146,6 +215,11 @@ def run_inventory_match(
         inv.row_count = len(rows)
         inv.matched_count = matched
         inv.unmatched_count = unmatched
+        inv.error_message = (
+            f"{ambiguous} row(s) name an IP that several assets in this LOB share (e.g. a KVM host "
+            "and its VMs) and carry no host name or MAC to tell them apart - they were not applied. "
+            "Map the host-name column as the identifier instead."
+        ) if ambiguous else None
         db.commit()
 
         # Re-applying with a different mapping can leave assets an earlier run created and

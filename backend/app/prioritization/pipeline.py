@@ -77,6 +77,7 @@ from app.settings_store import (
     is_prioritization_cancelled,
     set_setting,
 )
+from app.db.lob_scope import unscoped_fn
 
 logger = logging.getLogger(__name__)
 
@@ -610,6 +611,90 @@ def _build_rationale(
     return f"{final_bucket.capitalize()}: risk score {scored.score:.0f}/100."
 
 
+@dataclass
+class ContextFacts:
+    """Exposure, EDR coverage and age of one dedup_key's affected (open) hosts."""
+
+    affected_hosts: int = 0
+    exposed_hosts: int = 0
+    edr_hosts: int = 0
+    age_days: int | None = None
+    is_open: bool = True
+    network_reachable: bool = True
+
+
+def _context_facts(db: Session, groups: list[VulnerabilityGroup]) -> ContextFacts:
+    """Hosts with it open now (per-host state), falling back to every host it was found on
+    when the state is not built yet; their exposure / EDR flags; and how long it has been
+    open (oldest first-seen of the groups still open)."""
+    from app.models.host_scan import VulnHostState
+    from app.models.solution_status import RESOLVED
+
+    keys = [g.group_key for g in groups]
+    host_ids = {
+        r[0] for r in db.query(VulnHostState.host_asset_id)
+        .filter(VulnHostState.group_key.in_(keys), VulnHostState.status == "open").all()
+    }
+    if not host_ids and not db.query(VulnHostState.id).filter(VulnHostState.group_key.in_(keys)).first():
+        host_ids = {
+            r[0] for r in db.query(VulnerabilityGroupInstance.host_asset_id)
+            .filter(VulnerabilityGroupInstance.vulnerability_group_id.in_([g.id for g in groups])).all()
+        }
+    facts = ContextFacts(affected_hosts=len(host_ids), network_reachable=_network_reachable(db, groups))
+    if host_ids and facts.network_reachable:
+        row = (
+            db.query(
+                func.count(HostAsset.id).filter(HostAsset.internet_exposed.is_(True)),
+                func.count(HostAsset.id).filter(HostAsset.edr_installed.is_(True)),
+            )
+            .filter(HostAsset.id.in_(host_ids))
+            .one()
+        )
+        facts.exposed_hosts = int(row[0] or 0)
+    if host_ids:
+        facts.edr_hosts = int(
+            db.query(func.count(HostAsset.id))
+            .filter(HostAsset.id.in_(host_ids), HostAsset.edr_installed.is_(True)).scalar() or 0
+        )
+    open_groups = [g for g in groups if g.solution_status != RESOLVED]
+    facts.is_open = bool(open_groups)
+    seen = [g.first_seen_at for g in (open_groups or groups) if g.first_seen_at is not None]
+    if seen:
+        first = min(seen)
+        if first.tzinfo is None:
+            first = first.replace(tzinfo=timezone.utc)
+        facts.age_days = max(0, (datetime.now(timezone.utc) - first).days)
+    return facts
+
+
+def _network_reachable(db: Session, groups: list[VulnerabilityGroup]) -> bool:
+    """Found on a network service (a port other than 0). Port 0 is a host-local check - a
+    kernel or sudo flaw needs a foothold first, so the host facing the internet does not make
+    it reachable from there (app/api/routes/attack_surface.py draws the same line)."""
+    port = RawFinding.raw_row["port"].astext
+    return db.query(RawFinding.id).join(
+        NormalizedFinding, NormalizedFinding.raw_finding_id == RawFinding.id
+    ).join(
+        VulnerabilityGroupInstance, VulnerabilityGroupInstance.normalized_finding_id == NormalizedFinding.id
+    ).filter(
+        VulnerabilityGroupInstance.vulnerability_group_id.in_([g.id for g in groups]),
+        port.isnot(None), port.notin_(("", "0")),
+    ).first() is not None
+
+
+def _sla_days_for_node(db: Session, node_criticality: int | None) -> dict[str, int]:
+    """The remediation allowance per bucket (app/remediation/deadlines.py), shortened on a
+    critical node exactly as the deadline is."""
+    from app.remediation.deadlines import get_policy
+
+    policy = get_policy(db)
+    days = dict(policy["sla_days"])
+    threshold = policy["critical_node_threshold"]
+    if threshold > 0 and node_criticality is not None and node_criticality >= threshold:
+        days = {b: max(1, round(d * policy["critical_node_factor"])) for b, d in days.items()}
+    return days
+
+
 def score_dedup_key(
     db: Session,
     groups: list[VulnerabilityGroup],
@@ -876,6 +961,8 @@ def score_dedup_key(
         if rating_cvss_input is None and normalized_severity in _SEVERITY_AS_CVSS:
             rating_cvss_input = _SEVERITY_AS_CVSS[normalized_severity]
             cvss_from_severity = normalized_severity.capitalize()
+        context = _context_facts(db, groups)
+        sla_days = _sla_days_for_node(db, node_criticality)
 
         with trace.step(
             "Weighted score",
@@ -908,6 +995,13 @@ def score_dedup_key(
                     control_reduction=control_reduction,
                     evidence=evidence,
                     evidence_cve_count=signals.evidence_cve_count,
+                    exposed_hosts=context.exposed_hosts,
+                    affected_hosts=context.affected_hosts,
+                    edr_hosts=context.edr_hosts,
+                    age_days=context.age_days,
+                    sla_days=sla_days,
+                    is_open=context.is_open,
+                    network_reachable=context.network_reachable,
                 ),
                 weights=config["weights"],
                 no_evidence_weights=config["no_evidence_weights"],
@@ -1004,6 +1098,16 @@ def score_dedup_key(
             "weaknesses": [{"id": w.id, "label": w.label, "why": w.why} for w in weaknesses],
         }
         breakdown["base_score"] = scored.base_score
+        breakdown["adjustments"] = scored.adjustments
+        breakdown["context"] = {
+            "affected_hosts": context.affected_hosts,
+            "exposed_hosts": context.exposed_hosts,
+            "edr_hosts": context.edr_hosts,
+            "network_reachable": context.network_reachable,
+            "age_days": context.age_days,
+            "sla_days": sla_days,
+            "sla_breached": scored.sla_breached,
+        }
         breakdown["control_reduction"] = round(scored.control_reduction, 3)
         breakdown["compensating_controls"] = [
             {"id": str(c.id), "name": c.name, "reduction_pct": c.reduction_pct}
@@ -1034,6 +1138,19 @@ def score_dedup_key(
             source = "sop_adjusted"
         else:
             source = "weighted_score"
+
+        # The bucket and the 0-100 score must tell the same story: a list sorted by score
+        # cannot put a High above a Critical. When the exploit floor or an SOP rule moved the
+        # bucket, the score is placed inside the new bucket's band, proportionally, so the
+        # order among moved findings (and against the rest of the band) still follows the
+        # signals. breakdown["weighted_score"] keeps the number before the move.
+        if bucket != score_bucket:
+            breakdown["weighted_score"] = risk_score
+            risk_score = scoring.place_in_bucket(
+                risk_score, bucket, scoring.normalize_thresholds(config["thresholds"])
+            )
+            breakdown["score"] = risk_score
+            breakdown["bucket"] = bucket
 
         rationale = _build_rationale(
             scored=scored,
@@ -1070,7 +1187,7 @@ def score_dedup_key(
 def _apply_score_result(group: VulnerabilityGroup, result: ScoreResult) -> None:
     group.epss_score = result.epss_score
     group.is_kev = result.is_kev
-    group.tags = result.tags
+    group.tags = list(result.tags) + [t for t in (group.user_tags or []) if t not in result.tags]
     group.ai_risk_score = result.ai_risk_score
     group.risk_score = result.risk_score
     group.score_breakdown = result.score_breakdown or {}
@@ -1220,6 +1337,7 @@ class _ProgressWriter:
             db.close()
 
 
+@unscoped_fn
 def prioritize_dedup_keys(
     db: Session,
     dedup_keys: set[str],
@@ -1296,6 +1414,7 @@ def prioritize_dedup_keys(
                 progress_cb(current, total)
             writer.write(current)
 
+    _refresh_exceptions_for(db, dedup_keys)
     writer.write(done, status="cancelled" if cancelled else "complete", phase="Done", force=True)
     if not cancelled and enrich:
         start_public_enrichment(dedup_keys, session_factory)
@@ -1347,8 +1466,21 @@ def _prioritize_sequentially(
         if progress_cb is not None:
             progress_cb(done, total)
 
+    _refresh_exceptions_for(db, dedup_keys)
     logger.info("Prioritized %d dedup_key(s)", total)
     return True
+
+
+def _refresh_exceptions_for(db: Session, dedup_keys: set[str]) -> None:
+    """Scored groups (often new ones, after a scan) get their exception flag. Best-effort."""
+    try:
+        from app.remediation.exceptions import refresh_exception_flags
+
+        groups = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.dedup_key.in_(list(dedup_keys))).all()
+        refresh_exception_flags(db, groups)
+    except Exception:  # noqa: BLE001 - the scores themselves are saved
+        logger.exception("Refreshing exception flags after scoring failed")
+        db.rollback()
 
 
 def run_reprioritize_all(
@@ -1454,6 +1586,7 @@ def run_reprioritize_all(
         db.close()
 
 
+@unscoped_fn
 def score_unscored(db: Session, session_factory: Callable[[], Session] | None = None) -> int:
     """Scores every vulnerability that has no score yet (an upload whose scoring was
     interrupted, a regroup, a restart). Every vulnerability should carry a rank."""
@@ -1489,6 +1622,10 @@ _enrich_lock = threading.Lock()
 def start_public_enrichment(dedup_keys: set[str], session_factory) -> None:
     """Background: per-CVE public PoC lookups for these vulnerabilities' CVEs, then a rescore
     of those whose evidence changed. One run at a time; a no-op when every CVE is cached."""
+    from app import net_guard
+
+    if net_guard.offline():
+        return  # PUBLIC_INTEL_OFFLINE: nothing to look up
     if not _enrich_lock.acquire(blocking=False):
         return  # a run is already going; the hourly unscored/rescore pass picks up the rest
     def run():

@@ -1,0 +1,427 @@
+/**
+ * Live mode settings screens: each one reads and writes the backend's own configuration
+ * (risk scoring weights and thresholds, compensating controls, SLA policy, SOP rules,
+ * node types / telecom criticality, the Jira status mapping, users). The demo keeps the
+ * console's in-browser settings pages; these replace them when a backend is connected.
+ */
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { PageHeader } from "../ui/kit";
+import { Icon } from "../ui/icons";
+import { useToast, cx } from "../ui/kit";
+import { liveDataSlice, loadControls, loadTelecom, loadUsers } from "./sync";
+import {
+  liveDeleteControl, liveDeleteSop, liveReprioritize, liveSaveControl, liveSavePolicy, liveSaveScoring, liveSaveSop,
+  liveSaveStatusMap, liveSaveTelecom,
+} from "./writes";
+import * as api from "./api";
+import { useLiveSession } from "./ui";
+import type { CompensatingControlInput, RemediationPolicy, ScoringConfig, SopRuleCreate, AuthUser } from "../../api/client";
+
+const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const BUCKETS = ["critical", "high", "medium", "low"] as const;
+const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
+
+function useRole() { return useLiveSession()?.user?.role; }
+/** Saves with a busy flag; success and the server's error text go to a toast. */
+function useSaver() {
+  const toast = useToast();
+  const [busy, setBusy] = useState<string | null>(null);
+  const run = async (key: string, fn: () => Promise<unknown>, ok: string) => {
+    setBusy(key);
+    try { await fn(); toast(ok, "checkCircle"); return true; } catch (e) { toast(msg(e), "alert"); return false; } finally { setBusy(null); }
+  };
+  return { busy, run };
+}
+function Panel({ title, sub, actions, children }: { title: ReactNode; sub?: ReactNode; actions?: ReactNode; children: ReactNode }) {
+  return (
+    <section className="lv-panel">
+      <div className="lv-panel-head"><h3>{title}</h3><span className="spacer" />{actions}</div>
+      {sub && <div className="muted small" style={{ marginTop: -6 }}>{sub}</div>}
+      {children}
+    </section>
+  );
+}
+function Num({ label, help, value, onChange, min, max, step = 1, disabled }: { label: string; help?: string; value: number; onChange: (n: number) => void; min?: number; max?: number; step?: number; disabled?: boolean }) {
+  return (
+    <label>{label}
+      <input className="input" type="number" value={Number.isFinite(value) ? value : ""} min={min} max={max} step={step} disabled={disabled}
+        onChange={(e) => onChange(e.target.value === "" ? NaN : Number(e.target.value))} />
+      {help && <span className="help">{help}</span>}
+    </label>
+  );
+}
+const ReadOnlyNote = ({ role }: { role?: string }) => (role === "admin" ? null : <div className="lv-status"><Icon name="info" size={15} /><span className="lv-status-msg">Only an admin can change these settings; you can review them.</span></div>);
+
+/* =================================================================== risk scoring */
+export function LiveRiskPage() {
+  const cfg = liveDataSlice.useSelect((d) => d.scoring);
+  const counts = liveDataSlice.useSelect((d) => d.counts);
+  const run = liveDataSlice.useSelect((d) => d.reprioritize);
+  const role = useRole();
+  const admin = role === "admin";
+  const { busy, run: save } = useSaver();
+  const [draft, setDraft] = useState<ScoringConfig | null>(() => (cfg ? structuredClone(cfg) : null));
+  useEffect(() => { if (cfg) setDraft(structuredClone(cfg)); }, [cfg]);
+  if (!cfg || !draft) return <div className="page"><PageHeader title="Risk configuration" /></div>;
+  const enabled = new Set(draft.options.enabled_signals);
+  const total = draft.signals.reduce((s, x) => s + (enabled.has(x.key) ? draft.weights[x.key] ?? 0 : 0), 0);
+  const dirty = JSON.stringify(draft) !== JSON.stringify(cfg);
+  const setW = (k: string, n: number) => setDraft({ ...draft, weights: { ...draft.weights, [k]: n } });
+  const setO = <K extends keyof ScoringConfig["options"]>(k: K, v: ScoringConfig["options"][K]) => setDraft({ ...draft, options: { ...draft.options, [k]: v } });
+  const toggle = (k: string) => setO("enabled_signals", enabled.has(k) ? draft.options.enabled_signals.filter((x) => x !== k) : [...draft.options.enabled_signals, k]);
+  const running = run?.status === "running";
+  return (
+    <div className="page">
+      <PageHeader title="Risk configuration" actions={admin && <>
+        <button className="btn" disabled={!dirty || !!busy} onClick={() => setDraft(structuredClone(cfg))}>Discard</button>
+        <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void save("save", () => liveSaveScoring({ weights: draft.weights, thresholds: draft.thresholds, options: draft.options }), "Scoring saved. Re-prioritize to apply it to every vulnerability.")}>{busy === "save" ? "Saving…" : "Save"}</button>
+      </>} />
+      <ReadOnlyNote role={role} />
+      <Panel title="Prioritization" sub="A unified vulnerability is prioritized when its risk score (0–100) is at or above the threshold, it is still open and no approved exception covers it."
+        actions={admin && <button className="btn" disabled={running || !!busy} onClick={() => void save("rp", () => liveReprioritize(), "Re-prioritization finished")}>
+          <Icon name="refresh" size={14} /> {running ? `Re-prioritizing ${run?.done ?? 0}/${run?.total ?? "…"}` : "Re-prioritize now"}</button>}>
+        <div className="lv-grid">
+          <Num label="Prioritize at score ≥" help="0–100" value={draft.options.prioritize_threshold} min={0} max={100} onChange={(n) => setO("prioritize_threshold", n)} disabled={!admin} />
+          {BUCKETS.slice(0, 3).map((b) => <Num key={b} label={`${cap(b)} bucket from`} help="Score at or above" value={draft.thresholds[b] ?? NaN} min={0} max={100} onChange={(n) => setDraft({ ...draft, thresholds: { ...draft.thresholds, [b]: n } })} disabled={!admin} />)}
+          <Num label="Host count cap" help="Hosts at which the spread signal maxes out" value={draft.options.host_count_cap} min={1} onChange={(n) => setO("host_count_cap", n)} disabled={!admin} />
+          <Num label="Max control reduction" help="Fraction compensating controls may take off (0–0.9)" value={draft.options.max_control_reduction} min={0} max={0.9} step={0.05} onChange={(n) => setO("max_control_reduction", n)} disabled={!admin} />
+          <Num label="Critical node floor" help="Node criticality (1–10) that floors exploited vulns at Critical; 0 = off" value={draft.options.critical_node_floor} min={0} max={10} onChange={(n) => setO("critical_node_floor", n)} disabled={!admin} />
+        </div>
+        {counts && <div className="faint small">Now: {counts.prioritized.toLocaleString()} prioritized of {counts.ranked.toLocaleString()} unique vulnerabilities · {counts.unscored} not scored yet{run?.status === "failed" && run.error ? ` · last run failed: ${run.error}` : ""}</div>}
+      </Panel>
+      <Panel title="Signal weights" sub={<>Each signal contributes weight × its normalized value; the weights of the signals in use add up to <b className={cx(Math.abs(total - 100) > 0.5 && "tone-crit")}>{Math.round(total * 10) / 10}</b> (the backend normalizes to 100).</>}>
+        <table className="lv-table">
+          <thead><tr><th style={{ width: 40 }}>On</th><th>Signal</th><th style={{ width: 120 }}>Weight</th><th style={{ width: 90 }}>Default</th></tr></thead>
+          <tbody>
+            {draft.signals.map((s) => (
+              <tr key={s.key}>
+                <td><input type="checkbox" className="checkbox" checked={enabled.has(s.key)} disabled={!admin} onChange={() => toggle(s.key)} aria-label={`Use ${s.label}`} /></td>
+                <td><b>{s.label}</b><div className="faint xs">{s.help}</div></td>
+                <td><input className="input sm" type="number" min={0} max={100} value={draft.weights[s.key] ?? 0} disabled={!admin || !enabled.has(s.key)} onChange={(e) => setW(s.key, Number(e.target.value))} aria-label={`${s.label} weight`} /></td>
+                <td className="faint">{draft.default_weights[s.key] ?? "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {admin && <div><button className="btn sm" onClick={() => setDraft({ ...draft, weights: { ...draft.default_weights }, thresholds: { ...draft.default_thresholds } })}>Restore defaults</button></div>}
+      </Panel>
+      <LiveControlsPanel />
+    </div>
+  );
+}
+
+/* =================================================================== compensating controls */
+const EMPTY_CONTROL: CompensatingControlInput = { name: "", description: "", reduction_pct: 20, scope: { node_types: [], lobs: [], cves: [], plugin_ids: [], name_contains: "" }, is_active: true, review_by: null };
+const list = (s: string) => s.split(/[,\n]/).map((x) => x.trim()).filter(Boolean);
+export function LiveControlsPanel() {
+  const controls = liveDataSlice.useSelect((d) => d.controls) ?? [];
+  const role = useRole();
+  const canEdit = role === "admin" || role === "analyst";
+  const { busy, run } = useSaver();
+  const [edit, setEdit] = useState<{ id?: string; c: CompensatingControlInput } | null>(null);
+  const [opts, setOpts] = useState<{ node_types: string[]; lobs: string[] }>({ node_types: [], lobs: [] });
+  useEffect(() => { if (edit && !opts.lobs.length) api.controls.options().then(setOpts, () => undefined); }, [edit, opts.lobs.length]);
+  const c = edit?.c;
+  const setC = (p: Partial<CompensatingControlInput>) => edit && setEdit({ ...edit, c: { ...edit.c, ...p } });
+  const setScope = (p: Partial<CompensatingControlInput["scope"]>) => c && setC({ scope: { ...c.scope, ...p } });
+  return (
+    <Panel title="Compensating controls" sub="A control in force lowers the score of the vulnerabilities in its scope by its reduction (capped by Max control reduction)."
+      actions={canEdit && !edit && <button className="btn sm" onClick={() => setEdit({ c: structuredClone(EMPTY_CONTROL) })}><Icon name="plus" size={14} /> Add control</button>}>
+      {edit && c && (
+        <div className="lv-panel" style={{ margin: 0, background: "var(--surface-2)" }}>
+          <div className="lv-grid">
+            <label>Name<input className="input" value={c.name} onChange={(e) => setC({ name: e.target.value })} placeholder="e.g. WAF virtual patch" /></label>
+            <Num label="Reduction %" value={c.reduction_pct} min={0} max={90} onChange={(n) => setC({ reduction_pct: n })} />
+            <label>Review by<input className="input" type="date" value={c.review_by?.slice(0, 10) ?? ""} onChange={(e) => setC({ review_by: e.target.value || null })} /></label>
+            <label>Active<select className="select" value={c.is_active ? "1" : "0"} onChange={(e) => setC({ is_active: e.target.value === "1" })}><option value="1">In force</option><option value="0">Off</option></select></label>
+            <label>Lines of business<select className="select" multiple value={c.scope.lobs} onChange={(e) => setScope({ lobs: [...e.target.selectedOptions].map((o) => o.value) })} style={{ minHeight: 70 }}>{opts.lobs.map((l) => <option key={l}>{l}</option>)}</select><span className="help">None picked: every LOB</span></label>
+            <label>Node types<select className="select" multiple value={c.scope.node_types} onChange={(e) => setScope({ node_types: [...e.target.selectedOptions].map((o) => o.value) })} style={{ minHeight: 70 }}>{opts.node_types.map((l) => <option key={l}>{l}</option>)}</select></label>
+            <label>CVEs<input className="input" value={c.scope.cves.join(", ")} onChange={(e) => setScope({ cves: list(e.target.value) })} placeholder="CVE-2024-3400, …" /></label>
+            <label>Name contains<input className="input" value={c.scope.name_contains} onChange={(e) => setScope({ name_contains: e.target.value })} /></label>
+          </div>
+          <label className="small">Description<textarea className="textarea" style={{ minHeight: 60 }} value={c.description ?? ""} onChange={(e) => setC({ description: e.target.value })} /></label>
+          <div className="row" style={{ gap: 8 }}>
+            <button className="btn primary sm" disabled={!c.name.trim() || !!busy} onClick={() => void run("save", () => liveSaveControl(c, edit.id), `Control ${c.name} saved`).then((ok) => ok && setEdit(null))}>{busy === "save" ? "Saving…" : "Save control"}</button>
+            <button className="btn sm" onClick={() => setEdit(null)}>Cancel</button>
+          </div>
+        </div>
+      )}
+      {controls.length === 0 ? <div className="faint small">No compensating controls recorded.</div> : (
+        <table className="lv-table">
+          <thead><tr><th>Control</th><th>Reduction</th><th>Scope</th><th>Covers</th><th>State</th><th /></tr></thead>
+          <tbody>{controls.map((x) => (
+            <tr key={x.id}>
+              <td><b>{x.name}</b>{x.description && <div className="faint xs">{x.description}</div>}</td>
+              <td>{x.reduction_pct}%</td>
+              <td className="small">{[x.scope.lobs.join(", "), x.scope.node_types.join(", "), x.scope.cves.join(", "), x.scope.name_contains && `“${x.scope.name_contains}”`].filter(Boolean).join(" · ") || "Everything"}</td>
+              <td>{x.covered_vulnerabilities}</td>
+              <td>{x.expired ? <span className="badge tone-high">Review overdue</span> : x.is_active ? <span className="badge tone-low">In force</span> : <span className="badge tone-neutral">Off</span>}</td>
+              <td style={{ whiteSpace: "nowrap" }}>{canEdit && <>
+                <button className="icon-btn" title="Edit" aria-label={`Edit ${x.name}`} onClick={() => setEdit({ id: x.id, c: { name: x.name, description: x.description, reduction_pct: x.reduction_pct, scope: x.scope, is_active: x.is_active, review_by: x.review_by } })}><Icon name="pencil" size={14} /></button>
+                <button className="icon-btn" title="Delete" aria-label={`Delete ${x.name}`} onClick={() => window.confirm(`Delete the control ${x.name}?`) && void run("del", () => liveDeleteControl(x.id), "Control deleted")}><Icon name="trash" size={14} /></button>
+              </>}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      )}
+      <div><button className="btn sm ghost" onClick={() => void loadControls()}><Icon name="refresh" size={13} /> Reload</button></div>
+    </Panel>
+  );
+}
+
+/* =================================================================== SLA policy */
+export function LiveSlaPage() {
+  const policy = liveDataSlice.useSelect((d) => d.policy);
+  const role = useRole();
+  const admin = role === "admin";
+  const { busy, run } = useSaver();
+  const [d, setD] = useState<RemediationPolicy | null>(() => (policy ? structuredClone(policy) : null));
+  useEffect(() => { if (policy) setD(structuredClone(policy)); }, [policy]);
+  if (!d || !policy) return <div className="page"><PageHeader title="SLA policy" /></div>;
+  const dirty = JSON.stringify(d) !== JSON.stringify(policy);
+  return (
+    <div className="page">
+      <PageHeader title="SLA policy" actions={admin && <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void run("save", () => liveSavePolicy(d), "SLA policy saved")}>{busy ? "Saving…" : "Save"}</button>} />
+      <ReadOnlyNote role={role} />
+      <Panel title="Days to remediate, by priority" sub="The clock starts when a vulnerability is first seen. Deadlines, overdue counts and follow-ups on the Deadlines page use these.">
+        <div className="lv-grid">
+          {BUCKETS.map((b) => <Num key={b} label={cap(b)} help="days" value={d.sla_days[b] ?? NaN} min={1} onChange={(n) => setD({ ...d, sla_days: { ...d.sla_days, [b]: n } })} disabled={!admin} />)}
+        </div>
+      </Panel>
+      <Panel title="Critical nodes and follow-up">
+        <div className="lv-grid">
+          <Num label="Critical node from" help="Node criticality 1–10" value={d.critical_node_threshold} min={1} max={10} onChange={(n) => setD({ ...d, critical_node_threshold: n })} disabled={!admin} />
+          <Num label="SLA factor on critical nodes" help="0.5 halves the days" value={d.critical_node_factor} min={0.1} max={1} step={0.05} onChange={(n) => setD({ ...d, critical_node_factor: n })} disabled={!admin} />
+          <Num label="Due soon within" help="days" value={d.due_soon_days} min={1} onChange={(n) => setD({ ...d, due_soon_days: n })} disabled={!admin} />
+          <Num label="Follow up every" help="days" value={d.followup_interval_days} min={1} onChange={(n) => setD({ ...d, followup_interval_days: n })} disabled={!admin} />
+          <label>Auto-close when a rescan no longer finds it<select className="select" value={d.auto_close ? "1" : "0"} disabled={!admin} onChange={(e) => setD({ ...d, auto_close: e.target.value === "1" })}><option value="1">On</option><option value="0">Off</option></select></label>
+          <label>Close across scan policies<select className="select" value={d.close_across_policies ? "1" : "0"} disabled={!admin} onChange={(e) => setD({ ...d, close_across_policies: e.target.value === "1" })}><option value="1">On</option><option value="0">Off</option></select></label>
+        </div>
+      </Panel>
+    </div>
+  );
+}
+
+/* =================================================================== SOP rules */
+const MATCH: Record<string, string> = { vulnerability_name_contains: "Name contains", cve: "CVE", plugin_id: "Plugin ID", cpe_product: "CPE product" };
+const EMPTY_SOP: SopRuleCreate = { name: "", match_type: "vulnerability_name_contains", match_value: "", priority_bucket: "high", rationale: "", is_active: true, priority: 100 };
+export function LiveSopPage() {
+  const rules = liveDataSlice.useSelect((d) => d.sop) ?? [];
+  const role = useRole();
+  const canEdit = role === "admin" || role === "analyst";
+  const { busy, run } = useSaver();
+  const [edit, setEdit] = useState<{ id?: string; r: SopRuleCreate } | null>(null);
+  const r = edit?.r;
+  const setR = (p: Partial<SopRuleCreate>) => edit && setEdit({ ...edit, r: { ...edit.r, ...p } });
+  return (
+    <div className="page">
+      <PageHeader title="SOP rules" actions={canEdit && !edit && <button className="btn primary" onClick={() => setEdit({ r: { ...EMPTY_SOP } })}><Icon name="plus" size={14} /> Add rule</button>} />
+      <Panel title="Severity overrides at ingestion" sub="A matching finding is re-rated to the rule's severity when a scan is imported (lower priority number wins). Existing findings change at the next import.">
+        {edit && r && (
+          <div className="lv-panel" style={{ margin: 0, background: "var(--surface-2)" }}>
+            <div className="lv-grid">
+              <label>Name<input className="input" value={r.name} onChange={(e) => setR({ name: e.target.value })} /></label>
+              <label>Match<select className="select" value={r.match_type} onChange={(e) => setR({ match_type: e.target.value })}>{Object.entries(MATCH).map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+              <label>Value<input className="input" value={r.match_value} onChange={(e) => setR({ match_value: e.target.value })} /></label>
+              <label>Set severity to<select className="select" value={r.priority_bucket} onChange={(e) => setR({ priority_bucket: e.target.value })}>{BUCKETS.map((b) => <option key={b} value={b}>{cap(b)}</option>)}</select></label>
+              <Num label="Priority" help="Lower runs first" value={r.priority} min={0} onChange={(n) => setR({ priority: n })} />
+              <label>Active<select className="select" value={r.is_active ? "1" : "0"} onChange={(e) => setR({ is_active: e.target.value === "1" })}><option value="1">On</option><option value="0">Off</option></select></label>
+            </div>
+            <label className="small">Rationale<textarea className="textarea" style={{ minHeight: 60 }} value={r.rationale ?? ""} onChange={(e) => setR({ rationale: e.target.value })} /></label>
+            <div className="row" style={{ gap: 8 }}>
+              <button className="btn primary sm" disabled={!r.name.trim() || !r.match_value.trim() || !!busy} onClick={() => void run("save", () => liveSaveSop(r, edit.id), `Rule ${r.name} saved`).then((ok) => ok && setEdit(null))}>{busy === "save" ? "Saving…" : "Save rule"}</button>
+              <button className="btn sm" onClick={() => setEdit(null)}>Cancel</button>
+            </div>
+          </div>
+        )}
+        {rules.length === 0 ? <div className="faint small">No SOP rules yet.</div> : (
+          <table className="lv-table">
+            <thead><tr><th>Rule</th><th>Match</th><th>Severity</th><th>Priority</th><th>Re-rated</th><th>State</th><th /></tr></thead>
+            <tbody>{[...rules].sort((a, b) => a.priority - b.priority).map((x) => (
+              <tr key={x.id}>
+                <td><b>{x.name}</b>{x.rationale && <div className="faint xs">{x.rationale}</div>}</td>
+                <td className="small">{MATCH[x.match_type] ?? x.match_type}: <span className="mono">{x.match_value}</span></td>
+                <td>{cap(x.priority_bucket)}</td>
+                <td>{x.priority}</td>
+                <td>{x.matched_finding_count}</td>
+                <td>{x.is_active ? <span className="badge tone-low">On</span> : <span className="badge tone-neutral">Off</span>}</td>
+                <td style={{ whiteSpace: "nowrap" }}>{canEdit && <>
+                  <button className="icon-btn" title="Edit" aria-label={`Edit ${x.name}`} onClick={() => setEdit({ id: x.id, r: { name: x.name, match_type: x.match_type, match_value: x.match_value, priority_bucket: x.priority_bucket, rationale: x.rationale, is_active: x.is_active, priority: x.priority } })}><Icon name="pencil" size={14} /></button>
+                  <button className="icon-btn" title="Delete" aria-label={`Delete ${x.name}`} onClick={() => window.confirm(`Delete the rule ${x.name}?`) && void run("del", () => liveDeleteSop(x.id), "Rule deleted")}><Icon name="trash" size={14} /></button>
+                </>}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        )}
+      </Panel>
+    </div>
+  );
+}
+
+/* =================================================================== node types / telecom criticality */
+export function LiveNodeTypesPage() {
+  const t = liveDataSlice.useSelect((d) => d.telecom);
+  const role = useRole();
+  const admin = role === "admin";
+  const { busy, run } = useSaver();
+  const [weights, setWeights] = useState<Record<string, number>>(() => Object.fromEntries((t?.factors ?? []).map((f) => [f.key, f.weight])));
+  const [rules, setRules] = useState<Record<string, number | null>>({});
+  const [q, setQ] = useState("");
+  useEffect(() => { if (t) { setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); setRules({}); } }, [t]);
+  const inv = useMemo(() => (t?.inventory ?? []).filter((r) => !q || r.value.toLowerCase().includes(q.toLowerCase()) || (r.entry_name ?? "").toLowerCase().includes(q.toLowerCase())), [t, q]);
+  if (!t) return <div className="page"><PageHeader title="Node types" /></div>;
+  const wDirty = t.factors.some((f) => weights[f.key] !== f.weight);
+  const rDirty = Object.keys(rules).length > 0;
+  return (
+    <div className="page">
+      <PageHeader title="Node types" actions={admin && <>
+        <button className="btn" disabled={!!busy} onClick={() => void run("toggle", () => liveSaveTelecom({ enabled: !t.enabled }), t.enabled ? "Telecom criticality off" : "Telecom criticality on")}>{t.enabled ? "Turn off telecom criticality" : "Turn on telecom criticality"}</button>
+        <button className="btn primary" disabled={(!wDirty && !rDirty) || !!busy} onClick={() => void run("save", () => liveSaveTelecom({ factor_weights: weights, node_type_rules: rules }), "Node criticality saved. Re-prioritize to rescore.")}>{busy === "save" ? "Saving…" : "Save"}</button>
+      </>} />
+      <ReadOnlyNote role={role} />
+      <Panel title="Business-impact factors" sub={<>Node type criticality (1–10) comes from these factors: <span className="mono small">{t.formula}</span></>}>
+        <div className="lv-grid">
+          {t.factors.map((f) => <Num key={f.key} label={f.label} help={`${f.help} (default ${f.default_weight})`} value={weights[f.key] ?? f.weight} min={0} step={0.05} onChange={(n) => setWeights({ ...weights, [f.key]: n })} disabled={!admin} />)}
+        </div>
+      </Panel>
+      <Panel title="Node types in the inventory" sub="Each node type matches a telecom catalog entry (or none). An override sets its criticality directly."
+        actions={<input className="input sm" placeholder="Filter node types" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 200 }} />}>
+        <table className="lv-table">
+          <thead><tr><th>Node type</th><th>Hosts</th><th>Catalog match</th><th>Catalog</th><th style={{ width: 110 }}>Override</th><th>Effective</th></tr></thead>
+          <tbody>{inv.map((r) => {
+            const o = r.value in rules ? rules[r.value] : r.rule_weight;
+            return (
+              <tr key={r.value}>
+                <td><b>{r.value}</b></td>
+                <td>{r.host_count}</td>
+                <td className="small">{r.entry_name ?? <span className="faint">No match</span>}{r.match !== "none" && <span className="faint xs"> · {r.match}</span>}</td>
+                <td>{r.catalog_criticality ?? "—"}</td>
+                <td><input className="input sm" type="number" min={1} max={10} value={o ?? ""} placeholder="—" disabled={!admin} aria-label={`Override for ${r.value}`}
+                  onChange={(e) => setRules({ ...rules, [r.value]: e.target.value === "" ? null : Math.max(1, Math.min(10, Number(e.target.value))) })} /></td>
+                <td><b>{r.value in rules && rules[r.value] !== null ? rules[r.value] : r.effective_criticality}</b>/10</td>
+              </tr>
+            );
+          })}</tbody>
+        </table>
+      </Panel>
+      <Panel title="Telecom catalog" sub={`${t.entries.length} entries: what each kind of network element is worth to the business.`} actions={<button className="btn sm ghost" onClick={() => void loadTelecom()}><Icon name="refresh" size={13} /> Reload</button>}>
+        <table className="lv-table">
+          <thead><tr><th>Entry</th><th>Domain</th><th>Criticality</th><th>Factors</th><th>Matches</th></tr></thead>
+          <tbody>{[...t.entries].sort((a, b) => b.criticality - a.criticality).map((e) => (
+            <tr key={e.id}>
+              <td><b>{e.name}</b><div className="faint xs">{e.rationale}</div></td>
+              <td>{e.domain}</td>
+              <td><b>{e.criticality}</b>/10</td>
+              <td className="small">{t.factors.map((f) => `${f.label} ${e.factors[f.key] ?? "—"}`).join(" · ")}</td>
+              <td className="small">{e.matched_values.map((m) => m.value).join(", ") || <span className="faint">—</span>}</td>
+            </tr>
+          ))}</tbody>
+        </table>
+      </Panel>
+    </div>
+  );
+}
+
+/* =================================================================== Jira status mapping */
+const TICKET_KEYS: Record<string, string> = { open: "To Do", in_progress: "In Progress", waiting_vendor: "Waiting on vendor", resolved: "In Review (resolved, awaiting rescan)", verified: "Done (verified)" };
+export function LiveJiraPage() {
+  const j = liveDataSlice.useSelect((d) => d.jira);
+  const role = useRole();
+  const admin = role === "admin";
+  const { busy, run } = useSaver();
+  const [rows, setRows] = useState<[string, string][]>(() => Object.entries(j?.status_map ?? {}));
+  useEffect(() => { if (j) setRows(Object.entries(j.status_map)); }, [j]);
+  if (!j) return <div className="page"><PageHeader title="Jira" /></div>;
+  const clean = Object.fromEntries(rows.filter(([k, v]) => k.trim() && v).map(([k, v]) => [k.trim().toLowerCase(), v]));
+  const dirty = JSON.stringify(clean) !== JSON.stringify(j.status_map);
+  return (
+    <div className="page">
+      <PageHeader title="Jira" actions={admin && <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void run("save", () => liveSaveStatusMap(clean), "Status mapping saved")}>{busy ? "Saving…" : "Save mapping"}</button>} />
+      <ReadOnlyNote role={role} />
+      <Panel title="Connection" sub="The backend talks to Jira; the API token is set on the backend and never sent to the browser.">
+        <div className="lv-grid">
+          <label>Server<span className="mono small">{j.server || "Not set"}</span></label>
+          <label>Project<span className="mono small">{j.project_key || "—"} · {j.issue_type}</span></label>
+          <label>API token<span>{j.token.configured ? `Configured${j.token.hint ? ` (…${j.token.hint})` : ""}` : "Not configured"}</span></label>
+          <label>Linked issues<span>{j.linked_issues}</span></label>
+          <label>Sync every<span>{Math.round(j.sync_interval_seconds / 60)} min</span></label>
+        </div>
+        {!j.token.configured && <div className="faint small">Until Jira is configured on the backend, raising a ticket in Jira answers with the backend's configuration error.</div>}
+      </Panel>
+      <Panel title="Status mapping" sub="Which ticket status a Jira status moves a linked ticket to when it syncs. Unmapped names fall back to the standard Jira workflow (To Do, In Progress, Done).">
+        <table className="lv-table">
+          <thead><tr><th>Jira status</th><th>Ticket status</th><th /></tr></thead>
+          <tbody>
+            {rows.map(([k, v], i) => (
+              <tr key={i}>
+                <td><input className="input sm" value={k} disabled={!admin} onChange={(e) => setRows(rows.map((r, n) => (n === i ? [e.target.value, r[1]] : r)))} placeholder="e.g. Awaiting vendor" aria-label="Jira status" /></td>
+                <td><select className="select sm" value={v} disabled={!admin} onChange={(e) => setRows(rows.map((r, n) => (n === i ? [r[0], e.target.value] : r)))} aria-label="Ticket status">
+                  <option value="">Select…</option>{Object.entries(TICKET_KEYS).map(([key, label]) => <option key={key} value={key}>{label}</option>)}</select></td>
+                <td>{admin && <button className="icon-btn" aria-label="Remove" onClick={() => setRows(rows.filter((_, n) => n !== i))}><Icon name="x" size={14} /></button>}</td>
+              </tr>
+            ))}
+            {rows.length === 0 && <tr><td colSpan={3} className="faint small">No custom mapping: the standard Jira workflow names are used.</td></tr>}
+          </tbody>
+        </table>
+        {admin && <div><button className="btn sm" onClick={() => setRows([...rows, ["", ""]])}><Icon name="plus" size={14} /> Add mapping</button></div>}
+      </Panel>
+    </div>
+  );
+}
+
+/* =================================================================== users */
+const ROLES: [AuthUser["role"], string][] = [["admin", "Admin"], ["analyst", "Analyst"], ["viewer", "Viewer"], ["oem", "OEM partner"], ["msp", "MSP partner"]];
+export function LiveUsersPage() {
+  const role = useRole();
+  const me = useLiveSession()?.user;
+  const lobs = liveDataSlice.useSelect((d) => d.apiLobs) ?? [];
+  const { busy, run } = useSaver();
+  const [users, setUsers] = useState<AuthUser[] | null>(null);
+  const [error, setError] = useState("");
+  const [add, setAdd] = useState<{ email: string; name: string; role: AuthUser["role"]; organization: string; lob: string; password: string } | null>(null);
+  const reload = () => api.auth.users().then((u) => { setUsers(u); setError(""); void loadUsers(); }, (e) => setError(msg(e)));
+  useEffect(() => { if (role === "admin") void reload(); }, [role]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (role !== "admin") {
+    return <div className="page"><PageHeader title="Users" /><div className="lv-status"><Icon name="info" size={15} /><span className="lv-status-msg">Only an admin manages users. You are signed in as {me?.email} ({me?.role_label ?? me?.role}).</span></div></div>;
+  }
+  const patch = (u: AuthUser, p: Parameters<typeof api.auth.updateUser>[1], ok: string) => void run(u.id, () => api.auth.updateUser(u.id, p).then(reload), ok);
+  return (
+    <div className="page">
+      <PageHeader title="Users" actions={!add && <button className="btn primary" onClick={() => setAdd({ email: "", name: "", role: "analyst", organization: "", lob: "", password: "" })}><Icon name="plus" size={14} /> Add user</button>} />
+      {error && <div className="lv-status error" role="alert"><span className="lv-status-msg"><b>Could not load users.</b> {error}</span></div>}
+      {add && (
+        <Panel title="New user" sub="With a temporary password the user must change it at first sign-in. Without one, the account signs in through Active Directory.">
+          <div className="lv-grid">
+            <label>Email<input className="input" type="email" value={add.email} onChange={(e) => setAdd({ ...add, email: e.target.value })} /></label>
+            <label>Name<input className="input" value={add.name} onChange={(e) => setAdd({ ...add, name: e.target.value })} /></label>
+            <label>Role<select className="select" value={add.role} onChange={(e) => setAdd({ ...add, role: e.target.value as AuthUser["role"] })}>{ROLES.map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></label>
+            {(add.role === "oem" || add.role === "msp") && <label>Organization<input className="input" value={add.organization} onChange={(e) => setAdd({ ...add, organization: e.target.value })} placeholder="Name tickets are assigned to" /></label>}
+            {(add.role === "analyst" || add.role === "viewer") && <label>LOB scope<select className="select" value={add.lob} onChange={(e) => setAdd({ ...add, lob: e.target.value })}><option value="">All lines of business</option>{lobs.map((l) => <option key={l.id} value={l.name}>{l.name}</option>)}</select></label>}
+            <label>Temporary password<input className="input" type="password" autoComplete="new-password" value={add.password} onChange={(e) => setAdd({ ...add, password: e.target.value })} /><span className="help">Optional · at least 10 characters</span></label>
+          </div>
+          <div className="row" style={{ gap: 8 }}>
+            <button className="btn primary sm" disabled={!add.email.includes("@") || !!busy} onClick={() => void run("add", () => api.auth.createUser({ email: add.email, name: add.name || add.email, role: add.role, organization: add.organization || null, lob_scope: add.lob ? [add.lob] : null, password: add.password || undefined }).then(reload), `${add.email} added`).then((ok) => ok && setAdd(null))}>{busy === "add" ? "Adding…" : "Add user"}</button>
+            <button className="btn sm" onClick={() => setAdd(null)}>Cancel</button>
+          </div>
+        </Panel>
+      )}
+      <Panel title="Accounts" sub="Admins manage everything; analysts work the queue; viewers read. OEM and MSP accounts see only the partner portal with the tickets assigned to their organization.">
+        {!users ? <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading users…</span></div> : (
+          <table className="lv-table">
+            <thead><tr><th>User</th><th>Role</th><th>Scope</th><th>Sign-in</th><th>Last sign-in</th><th>State</th></tr></thead>
+            <tbody>{users.map((u) => (
+              <tr key={u.id}>
+                <td><b>{u.name}</b><div className="faint xs">{u.email}</div></td>
+                <td><select className="select sm" value={u.role} disabled={u.id === me?.id || busy === u.id} onChange={(e) => patch(u, { role: e.target.value }, `${u.email} is now ${e.target.value}`)} aria-label={`Role of ${u.email}`}>{ROLES.map(([k, v]) => <option key={k} value={k}>{v}</option>)}</select></td>
+                <td className="small">{u.external ? u.organization : u.lob_scope.length ? u.lob_scope.join(", ") : "All LOBs"}</td>
+                <td className="small">{u.auth_source === "ldap" ? "Active Directory" : "Local"}{u.must_change_password ? " · must change password" : ""}</td>
+                <td className="small">{u.last_login_at ? new Date(u.last_login_at).toLocaleString() : "Never"}</td>
+                <td><button className={cx("btn sm", !u.is_active && "primary")} disabled={u.id === me?.id || busy === u.id} onClick={() => patch(u, { is_active: !u.is_active }, `${u.email} ${u.is_active ? "disabled" : "enabled"}`)}>{u.is_active ? "Disable" : "Enable"}</button></td>
+              </tr>
+            ))}</tbody>
+          </table>
+        )}
+      </Panel>
+    </div>
+  );
+}

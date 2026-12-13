@@ -1,0 +1,31 @@
+FQDN,IP Address,MAC Address,Node Type,OEM,Owner,Criticality,Internet Facing,EDR Agent,Host Type,Hypervisor,Environment,Site,OS,Profile
+dc-01.corp.telecomsec.local,172.16.10.11,00:50:56:03:00:01,Active Directory,Microsoft,IT Infrastructure,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2016,windows
+dc-02.corp.telecomsec.local,172.16.10.12,00:50:56:03:00:02,Active Directory,Microsoft,IT Infrastructure,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2016,windows
+mail-01.corp.telecomsec.local,172.16.10.30,00:50:56:03:00:03,Mail server,Microsoft,IT Infrastructure,,Yes,Yes,Bare metal,,Production,DC-North,Windows Server 2016,windows exchange
+web-01.corp.telecomsec.local,172.16.20.11,00:50:56:03:00:04,Web server,Apache,Digital,,Yes,Yes,Bare metal,,Production,DC-North,Ubuntu 20.04,linux web tls
+web-02.corp.telecomsec.local,172.16.20.12,00:50:56:03:00:05,Web server,Apache,Digital,,Yes,Yes,Bare metal,,Production,DC-North,Ubuntu 20.04,linux web tls
+web-03.corp.telecomsec.local,172.16.20.13,00:50:56:03:00:06,Web server,Apache,Digital,,Yes,No,Bare metal,,Production,DC-North,Ubuntu 20.04,linux web tls
+db-01.corp.telecomsec.local,172.16.30.11,00:50:56:03:00:07,Database,PostgreSQL,Data Platform,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux database
+db-02.corp.telecomsec.local,172.16.30.12,00:50:56:03:00:08,Database,PostgreSQL,Data Platform,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux database
+ws-001.corp.telecomsec.local,172.16.100.11,00:50:56:03:00:09,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-002.corp.telecomsec.local,172.16.100.12,00:50:56:03:00:0a,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-003.corp.telecomsec.local,172.16.100.13,00:50:56:03:00:0b,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-004.corp.telecomsec.local,172.16.100.14,00:50:56:03:00:0c,Workstation,Dell,End User Computing,,No,No,Endpoint,,Production,DC-North,Windows 7,windows windows_old
+ws-005.corp.telecomsec.local,172.16.100.15,00:50:56:03:00:0d,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-006.corp.telecomsec.local,172.16.100.16,00:50:56:03:00:0e,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-007.corp.telecomsec.local,172.16.100.17,00:50:56:03:00:0f,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-008.corp.telecomsec.local,172.16.100.18,00:50:56:03:00:10,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-009.corp.telecomsec.local,172.16.100.19,00:50:56:03:00:11,Workstation,Dell,End User Computing,,No,No,Endpoint,,Production,DC-North,Windows 7,windows windows_old
+ws-010.corp.telecomsec.local,172.16.100.20,00:50:56:03:00:12,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-011.corp.telecomsec.local,172.16.100.21,00:50:56:03:00:13,Workstation,Dell,End User Computing,Low,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+ws-012.corp.telecomsec.local,172.16.100.22,00:50:56:03:00:14,Workstation,Dell,End User Computing,Low,No,Yes,Endpoint,,Production,DC-North,Windows 10,windows
+fs-01.corp.telecomsec.local,172.16.40.11,00:50:56:03:00:15,Server,Microsoft,IT Infrastructure,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2012 R2,windows
+fs-02.corp.telecomsec.local,172.16.40.12,00:50:56:03:00:16,Server,Microsoft,IT Infrastructure,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2012 R2,windows
+it-jump-01.corp.telecomsec.local,172.16.50.10,00:50:56:03:00:17,Jump host,Microsoft,IT Infrastructure,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2008 R2,windows windows_old
+siem-01.corp.telecomsec.local,172.16.50.20,00:50:56:03:00:18,SIEM,Splunk,Security Ops,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux web
+backup-01.corp.telecomsec.local,172.16.50.30,00:50:56:03:00:19,Backup server,Veeam,IT Infrastructure,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2019,windows
+vpn-01.corp.telecomsec.local,172.16.0.11,00:50:56:03:00:1a,Firewall,Fortinet,Security Ops,,Yes,No,Bare metal,,Production,DC-North,,fortinet tls
+vpn-02.corp.telecomsec.local,172.16.0.12,00:50:56:03:00:1b,Firewall,Fortinet,Security Ops,,Yes,No,Bare metal,,Production,DC-North,,fortinet tls
+it-ws-spare.corp.telecomsec.local,172.16.100.99,00:50:56:03:00:1c,Workstation,Dell,End User Computing,,No,No,Endpoint,,Production,DC-North,Windows 11,windows
+printer-01.corp.telecomsec.local,172.16.110.10,00:50:56:03:00:1d,Printer,HP,End User Computing,,No,No,Endpoint,,Production,DC-North,,netelement tls
+it-ws-013.corp.telecomsec.local,172.16.100.23,00:50:56:03:00:1e,Workstation,Dell,End User Computing,,No,Yes,Endpoint,,Production,DC-North,Windows 11,windows

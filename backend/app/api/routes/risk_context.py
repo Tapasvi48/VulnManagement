@@ -109,13 +109,17 @@ async def import_telecom_intel(
 def _facts_for_groups(db: Session) -> list[controls_mod.FindingFacts]:
     return [
         controls_mod.FindingFacts(
-            node_types={g.node_type} if g.node_type else set(),
-            lobs={g.lob} if g.lob else set(),
-            cves=set(g.cve_list or []),
+            node_types={node_type} if node_type else set(),
+            lobs={lob} if lob else set(),
+            cves=set(cves or []),
             plugin_ids=set(),
-            vulnerability_name=g.vulnerability_name,
+            vulnerability_name=name,
         )
-        for g in db.query(VulnerabilityGroup).all()
+        # Four columns, not whole rows: the JSONB breakdowns made the list take half a second.
+        for node_type, lob, cves, name in db.query(
+            VulnerabilityGroup.node_type, VulnerabilityGroup.lob, VulnerabilityGroup.cve_list,
+            VulnerabilityGroup.vulnerability_name,
+        )
     ]
 
 

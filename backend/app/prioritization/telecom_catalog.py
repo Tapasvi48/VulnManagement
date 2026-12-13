@@ -692,7 +692,17 @@ class TelecomCatalog:
 
     def match(self, node_type: str | None) -> ResolvedEntry | None:
         """The catalog entry a free-text node type refers to, or None. A manual mapping wins
-        over the automatic match - see module docstring for the automatic rules."""
+        over the automatic match - see module docstring for the automatic rules.
+        Memoized per catalog instance (the catalog is immutable once built): listing controls
+        or scoring a LOB resolves the same few node types thousands of times."""
+        cache = self.__dict__.setdefault("_match_cache", {})
+        if node_type in cache:
+            return cache[node_type]
+        result = self._match_uncached(node_type)
+        cache[node_type] = result
+        return result
+
+    def _match_uncached(self, node_type: str | None) -> ResolvedEntry | None:
         manual = self.manual_match(node_type)
         if manual is not None:
             return manual

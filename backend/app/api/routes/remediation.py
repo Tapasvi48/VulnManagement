@@ -81,7 +81,8 @@ def contact_tickets(contact_id: uuid.UUID, db: Session = Depends(get_db)) -> lis
         raise HTTPException(status_code=404, detail="Contact not found")
     scoped = scoped_ranked_vulns(db, contact)
     tickets = {t.vulnerability_group_id: t for t in sync_tickets(db, contact)}
-    db.commit()
+    # Build the response before committing: commit expires every loaded row, and reading
+    # them back afterwards cost one SELECT per vulnerability and per ticket (N+1).
     out: list[ContactTicketOut] = []
     for v in scoped:
         t = tickets[v.id]
@@ -90,4 +91,5 @@ def contact_tickets(contact_id: uuid.UUID, db: Session = Depends(get_db)) -> lis
             node_type=v.node_type, oem_vendor=v.oem_vendor, priority_bucket=v.priority_bucket,
             risk_score=v.risk_score, current_status_key=t.current_status_key,
             last_status_at=t.last_status_at, first_sent_at=t.first_sent_at, reminder_count=t.reminder_count))
+    db.commit()
     return out

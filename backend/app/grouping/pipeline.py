@@ -23,6 +23,7 @@ from app.models.line_of_business import LineOfBusiness
 from app.models.scan_import import ScanImport
 from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance
 from app.settings_store import get_dedup_fields
+from app.db.lob_scope import unscoped_fn
 
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -105,6 +106,7 @@ _SCORE_FIELDS = (
 )
 
 
+@unscoped_fn
 def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
     """Re-derive one LOB's vulnerability groups (or the pre-LOB "Unassigned" bucket) from its
     scans - after an inventory match changed node types, after a scan was deleted, or after

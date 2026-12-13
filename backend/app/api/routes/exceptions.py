@@ -59,6 +59,9 @@ class ExceptionUpsert(BaseModel):
     hosts: list[str] = []
     node_types: list[str] = []
     lobs: list[str] = []
+    # Scope to these vulnerabilities exactly (stored as their group keys), e.g. a pending
+    # request raised from selected rows. Combined with any other scope field as AND.
+    vulnerability_ids: list[uuid.UUID] = []
 
 
 def _out(db: Session, records: list[RiskException]) -> list[ExceptionOut]:
@@ -92,7 +95,15 @@ def list_exceptions(db: Session = Depends(get_db)) -> list[ExceptionOut]:
 
 @router.put("", response_model=ExceptionOut)
 def upsert_exception(payload: ExceptionUpsert, db: Session = Depends(get_db)) -> ExceptionOut:
-    fields = payload.model_dump()
+    fields = payload.model_dump(exclude={"vulnerability_ids"})
+    group_keys: list[str] = []
+    if payload.vulnerability_ids:
+        wanted = set(payload.vulnerability_ids)
+        found = db.query(VulnerabilityGroup.id, VulnerabilityGroup.group_key).filter(
+            VulnerabilityGroup.id.in_(wanted)).all()
+        if len(found) != len(wanted):
+            raise HTTPException(status_code=404, detail="One or more vulnerabilities were not found")
+        group_keys = sorted({key for _id, key in found})
     fields["cves"] = ",".join(payload.cves)
     fields["plugin_ids"] = ",".join(payload.plugin_ids)
     fields["hosts"] = ",".join(payload.hosts)
@@ -102,17 +113,23 @@ def upsert_exception(payload: ExceptionUpsert, db: Session = Depends(get_db)) ->
     try:
         record = exc_mod.record_from_fields(fields)
     except ValueError as exc:
-        # An exception created from the drawer is scoped by vulnerability; keep that scope
-        # when it is edited here without other fields.
-        if existing is not None and (existing.scope or {}).get("group_keys") and "covers" in str(exc):
+        # Scoped by vulnerability only (vulnerability_ids here, or created from the drawer and
+        # edited here without other fields): the group keys are the whole scope.
+        if group_keys and "covers" in str(exc):
+            record = exc_mod.record_from_fields({**fields, "cves": "placeholder"})
+            record["scope"] = {}
+        elif existing is not None and (existing.scope or {}).get("group_keys") and "covers" in str(exc):
             record = exc_mod.record_from_fields({**fields, "cves": "placeholder"})
             record["scope"] = {"group_keys": existing.scope["group_keys"]}
         else:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-    if existing is not None and (existing.scope or {}).get("group_keys"):
+    if group_keys:
+        record["scope"]["group_keys"] = group_keys
+    elif existing is not None and (existing.scope or {}).get("group_keys"):
         record["scope"]["group_keys"] = existing.scope["group_keys"]
     exc_mod.upsert(db, record, source=existing.source if existing else "manual")
     db.commit()
+    exc_mod.refresh_exception_flags(db)
     saved = db.query(RiskException).filter(RiskException.reference == record["reference"]).one()
     return _out(db, [saved])[0]
 
@@ -124,6 +141,7 @@ def delete_exception(exception_id: uuid.UUID, db: Session = Depends(get_db)) -> 
         raise HTTPException(status_code=404, detail="Not found")
     db.delete(record)
     db.commit()
+    exc_mod.refresh_exception_flags(db)
 
 
 @router.get("/template")

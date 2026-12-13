@@ -39,6 +39,7 @@ from app.models.risk_context import RiskException
 from app.models.vulnerability_group import VulnerabilityGroup
 from app.prioritization import controls as controls_mod
 from app.settings_store import get_secret, set_setting
+from app.db.lob_scope import unscoped_fn
 
 logger = logging.getLogger(__name__)
 
@@ -221,6 +222,7 @@ def import_rows(db: Session, rows: list[dict], mapping: dict[str, str], *, sourc
             continue
         result[upsert(db, record, source=source, raw={k: v for k, v in row.items() if k})] += 1
     db.commit()
+    refresh_exception_flags(db)
     return result
 
 
@@ -436,6 +438,7 @@ def snow_sync(db: Session) -> dict:
                 continue
             result[upsert(db, record, source="servicenow", external_id=row.get("sys_id"), raw=row)] += 1
         db.commit()
+        refresh_exception_flags(db)
         state = {"status": "complete", "records": len(rows), **result}
     except Exception as exc:  # noqa: BLE001
         db.rollback()
@@ -461,3 +464,31 @@ def snow_sync_if_due(db: Session) -> dict | None:
         if elapsed.total_seconds() < cfg["interval_hours"] * 3600:
             return None
     return snow_sync(db)
+
+
+# --- denormalised flag on vulnerability_group ---------------------------------------------
+
+
+@unscoped_fn
+def refresh_exception_flags(db: Session, groups: list[VulnerabilityGroup] | None = None,
+                            index: "ExceptionIndex | None" = None, commit: bool = True) -> int:
+    """Writes the in-force exception (reference + expiry) onto each vulnerability it covers,
+    and clears it where none applies any more. Lists, tab counts and the dashboard read the
+    columns, so accepted risk is left out of "prioritized" and SLA breaches in SQL.
+
+    `groups` None = every vulnerability (after an exception was added, edited, imported,
+    synced or deleted). Returns how many rows changed."""
+    index = index or ExceptionIndex(db)
+    rows = groups if groups is not None else db.query(VulnerabilityGroup).all()
+    changed = 0
+    for group in rows:
+        exc = index.for_group(group)
+        ref = exc.reference if exc is not None else None
+        until = exc.expires_at if exc is not None else None
+        if group.exception_ref != ref or group.exception_expires_at != until:
+            group.exception_ref = ref
+            group.exception_expires_at = until
+            changed += 1
+    if commit:
+        db.commit()
+    return changed

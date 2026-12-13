@@ -17,7 +17,11 @@ def scoped_ranked_vulns(db: Session, contact: Contact) -> list[VulnerabilityGrou
     query, _lob = resolve_scope(
         db, scope_mode=contact.scope_mode, scope_lob_id=contact.scope_lob_id,
         scope_filters=contact.scope_filters)
-    vulns = query.all()
+    # The JSONB blobs are not needed here (deferred: still loaded if a caller touches them).
+    from sqlalchemy.orm import defer
+
+    vulns = query.options(defer(VulnerabilityGroup.score_breakdown), defer(VulnerabilityGroup.remediation),
+                          defer(VulnerabilityGroup.exploit_links)).all()
     vulns.sort(key=lambda v: (_BUCKET_ORDER.get((v.priority_bucket or "low"), 3), -(v.risk_score or 0.0)))
     return vulns
 

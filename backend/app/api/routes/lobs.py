@@ -48,6 +48,8 @@ def create_lob(
         name=payload.name,
         description=payload.description,
         sort_order=payload.sort_order,
+        owner_email=(payload.owner_email or "").strip() or None,
+        tenable_repository=(payload.tenable_repository or "").strip() or None,
     )
     db.add(lob)
     db.commit()
@@ -83,6 +85,14 @@ def update_lob(
         )
         if clash is not None:
             raise HTTPException(status_code=400, detail="A LOB with this name already exists")
+        if new_name != lob.name and _holds_data(db, lob):
+            # Vulnerabilities, assets, tickets and per-host state store the LOB by name (and
+            # group keys embed it): renaming only this row would orphan all of them.
+            raise HTTPException(
+                status_code=409,
+                detail="This LOB already holds scans or assets; renaming it is not supported. "
+                       "Change its description, or create a new LOB and re-import.",
+            )
         updates["name"] = new_name
 
     for key, value in updates.items():
@@ -157,4 +167,16 @@ def download_lob_report(lob_id: uuid.UUID, db: Session = Depends(get_db)) -> Res
         content=pdf,
         media_type="application/pdf",
         headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+    )
+
+
+def _holds_data(db: Session, lob: LineOfBusiness) -> bool:
+    from app.models.host_asset import HostAsset
+    from app.models.scan_import import ScanImport
+    from app.models.vulnerability_group import VulnerabilityGroup
+
+    return bool(
+        db.query(ScanImport.id).filter(ScanImport.lob_id == lob.id).first()
+        or db.query(HostAsset.id).filter(HostAsset.lob == lob.name).first()
+        or db.query(VulnerabilityGroup.id).filter(VulnerabilityGroup.lob == lob.name).first()
     )

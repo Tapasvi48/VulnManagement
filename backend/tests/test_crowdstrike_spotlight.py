@@ -149,7 +149,7 @@ def test_route_lob_uses_ip_rules_then_default():
     assert spotlight.route_lob("10.9.0.1", rules, "") is None
 
 
-def test_compute_coverage_matches_on_name_ip_and_mac():
+def test_compute_coverage_matches_on_name_and_mac_never_ip_alone():
     from datetime import datetime, timezone
 
     def asset(i, **kw):
@@ -159,14 +159,16 @@ def test_compute_coverage_matches_on_name_ip_and_mac():
 
     assets = [asset(1, netbios_name="WEB01"),                    # by name
               asset(2, host_ip="10.0.0.9", mac_address="aa:bb:cc:00:00:02"),  # by MAC
-              asset(3, host_ip="10.0.0.3"),                       # by IP
+              asset(3, host_ip="10.0.0.3"),                       # same IP as a sensor: NOT enough
               asset(4, host_fqdn="mail.corp.example", host_ip="10.0.0.50")]  # no sensor
+    covered: set = set()
     out = spotlight.compute_coverage(list(DEVICES.values()), assets,
-                                     now=datetime(2026, 12, 12, tzinfo=timezone.utc))
+                                     now=datetime(2026, 12, 12, tzinfo=timezone.utc), covered_ids=covered)
     assert out["sensor_hosts"] == 3 and out["sensor_hosts_seen_recently"] == 2
-    assert out["assets_with_sensor"] == 3 and out["assets_without_sensor"] == 1
-    assert out["coverage_percent"] == 75.0 and out["sensors_not_in_inventory"] == 0
-    assert [u["host"] for u in out["uncovered_sample"]] == ["mail.corp.example"]
+    assert out["assets_with_sensor"] == 2 and out["assets_without_sensor"] == 2
+    assert out["coverage_percent"] == 50.0 and out["sensors_not_in_inventory"] == 1
+    assert covered == {1, 2}
+    assert [u["host"] for u in out["uncovered_sample"]] == ["10.0.0.3", "mail.corp.example"]
     assert out["platforms"] == {"Linux": 2, "Windows": 1}
 
 

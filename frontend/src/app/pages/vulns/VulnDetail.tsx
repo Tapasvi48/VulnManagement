@@ -2,7 +2,8 @@
  * /vulnerabilities/:vulnId — full detail: scoring, affected assets, findings by source,
  * remediation guidance, case and tickets, notes and activity.
  */
-import { useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { ensureDetail, isLive, liveStatusSlice } from "../../live/sync";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
   activitySlice, casesSlice, findingsSlice, ticketsSlice, useAssetMap, useScoredVulns, riskSlice, riskPct,
@@ -34,6 +35,8 @@ export function VulnDetailPage() {
   const [assetId, setAssetId] = useState<string | null>(null);
   const [note, setNote] = useState("");
   const [tagDraft, setTagDraft] = useState("");
+  const vulnsLoad = liveStatusSlice.useSelect((m) => m.vulns?.state);
+  useEffect(() => { if (vulnId) void ensureDetail(vulnId); }, [vulnId, vulnsLoad]);
 
   const vf = useMemo(() => findings.filter((x) => x.vulnId === vulnId), [findings, vulnId]);
   const assetRows = useMemo<AssetRow[]>(() => {
@@ -50,11 +53,12 @@ export function VulnDetailPage() {
     return [...m.entries()].sort((a, b) => b[1].length - a[1].length);
   }, [vf]);
 
+  if (!v && isLive() && vulnsLoad !== "ready") return <div className="page"><PageHeader title="Vulnerability" back={{ label: "Back to Vulnerabilities", to: "/vulnerabilities" }} /></div>;
   if (!v) {
     return (
       <div className="page">
         <PageHeader title="Vulnerability not found" back={{ label: "Back to Vulnerabilities", to: "/vulnerabilities" }} />
-        <div className="card"><EmptyState icon="alert" title="This vulnerability does not exist" body="It may have been removed by a reset of the demo data." action={<Link className="btn primary" to="/vulnerabilities">Back to Vulnerabilities</Link>} /></div>
+        <div className="card"><EmptyState icon="alert" title="This vulnerability does not exist" body={isLive() ? "The backend has no vulnerability with this id. It may have been merged or removed by a newer scan." : "It may have been removed by a reset of the demo data."} action={<Link className="btn primary" to="/vulnerabilities">Back to Vulnerabilities</Link>} /></div>
       </div>
     );
   }

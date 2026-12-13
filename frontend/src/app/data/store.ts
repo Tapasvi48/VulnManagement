@@ -10,6 +10,23 @@ import { useSyncExternalStore } from "react";
 const PREFIX = "tsuvm.v2.";
 const registry: Slice<unknown>[] = [];
 
+/**
+ * Live mode (a backend is connected): slices whose data comes from the API start from an empty
+ * "live seed" instead of the demo seed, and are never written to localStorage, so demo data and
+ * backend data never mix. Local-only slices keep their demo seed and persistence.
+ */
+const liveSeeds = new Map<string, () => unknown>();
+let liveMode = false;
+export function setLiveMode(on: boolean, seeds: Record<string, () => unknown> = {}) {
+  liveMode = on;
+  liveSeeds.clear();
+  if (on) for (const [k, f] of Object.entries(seeds)) liveSeeds.set(k, f);
+  // Slices already read in the other mode start over.
+  registry.forEach((s) => (s as Slice<unknown> & { _drop(): void })._drop());
+}
+export function isLiveMode() { return liveMode; }
+export function isLiveKey(key: string) { return liveMode && liveSeeds.has(key); }
+
 function load<T>(key: string): T | undefined {
   try {
     const raw = window.localStorage.getItem(PREFIX + key);
@@ -45,8 +62,9 @@ export function createSlice<T>(key: string, seed: () => T, opts: { persist?: boo
   const persist = opts.persist !== false;
   let value: T | undefined;
   const listeners = new Set<() => void>();
+  const live = () => liveMode && liveSeeds.has(key);
   const ensure = (): T => {
-    if (value === undefined) value = (persist ? load<T>(key) : undefined) ?? seed();
+    if (value === undefined) value = live() ? (liveSeeds.get(key)!() as T) : (persist ? load<T>(key) : undefined) ?? seed();
     return value;
   };
   const slice: Slice<T> = {
@@ -55,10 +73,11 @@ export function createSlice<T>(key: string, seed: () => T, opts: { persist?: boo
     set(next) {
       const prev = ensure();
       value = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-      if (persist) save(key, value);
+      if (persist && !live()) save(key, value);
       listeners.forEach((l) => l());
     },
     reset() {
+      if (live()) { value = liveSeeds.get(key)!() as T; listeners.forEach((l) => l()); return; }
       value = seed();
       try { window.localStorage.removeItem(PREFIX + key); } catch { /* ignore */ }
       listeners.forEach((l) => l());
@@ -74,6 +93,7 @@ export function createSlice<T>(key: string, seed: () => T, opts: { persist?: boo
       return useSyncExternalStore(slice.subscribe, () => sel(ensure()), () => sel(ensure()));
     },
   };
+  (slice as Slice<T> & { _drop(): void })._drop = () => { if (value !== undefined) { value = undefined; listeners.forEach((l) => l()); } };
   registry.push(slice as Slice<unknown>);
   return slice;
 }

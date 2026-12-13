@@ -1,0 +1,32 @@
+FQDN,IP Address,MAC Address,Node Type,OEM,Owner,Criticality,Internet Facing,EDR Agent,Host Type,Hypervisor,Environment,Site,OS,Profile
+hss-01.core.telecomsec.local,10.10.1.11,00:50:56:01:00:01,HSS,Ericsson,Core Ops,,No,No,Bare metal,,Production,DC-North,SUSE Linux Enterprise 15,linux java
+hss-02.core.telecomsec.local,10.10.1.12,00:50:56:01:00:02,HSS,Ericsson,Core Ops,,No,No,Bare metal,,Production,DC-South,SUSE Linux Enterprise 15,linux java
+mme-01.core.telecomsec.local,10.10.1.21,00:50:56:01:00:03,MME,Nokia,Core Ops,,No,No,Bare metal,,Production,DC-North,,linux netelement
+mme-02.core.telecomsec.local,10.10.1.22,00:50:56:01:00:04,MME,Nokia,Core Ops,,No,No,Bare metal,,Production,DC-North,,linux netelement
+amf-01.core.telecomsec.local,10.10.2.11,00:50:56:01:00:05,AMF,Nokia,5G Core,,No,No,Container host,,Production,DC-North,,linux k8s
+amf-02.core.telecomsec.local,10.10.2.12,00:50:56:01:00:06,AMF,Nokia,5G Core,,No,No,Container host,,Production,DC-North,,linux k8s
+smf-01.core.telecomsec.local,10.10.2.21,00:50:56:01:00:07,SMF,Nokia,5G Core,,No,No,Container host,,Production,DC-North,,linux k8s
+smf-02.core.telecomsec.local,10.10.2.22,00:50:56:01:00:08,SMF,Nokia,5G Core,,No,No,Container host,,Production,DC-North,,linux k8s
+upf-01.core.telecomsec.local,10.10.3.11,00:50:56:01:00:09,UPF,Cisco,Packet Core,,No,No,Bare metal,,Production,DC-North,,cisco netelement gtp
+upf-02.core.telecomsec.local,10.10.3.12,00:50:56:01:00:0a,UPF,Cisco,Packet Core,,No,No,Bare metal,,Production,DC-North,,cisco netelement gtp
+upf-03.core.telecomsec.local,10.10.3.13,00:50:56:01:00:0b,UPF,Cisco,Packet Core,,No,No,Bare metal,,Production,DC-North,,cisco netelement gtp
+dra-01.core.telecomsec.local,10.10.4.11,00:50:56:01:00:0c,DRA,Oracle,Signalling,,No,No,Bare metal,,Production,DC-North,,linux diameter
+dra-02.core.telecomsec.local,10.10.4.12,00:50:56:01:00:0d,DRA,Oracle,Signalling,,No,No,Bare metal,,Production,DC-North,,linux diameter
+stp-01.core.telecomsec.local,10.10.4.21,00:50:56:01:00:0e,STP,Oracle,Signalling,,No,No,Bare metal,,Production,DC-North,,linux netelement
+sepp-01.core.telecomsec.local,10.10.4.31,00:50:56:01:00:0f,SEPP,Ericsson,Signalling,,Yes,No,Bare metal,,Production,DC-North,,linux tls diameter
+cscf-01.core.telecomsec.local,10.10.5.11,00:50:56:01:00:10,CSCF,Ericsson,IMS,,No,No,Bare metal,,Production,DC-North,,linux java tls
+cscf-02.core.telecomsec.local,10.10.5.12,00:50:56:01:00:11,CSCF,Ericsson,IMS,,No,No,Bare metal,,Production,DC-North,,linux java tls
+cscf-03.core.telecomsec.local,10.10.5.13,00:50:56:01:00:12,CSCF,Ericsson,IMS,,No,No,Bare metal,,Production,DC-North,,linux java tls
+tas-01.core.telecomsec.local,10.10.5.21,00:50:56:01:00:13,TAS,Ericsson,IMS,,No,No,Bare metal,,Production,DC-North,,linux java
+core-rtr-01.core.telecomsec.local,10.10.0.1,00:50:56:01:00:14,Core router,Juniper,IP Transport,,No,No,Bare metal,,Production,DC-North,,juniper netelement
+core-rtr-02.core.telecomsec.local,10.10.0.2,00:50:56:01:00:15,Core router,Juniper,IP Transport,,No,No,Bare metal,,Production,DC-North,,juniper netelement
+core-rtr-03.core.telecomsec.local,10.10.0.3,00:50:56:01:00:16,Core router,Juniper,IP Transport,,No,No,Bare metal,,Production,DC-North,,juniper netelement
+rr-01.core.telecomsec.local,10.10.0.10,00:50:56:01:00:17,Route reflector,Cisco,IP Transport,,No,No,Bare metal,,Production,DC-North,,cisco netelement netelement_rw
+core-fw-01.core.telecomsec.local,10.10.0.21,00:50:56:01:00:18,Firewall,Palo Alto,Security Ops,,Yes,No,Bare metal,,Production,DC-North,,paloalto tls
+core-fw-02.core.telecomsec.local,10.10.0.22,00:50:56:01:00:19,Firewall,Palo Alto,Security Ops,,Yes,No,Bare metal,,Production,DC-North,,paloalto tls
+dns-01.core.telecomsec.local,10.10.6.11,00:50:56:01:00:1a,DNS,ISC,Core Ops,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux
+dns-02.core.telecomsec.local,10.10.6.12,00:50:56:01:00:1b,DNS,ISC,Core Ops,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 8,linux
+core-ems-01.core.telecomsec.local,10.10.7.11,00:50:56:01:00:1c,EMS,Ericsson,NOC,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 7,linux java web
+core-ems-02.core.telecomsec.local,10.10.7.12,00:50:56:01:00:1d,EMS,Ericsson,NOC,,No,Yes,Bare metal,,Production,DC-North,Red Hat Enterprise Linux 7,linux java web
+core-jump-01.core.telecomsec.local,10.10.7.30,00:50:56:01:00:1e,Jump host,Microsoft,NOC,,No,Yes,Bare metal,,Production,DC-North,Windows Server 2019,windows
+hss-03.core.telecomsec.local,10.10.1.13,00:50:56:01:00:1f,HSS,Ericsson,Core Ops,,No,No,Bare metal,,Production,DC-West,SUSE Linux Enterprise 15,linux java

@@ -145,7 +145,24 @@ DEFAULT_OPTIONS = {
     "critical_node_floor": 8,
     # The most a compensating control (or several) may take off a score, as a fraction.
     "max_control_reduction": 0.5,
+    # Context and time adjustments, applied to the weighted score as multipliers (see
+    # compute_score). 0 switches one off.
+    #   exposure_boost   - an affected host with it open is reachable from the internet.
+    #   edr_discount     - every affected host runs an EDR agent (CrowdStrike Falcon, ...).
+    #   sla_breach_boost - still open past its remediation deadline (SLA age).
+    "exposure_boost": 0.2,
+    "edr_discount": 0.1,
+    "sla_breach_boost": 0.1,
+    # How much the threat gates the context signals (node criticality, blast radius). 0 is a
+    # plain weighted average; at 0.5 a finding with no threat keeps half its context points.
+    # Context amplifies a threat - it is not a threat by itself: without the gate an
+    # informational finding (ICMP timestamp, CVSS 2.1) on a 9/10 node scores Medium.
+    "threat_gate": 0.5,
 }
+
+# Scores the adjustments push past this are compressed so they approach 100 instead of
+# piling up at it - the worst stay ranked against each other. Unadjusted scores are untouched.
+SOFT_KNEE = 90.0
 
 SOP_MODES = ("adjust", "override")
 
@@ -207,6 +224,19 @@ class ScoreInput:
     evidence_cve_count: int = 0
     # Largest reduction among the compensating controls that apply, 0..1.
     control_reduction: float = 0.0
+    # Context: open hosts reachable from the internet, and EDR coverage of the open hosts
+    # (edr_hosts of affected_hosts; 0 affected = unknown, no discount).
+    exposed_hosts: int = 0
+    affected_hosts: int = 0
+    edr_hosts: int = 0
+    # Time: days since first seen, and the remediation allowance per bucket for this node
+    # ({"critical": 7, ...}, already shortened for critical nodes). None = no SLA known.
+    age_days: int | None = None
+    sla_days: dict[str, int] | None = None
+    # Resolved vulnerabilities are never "past their SLA".
+    is_open: bool = True
+    # False = only host-local findings (port 0): internet exposure does not reach them.
+    network_reachable: bool = True
     # Accepted and ignored: the AI risk signal was removed. Kept so the sandbox assessor,
     # which still records the model's opinion for display, can pass them without a change.
     ai_risk_score: int | None = None
@@ -238,6 +268,10 @@ class ScoreBreakdown:
     control_reduction: float = 0.0
     # "crowdstrike" or "public" - where the threat value came from.
     cve_risk_source: str = "public"
+    # Context / controls / time multipliers applied after the weighted score, in order:
+    # [{"key", "label", "factor", "applied", "detail"}]. See compute_score.
+    adjustments: list[dict] = field(default_factory=list)
+    sla_breached: bool = False
 
 
 def normalize_weights(
@@ -322,6 +356,10 @@ def normalize_options(options: dict | None) -> dict:
     merged["max_control_reduction"] = _clamped(
         merged["max_control_reduction"], d["max_control_reduction"], 0.0, 0.9
     )
+    merged["exposure_boost"] = _clamped(merged["exposure_boost"], d["exposure_boost"], 0.0, 1.0)
+    merged["edr_discount"] = _clamped(merged["edr_discount"], d["edr_discount"], 0.0, 0.5)
+    merged["sla_breach_boost"] = _clamped(merged["sla_breach_boost"], d["sla_breach_boost"], 0.0, 1.0)
+    merged["threat_gate"] = _clamped(merged["threat_gate"], d["threat_gate"], 0.0, 1.0)
 
     stored = raw.get("enabled_signals")
     enabled = [k for k in SIGNAL_KEYS if k in set(stored or ())]
@@ -430,6 +468,35 @@ def bucket_for_score(score: float, thresholds: dict[str, float]) -> str:
     return "low"
 
 
+def bucket_band(bucket: str, thresholds: dict[str, float]) -> tuple[float, float]:
+    """[low, high) score range of a bucket under these thresholds."""
+    t = normalize_thresholds(thresholds)
+    return {
+        "critical": (t["critical"], 100.0),
+        "high": (t["high"], t["critical"]),
+        "medium": (t["medium"], t["high"]),
+        "low": (0.0, t["medium"]),
+    }[bucket]
+
+
+def place_in_bucket(score: float, bucket: str, thresholds: dict[str, float]) -> float:
+    """A score moved into `bucket` by the exploit floor or an SOP rule, placed inside the
+    bucket's band so the score agrees with the bucket. Moved up, it lands in the band's lowest
+    quarter; moved down, in its highest quarter - so a floored finding never outranks one that
+    earned the bucket on its own, and findings moved the same way keep their relative order."""
+    lo, hi = bucket_band(bucket, thresholds)
+    hi_open = hi - 0.01 if bucket != "critical" else hi
+    quarter = (hi_open - lo) * 0.25
+    if score < lo:  # raised
+        placed = lo + quarter * (max(0.0, score) / lo if lo > 0 else 0.0)
+    elif score >= hi:  # lowered
+        span = 100.0 - hi
+        placed = hi_open - quarter * ((100.0 - min(100.0, score)) / span if span > 0 else 0.0)
+    else:
+        placed = score
+    return round(min(hi_open, max(lo, placed)), 2)
+
+
 def shift_bucket(bucket: str, steps: int) -> str:
     """Moves a bucket by `steps` levels; positive is more severe. Clamped to the bucket list."""
     rank = _BUCKET_RANK.get(bucket, _BUCKET_RANK["medium"]) - steps
@@ -498,10 +565,17 @@ def compute_score(
             + (f" - {inp.node_criticality_reason}" if inp.node_criticality_reason else "")
         ),
     }
+    # Threat gate: the context signals count in proportion to the threat they amplify.
+    gate = float(opts["threat_gate"])
+    context_factor = 1.0 - gate * (1.0 - threat_norm) if active.get("threat", 0) > 0 else 1.0
+    if context_factor < 0.999:
+        for key in ("node_criticality", "blast_radius"):
+            details[key] += f" (x{context_factor:.2f} - threat gate)"
     contributions = [
         SignalContribution(
             key=key, label=SIGNAL_LABELS[key], weight=active[key], normalized=normalized[key],
-            points=active[key] * normalized[key], detail=details[key],
+            points=active[key] * normalized[key] * (1.0 if key == "threat" else context_factor),
+            detail=details[key],
         )
         for key in SIGNAL_KEYS
     ]
@@ -511,7 +585,49 @@ def compute_score(
     reduction = min(
         float(opts["max_control_reduction"]), max(0.0, float(inp.control_reduction or 0.0))
     )
-    score = base_score * (1 - reduction)
+    adjustments: list[dict] = []
+
+    def adjust(key: str, label: str, factor: float, applied: bool, detail: str) -> float:
+        adjustments.append({"key": key, "label": label, "factor": round(factor if applied else 1.0, 3),
+                            "applied": applied, "detail": detail})
+        return factor if applied else 1.0
+
+    # Context: exposure. One internet-reachable host is enough - it is the one an attacker uses.
+    boost = float(opts["exposure_boost"])
+    exposed = inp.exposed_hosts > 0
+    multiplier = adjust(
+        "exposure", "Internet exposure", 1 + boost, exposed and boost > 0,
+        (f"{inp.exposed_hosts} of {inp.affected_hosts} affected host(s) internet-facing"
+         if exposed else "Host-local finding - not reachable over the network" if not inp.network_reachable
+         else "No affected host is internet-facing"),
+    )
+    # Controls: EDR on every affected host (one unprotected host keeps the full risk), then
+    # compensating controls.
+    discount = float(opts["edr_discount"])
+    edr_all = inp.affected_hosts > 0 and inp.edr_hosts >= inp.affected_hosts
+    multiplier *= adjust(
+        "edr", "EDR coverage", 1 - discount, edr_all and discount > 0,
+        (f"EDR on all {inp.affected_hosts} affected host(s)" if edr_all
+         else f"EDR on {inp.edr_hosts} of {inp.affected_hosts} affected host(s)" if inp.affected_hosts
+         else "No affected hosts"),
+    )
+    multiplier *= adjust(
+        "controls", "Compensating controls", 1 - reduction, reduction > 0,
+        f"-{round(reduction * 100)}%" if reduction > 0 else "None apply",
+    )
+    # Time: past the SLA of the bucket the score would land in without this boost.
+    pre_time = _soft_ceiling(base_score * multiplier, base_score)
+    sla_breached = False
+    sla_detail = "No SLA (not scored or age unknown)"
+    if inp.age_days is not None and inp.sla_days:
+        allowed = inp.sla_days.get(bucket_for_score(pre_time, thresholds))
+        if allowed is not None:
+            sla_breached = inp.is_open and inp.age_days > allowed
+            sla_detail = f"{inp.age_days} days open, SLA {allowed} days" + (" - breached" if sla_breached else "")
+    multiplier *= adjust("sla", "Age vs SLA", 1 + float(opts["sla_breach_boost"]),
+                         sla_breached and float(opts["sla_breach_boost"]) > 0, sla_detail)
+
+    score = _soft_ceiling(base_score * multiplier, base_score)
     return ScoreBreakdown(
         score=round(score, 2),
         bucket=bucket_for_score(score, thresholds),
@@ -522,4 +638,17 @@ def compute_score(
         base_score=round(base_score, 2),
         control_reduction=reduction,
         cve_risk_source=cve_source,
+        adjustments=adjustments,
+        sla_breached=sla_breached,
     )
+
+
+def _soft_ceiling(raw: float, base: float) -> float:
+    """0..100. A score the adjustments raised above SOFT_KNEE approaches 100 smoothly instead
+    of capping, so two boosted criticals still rank against each other. Never below `raw`
+    when raw <= SOFT_KNEE, never above 100, and monotonic in raw."""
+    raw = max(0.0, raw)
+    if raw <= base or raw <= SOFT_KNEE:
+        return min(100.0, raw)
+    span = 100.0 - SOFT_KNEE
+    return max(min(100.0, base), SOFT_KNEE + span * (1 - math.exp(-(raw - SOFT_KNEE) / span)))

@@ -36,6 +36,10 @@ class HostSummaryOut(BaseModel):
     last_scanned_at: datetime | None = None
     last_credentialed: bool | None = None
     scan_count: int = 0
+    # Risk context (app/prioritization/pipeline.py): internet-facing and EDR agent present.
+    # None = unknown (scored as not exposed / no EDR).
+    internet_exposed: bool | None = None
+    edr_installed: bool | None = None
 
 
 class HostListResponse(BaseModel):
@@ -44,9 +48,13 @@ class HostListResponse(BaseModel):
 
 
 class HostUpdate(BaseModel):
-    """Editable per-asset fields. Only criticality is settable today."""
+    """Editable per-asset fields. Any change rescores the vulnerabilities on the asset."""
 
     criticality: str | None = None
+    node_type: str | None = None
+    owner: str | None = None
+    internet_exposed: bool | None = None
+    edr_installed: bool | None = None
 
 
 class HostDetailOut(HostSummaryOut):

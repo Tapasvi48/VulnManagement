@@ -22,6 +22,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException
 from sqlalchemy.orm import Session
 
+from app.db.lob_scope import get_scoped
 from app.api.deps import get_db
 from app.models.finding import NormalizedFinding, RawFinding
 from app.models.host_asset import HostAsset
@@ -67,7 +68,7 @@ def get_attack_surface(host_id: uuid.UUID, db: Session = Depends(get_db)) -> Att
     shows under both - that is not double counting, it is two distinct exposures of the same
     flaw.
     """
-    host = db.get(HostAsset, host_id)
+    host = get_scoped(db, HostAsset, host_id)
     if host is None:
         raise HTTPException(status_code=404, detail="Host not found")
 

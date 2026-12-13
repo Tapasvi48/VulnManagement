@@ -8,7 +8,7 @@ highest priority, worst exploit facts, total open hosts, and the vulnerabilities
 import uuid
 from datetime import datetime
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -67,7 +67,7 @@ class CveList(BaseModel):
 
 @router.get("", response_model=CveList)
 def list_cves(lob: str = "", search: str = "", open_only: bool = False, priority: str = "", rating: str = "",
-              kev_only: bool = False, limit: int = 100, offset: int = 0, db: Session = Depends(get_db)) -> CveList:
+              kev_only: bool = False, limit: int = Query(default=100, ge=1, le=5000), offset: int = Query(default=0, ge=0), db: Session = Depends(get_db)) -> CveList:
     """One row per CVE across the vulnerabilities carrying it. Reads columns only (no score
     breakdown JSON, no per-host rows - open hosts come from open_host_count), filters and
     pages on the server so lakhs of vulnerabilities stay cheap."""

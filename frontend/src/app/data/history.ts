@@ -8,6 +8,7 @@
  */
 import { assetsSlice, findingsSlice, vulnsSlice, type Severity } from "./core";
 import { mulberry32, pick, chance, int, NOW, DAY } from "./rng";
+import { isLiveMode } from "./store";
 
 export interface Exposure {
   id: string;
@@ -56,7 +57,8 @@ export function getExposures(): Exposure[] {
   }
   // closed history over the last 24 months, shaped like the live estate
   const r = mulberry32(4242);
-  const template = out.length ? out : [];
+  // Live mode: only what the backend reported; no synthetic history.
+  const template = out.length && !isLiveMode() ? out : [];
   const sevWeights: Severity[] = ["Critical", "High", "High", "Medium", "Medium", "Medium", "Low", "Low"];
   for (let i = 0; i < 5200 && template.length; i++) {
     const t = pick(r, template);

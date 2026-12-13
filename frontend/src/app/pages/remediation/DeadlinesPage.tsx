@@ -7,6 +7,7 @@ import { Avatar, Card, CvssPill, DataTable, Kpi, Modal, PageHeader, SearchInput,
 import { Icon } from "../../ui/icons";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CaseLink, Section, TicketLink } from "./shared";
+import { isLive, liveDataSlice } from "../../live/sync";
 
 type Group = "overdue" | "week" | "later";
 type Row = Vulnerability & { due: string; left: number; owner: string; group: Group };
@@ -40,11 +41,14 @@ export function DeadlinesPage() {
   const [vulnId, setVulnId] = useState<string | null>(null);
 
   const caseById = useMemo(() => new Map(cases.map((c) => [c.id, c])), [cases]);
-  const rows: Row[] = useMemo(() => vulns.filter((v) => v.status !== "resolved" && !excepted.has(v.id)).map((v) => {
-    const due = slaDue(v, sla, v.caseId ? caseById.get(v.caseId)?.createdAt : undefined); const left = daysLeft(due);
+  const live = isLive();
+  const dl = liveDataSlice.useSelect((d) => d.deadlines);
+  // Live: the backend's due dates (SLA by priority, shortened on critical nodes) and its exception state.
+  const rows: Row[] = useMemo(() => vulns.filter((v) => v.status !== "resolved" && (live ? !!dl?.[v.id]?.due && dl[v.id].state !== "exception" && dl[v.id].state !== "resolved" : !excepted.has(v.id))).map((v) => {
+    const due = live ? dl![v.id].due! : slaDue(v, sla, v.caseId ? caseById.get(v.caseId)?.createdAt : undefined); const left = daysLeft(due);
     const owner = (v.caseId && caseById.get(v.caseId)?.owner) || v.assignee || "unassigned";
     return { ...v, due, left, owner, group: left < 0 ? "overdue" : left <= 7 ? "week" : "later" } as Row;
-  }), [vulns, sla, caseById, excepted]);
+  }), [vulns, sla, caseById, excepted, live, dl]);
   const resolved = vulns.filter((v) => v.status === "resolved").length;
   const by = (g: Group) => rows.filter((r) => r.group === g);
   const compliance = rows.length ? Math.round(((rows.length - by("overdue").length) / rows.length) * 100) : 100;

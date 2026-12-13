@@ -14,6 +14,8 @@ import { SendEmailModal } from "../../components/SendEmailModal";
 import { BrandIcon } from "../../ui/brands";
 import { Attachments, VendorBadge, VendorUpdatesPanel } from "./vendor";
 import { RichTextEditor, RichTextView } from "./RichText";
+import { isLive, liveStatusSlice } from "../../live/sync";
+import { TicketTracker } from "../../live/TicketTracker";
 
 export function TicketDetail() {
   const { ticketId = "" } = useParams();
@@ -38,12 +40,14 @@ export function TicketDetail() {
   const [showAllAssets, setShowAllAssets] = useState(false);
   const [email, setEmail] = useState<null | "team" | "partner">(null);
   const vulns = useMemo(() => (t ? scored.filter((v) => t.vulnIds.includes(v.id)) : []), [scored, t]);
+  const ticketsLoad = liveStatusSlice.useSelect((m) => m.tickets?.state);
 
+  if (!t && isLive() && ticketsLoad !== "ready") return <div className="page"><PageHeader title={ticketId} crumbs={[{ label: "Remediation", to: "/remediation" }, { label: "Tickets", to: "/remediation/tickets" }]} /></div>;
   if (!t) {
     return (
       <div className="page">
         <PageHeader title="Ticket not found" crumbs={[{ label: "Remediation", to: "/remediation" }, { label: "Tickets", to: "/remediation/tickets" }]} />
-        <Card pad><EmptyState icon="ticket" title={`No ticket ${ticketId}`} body="It may have been removed when the demo data was reset." action={<Link className="btn primary" to="/remediation/tickets">Back to tickets</Link>} /></Card>
+        <Card pad><EmptyState icon="ticket" title={`No ticket ${ticketId}`} body={isLive() ? "The backend has no ticket with this reference." : "It may have been removed when the demo data was reset."} action={<Link className="btn primary" to="/remediation/tickets">Back to tickets</Link>} /></Card>
       </div>
     );
   }
@@ -75,7 +79,7 @@ export function TicketDetail() {
     <div className="page rm-page">
       <PageHeader title={t.id} crumbs={[{ label: "Remediation", to: "/remediation" }, { label: "Tickets", to: "/remediation/tickets" }]}
         actions={<>
-          <span className="btn sm pill" title={`Issue key in ${wf?.system ?? "the tracker"}`} style={{ cursor: "default" }}>{wf?.system && wf.system !== "Internal" ? <BrandIcon name={wf.system} size={14} /> : <Icon name="external" size={14} />} Open in {wf?.system ?? "Jira"}: <span className="mono">{externalKey(t)}</span></span>
+          {isLive() ? <TicketTracker t={t} /> : <span className="btn sm pill" title={`Issue key in ${wf?.system ?? "the tracker"}`} style={{ cursor: "default" }}>{wf?.system && wf.system !== "Internal" ? <BrandIcon name={wf.system} size={14} /> : <Icon name="external" size={14} />} Open in {wf?.system ?? "Jira"}: <span className="mono">{externalKey(t)}</span></span>}
           <button className="btn sm" onClick={() => setEmail("team")}><Icon name="mail" size={14} /> Send email</button>
           <Menu items={[
             { label: "Copy link", icon: "link", onClick: () => copyText(location.origin + location.pathname + toHref(`/remediation/tickets/${t.id}`)).then((ok) => toast(ok ? "Link copied" : "Clipboard is blocked in this frame")) },

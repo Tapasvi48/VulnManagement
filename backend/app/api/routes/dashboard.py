@@ -515,7 +515,15 @@ def get_net_prioritization(
     ranker's remediation order is honored) and otherwise by risk_score desc, then
     criticality - and every row carries the combined score + rank rationale as its remark.
     """
-    groups = db.query(VulnerabilityGroup).all()
+    # Open vulnerabilities only: a fixed one carries no risk, and counting it made a LOB that
+    # had just remediated look worse than one that had not started.
+    from app.vulnerability_groups.listing import exception_in_force
+
+    groups = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.solution_status != "resolved").all()
+    excepted = {
+        gid for (gid,) in db.query(VulnerabilityGroup.id)
+        .filter(VulnerabilityGroup.solution_status != "resolved", exception_in_force()).all()
+    }
 
     by_lob: dict[str, list[VulnerabilityGroup]] = {}
     for g in groups:
@@ -571,7 +579,8 @@ def get_net_prioritization(
             -(g.risk_score or 0),
         )
 
-    top = sorted(groups, key=_sort_key)[:limit]
+    # Accepted risk (an in-force exception) is not something to work on next.
+    top = sorted((g for g in groups if g.id not in excepted), key=_sort_key)[:limit]
     top_vulns = [
         PrioritizedVulnerability(
             group_id=g.id,

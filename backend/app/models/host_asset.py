@@ -40,6 +40,13 @@ class HostAsset(Base):
 
     custom_fields: Mapped[dict] = mapped_column(JSONB, default=dict)
 
+    # Context the risk score uses (app/prioritization/pipeline.py): reachable from the
+    # internet, and whether an EDR agent (CrowdStrike Falcon or similar) runs on it. None =
+    # unknown, which scores as "not exposed" / "no EDR". Set by an inventory column, the
+    # asset PATCH, or (edr_installed) the CrowdStrike sensor-coverage refresh.
+    internet_exposed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    edr_installed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+
     # --- Scanner identity and scan history (app/ingestion/asset_identity.py) ---------------
     # The scanner's own id for the host (Tenable host UUID / agent UUID) - the strongest
     # identifier, stable across IP changes. MAC and OS as last reported.

@@ -52,14 +52,25 @@ def get_epss_scores(
     else:
         result = {row.cve_id: (row.score, row.percentile) for row in cached if row.fetched_at >= cutoff}
 
+    from app import net_guard
+
     api_base = str(get_setting(db, "epss_api_base"))
     missing = [c for c in unique if c not in result]
+    stale = {row.cve_id: (row.score, row.percentile) for row in cached}
     for start in range(0, len(missing), _BATCH_SIZE):
         chunk = missing[start : start + _BATCH_SIZE]
         try:
+            if net_guard.offline():
+                raise ConnectionError("public intel is offline")
             fetched = _fetch_epss_batch(api_base, chunk)
         except Exception:
-            logger.exception("EPSS fetch failed for %d CVE(s)", len(chunk))
+            if not net_guard.offline():
+                logger.exception("EPSS fetch failed for %d CVE(s)", len(chunk))
+            # The feed is unreachable: an older cached score is far better than none (a
+            # missing EPSS silently drops a vulnerability's likelihood to zero).
+            for cve_id in chunk:
+                if cve_id in stale:
+                    result[cve_id] = stale[cve_id]
             continue
         for cve_id, (score, percentile) in fetched.items():
             existing = db.get(EpssCache, cve_id)

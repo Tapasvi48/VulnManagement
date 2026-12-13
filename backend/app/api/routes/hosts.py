@@ -3,6 +3,7 @@ import uuid
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
+from app.db.lob_scope import get_scoped
 from app.api.deps import get_db
 from app.models.host_asset import CRITICALITY_RANK, HostAsset
 from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance
@@ -94,10 +95,12 @@ def list_hosts(
     criticality: str | None = None,
     search: str | None = None,
     scanned: str | None = None,  # "yes" | "no" - "no" = only known from an inventory
+    exposed: bool | None = None,
+    edr: bool | None = None,
     cf: str | None = None,
     # Up to 50k in one response for the LOB workspace, which filters its hosts in the
     # browser: one request means criticality is worked out once, not once per 500-row page.
-    limit: int = Query(default=100, le=50000),
+    limit: int = Query(default=100, ge=1, le=50000),
     offset: int = Query(default=0, ge=0),
 ) -> HostListResponse:
     query = _host_filters(db.query(HostAsset), cf)
@@ -109,6 +112,10 @@ def list_hosts(
         query = query.filter(HostAsset.owner == owner)
     if criticality is not None:
         query = query.filter(HostAsset.criticality == criticality)
+    if exposed is not None:
+        query = query.filter(HostAsset.internet_exposed.is_(True) if exposed else HostAsset.internet_exposed.isnot(True))
+    if edr is not None:
+        query = query.filter(HostAsset.edr_installed.is_(True) if edr else HostAsset.edr_installed.isnot(True))
     if scanned == "yes":
         query = query.filter((HostAsset.scan_count > 0) | HostAsset.last_scanned_at.isnot(None))
     elif scanned == "no":
@@ -146,30 +153,7 @@ def list_hosts(
     hosts = all_hosts[offset: offset + limit]
     counts_by_host = all_counts
 
-    items = [
-        HostSummaryOut(
-            id=h.id,
-            host_ip=h.host_ip,
-            host_fqdn=h.host_fqdn,
-            netbios_name=h.netbios_name,
-            node_type=h.node_type,
-            owner=h.owner,
-            lob=h.lob,
-            criticality=h.criticality,
-            custom_fields=h.custom_fields or {},
-            scanner_uuid=h.scanner_uuid,
-            mac_address=h.mac_address,
-            operating_system=h.operating_system,
-            last_scanned_at=h.last_scanned_at,
-            last_credentialed=h.last_credentialed,
-            scan_count=h.scan_count or 0,
-            severity_counts=counts_by_host.get(h.id, []),
-            node_criticality=crit[h.id].value,
-            node_criticality_source=crit[h.id].source,
-            node_criticality_reason=crit[h.id].reason,
-        )
-        for h in hosts
-    ]
+    items = [_summary(h, counts_by_host.get(h.id, []), crit[h.id]) for h in hosts]
     return HostListResponse(total=total, items=items)
 
 
@@ -182,7 +166,7 @@ def update_host(
     """Updates the editable per-asset fields. criticality is validated against
     CRITICALITY_RANK so a typo cannot poison the node_criticality signal."""
 
-    host = db.get(HostAsset, host_id)
+    host = get_scoped(db, HostAsset, host_id)
     if host is None:
         raise HTTPException(status_code=404, detail="Host not found")
 
@@ -197,35 +181,85 @@ def update_host(
                 detail=f"Invalid criticality {criticality!r}; must be one of "
                 + ", ".join(CRITICALITY_RANK),
             )
-        host.criticality = criticality
+    regroup = "node_type" in data and (data["node_type"] or None) != host.node_type
+    for key in ("criticality", "owner", "internet_exposed", "edr_installed", "node_type"):
+        if key in data:
+            value = data[key]
+            setattr(host, key, value.strip() or None if isinstance(value, str) else value)
     db.add(host)
     db.commit()
     db.refresh(host)
+    _rescore_host(db, host, regroup=regroup)
 
-    counts_by_host = get_severity_counts_by_host(db, [host.id])
+    return _summary(host, get_severity_counts_by_host(db, [host.id]).get(host.id, []), _criticality(db, host))
+
+
+def _criticality(db: Session, host: HostAsset):
+    from app.prioritization.pipeline import host_node_criticality
+    from app.prioritization.telecom_catalog import TelecomCatalog
+    from app.settings_store import get_criticality_rules, get_telecom_profile
+
+    return host_node_criticality(host, get_criticality_rules(db), TelecomCatalog(get_telecom_profile(db)))
+
+
+def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:
+    """Criticality, exposure, EDR and node type all feed the score of every vulnerability on
+    this asset; rescore them now so the list never shows a score built on the old values.
+    A node type change also moves the findings to the right group (node type is part of the
+    vulnerability's identity), so the asset's LOB is regrouped first."""
+    from app.prioritization.pipeline import prioritize_dedup_keys
+
+    try:
+        touched: set[str] = set()
+        if regroup:
+            from app.grouping.pipeline import regroup_lob
+            from app.models.line_of_business import LineOfBusiness
+
+            lob = db.query(LineOfBusiness).filter(LineOfBusiness.name == host.lob).first() if host.lob else None
+            touched |= regroup_lob(db, lob.id if lob is not None else None)
+        touched |= {
+            r[0] for r in db.query(VulnerabilityGroup.dedup_key)
+            .join(VulnerabilityGroupInstance, VulnerabilityGroupInstance.vulnerability_group_id == VulnerabilityGroup.id)
+            .filter(VulnerabilityGroupInstance.host_asset_id == host.id).distinct().all()
+        }
+        if touched:
+            prioritize_dedup_keys(db, touched)
+    except Exception:  # noqa: BLE001 - the edit itself is saved; the next rescore catches up
+        import logging
+
+        logging.getLogger(__name__).exception("Rescore after asset edit failed")
+        db.rollback()
+
+
+def _summary(h: HostAsset, severity_counts: list, crit=None) -> HostSummaryOut:
     return HostSummaryOut(
-        id=host.id,
-        host_ip=host.host_ip,
-        host_fqdn=host.host_fqdn,
-        netbios_name=host.netbios_name,
-        node_type=host.node_type,
-        owner=host.owner,
-        lob=host.lob,
-        criticality=host.criticality,
-        custom_fields=host.custom_fields or {},
-        scanner_uuid=host.scanner_uuid,
-        mac_address=host.mac_address,
-        operating_system=host.operating_system,
-        last_scanned_at=host.last_scanned_at,
-        last_credentialed=host.last_credentialed,
-        scan_count=host.scan_count or 0,
-        severity_counts=counts_by_host.get(host.id, []),
+        id=h.id,
+        host_ip=h.host_ip,
+        host_fqdn=h.host_fqdn,
+        netbios_name=h.netbios_name,
+        node_type=h.node_type,
+        owner=h.owner,
+        lob=h.lob,
+        criticality=h.criticality,
+        custom_fields=h.custom_fields or {},
+        scanner_uuid=h.scanner_uuid,
+        mac_address=h.mac_address,
+        operating_system=h.operating_system,
+        last_scanned_at=h.last_scanned_at,
+        last_credentialed=h.last_credentialed,
+        scan_count=h.scan_count or 0,
+        internet_exposed=h.internet_exposed,
+        edr_installed=h.edr_installed,
+        severity_counts=severity_counts,
+        node_criticality=crit.value if crit is not None else None,
+        node_criticality_source=crit.source if crit is not None else None,
+        node_criticality_reason=crit.reason if crit is not None else None,
     )
 
 
 @router.get("/{host_id}", response_model=HostDetailOut)
 def get_host(host_id: uuid.UUID, db: Session = Depends(get_db)) -> HostDetailOut:
-    host = db.get(HostAsset, host_id)
+    host = get_scoped(db, HostAsset, host_id)
     if host is None:
         raise HTTPException(status_code=404, detail="Host not found")
 
@@ -240,23 +274,10 @@ def get_host(host_id: uuid.UUID, db: Session = Depends(get_db)) -> HostDetailOut
     for g in groups:
         severity_counts[g.max_severity] = severity_counts.get(g.max_severity, 0) + 1
 
+    groups.sort(key=lambda g: -(g.risk_score or -1))
+    summary = _summary(host, [CountBucket(key=k, count=v) for k, v in severity_counts.items()], _criticality(db, host))
     return HostDetailOut(
-        id=host.id,
-        host_ip=host.host_ip,
-        host_fqdn=host.host_fqdn,
-        netbios_name=host.netbios_name,
-        node_type=host.node_type,
-        owner=host.owner,
-        lob=host.lob,
-        criticality=host.criticality,
-        custom_fields=host.custom_fields or {},
-        scanner_uuid=host.scanner_uuid,
-        mac_address=host.mac_address,
-        operating_system=host.operating_system,
-        last_scanned_at=host.last_scanned_at,
-        last_credentialed=host.last_credentialed,
-        scan_count=host.scan_count or 0,
-        severity_counts=[CountBucket(key=k, count=v) for k, v in severity_counts.items()],
+        **summary.model_dump(),
         vulnerability_groups=[VulnerabilityGroupOut.model_validate(g) for g in groups],
     )
 

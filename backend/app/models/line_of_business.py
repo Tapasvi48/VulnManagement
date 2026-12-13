@@ -26,6 +26,9 @@ class LineOfBusiness(Base):
     description: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
     sort_order: Mapped[int] = mapped_column(Integer, default=0)
+    # Who answers for the LOB, and the Tenable.sc repository its scans come from.
+    owner_email: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    tenable_repository: Mapped[str | None] = mapped_column(String(255), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
