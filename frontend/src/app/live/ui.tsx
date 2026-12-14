@@ -122,6 +122,21 @@ interface Bd {
   node_criticality?: { value: number; source: string; reason: string; catalog_entry?: { name: string; domain: string } | null };
   cve_profile?: { rating?: string; rating_source?: string; epss_score?: number | null; cvss_v3?: number | null; is_kev?: boolean };
   crowdstrike?: { actors?: string[]; telecom_actors?: string[] };
+  /** What the scanner's own columns said (Tenable): VPR, Exploit?, exploit frameworks, accepted risk, end of life. */
+  scanner?: { vpr_score?: number | null; exploit_reported?: boolean; exploit_frameworks?: string[]; risk_accepted?: boolean; security_eol_date?: string | null; end_of_life?: boolean };
+}
+
+/** Scanner facts that shape the public rating or need attention, as tags beside the score. */
+export function ScannerTags({ bd }: { bd: Bd }) {
+  const sc = bd.scanner;
+  if (!sc) return null;
+  const tags: ReactNode[] = [];
+  for (const fw of sc.exploit_frameworks ?? []) tags.push(<span key={`fw-${fw}`} className="badge tone-crit" title="The scanner names an exploit framework with a module for this: counted as a weaponized exploit">{fw}</span>);
+  if (sc.exploit_reported && !(sc.exploit_frameworks ?? []).length) tags.push(<span key="exp" className="badge tone-high" title="The scanner's Exploit? column says an exploit exists: counted like a public PoC">Exploit available (scanner)</span>);
+  if (sc.vpr_score != null) tags.push(<span key="vpr" className={cx("badge", sc.vpr_score >= 9 ? "tone-crit" : sc.vpr_score >= 7 ? "tone-high" : "tone-neutral")} title="Tenable Vulnerability Priority Rating: 9.0+ sets the public rating to at least High, 7.0+ to at least Medium">VPR {sc.vpr_score.toFixed(1)}</span>);
+  if (sc.end_of_life) tags.push(<span key="eol" className="badge tone-high" title={sc.security_eol_date ? `Security end of life ${sc.security_eol_date.slice(0, 10)}` : "Past its security end of life"}>End of life</span>);
+  if (sc.risk_accepted) tags.push(<span key="acc" className="badge tone-med" title="The scanner marks a recast or accepted risk on some findings. The vulnerability stays listed and scored.">Risk accepted in scanner</span>);
+  return tags.length ? <div className="row wrap" style={{ gap: 6 }}>{tags}</div> : null;
 }
 const tone = (r: number) => (r >= 0.8 ? "var(--crit)" : r >= 0.6 ? "var(--high)" : r >= 0.4 ? "var(--med)" : "var(--low)");
 
@@ -153,6 +168,7 @@ export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: bo
         <LiveBadge title="Score computed by the backend from the weights on Settings → Risk configuration" />
         {!live.hostsLoaded && !(bd.contributions ?? []).length && <span className="faint xs">Loading the full breakdown…</span>}
       </div>
+      <ScannerTags bd={bd} />
       <div className="lv-score-meter" title={`Prioritize threshold ${thr}`}>
         <span style={{ width: `${Math.max(0, Math.min(100, score ?? 0))}%`, background: score === null ? "var(--line)" : tone((score ?? 0) / 100) }} />
         <i style={{ left: `${thr}%` }} />
@@ -180,6 +196,13 @@ export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: bo
         </button>
       )}
       {all && live.rationale && <div className="small muted">{live.rationale}</div>}
+      {all && (
+        <div className="small muted">
+          Weights: threat rating 40, node criticality 40, blast radius 20, out of 100. Without a CrowdStrike rating the threat rating is the public rating,
+          where the scanner's columns set floors: an exploit framework it names (Metasploit, Core Impact, CANVAS) counts as a weaponized exploit,
+          its Exploit? = Yes counts like a public PoC, and Tenable VPR 9.0+ raises the rating to at least High, 7.0+ to at least Medium. They never change the weights.
+        </div>
+      )}
       {all && facts.length > 0 && <div className="lv-score-facts">{facts.map((f) => <span key={f}>{f}</span>)}</div>}
     </div>
   );

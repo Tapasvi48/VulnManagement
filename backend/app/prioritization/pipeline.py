@@ -31,7 +31,7 @@ import logging
 import threading
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from sqlalchemy import func, update
@@ -108,6 +108,12 @@ TAG_TELECOM_ACTOR = "telecom_threat_actor"
 TAG_TELECOM_CAMPAIGN = "telecom_campaign"
 TAG_TELECOM_WEAKNESS = "telecom_weakness"
 TAG_COMPENSATED = "compensating_control"
+# From the scanner's own columns (Tenable.sc export): an exploit framework names it, the risk
+# was accepted or recast in Tenable.sc (surfaced, never dropped), the product is past its
+# security end of life.
+TAG_EXPLOIT_FRAMEWORK = "exploit_framework"
+TAG_SCANNER_RISK_ACCEPTED = "scanner_risk_accepted"
+TAG_END_OF_LIFE = "end_of_life"
 
 
 @dataclass
@@ -489,6 +495,59 @@ def _scanner_reports_exploit(db: Session, group_ids: list) -> bool:
     return row is not None
 
 
+def _scanner_columns():
+    """Aggregates over raw_finding for the scanner-column facts (see scanner_facts)."""
+    frameworks = func.nullif(func.trim(func.coalesce(RawFinding.raw_row["exploit_frameworks"].astext, "")), "")
+    accepted = func.coalesce(RawFinding.raw_row["accept_risk_comment"].astext, "") != ""
+    recast = func.coalesce(RawFinding.raw_row["recast_risk_comment"].astext, "") != ""
+    return (
+        func.max(RawFinding.vpr_score),
+        func.array_agg(func.distinct(frameworks)),
+        func.bool_or(accepted | recast),
+        func.min(func.nullif(RawFinding.raw_row["security_eol_date"].astext, "")),
+    )
+
+
+@dataclass
+class ScannerFacts:
+    vpr: float | None = None
+    frameworks: list[str] = field(default_factory=list)
+    risk_accepted: bool = False
+    eol_date: str | None = None
+
+    def add(self, vpr, frameworks, accepted, eol) -> None:
+        from app.prioritization.scanner_facts import exploit_frameworks
+
+        if vpr is not None and (self.vpr is None or vpr > self.vpr):
+            self.vpr = float(vpr)
+        for cell in frameworks or []:
+            for name in exploit_frameworks(cell):
+                if name not in self.frameworks:
+                    self.frameworks.append(name)
+        self.risk_accepted = self.risk_accepted or bool(accepted)
+        if eol and (self.eol_date is None or str(eol) < self.eol_date):
+            self.eol_date = str(eol)
+
+    @property
+    def end_of_life(self) -> bool:
+        from app.prioritization.scanner_facts import end_of_life
+
+        return end_of_life(self.eol_date)
+
+
+def _scanner_facts(db: Session, group_ids: list) -> ScannerFacts:
+    out = ScannerFacts()
+    row = (
+        db.query(*_scanner_columns())
+        .join(NormalizedFinding, NormalizedFinding.raw_finding_id == RawFinding.id)
+        .join(VulnerabilityGroupInstance, VulnerabilityGroupInstance.normalized_finding_id == NormalizedFinding.id)
+        .filter(VulnerabilityGroupInstance.vulnerability_group_id.in_(group_ids))
+        .one()
+    )
+    out.add(*row)
+    return out
+
+
 def _representative_raw_finding(db: Session, group_ids: list) -> RawFinding | None:
     return (
         _joined_instances_query(db, group_ids)
@@ -722,6 +781,7 @@ class KeyFacts:
     open_hosts: int = 0
     exposed_hosts: int = 0
     edr_hosts: int = 0
+    scanner: "ScannerFacts" = field(default_factory=lambda: ScannerFacts())
 
 
 def _node_criticality_from_facts(
@@ -832,7 +892,7 @@ class ScoringContext:
 
         facts: dict = {
             g.id: {"plugins": set(), "exploit": False, "net": False, "labels": set(), "hosts": set(),
-                   "node_types": {g.node_type} if g.node_type else set()}
+                   "node_types": {g.node_type} if g.node_type else set(), "scanner": ScannerFacts()}
             for g in groups
         }
         if ids:
@@ -845,8 +905,8 @@ class ScoringContext:
                 | ease.ilike("%no exploit is required%")
             )
             net = func.bool_or(func.coalesce(port, "").notin_(("", "0")))
-            for gid, plugin_id, has_exploit, reachable in (
-                db.query(vgi.vulnerability_group_id, RawFinding.plugin_id, exploit, net)
+            for gid, plugin_id, has_exploit, reachable, *scanner_cols in (
+                db.query(vgi.vulnerability_group_id, RawFinding.plugin_id, exploit, net, *_scanner_columns())
                 .join(NormalizedFinding, NormalizedFinding.id == vgi.normalized_finding_id)
                 .join(RawFinding, RawFinding.id == NormalizedFinding.raw_finding_id)
                 .filter(vgi.vulnerability_group_id.in_(ids))
@@ -856,6 +916,7 @@ class ScoringContext:
                 f["plugins"].add(plugin_id)
                 f["exploit"] = f["exploit"] or bool(has_exploit)
                 f["net"] = f["net"] or bool(reachable)
+                f["scanner"].add(*scanner_cols)
 
             rule_fields = sorted(k for k in self.rules if k != "node_type")
             custom = (
@@ -915,6 +976,9 @@ class ScoringContext:
                 host_rows=sorted({h for p in parts for h in p["hosts"]}, key=repr),
                 node_types=set().union(*(p["node_types"] for p in parts)),
             )
+            for p in parts:
+                sf = p["scanner"]
+                kf.scanner.add(sf.vpr, sf.frameworks, sf.risk_accepted, sf.eol_date)
             for g in gs:
                 n_open, n_all = self.open_by_group_key.get(g.group_key, (0, 0))
                 kf.open_rows += n_open
@@ -1269,6 +1333,13 @@ def score_dedup_key(
     control_reduction = controls_mod.reduction_for(applied_controls)
     if applied_controls:
         tags.append(TAG_COMPENSATED)
+    scanner_facts = facts.scanner if facts is not None else _scanner_facts(db, group_ids)
+    if scanner_facts.frameworks:
+        tags.append(TAG_EXPLOIT_FRAMEWORK)
+    if scanner_facts.risk_accepted:
+        tags.append(TAG_SCANNER_RISK_ACCEPTED)
+    if scanner_facts.end_of_life:
+        tags.append(TAG_END_OF_LIFE)
     node_floor = _floor_for_node(
         floor, signals, node_criticality, int(options["critical_node_floor"])
     )
@@ -1295,6 +1366,10 @@ def score_dedup_key(
         # - the only exploit signal a finding without a CVE has.
         if facts.scanner_exploit if facts is not None else _scanner_reports_exploit(db, group_ids):
             evidence.add("scanner_exploit")
+        # "Exploit Frameworks" (Metasploit, Core Impact, CANVAS): a packaged exploit, which
+        # the public rating treats like a weaponized one. VPR is a floor on the same rating.
+        if scanner_facts.frameworks:
+            evidence.add("scanner_framework")
         # No CVSS (common for findings without a CVE): the scanner's severity stands in.
         rating_cvss_input = max_cvss_v3
         cvss_from_severity = None
@@ -1336,6 +1411,7 @@ def score_dedup_key(
                     host_count=host_count,
                     open_host_count=open_host_count,
                     rating_cvss=cs.rating_cvss,
+                    vpr_score=scanner_facts.vpr,
                     control_reduction=control_reduction,
                     evidence=evidence,
                     evidence_cve_count=signals.evidence_cve_count,
@@ -1402,7 +1478,7 @@ def score_dedup_key(
         tier_strengths = scoring.normalize_evidence_tiers(config["evidence_tiers"])
         breakdown["evidence"] = sorted(
             (
-                {"tier": t, "label": scoring.EVIDENCE_TIER_LABELS.get(t, t),
+                {"tier": t, "label": scoring.EVIDENCE_TIER_LABELS.get(t) or scoring.SCANNER_EVIDENCE_LABELS.get(t, t),
                  "strength": round(tier_strengths.get(t, 0.0), 2),
                  "used": t == scored.evidence_tier}
                 for t in evidence
@@ -1416,7 +1492,7 @@ def score_dedup_key(
         else:
             rating, rating_facts = scoring.public_rating(scoring.ScoreInput(
                 epss_score=epss_score, cvss_v3=rating_cvss_input, cvss_from_severity=cvss_from_severity,
-                evidence=evidence))
+                evidence=evidence, vpr_score=scanner_facts.vpr))
         breakdown["cve_profile"] = {
             "rating": rating,
             "rating_source": scored.cve_risk_source,
@@ -1440,6 +1516,15 @@ def score_dedup_key(
                 for c in campaign
             ],
             "weaknesses": [{"id": w.id, "label": w.label, "why": w.why} for w in weaknesses],
+        }
+        # What the scanner's own columns said (Tenable.sc export): shown beside the rating.
+        breakdown["scanner"] = {
+            "vpr_score": scanner_facts.vpr,
+            "exploit_reported": "scanner_exploit" in evidence,
+            "exploit_frameworks": scanner_facts.frameworks,
+            "risk_accepted": scanner_facts.risk_accepted,
+            "security_eol_date": scanner_facts.eol_date,
+            "end_of_life": scanner_facts.end_of_life,
         }
         breakdown["base_score"] = scored.base_score
         breakdown["adjustments"] = scored.adjustments

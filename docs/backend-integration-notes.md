@@ -512,3 +512,59 @@ passes on the live tree, 495 tests. With another `TEST_DATABASE_URL` only the kn
   once (upload hands its rows to the job), uploads parsed off the event loop.
 * Tests: `tests/test_import_jobs.py` (inventory then scan, scan then inventory + re-apply, both at
   once, restart + resume).
+
+## Large imports, every inventory column, every asset, the full Tenable export (migration 0053)
+
+* Migration 0053: `host_asset.inventory_attributes` (JSONB, default `{}`) holds every inventory
+  column that is not a template field, under the file's own header; `host_asset.inventory_import_id`
+  (indexed) is the upload that last wrote it. Deleting / reverting that inventory clears both.
+* **Staged upload (file sent once).** `POST /api/imports/uploads?filename=&kind=scan|inventory&sheet=&header_row=`
+  takes the raw body (`application/octet-stream`) or a multipart `file`, streams it to
+  `{upload_dir}/staged/<32 hex>` and answers `{upload_id, filename, size, format, receive_seconds,
+  preview, preview_error}`. `POST /api/imports/preview` takes `upload_id` in place of `file` (404
+  when gone); `POST /api/scans/upload` and `POST /api/inventory/upload` take the form field
+  `upload_id` in place of `file`. `DELETE /api/imports/uploads/{id}` drops one; files older than
+  24 h are removed at startup. Before, the console sent the file twice (preview, then import) and
+  both requests parsed the whole workbook.
+* **xlsx reader.** `ingestion/xlsx_fast.py` streams the sheet XML itself (shared strings, date
+  styles, row count from `<dimension>`); openpyxl stays the fallback. openpyxl's read-only
+  `max_row` scanned the whole sheet when the file has no dimension tag, so a preview of a
+  20 MB workbook took ~21 s. The inventory job writes hosts and records with COPY.
+* **Hosts API (every asset, server-side).** `GET /api/hosts` adds `has_vulns=yes|no`,
+  `in_inventory=yes|no`, `sort=risk|name|host|ip|node_type|lob|owner|oem|support_org|software_version|criticality|last_scanned|scan_count|vulns|attr:<header>`,
+  `dir=asc|desc`, `attributes=false` (omit `inventory_attributes`), and `cf={"attr.<header>": {...}}`
+  filters an inventory column. Rows carry `in_inventory`, `end_of_life`, `inventory_attributes`.
+  `GET /api/hosts/counts?lob=` -> `{total, scanned, not_scanned, in_inventory, not_in_inventory,
+  with_vulns, without_vulns, by_lob}`; `GET /api/hosts/attribute-columns?lob=` -> `[{key, count}]`;
+  the detail adds `inventory_source: {import_id, filename, uploaded_at}`. The console lists assets
+  from these (50 a page) instead of loading them into the browser, where a 20,000-asset cap
+  hid the rest of an 80,000-asset inventory; it still loads every asset with vulnerabilities.
+* **Tenable.sc export: all 45 headers auto-map.** New canonical fields: `repository`,
+  `stig_severity`, `exploit_frameworks`, `bid`, `cross_references`, `security_eol_date`,
+  `plugin_publication_date`, `plugin_modification_date`, `check_type`, `plugin_version`,
+  `recast_risk_comment`, `accept_risk_comment`, `agent_id`, `host_id` (Host ID). `source_columns`
+  now holds only headers no field maps (mapped values are no longer stored twice). Findings
+  (`GET /api/findings`) and the vulnerability detail (`details.*`, occurrences' `repository`,
+  `accept_risk_comment`, `recast_risk_comment`, `plugin_output`) return them.
+* **Identity.** Host ID -> `scanner_uuid` (estate-wide); Agent ID -> new `agent` identifier, matched
+  right after it; then DNS name, NetBIOS name, MAC; IP stays a hint within the LOB with the
+  contradiction check. MAC and the Tenable.sc repository are kept on the host (`identifiers`;
+  repository is never used to match).
+* **Scoring (weights unchanged: threat 40 / node criticality 40 / blast radius 20).** The scanner's
+  columns only feed the *public* rating used when CrowdStrike has no ExPRT rating:
+  `Exploit Frameworks` (Metasploit, Core Impact, CANVAS, D2 Elliot, ExploitHub) = weaponized
+  exploit (evidence `scanner_framework`); `Exploit?` = Yes or Exploit Ease "Exploits are
+  available" = PoC-level (`scanner_exploit`); `Vulnerability Priority Rating` >= 9.0 -> at least
+  HIGH, >= 7.0 -> at least MEDIUM (highest VPR across the group's findings). CVSS v3 is preferred
+  over v2 as before. Tags: `exploit_framework`, `end_of_life` (Security End of Life Date passed),
+  `scanner_risk_accepted` (Accept / Recast Risk Comment: surfaced, never dropped). The breakdown
+  gains `scanner: {vpr_score, exploit_reported, exploit_frameworks, risk_accepted,
+  security_eol_date, end_of_life}`; hosts carrying an EOL vulnerability return `end_of_life`.
+* **Timings** (scratch DB, 80,000-row inventory xlsx, 150,000-finding / 7,500-host Tenable export,
+  inventory first): inventory preview 21.2 s -> 0.5 s, upload request 21.7 s -> 0.7 s, total 70.5 s
+  -> 15.6 s; scan CSV 63.9 s -> 61.1 s total (setup + insert 19 s, grouping 13 s, scoring 10 s);
+  scan xlsx 243 s -> 81 s (preview 70.5 s -> 1.4 s, parse 78 s -> 24 s). Every one of the 7,500
+  scanned hosts matched (in_inventory 80,000, not_in_inventory 500 = the scan-only hosts). Assets
+  page: first page 0.5 s, any page 0.03-0.1 s, counts 0.3 s (before: 20,000 assets loaded in
+  1.6 s, the rest never shown).
+* Tests: `tests/test_scale_imports.py`.

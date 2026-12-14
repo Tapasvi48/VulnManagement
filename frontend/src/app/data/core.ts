@@ -123,6 +123,16 @@ export interface Asset {
   identityKey?: string;
   lastSeen: string;
   tags: string[];
+  /** Inventory columns outside the seven template fields, under the file's own headers (live). */
+  inventoryAttributes?: Record<string, string>;
+  /** The inventory file that last described the asset, and when it was uploaded (live). */
+  inventorySource?: { filename: string; uploadedAt: string | null };
+  /** Node name from the inventory (template field). */
+  nodeName?: string;
+  /** In an inventory upload of its line of business (live; undefined when unknown). */
+  inInventory?: boolean;
+  /** A vulnerability on it is past the product's security end of life (Tenable). */
+  endOfLife?: boolean;
   // identity fields
   email?: string;
   mfa?: boolean;

@@ -24,7 +24,35 @@ _RAW_ROW_HEADER_ALIASES: dict[str, tuple[str, ...]] = {
     "cvss_v2_vector": ("cvssv2vector", "cvssv20vector"),
     "cvss_v3_vector": ("cvssv3vector", "cvssv30vector"),
     "exploit_ease": ("exploitease",),
+    "risk_factor": ("riskfactor", "risk"),
+    "stig_severity": ("stigseverity",),
+    "exploit_frameworks": ("exploitframeworks",),
+    "repository": ("repository",),
+    "see_also": ("seealso",),
+    "synopsis": ("synopsis",),
+    "bid": ("bid",),
+    "cross_references": ("crossreferences",),
+    "check_type": ("checktype",),
+    "plugin_version": ("version", "pluginversion"),
+    "plugin_publication_date": ("pluginpublicationdate",),
+    "plugin_modification_date": ("pluginmodificationdate",),
+    "vuln_publication_date": ("vulnpublicationdate",),
+    "patch_publication_date": ("patchpublicationdate",),
+    "security_eol_date": ("securityendoflifedate",),
+    "first_discovered": ("firstdiscovered",),
+    "last_observed": ("lastobserved",),
+    "accept_risk_comment": ("acceptriskcomment",),
+    "recast_risk_comment": ("recastriskcomment",),
+    "agent_id": ("agentid",),
+    "host_id": ("hostid",),
 }
+
+_TENABLE_TEXT_FIELDS = (
+    "risk_factor", "stig_severity", "exploit_frameworks", "repository", "see_also", "synopsis", "bid",
+    "cross_references", "check_type", "plugin_version", "plugin_publication_date",
+    "plugin_modification_date", "vuln_publication_date", "patch_publication_date", "security_eol_date",
+    "first_discovered", "last_observed", "accept_risk_comment", "recast_risk_comment", "agent_id",
+)
 
 
 def _normalize_header(header: str) -> str:
@@ -263,6 +291,8 @@ def list_findings(
                 cvss_v3_temporal_score=_raw_float(raw_row, "cvss_v3_temporal_score"),
                 cvss_v2_vector=_raw_value(raw_row, "cvss_v2_vector"),
                 cvss_v3_vector=_raw_value(raw_row, "cvss_v3_vector"),
+                **{k: _raw_value(raw_row, k) for k in _TENABLE_TEXT_FIELDS},
+                scanner_host_id=_raw_value(raw_row, "host_id"),
                 node_type=host.node_type if host else None,
                 owner=host.owner if host else None,
                 lob=host.lob if host else None,

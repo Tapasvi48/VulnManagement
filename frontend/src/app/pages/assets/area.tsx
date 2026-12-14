@@ -2,6 +2,7 @@ import { NavLink, Route, useLocation, useParams, Navigate } from "react-router-d
 import type { Area } from "../../shell/area";
 import { SubnavPanel } from "../../shell/area";
 import { assetsSlice, vulnsSlice } from "../../data/core";
+import { liveDataSlice } from "../../live/sync";
 import { sbomSlice, smartClassesSlice } from "../../data/assets";
 import { Icon } from "../../ui/icons";
 import { cx, useLocalState } from "../../ui/kit";
@@ -36,11 +37,15 @@ function AssetsSubnav() {
   const classes = smartClassesSlice.useSelect((l) => l.length);
   const [pinned, setPinned] = useLocalState("assets.subnav.pinned", true);
   const loc = useLocation();
-  const devices = assets.filter((a) => a.class === "UnifiedDevice").length;
+  // Live mode: the browser holds part of a large estate, so device counts come from the backend.
+  const hostTotal = liveDataSlice.useSelect((d) => d.hostCounts?.total ?? null);
+  const loadedDevices = assets.filter((a) => a.class === "UnifiedDevice").length;
+  const identities = assets.length - loadedDevices;
+  const devices = hostTotal ?? loadedDevices;
   const items = [
-    { label: "All assets", to: "/assets", icon: "layers", count: assets.length },
+    { label: "All assets", to: "/assets", icon: "layers", count: devices + identities },
     { label: "UnifiedDevice", to: "/assets/devices", icon: "server", count: devices },
-    { label: "UnifiedIdentity", to: "/assets/identities", icon: "user", count: assets.length - devices },
+    { label: "UnifiedIdentity", to: "/assets/identities", icon: "user", count: identities },
     { label: "UnifiedVulnerability", to: "/assets/vulnerabilities", icon: "bug", count: vulnCount },
     { label: "SBOM", to: "/assets/sbom", icon: "package", count: sbom },
     { label: "Smart classes", to: "/assets/smart-classes", icon: "target", count: classes, end: false },

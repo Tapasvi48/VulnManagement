@@ -120,7 +120,7 @@
 .imp-job-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
 .imp-job-meta .stage { color: var(--ink); font-weight: 600; }
 .imp-job-meta .el { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; font-family: var(--mono); font-size: 12px; }
-.imp-checklist { list-style: none; margin: 2px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px 14px; }
+.imp-checklist { list-style: none; margin: 2px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(280px, 1fr)); gap: 6px 18px; }
 .imp-checklist li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-4); min-width: 0; }
 .imp-checklist li .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .imp-checklist .tick { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--line-2); display: grid; place-items: center; background: var(--surface); }
@@ -160,3 +160,11 @@
   .imp-stepper li + li::before { width: 12px; }
   .imp-tools .fmt { margin-left: 0; }
 }
+/* The staged upload (live): bytes, speed and time left while the file is sent once. */
+.imp-upload { display: grid; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--r-md, 10px); background: var(--surface-2); }
+.imp-upload .pct { font-family: var(--mono); font-size: 12.5px; color: var(--ink-2); font-variant-numeric: tabular-nums; }
+.imp-sent { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-3); }
+.imp-sent .ico, .imp-sent svg { color: var(--ok, var(--accent)); }
+.imp-checklist li .rows, .imp-checklist li .dur { flex: none; margin-left: auto; font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.imp-checklist li.on .rows { color: var(--ink-2); }
+.imp-checklist li .rows + .now { margin-left: 6px; }

@@ -14,6 +14,7 @@ import { Icon } from "../../ui/icons";
 import { BrandIcon } from "../../ui/brands";
 import { PageHeader, Card, CvssPill, SeverityBadge, Badge, Tag, DataTable, EmptyState, copyText, useToast, cx, type Column } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
+import { ScannerDetailsCard } from "../../live/ScannerDetails";
 import { AssignPopover, Person, ScoreBreakdown, SourceTag, StatusBadge, VulnActions, VulnIcon, fmtPct, useSla } from "./shared";
 
 interface AssetRow { a: Asset; sources: string[]; detected: string; port?: number }
@@ -189,6 +190,7 @@ export function VulnDetailPage() {
         </div>
 
         <div className="col" style={{ gap: 16, minWidth: 0 }}>
+          {v.live && isLive() && <ScannerDetailsCard vulnId={v.id} />}
           <Card title={<span className="row" style={{ gap: 8 }}><Icon name="wrench" size={16} />Remediation guidance</span>}
             actions={<Badge tone={v.solutionStatus === "solution_available" ? "low" : v.solutionStatus === "resolved" ? "neutral" : "high"}>{v.solutionStatus === "solution_available" ? "Fix available" : v.solutionStatus === "resolved" ? "Resolved" : "No fix yet"}</Badge>}>
             <div className="vx-fix">{v.fix}</div>

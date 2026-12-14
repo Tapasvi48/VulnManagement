@@ -32,6 +32,11 @@ class ParsedHostFinding:
     # Scanner-assigned host identifier (e.g. Tenable.sc "Host ID"), used as a host-identity
     # fallback when a row has no FQDN/NetBIOS/IP - see app/ingestion/pipeline.py::_host_key.
     host_id_ext: str | None = None
+    # Nessus Agent UUID (Tenable.sc "Agent ID"): as strong as the host ID for telling hosts apart.
+    agent_id: str | None = None
+    #: Tenable.sc repository the finding came from: kept on the asset (identifiers["repository"]),
+    #: never used to match assets.
+    repository: str | None = None
     vpr_score: float | None = None
     exploit_available: bool | None = None
     # Every HostProperties tag of the ReportHost this row came from (.nessus only). Shared

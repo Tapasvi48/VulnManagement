@@ -104,10 +104,35 @@ export const vulns = {
 };
 
 /* ------------------------------------------------------------------ assets */
+/** A host row as newer backends return it: the inventory columns kept as they were in the file. */
+export type LiveHost = AssetSummary & {
+  in_inventory?: boolean | null; oem?: string | null; support_org?: string | null; software_version?: string | null;
+  internet_exposed?: boolean | null; edr_installed?: boolean | null; responsible_party?: string | null;
+  inventory_attributes?: Record<string, string>;
+  inventory_source?: { import_id: string; filename: string; uploaded_at: string | null } | null;
+  end_of_life?: boolean;
+};
+/** GET /api/hosts/counts: how the whole estate splits (every asset, not a page of it). */
+export interface HostCounts {
+  total: number; scanned: number; not_scanned: number; in_inventory: number; not_in_inventory: number; with_vulns: number; without_vulns: number;
+  by_lob: { lob: string | null; count: number }[];
+}
+/** Server-side paging of the asset list: filters, sort and an inventory column as `attr:<header>`. */
+export interface HostQuery {
+  lob?: string; search?: string; scanned?: "yes" | "no"; has_vulns?: "yes" | "no"; in_inventory?: "yes" | "no"; node_type?: string;
+  cf?: string; sort?: string; dir?: "asc" | "desc"; attributes?: boolean;
+}
 export interface HostPatch { criticality?: string | null; node_type?: string | null; owner?: string | null; internet_exposed?: boolean | null; edr_installed?: boolean | null }
 export const hosts = {
   list: (f: Record<string, string> = {}, limit = 500, offset = 0) => get<{ total: number; items: AssetSummary[] }>("/api/hosts", { ...f, limit, offset }),
-  all: (f: Record<string, string> = {}) => allPages((l, o) => hosts.list(f, l, o)),
+  all: (f: Record<string, string> = {}, cap = 20000) => allPages((l, o) => hosts.list(f, l, o), cap),
+  /** One page of the asset list, filtered and sorted by the backend (the whole estate, any size). */
+  page: (q: HostQuery, limit = 50, offset = 0) => get<{ total: number; items: LiveHost[] }>("/api/hosts", { ...q, attributes: q.attributes === false ? false : undefined, limit, offset }),
+  counts: (lob?: string) => get<HostCounts>("/api/hosts/counts", { lob }),
+  /** The inventory columns kept on assets (original headers) and how many assets carry each. */
+  attributeColumns: (lob?: string) => get<{ key: string; count: number }[]>("/api/hosts/attribute-columns", { lob }),
+  facets: (column: string, q: HostQuery = {}) => get<{ value: string; count: number }[]>("/api/hosts/facets", { column, lob: q.lob, scanned: q.scanned, has_vulns: q.has_vulns, in_inventory: q.in_inventory, search: q.search, cf: q.cf }),
+  liveDetail: (id: string) => get<LiveHost & { vulnerability_groups: UniqueVulnerability[] }>(`/api/hosts/${id}`),
   detail: (id: string) => get<AssetDetail>(`/api/hosts/${id}`),
   setCriticality: (id: string, criticality: string | null) => call<AssetSummary>("PATCH", `/api/hosts/${id}`, { body: { criticality } }),
   /** Edit the asset context the score uses (criticality, node type, owner, exposure, EDR); the backend rescores its vulnerabilities. */
@@ -140,7 +165,7 @@ export const scans = {
   /** Upload with real upload progress; `opts` carry the preview's column mapping, sheet and header row (CSV / Excel). */
   uploadWithProgress: (file: File, lobId: string, opts: ImportOptions, onProgress?: (sent: number, total: number) => void) => {
     const form = new FormData();
-    form.append("file", file, file.name);
+    if (!opts.uploadId) form.append("file", file, file.name);
     form.append("lob_id", lobId);
     appendOptions(form, opts);
     return upload<LiveScanImport>("/api/scans/upload", form, onProgress);
@@ -154,7 +179,7 @@ export const scans = {
 /** A scan job as the backend reports it while it runs (stage, rows, percent…). */
 export interface ScanProgress {
   stage?: string; percent?: number; rows?: number; rows_total?: number | null; findings?: number; skipped_rows?: number | null;
-  scored?: number; to_score?: number; bytes_read?: number; bytes_total?: number; waiting_for?: string;
+  scored?: number; to_score?: number; bytes_read?: number; bytes_total?: number; waiting_for?: string; stage_seconds?: Record<string, number>;
   import_options?: { mapping?: Record<string, string>; sheet?: string; header_row?: number };
 }
 export type LiveScanImport = ScanImport & { progress?: ScanProgress | null; host_count?: number | null; started_at?: string | null; finished_at?: string | null };
@@ -174,7 +199,14 @@ export interface ImportPreview {
   } | null;
 }
 /** `mapping` = {column: field} (scans, older inventory shape); `fields` = {template field: column} (inventory). */
-export interface ImportOptions { mapping?: Record<string, string>; fields?: Record<string, string>; sheet?: string | null; headerRow?: number | null }
+export interface ImportOptions { mapping?: Record<string, string>; fields?: Record<string, string>; sheet?: string | null; headerRow?: number | null;
+  /** A file already sent with imports.stage: the import uses it, nothing is uploaded again. */
+  uploadId?: string | null }
+/** POST /api/imports/uploads: the file, stored once, and its preview read from the stored copy. */
+export interface StagedUpload {
+  upload_id: string; filename: string; size: number; format: string; receive_seconds?: number;
+  preview: ImportPreview | null; preview_error: string | null;
+}
 /** A saved mapping: `mapping` {column: field} for scans, `fields` {template field: column} for inventories. */
 export interface ImportProfile { mapping?: Record<string, string>; fields?: Record<string, string>; sheet?: string; header_row?: number }
 export interface InventoryImportRecord {
@@ -197,6 +229,7 @@ export interface ImportJobRecord {
   uploaded_at: string; started_at: string | null; finished_at: string | null;
 }
 function appendOptions(form: FormData, o: ImportOptions) {
+  if (o.uploadId) form.append("upload_id", o.uploadId);
   if (o.fields) form.append("fields", JSON.stringify(o.fields));
   else if (o.mapping) form.append("mapping", JSON.stringify(o.mapping));
   if (o.sheet) form.append("sheet", o.sheet);
@@ -221,9 +254,21 @@ async function callDetail<T>(method: string, path: string, body?: unknown, timeo
   return r.data as T;
 }
 export const imports = {
-  preview: (file: File, o: ImportOptions & { kind?: "auto" | "scan" | "inventory" } = {}) => {
+  /** Send a file once (raw body, real progress), stored by the backend for 24 h; the answer
+   *  carries its preview. Preview again and import by `upload_id` - the file is not sent again. */
+  stage: async (file: File, o: { kind?: "auto" | "scan" | "inventory"; sheet?: string | null; headerRow?: number | null } = {},
+    onProgress?: (sent: number, total: number) => void, signal?: AbortSignal): Promise<StagedUpload> => {
+    const q = qs({ filename: file.name, kind: o.kind ?? "auto", sheet: o.sheet ?? undefined, header_row: o.headerRow ?? undefined });
+    const r = await backendUpload<StagedUpload>(`/api/imports/uploads${q}`, file, onProgress, 3600, signal);
+    if (r.demo) throw new LiveError("No backend connected", 0);
+    if (!r.ok) throw new LiveError(r.aborted ? "Upload cancelled" : r.detail ?? r.error ?? "Upload failed", r.status);
+    return r.data as StagedUpload;
+  },
+  /** Drop a staged upload that will not be imported (file removed or replaced). */
+  discard: (uploadId: string) => call<void>("DELETE", `/api/imports/uploads/${uploadId}`),
+  preview: (file: File | { uploadId: string }, o: ImportOptions & { kind?: "auto" | "scan" | "inventory" } = {}) => {
     const form = new FormData();
-    form.append("file", file, file.name);
+    if (file instanceof File) form.append("file", file, file.name); else form.append("upload_id", file.uploadId);
     form.append("kind", o.kind ?? "auto");
     appendOptions(form, o);
     return callDetail<ImportPreview>("POST", "/api/imports/preview", form);
@@ -243,7 +288,7 @@ export const inventory = {
   /** With `opts.fields` ({template field: column}) the inventory is matched at once; without, it waits for apply-mapping. */
   upload: (lobId: string, file: File, opts: ImportOptions, onProgress?: (sent: number, total: number) => void) => {
     const form = new FormData();
-    form.append("file", file, file.name);
+    if (!opts.uploadId) form.append("file", file, file.name);
     appendOptions(form, opts);
     return upload<InventoryImportRecord>(`/api/lobs/${lobId}/inventory/upload`, form, onProgress);
   },

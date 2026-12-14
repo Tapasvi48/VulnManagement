@@ -46,6 +46,9 @@ def _host_columns():
 def _host_expr(key: str):
     if key.startswith("cf."):
         return HostAsset.custom_fields[key[3:]].astext
+    if key.startswith("attr."):
+        # An inventory column kept as it was in the file (host_asset.inventory_attributes).
+        return HostAsset.inventory_attributes[key[5:]].astext
     return _host_columns().get(key)
 
 
@@ -71,25 +74,112 @@ def _host_filters(query, cf: str | None, except_key: str | None = None):
     return query
 
 
+def _has_vulns():
+    from sqlalchemy import exists
+
+    return exists().where(VulnerabilityGroupInstance.host_asset_id == HostAsset.id)
+
+
+def _in_inventory():
+    from sqlalchemy import exists
+
+    from app.models.inventory_import import InventoryRecord
+
+    return exists().where(InventoryRecord.matched_host_asset_id == HostAsset.id)
+
+
+def _scanned():
+    return (HostAsset.scan_count > 0) | HostAsset.last_scanned_at.isnot(None)
+
+
+def _not_scanned():
+    return ((HostAsset.scan_count == 0) | HostAsset.scan_count.is_(None)) & HostAsset.last_scanned_at.is_(None)
+
+
+# The list's filters, in a fixed order - the key of the cached ranking.
+_FILTER_KEYS = ("lob", "node_type", "owner", "criticality", "search", "scanned", "exposed", "edr", "cf",
+                "has_vulns", "in_inventory")
+
+
+def _apply_filters(query, f: dict):
+    """Every list filter but the column ones in `cf` (applied by _host_filters)."""
+    query = _host_filters(query, f.get("cf"))
+    if f.get("lob") is not None:
+        query = query.filter(HostAsset.lob == f["lob"])
+    if f.get("node_type") is not None:
+        query = query.filter(HostAsset.node_type == f["node_type"])
+    if f.get("owner") is not None:
+        query = query.filter(HostAsset.owner == f["owner"])
+    if f.get("criticality") is not None:
+        query = query.filter(HostAsset.criticality == f["criticality"])
+    exposed, edr = f.get("exposed"), f.get("edr")
+    if exposed is not None:
+        query = query.filter(HostAsset.internet_exposed.is_(True) if exposed else HostAsset.internet_exposed.isnot(True))
+    if edr is not None:
+        query = query.filter(HostAsset.edr_installed.is_(True) if edr else HostAsset.edr_installed.isnot(True))
+    if f.get("scanned") == "yes":
+        query = query.filter(_scanned())
+    elif f.get("scanned") == "no":
+        query = query.filter(_not_scanned())
+    if f.get("has_vulns") == "yes":
+        query = query.filter(_has_vulns())
+    elif f.get("has_vulns") == "no":
+        query = query.filter(~_has_vulns())
+    if f.get("in_inventory") == "yes":
+        query = query.filter(_in_inventory())
+    elif f.get("in_inventory") == "no":
+        query = query.filter(~_in_inventory())
+    search = (f.get("search") or "").strip()
+    if search:
+        like = f"%{search}%"
+        query = query.filter(
+            (HostAsset.host_ip.ilike(like))
+            | (HostAsset.host_fqdn.ilike(like))
+            | (HostAsset.netbios_name.ilike(like))
+            | (HostAsset.node_type.ilike(like))
+            | (HostAsset.custom_fields["node_name"].astext.ilike(like))
+        )
+    return query
+
+
 @router.get("/facets")
 def host_facets(column: str, db: Session = Depends(get_db), lob: str | None = None,
-                scanned: str | None = None, cf: str | None = None) -> list[dict]:
+                scanned: str | None = None, cf: str | None = None, has_vulns: str | None = None,
+                in_inventory: str | None = None, search: str | None = None) -> list[dict]:
     from sqlalchemy import func
 
     expr = _host_expr(column)
     if expr is None:
         raise HTTPException(status_code=400, detail=f"Column {column!r} cannot be filtered")
     query = _host_filters(db.query(HostAsset), cf, except_key=column)
-    if lob is not None:
-        query = query.filter(HostAsset.lob == lob)
-    if scanned == "yes":
-        query = query.filter((HostAsset.scan_count > 0) | HostAsset.last_scanned_at.isnot(None))
-    elif scanned == "no":
-        query = query.filter(((HostAsset.scan_count == 0) | HostAsset.scan_count.is_(None)) & HostAsset.last_scanned_at.is_(None))
+    query = _apply_filters(query, {"lob": lob, "scanned": scanned, "has_vulns": has_vulns,
+                                   "in_inventory": in_inventory, "search": search})
     label = expr.label("v")
     rows = (query.with_entities(label, func.count(HostAsset.id)).group_by(label)
             .order_by(func.count(HostAsset.id).desc()).limit(300).all())
     return [{"value": v, "count": n} for v, n in rows if v not in (None, "")]
+
+
+# Sorts other than the default risk ranking, worked out by the database (ORDER BY + LIMIT),
+# so paging an 80,000-asset estate by name or last scan costs one indexed query a page.
+def _sort_columns():
+    from sqlalchemy import func
+
+    return {
+        "name": func.lower(func.coalesce(HostAsset.custom_fields["node_name"].astext, HostAsset.host_fqdn,
+                                         HostAsset.netbios_name, HostAsset.host_ip)),
+        "host": func.lower(func.coalesce(HostAsset.host_fqdn, HostAsset.host_ip, HostAsset.netbios_name)),
+        "ip": HostAsset.host_ip,
+        "node_type": HostAsset.node_type,
+        "lob": HostAsset.lob,
+        "owner": HostAsset.owner,
+        "oem": HostAsset.oem,
+        "support_org": HostAsset.support_org,
+        "software_version": HostAsset.software_version,
+        "criticality": HostAsset.criticality,
+        "last_scanned": HostAsset.last_scanned_at,
+        "scan_count": HostAsset.scan_count,
+    }
 
 
 @router.get("", response_model=HostListResponse)
@@ -104,55 +194,165 @@ def list_hosts(
     exposed: bool | None = None,
     edr: bool | None = None,
     cf: str | None = None,
-    # Up to 50k in one response for the LOB workspace, which filters its hosts in the
-    # browser: one request means criticality is worked out once, not once per 500-row page.
+    has_vulns: str | None = None,  # "yes" | "no" - any vulnerability (open or not) on it
+    in_inventory: str | None = None,  # "yes" | "no" - an inventory row names it
+    # risk (default: most critical node, then worst open findings), or a column (name, ip,
+    # node_type, lob, owner, oem, support_org, software_version, criticality, last_scanned,
+    # scan_count), or attr:<inventory column>.
+    sort: str = "risk",
+    dir: str = "asc",
+    # False leaves inventory_attributes out of each row (a client loading many rows for joins).
+    attributes: bool = True,
+    # Up to 50k in one response for callers that filter in the browser; the console pages.
     limit: int = Query(default=100, ge=1, le=50000),
     offset: int = Query(default=0, ge=0),
 ) -> HostListResponse:
-    query = _host_filters(db.query(HostAsset), cf)
-    if lob is not None:
-        query = query.filter(HostAsset.lob == lob)
-    if node_type is not None:
-        query = query.filter(HostAsset.node_type == node_type)
-    if owner is not None:
-        query = query.filter(HostAsset.owner == owner)
-    if criticality is not None:
-        query = query.filter(HostAsset.criticality == criticality)
-    if exposed is not None:
-        query = query.filter(HostAsset.internet_exposed.is_(True) if exposed else HostAsset.internet_exposed.isnot(True))
-    if edr is not None:
-        query = query.filter(HostAsset.edr_installed.is_(True) if edr else HostAsset.edr_installed.isnot(True))
-    if scanned == "yes":
-        query = query.filter((HostAsset.scan_count > 0) | HostAsset.last_scanned_at.isnot(None))
-    elif scanned == "no":
-        query = query.filter(
-            ((HostAsset.scan_count == 0) | HostAsset.scan_count.is_(None))
-            & HostAsset.last_scanned_at.is_(None)
-        )
-    if search:
-        like = f"%{search}%"
-        query = query.filter(
-            (HostAsset.host_ip.ilike(like))
-            | (HostAsset.host_fqdn.ilike(like))
-            | (HostAsset.netbios_name.ilike(like))
-        )
+    from sqlalchemy import func
 
-    # Ranked: most critical node first, then the worst open findings, so the asset list and
-    # the LOB workspace read as a to-do list rather than an alphabetical inventory. The whole
-    # ranking is cached per (filters, LOB scope, data + settings version) - app/cache.py - so
-    # paging through it, or coming back to it, costs one page load.
-    ranked_ids, crit = _ranking(db, (lob, node_type, owner, criticality, search, scanned, exposed, edr, cf))
-    total = len(ranked_ids)
-    page_ids = ranked_ids[offset: offset + limit]
+    filters = {"lob": lob, "node_type": node_type, "owner": owner, "criticality": criticality, "search": search,
+               "scanned": scanned, "exposed": exposed, "edr": edr, "cf": cf, "has_vulns": has_vulns,
+               "in_inventory": in_inventory}
+    if sort in ("risk", "", None):
+        # Ranked: most critical node first, then the worst open findings, so the asset list
+        # reads as a to-do list rather than an alphabetical inventory. The whole ranking is
+        # cached per (filters, LOB scope, data + settings version) - app/cache.py - so paging
+        # through it, or coming back to it, costs one page load.
+        ranked_ids, crit = _ranking(db, tuple(filters[k] for k in _FILTER_KEYS))
+        if dir == "desc":
+            ranked_ids = ranked_ids[::-1]
+        total = len(ranked_ids)
+        page_ids = ranked_ids[offset: offset + limit]
+    else:
+        if sort.startswith("attr:"):
+            expr = func.lower(HostAsset.inventory_attributes[sort[5:]].astext)
+        elif sort == "vulns":
+            from sqlalchemy import select
+
+            expr = (select(func.count(func.distinct(VulnerabilityGroupInstance.vulnerability_group_id)))
+                    .where(VulnerabilityGroupInstance.host_asset_id == HostAsset.id).scalar_subquery())
+        else:
+            expr = _sort_columns().get(sort)
+            if expr is None:
+                raise HTTPException(status_code=400, detail=f"Cannot sort by {sort!r}")
+        query = _apply_filters(db.query(HostAsset.id), filters)
+        total = _count(db, filters)
+        order = expr.desc().nullslast() if dir == "desc" else expr.asc().nullslast()
+        page_ids = [r[0] for r in query.order_by(order, HostAsset.host_key).offset(offset).limit(limit)]
+        crit = None
     loaded = {h.id: h for h in db.query(HostAsset).filter(HostAsset.id.in_(page_ids))} if page_ids else {}
+    if crit is None:
+        from app.prioritization.pipeline import host_node_criticality
+
+        rules_c, catalog = get_criticality_rules(db), telecom_catalog(db)
+        crit = {i: host_node_criticality(h, rules_c, catalog) for i, h in loaded.items()}
     counts_by_host = get_severity_counts_by_host(db, page_ids)
 
     rules = ownership_rules(db)
     inventoried = _inventoried(db, page_ids)
-    items = [_summary(loaded[i], counts_by_host.get(i, []), crit[i], rules) for i in page_ids if i in loaded]
+    sources = _inventory_sources(db, [h.inventory_import_id for h in loaded.values()])
+    items = [_summary(loaded[i], counts_by_host.get(i, []), crit.get(i), rules, sources) for i in page_ids if i in loaded]
+    eol = _eol_hosts(db, page_ids)
     for item in items:
         item.in_inventory = item.id in inventoried
+        item.end_of_life = item.id in eol
+        if not attributes:
+            item.inventory_attributes = {}
     return HostListResponse(total=total, items=items)
+
+
+def _eol_hosts(db: Session, host_ids: list) -> set:
+    """Hosts among `host_ids` carrying a vulnerability the scanner marks past its security end
+    of life (the end_of_life tag, from Tenable's "Security End of Life Date")."""
+    if not host_ids:
+        return set()
+    return {
+        r[0] for r in db.query(VulnerabilityGroupInstance.host_asset_id)
+        .join(VulnerabilityGroup, VulnerabilityGroup.id == VulnerabilityGroupInstance.vulnerability_group_id)
+        .filter(VulnerabilityGroupInstance.host_asset_id.in_(host_ids))
+        .filter(VulnerabilityGroup.tags.any("end_of_life"))
+        .distinct()
+    }
+
+
+@memo(namespaces=("data",), ttl=600, scoped=True)
+def _count(db: Session, filters: dict) -> int:
+    from sqlalchemy import func
+
+    return _apply_filters(db.query(func.count(HostAsset.id)), filters).scalar() or 0
+
+
+@router.get("/counts")
+def host_counts(db: Session = Depends(get_db), lob: str | None = None) -> dict:
+    """How the estate splits: every asset, scanned or not, in an inventory or not, with any
+    vulnerability - one aggregate, so the asset page shows the whole 80,000 at once."""
+    return _host_counts(db, lob)
+
+
+@memo(namespaces=("data",), ttl=600, scoped=True)
+def _host_counts(db: Session, lob: str | None) -> dict:
+    from sqlalchemy import func
+
+    scanned, inv, vulns = _scanned(), _in_inventory(), _has_vulns()
+    query = db.query(
+        func.count(HostAsset.id),
+        func.count(HostAsset.id).filter(scanned),
+        func.count(HostAsset.id).filter(inv),
+        func.count(HostAsset.id).filter(vulns),
+    )
+    if lob is not None:
+        query = query.filter(HostAsset.lob == lob)
+    total, n_scanned, n_inv, n_vulns = (int(x or 0) for x in query.one())
+    by_lob_q = db.query(HostAsset.lob, func.count(HostAsset.id))
+    if lob is not None:
+        by_lob_q = by_lob_q.filter(HostAsset.lob == lob)
+    by_lob = sorted(({"lob": name, "count": int(n)} for name, n in by_lob_q.group_by(HostAsset.lob)),
+                    key=lambda r: -r["count"])
+    return {
+        "total": total,
+        "scanned": n_scanned,
+        "not_scanned": total - n_scanned,
+        "in_inventory": n_inv,
+        "not_in_inventory": total - n_inv,
+        "with_vulns": n_vulns,
+        "without_vulns": total - n_vulns,
+        "by_lob": by_lob,
+    }
+
+
+@router.get("/attribute-columns")
+def attribute_columns(db: Session = Depends(get_db), lob: str | None = None) -> list[dict]:
+    """The inventory columns kept on assets beyond the template fields (their original
+    headers), with how many assets carry each - what the asset table's Columns picker offers."""
+    return _attribute_columns(db, lob)
+
+
+@memo(namespaces=("data",), ttl=600, scoped=True)
+def _attribute_columns(db: Session, lob: str | None) -> list[dict]:
+    from sqlalchemy import func, select
+
+    inner = select(func.jsonb_object_keys(HostAsset.inventory_attributes).label("key")).where(
+        HostAsset.inventory_attributes != {})
+    if lob is not None:
+        inner = inner.where(HostAsset.lob == lob)
+    inner = inner.subquery()
+    query = select(inner.c.key, func.count()).group_by(inner.c.key)
+    rows = db.execute(query).all()
+    return sorted(({"key": k, "count": int(n)} for k, n in rows), key=lambda r: (-r["count"], r["key"]))[:500]
+
+
+def _inventory_sources(db: Session, import_ids) -> dict:
+    """{inventory import id: {import_id, filename, uploaded_at}} for the asset detail/list."""
+    from app.models.inventory_import import InventoryImport
+
+    wanted = {i for i in import_ids if i is not None}
+    if not wanted:
+        return {}
+    return {
+        r.id: {"import_id": str(r.id), "filename": r.filename,
+               "uploaded_at": r.uploaded_at.isoformat() if r.uploaded_at else None}
+        for r in db.query(InventoryImport.id, InventoryImport.filename, InventoryImport.uploaded_at)
+        .filter(InventoryImport.id.in_(wanted))
+    }
 
 
 def _inventoried(db: Session, host_ids: list) -> set:
@@ -176,34 +376,7 @@ def _ranking(db: Session, filters: tuple) -> tuple[list, dict]:
 
     from app.prioritization.pipeline import host_node_criticality
 
-    lob, node_type, owner, criticality, search, scanned, exposed, edr, cf = filters
-    query = _host_filters(db.query(HostAsset), cf)
-    if lob is not None:
-        query = query.filter(HostAsset.lob == lob)
-    if node_type is not None:
-        query = query.filter(HostAsset.node_type == node_type)
-    if owner is not None:
-        query = query.filter(HostAsset.owner == owner)
-    if criticality is not None:
-        query = query.filter(HostAsset.criticality == criticality)
-    if exposed is not None:
-        query = query.filter(HostAsset.internet_exposed.is_(True) if exposed else HostAsset.internet_exposed.isnot(True))
-    if edr is not None:
-        query = query.filter(HostAsset.edr_installed.is_(True) if edr else HostAsset.edr_installed.isnot(True))
-    if scanned == "yes":
-        query = query.filter((HostAsset.scan_count > 0) | HostAsset.last_scanned_at.isnot(None))
-    elif scanned == "no":
-        query = query.filter(
-            ((HostAsset.scan_count == 0) | HostAsset.scan_count.is_(None))
-            & HostAsset.last_scanned_at.is_(None)
-        )
-    if search:
-        like = f"%{search}%"
-        query = query.filter(
-            (HostAsset.host_ip.ilike(like))
-            | (HostAsset.host_fqdn.ilike(like))
-            | (HostAsset.netbios_name.ilike(like))
-        )
+    query = _apply_filters(db.query(HostAsset), dict(zip(_FILTER_KEYS, filters)))
 
     rules = get_criticality_rules(db)
     catalog = telecom_catalog(db)
@@ -339,10 +512,13 @@ def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:
         db.rollback()
 
 
-def _summary(h: HostAsset, severity_counts: list, crit=None, rules: list | None = None) -> HostSummaryOut:
+def _summary(h: HostAsset, severity_counts: list, crit=None, rules: list | None = None,
+             sources: dict | None = None) -> HostSummaryOut:
     from app.remediation.ownership import party_for
 
     return HostSummaryOut(
+        inventory_attributes=h.inventory_attributes or {},
+        inventory_source=(sources or {}).get(h.inventory_import_id),
         oem=h.oem,
         support_org=h.support_org,
         software_version=h.software_version,
@@ -389,7 +565,10 @@ def get_host(host_id: uuid.UUID, db: Session = Depends(get_db)) -> HostDetailOut
         severity_counts[g.max_severity] = severity_counts.get(g.max_severity, 0) + 1
 
     groups.sort(key=lambda g: -(g.risk_score or -1))
-    summary = _summary(host, [CountBucket(key=k, count=v) for k, v in severity_counts.items()], _criticality(db, host), ownership_rules(db))
+    summary = _summary(host, [CountBucket(key=k, count=v) for k, v in severity_counts.items()], _criticality(db, host),
+                       ownership_rules(db), _inventory_sources(db, [host.inventory_import_id]))
+    summary.in_inventory = bool(_inventoried(db, [host.id]))
+    summary.end_of_life = any("end_of_life" in (g.tags or []) for g in groups)
     return HostDetailOut(
         **summary.model_dump(),
         vulnerability_groups=[VulnerabilityGroupOut.model_validate(g) for g in groups],

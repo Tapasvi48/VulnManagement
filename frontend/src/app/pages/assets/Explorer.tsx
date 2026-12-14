@@ -13,6 +13,7 @@ import { columnsFor, csvRows, headerFor, HostType, renderCell } from "./cells";
 import { RelationshipGraph } from "./Graph";
 import { termToText } from "./query";
 import { isLive, liveSaveAssets } from "../../live/writes";
+import { LiveAssets } from "../../live/LiveAssets";
 
 export type ExplorerView = "all" | "devices" | "identities" | "vulnerabilities";
 
@@ -69,7 +70,27 @@ function lastSeenOk(sel: string, iso: unknown) {
   return sel === "old7" ? d > 7 : d <= Number(sel);
 }
 
+/**
+ * In live mode the device views open on the backend's list of every asset (LiveAssets: paged,
+ * sorted and filtered by the server, with the inventory's own columns). The explorer below, with its
+ * graph, smart classes and bulk edits, works on the assets loaded in the browser and stays one click away.
+ */
 export function Explorer({ view }: { view: ExplorerView }) {
+  const [mode, setMode] = useLocalState<"all" | "explorer">("assets.live.mode", "all");
+  if (!isLive() || (view !== "all" && view !== "devices")) return <EntityExplorer view={view} />;
+  const modeSwitch = (
+    <Seg size="sm" value={mode} onChange={setMode} options={[{ value: "all", label: "Every asset" }, { value: "explorer", label: "Explorer" }]} />
+  );
+  if (mode === "explorer") return <EntityExplorer view={view} modeSwitch={modeSwitch} />;
+  return (
+    <div className="page as-page">
+      <PageHeader title={VIEWS[view].title} actions={modeSwitch} />
+      <LiveAssets />
+    </div>
+  );
+}
+
+function EntityExplorer({ view, modeSwitch }: { view: ExplorerView; modeSwitch?: ReactNode }) {
   const cfg = VIEWS[view];
   const g = useEntities();
   const ous = ousSlice.use();
@@ -204,6 +225,7 @@ export function Explorer({ view }: { view: ExplorerView }) {
     <div className="page as-page">
       <PageHeader title={cfg.title}
         actions={<>
+          {modeSwitch}
           <button className="btn sm" onClick={() => openInSearch(filterQuery(), nav)}><Icon name="terminal" size={14} /> Open as query</button>
           {view !== "vulnerabilities" && <button className="btn sm primary" onClick={() => setSaveOpen(true)}><Icon name="layers" size={14} /> Save as smart class</button>}
         </>} />

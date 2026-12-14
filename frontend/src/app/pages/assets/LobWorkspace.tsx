@@ -14,6 +14,7 @@ import { inventoryMappingsSlice, uploadsSlice, type InventoryMapping, type Uploa
 import { Icon } from "../../ui/icons";
 import { Avatar, ConfirmDialog, copyText, CvssPill, DataTable, EmptyState, FilterChip, Kpi, Menu, PageHeader, Progress, SearchInput, Seg, Select, SeverityBadge, Tabs, toCsv, useToast, type Column } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
+import { LiveAssets } from "../../live/LiveAssets";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { SendEmailModal } from "../../components/SendEmailModal";
@@ -590,7 +591,7 @@ function AssetsTab({ s }: { s: LobStats }) {
           <BreakdownChart data={chart} brands={by === "oem"} />
         </div>
       </section>
-      <div className="as-tblcard">
+      {isLive() ? <LiveAssets lob={s.lob.name} title="Every asset in this line of business" /> : <div className="as-tblcard">
         <DataTable rows={rows} columns={columnsFor(keys)} rowKey={(r) => r.id} onRowClick={(r) => setAssetId(r.id)} pageSize={25} initialSort={{ key: "maxRisk", dir: "desc" }}
           toolbar={<>
             <SearchInput value={q} onChange={setQ} placeholder="Search name, IP, OS, OEM" />
@@ -606,7 +607,7 @@ function AssetsTab({ s }: { s: LobStats }) {
             <button className="btn sm ghost" disabled={!rows.length} onClick={async () => { const ok = await copyText(toCsv(csv())); toast(ok ? `Copied ${rows.length} assets as CSV` : "Clipboard is blocked here", ok ? "copy" : "alert"); }}><Icon name="copy" size={14} /> Copy</button>
           </>}
           empty={<EmptyState icon="server" title="No assets match" body={base.length ? "Clear a filter or the search." : "Upload an inventory, or move assets here from the asset drawer."} />} />
-      </div>
+      </div>}
       <AssetDrawer assetId={assetId} onClose={() => setAssetId(null)} />
     </>
   );

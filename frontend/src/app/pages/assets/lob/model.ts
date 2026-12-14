@@ -101,6 +101,7 @@ export function useLobStats(): LobStats[] {
   return useMemo(() => {
     const isLive = isLiveMode();
     const exposures = getExposures();
+    const liveHosts = isLive && live.hostCounts ? new Map(live.hostCounts.by_lob.map((b) => [b.lob ?? "Unassigned", b.count])) : null;
     const from = new Date(NOW); from.setMonth(from.getMonth() - 11);
     return lobs.map((lob) => {
       const mine = assets.filter((a) => a.lob === lob.name);
@@ -130,7 +131,8 @@ export function useLobStats(): LobStats[] {
       const pts = trend(filterExposures(exposures, { lob: [lob.name] }), from.getTime(), NOW, "month").map((p) => p.backlog);
       const lobTickets = tickets.filter((t) => t.lob === lob.name);
       return {
-        lob, assetIds: ids, assets: mine.length, devices: devs.length, vulns, open, bySev, kev: open.filter((v) => v.kev).length,
+        // Live: the whole LOB's host count from the backend (the browser holds part of a large estate).
+        lob, assetIds: ids, assets: Math.max(mine.length, liveHosts?.get(lob.name) ?? 0), devices: Math.max(devs.length, liveHosts?.get(lob.name) ?? 0), vulns, open, bySev, kev: open.filter((v) => v.kev).length,
         sla: open.length ? Math.round((within / open.length) * 100) : 100, overdue: open.length - within, dueSoon: soon,
         risk: topRisk.length ? riskPct(topRisk.reduce((s, x) => s + x, 0) / topRisk.length) : 0,
         edrCoverage: devs.length ? Math.round((devs.filter((a) => a.edrInstalled).length / devs.length) * 100) : 0,

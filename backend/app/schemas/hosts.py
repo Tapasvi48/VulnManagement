@@ -53,6 +53,14 @@ class HostSummaryOut(BaseModel):
     # uploaded later enriches this same asset (matched by name within the LOB, IP only as a
     # hint). None when not worked out (detail of an older response).
     in_inventory: bool | None = None
+    # Every inventory column that is not a template field, under its original header, from
+    # the inventory that last described this asset (host_asset.inventory_attributes).
+    inventory_attributes: dict = {}
+    # That inventory: {import_id, filename, uploaded_at}; None when no inventory set it.
+    inventory_source: dict | None = None
+    # A vulnerability on it is past the product's security end of life (Tenable's
+    # "Security End of Life Date") - the vendor ships no more fixes.
+    end_of_life: bool = False
 
 
 class HostListResponse(BaseModel):

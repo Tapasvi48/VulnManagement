@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import Boolean, DateTime, Integer, String, func
+from sqlalchemy import Boolean, DateTime, Integer, String, func, text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
@@ -48,6 +48,11 @@ class HostAsset(Base):
     criticality: Mapped[str | None] = mapped_column(String(16), nullable=True)
 
     custom_fields: Mapped[dict] = mapped_column(JSONB, default=dict)
+    # Every inventory column not mapped to a template field, under its original header
+    # ({"Site": "Site-012", "Rack": "R04-U22", ...}), and the inventory import that wrote
+    # them (migration 0053). Shown in the asset detail and as optional assets-list columns.
+    inventory_attributes: Mapped[dict] = mapped_column(JSONB, default=dict, server_default=text("'{}'::jsonb"))
+    inventory_import_id: Mapped[uuid.UUID | None] = mapped_column(UUID(as_uuid=True), nullable=True, index=True)
 
     # Context the risk score uses (app/prioritization/pipeline.py): reachable from the
     # internet, and whether an EDR agent (CrowdStrike Falcon or similar) runs on it. None =

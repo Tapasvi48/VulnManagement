@@ -841,7 +841,11 @@ export async function backendFetch<T = unknown>(path: string, init: { method?: s
  * imports. `onProgress(sent, total)` fires from the first byte. Never throws; `error` holds the
  * server's own message (the FastAPI `detail`) or the network failure.
  */
-export function backendUpload<T = unknown>(path: string, form: FormData, onProgress?: (sent: number, total: number) => void, timeoutSec = 3600): Promise<BackendResult<T> & { detail?: string }> {
+/** POST with upload progress. `form` is multipart, or a raw Blob / File sent as the body
+ *  (application/octet-stream - the staged upload, streamed to disk by the backend). `signal`
+ *  aborts it (the result is then a failure with status 0 and `aborted`). */
+export function backendUpload<T = unknown>(path: string, form: FormData | Blob, onProgress?: (sent: number, total: number) => void, timeoutSec = 3600,
+  signal?: AbortSignal): Promise<BackendResult<T> & { detail?: string; aborted?: boolean }> {
   const base = backendBase();
   if (!base) return Promise.resolve({ ok: false, status: 0, demo: true, error: DEMO_NOTE });
   if (!isBackendUrl(base)) return Promise.resolve({ ok: false, status: 0, error: `"${base}" is not an http(s) URL` });
@@ -853,6 +857,12 @@ export function backendUpload<T = unknown>(path: string, form: FormData, onProgr
     xhr.timeout = Math.max(1, timeoutSec) * 1000;
     xhr.setRequestHeader("Accept", "application/json");
     if (backendToken) xhr.setRequestHeader("Authorization", `Bearer ${backendToken}`);
+    if (!(form instanceof FormData)) xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    if (signal) {
+      if (signal.aborted) { resolve({ ok: false, status: 0, aborted: true, error: "Upload cancelled" }); return; }
+      signal.addEventListener("abort", () => xhr.abort(), { once: true });
+    }
+    xhr.onabort = () => resolve({ ok: false, status: 0, aborted: true, ms: Date.now() - started, error: "Upload cancelled" });
     if (onProgress) {
       xhr.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : 0);
       xhr.upload.onload = () => onProgress(1, 1);

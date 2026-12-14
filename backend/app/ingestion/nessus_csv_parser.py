@@ -111,6 +111,26 @@ _HEADER_ALIASES = {
     "cvssv20vector": "cvss_v2_vector",
     "cvssv30vector": "cvss_v3_vector",
     "exploitease": "exploit_ease",
+    # The rest of a Tenable.sc vulnerability export (every column of its default export).
+    "repository": "repository",
+    "stigseverity": "stig_severity",
+    "exploitframeworks": "exploit_frameworks",
+    "bid": "bid",
+    "crossreferences": "cross_references",
+    "xref": "cross_references",
+    "securityendoflifedate": "security_eol_date",
+    "endoflifedate": "security_eol_date",
+    "pluginpublicationdate": "plugin_publication_date",
+    "pluginmodificationdate": "plugin_modification_date",
+    "checktype": "check_type",
+    "version": "plugin_version",
+    "pluginversion": "plugin_version",
+    "recastriskcomment": "recast_risk_comment",
+    "acceptriskcomment": "accept_risk_comment",
+    "agentid": "agent_id",
+    "agentuuid": "agent_id",
+    "tenableuuid": "host_id_ext",
+    "hostuuid": "host_id_ext",
 }
 
 
@@ -198,7 +218,9 @@ SCAN_FIELDS: list[dict] = [
     {"key": "fqdn", "label": "DNS name / hostname", "group": "Host", "required": "host"},
     {"key": "netbios_name", "label": "NetBIOS name", "group": "Host", "required": "host"},
     {"key": "mac_address", "label": "MAC address", "group": "Host"},
-    {"key": "host_id_ext", "label": "Scanner host ID / agent UUID", "group": "Host"},
+    {"key": "host_id_ext", "label": "Scanner host ID (Tenable Host ID)", "group": "Host"},
+    {"key": "agent_id", "label": "Agent ID (Nessus Agent UUID)", "group": "Host"},
+    {"key": "repository", "label": "Repository", "group": "Host"},
     {"key": "plugin_id", "label": "Plugin / check ID", "group": "Vulnerability", "required": "vuln"},
     {"key": "plugin_name", "label": "Vulnerability name", "group": "Vulnerability", "required": "vuln"},
     {"key": "cve", "label": "CVE(s)", "group": "Vulnerability"},
@@ -206,7 +228,12 @@ SCAN_FIELDS: list[dict] = [
     {"key": "risk", "label": "Risk factor", "group": "Vulnerability"},
     {"key": "cvss_v3_score", "label": "CVSS v3 base score", "group": "Vulnerability"},
     {"key": "cvss_v2_score", "label": "CVSS v2 base score", "group": "Vulnerability"},
-    {"key": "vpr_score", "label": "VPR score", "group": "Vulnerability"},
+    {"key": "vpr_score", "label": "VPR score (Vulnerability Priority Rating)", "group": "Vulnerability"},
+    {"key": "stig_severity", "label": "STIG severity", "group": "Vulnerability"},
+    {"key": "cvss_v3_temporal_score", "label": "CVSS v3 temporal score", "group": "Vulnerability"},
+    {"key": "cvss_v2_temporal_score", "label": "CVSS v2 temporal score", "group": "Vulnerability"},
+    {"key": "cvss_v3_vector", "label": "CVSS v3 vector", "group": "Vulnerability"},
+    {"key": "cvss_v2_vector", "label": "CVSS v2 vector", "group": "Vulnerability"},
     {"key": "port", "label": "Port", "group": "Service"},
     {"key": "protocol", "label": "Protocol", "group": "Service"},
     {"key": "plugin_family", "label": "Plugin family", "group": "Details"},
@@ -216,11 +243,22 @@ SCAN_FIELDS: list[dict] = [
     {"key": "plugin_output", "label": "Plugin output / evidence", "group": "Details"},
     {"key": "see_also", "label": "References (see also)", "group": "Details"},
     {"key": "cpe", "label": "CPE", "group": "Details"},
-    {"key": "exploit_available", "label": "Exploit available", "group": "Details"},
+    {"key": "exploit_available", "label": "Exploit available (Exploit?)", "group": "Exploit"},
+    {"key": "exploit_ease", "label": "Exploit ease", "group": "Exploit"},
+    {"key": "exploit_frameworks", "label": "Exploit frameworks (Metasploit, Core, CANVAS)", "group": "Exploit"},
+    {"key": "bid", "label": "BID", "group": "Details"},
+    {"key": "cross_references", "label": "Cross references", "group": "Details"},
+    {"key": "check_type", "label": "Check type", "group": "Details"},
+    {"key": "plugin_version", "label": "Plugin version", "group": "Details"},
+    {"key": "recast_risk_comment", "label": "Recast risk comment", "group": "Risk acceptance"},
+    {"key": "accept_risk_comment", "label": "Accept risk comment", "group": "Risk acceptance"},
     {"key": "first_discovered", "label": "First seen", "group": "Dates"},
     {"key": "last_observed", "label": "Last seen", "group": "Dates"},
     {"key": "vuln_publication_date", "label": "Vulnerability published", "group": "Dates"},
     {"key": "patch_publication_date", "label": "Patch published", "group": "Dates"},
+    {"key": "plugin_publication_date", "label": "Plugin published", "group": "Dates"},
+    {"key": "plugin_modification_date", "label": "Plugin modified", "group": "Dates"},
+    {"key": "security_eol_date", "label": "Security end of life date", "group": "Dates"},
     {"key": "remarks", "label": "Remarks", "group": "Details"},
 ]
 SCAN_FIELD_KEYS = {f["key"] for f in SCAN_FIELDS}
@@ -332,6 +370,8 @@ def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, s
             stats["header_row"] = header_row
             stats.setdefault("rows", 0)
         has_host = any(k in field_for for k in ("host", "fqdn", "netbios_name"))
+        mapped_headers = set(field_for.values())
+        unmapped_headers = [h for h in fieldnames if h not in mapped_headers]
 
         def get(row: dict, canonical: str) -> str | None:
             header = field_for.get(canonical)
@@ -370,8 +410,11 @@ def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, s
                 else _severity_from_risk(risk, cvss_v3_score, cvss_v2_score)
             )
 
+            # Columns not mapped to a field, verbatim under their own header (the mapped ones
+            # are stored once, under their field - plugin output and descriptions used to be
+            # stored twice per finding).
             source_columns = {
-                header: _clean(row.get(header)) for header in fieldnames
+                header: _clean(row.get(header)) for header in unmapped_headers
             }
 
             yield ParsedHostFinding(
@@ -380,6 +423,8 @@ def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, s
                 netbios_name=get(row, "netbios_name"),
                 mac_address=get(row, "mac_address"),
                 host_id_ext=get(row, "host_id_ext"),
+                agent_id=get(row, "agent_id"),
+                repository=get(row, "repository"),
                 plugin_id=plugin_id,
                 plugin_name=plugin_name,
                 severity=severity,
@@ -413,6 +458,20 @@ def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, s
                     "vuln_publication_date": get(row, "vuln_publication_date"),
                     "patch_publication_date": get(row, "patch_publication_date"),
                     "remarks": get(row, "remarks"),
+                    "repository": get(row, "repository"),
+                    "stig_severity": get(row, "stig_severity"),
+                    "exploit_frameworks": get(row, "exploit_frameworks"),
+                    "bid": get(row, "bid"),
+                    "cross_references": get(row, "cross_references"),
+                    "security_eol_date": get(row, "security_eol_date"),
+                    "plugin_publication_date": get(row, "plugin_publication_date"),
+                    "plugin_modification_date": get(row, "plugin_modification_date"),
+                    "check_type": get(row, "check_type"),
+                    "plugin_version": get(row, "plugin_version"),
+                    "recast_risk_comment": get(row, "recast_risk_comment"),
+                    "accept_risk_comment": get(row, "accept_risk_comment"),
+                    "agent_id": get(row, "agent_id"),
+                    "host_id": get(row, "host_id_ext"),
                     "source_columns": source_columns,
                 },
             )

@@ -13,6 +13,7 @@ import { BrandIcon } from "../ui/brands";
 import { SendEmailModal } from "./SendEmailModal";
 import { RelationshipGraph } from "../pages/assets/Graph";
 import { isLive, liveSaveAssets } from "../live/writes";
+import * as liveApi from "../live/api";
 
 export interface AssetDrawerProps { assetId: string | null; onClose: () => void }
 
@@ -139,6 +140,8 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
           {isDev && <EdrPill installed={!!a.edrInstalled} product={a.edrProduct} />}
           {isDev && a.hostType && <span className="tag"><HostType value={a.hostType} /></span>}
           {a.tags.includes("crown-jewel") && <span className="badge tone-crit"><Icon name="star" size={12} />Crown jewel</span>}
+          {a.endOfLife && <span className="badge tone-high" title="A scanner reports software on this asset past its security end of life">End of life</span>}
+          {a.inInventory === false && <span className="badge tone-med" title="Found by a scan; no inventory upload lists it">Not in inventory</span>}
           {sameIp.length > 0 && <button className="badge outline as-badge-btn" onClick={() => setTab("rel")} title="Other assets report this IP. They are kept separate."><Icon name="link" size={12} />Shared IP, not merged</button>}
         </span>}
         actions={<><button className="btn sm" onClick={() => setEmailOpen(true)} title="Email the owner about this asset"><Icon name="mail" size={14} />Send email</button><Menu items={[
@@ -278,6 +281,8 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
                 </div>
               </section>
             )}
+
+            {isDev && <InventorySection a={a} />}
 
             <div>
               <div className="section-label" style={{ marginBottom: 8 }}>Properties</div>
@@ -428,5 +433,66 @@ function Mini({ label, value, tone, mono, onClick }: { label: string; value: Rea
       <div className={mono ? "mono" : "num"} style={{ fontSize: 20, fontWeight: 650, color: tone }}>{value}</div>
       <div className="muted small ellipsis">{label}</div>
     </div>
+  );
+}
+
+/**
+ * What the inventory file said about this asset: the 7 template fields, then every other column of
+ * the file under its own header, then which upload it came from. In live mode the asset is read
+ * again from the backend, because the asset list loads without the extra columns.
+ */
+function InventorySection({ a }: { a: Asset }) {
+  const [host, setHost] = useState<liveApi.LiveHost | null>(null);
+  const [state, setState] = useState<"idle" | "loading" | "error">("idle");
+  useEffect(() => {
+    if (!isLive()) return;
+    let off = false;
+    setState("loading");
+    liveApi.hosts.liveDetail(a.id).then((h) => { if (!off) { setHost(h); setState("idle"); } }).catch(() => { if (!off) setState("error"); });
+    return () => { off = true; };
+  }, [a.id]);
+  const attrs = host?.inventory_attributes ?? a.inventoryAttributes ?? {};
+  const source = host?.inventory_source ? { filename: host.inventory_source.filename, uploadedAt: host.inventory_source.uploaded_at } : a.inventorySource;
+  const inInventory = host?.in_inventory ?? a.inInventory;
+  const eol = host?.end_of_life ?? a.endOfLife;
+  const nodeName = (host?.custom_fields?.node_name as string | undefined) ?? a.nodeName;
+  const template: [string, ReactNode][] = [
+    ["IP", (host?.host_ip ?? a.ip) ? <span className="mono">{host?.host_ip ?? a.ip}</span> : undefined],
+    ["Domain name", host?.host_fqdn ?? a.hostname],
+    ["Node type", host?.node_type ?? a.nodeType],
+    ["Node name", nodeName],
+    ["OEM", host?.oem ?? a.oem],
+    ["MSP", host?.support_org ?? a.supportOrg],
+    ["OS / software version", host?.software_version ?? a.osVersion],
+  ];
+  const extra = Object.entries(attrs);
+  if (!isLive() && !extra.length && !source) return null;
+  const blank = <span className="faint">Not given</span>;
+  return (
+    <section className="as-sect" aria-label="Inventory">
+      <div className="as-sect-head">
+        <Icon name="file" size={16} /><span className="strong grow">Inventory</span>
+        {eol && <span className="badge tone-high" title="A scanner reports software on this asset past its security end of life">End of life</span>}
+        {inInventory === false && <span className="badge tone-med">Not in inventory</span>}
+        {inInventory === true && <span className="badge outline">In inventory</span>}
+      </div>
+      {state === "loading" && !host && <div className="muted small">Reading the inventory record…</div>}
+      {state === "error" && <div className="muted small">The inventory record could not be read just now.</div>}
+      <dl className="kv">
+        {template.map(([k, v]) => (<Fragment key={k}><dt className="small">{k}</dt><dd>{v === undefined || v === null || v === "" ? blank : v}</dd></Fragment>))}
+      </dl>
+      {extra.length > 0 && (
+        <>
+          <div className="section-label" style={{ margin: "10px 0 6px" }}>Other columns of the file ({extra.length})</div>
+          <dl className="kv">
+            {extra.map(([k, v]) => (<Fragment key={k}><dt className="small" title={k}>{k}</dt><dd style={{ overflowWrap: "anywhere" }}>{v === "" ? blank : String(v)}</dd></Fragment>))}
+          </dl>
+        </>
+      )}
+      <div className="muted small">
+        {source ? <>From <span className="strong">{source.filename}</span>{source.uploadedAt ? <>, uploaded {fmtDate(source.uploadedAt)} ({ago(source.uploadedAt)})</> : null}.</>
+          : inInventory === false ? "No inventory upload lists this asset; a scan found it." : "No inventory upload is linked to this asset."}
+      </div>
+    </section>
   );
 }

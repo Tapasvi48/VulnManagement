@@ -35,6 +35,14 @@ export interface ImportJob {
   interrupted?: boolean;
   /** The backend can continue / re-apply it (POST .../resume). */
   resumable?: boolean;
+  /** Bytes sent so far and when the upload started (speed and time left). */
+  sentBytes?: number; uploadStartMs?: number;
+  /** How long the upload took (shown on the done "Uploading" step). */
+  uploadSec?: number;
+  /** The file is being sent before its kind and mapping are chosen (the staged upload). */
+  staging?: boolean;
+  /** Seconds each backend stage took (progress.stage_seconds). */
+  stageSeconds?: Record<string, number>;
 }
 export const importJobsSlice = createSlice<ImportJob[]>("live.importJobs", () => [], { persist: false, live: "shared" });
 
@@ -65,9 +73,21 @@ export function stageIndex(job: ImportJob): number {
   const i = list.findIndex((s) => s.key === st);
   return i < 0 ? 1 : i;
 }
+/** The backend's own timing keys behind each step of the checklist. */
+const STAGE_TIMERS: Record<string, string[]> = {
+  parsing: ["parse", "setup"], inserting: ["insert+normalize", "host_matching", "host_scan_records"], grouping: ["grouping", "analyze"],
+  lifecycle: ["lifecycle"], scoring: ["scoring"], reading: ["reading"], matching: ["matching"], regrouping: ["regrouping"],
+};
+/** Seconds a finished step took, as the backend measured it (null when it did not say). */
+export function stageDuration(job: ImportJob, key: string): number | null {
+  const s = job.stageSeconds;
+  if (!s) return null;
+  const parts = (STAGE_TIMERS[key] ?? [key]).map((k) => s[k]).filter((v): v is number => typeof v === "number");
+  return parts.length ? parts.reduce((a, b) => a + b, 0) : null;
+}
 /** What the job is doing now, in words. */
 export function stageLabel(job: ImportJob): string {
-  if (job.phase === "uploading") return "Uploading";
+  if (job.phase === "uploading") return job.staging ? "Uploading the file" : "Uploading";
   if (job.phase === "done") return "Done";
   if (job.phase === "failed") return job.interrupted ? "Interrupted" : "Failed";
   if (job.stage === "queued") return "Waiting for another import of this line of business";
@@ -96,6 +116,53 @@ export function fmtElapsed(sec: number): string {
   return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
 }
 export const isRunning = (j: ImportJob) => j.phase === "uploading" || j.phase === "processing";
+
+/** Upload speed (bytes/s) and seconds left, from the bytes sent so far; null until measurable. */
+export function uploadRate(job: ImportJob, now = Date.now()): { bps: number; left: number } | null {
+  if (job.phase !== "uploading" || !job.uploadStartMs || !job.sentBytes || !job.size) return null;
+  const sec = (now - job.uploadStartMs) / 1000;
+  if (sec < 0.4) return null;
+  const bps = job.sentBytes / sec;
+  return bps > 0 ? { bps, left: Math.max(0, (job.size - job.sentBytes) / bps) } : null;
+}
+export const fmtBytes = (n: number) => (n >= 1 << 30 ? `${(n / (1 << 30)).toFixed(2)} GB` : n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+export function fmtLeft(sec: number): string {
+  if (sec < 1) return "less than a second left";
+  if (sec < 60) return `${Math.ceil(sec)} s left`;
+  return `${Math.floor(sec / 60)} min ${Math.ceil(sec % 60)} s left`;
+}
+/** "12.4 of 20.1 MB · 4.2 MB/s · 3 s left" while bytes are sent. */
+export function uploadLine(job: ImportJob, now = Date.now()): string {
+  if (job.phase !== "uploading" || !job.size) return "";
+  const sent = job.sentBytes ?? (job.size * job.uploadPct) / 100;
+  const mb = (n: number) => (n / (1 << 20)).toFixed(1);
+  const head = job.size >= 1 << 20 ? `${mb(sent)} of ${mb(job.size)} MB` : `${fmtBytes(sent)} of ${fmtBytes(job.size)}`;
+  const rate = uploadRate(job, now);
+  return rate ? `${head} · ${fmtBytes(rate.bps)}/s · ${fmtLeft(rate.left)}` : head;
+}
+
+/**
+ * Send a file once, as soon as it is chosen: the backend stores it (POST /api/imports/uploads,
+ * raw body) and answers with its preview. The mapping and the import then refer to it by id -
+ * the file is never sent a second time. While the bytes go, a job shows in the top bar's pill.
+ */
+export async function stageFile(file: File, lobId: string, kind: "auto" | ImportKind, o: { sheet?: string | null; headerRow?: number | null } = {},
+  signal?: AbortSignal, onProgress?: (job: ImportJob) => void): Promise<{ staged: api.StagedUpload; uploadSec: number }> {
+  const key = `stage-${Date.now()}-${++seq}`;
+  const startMs = Date.now();
+  add({ key, kind: kind === "auto" ? (/\.(nessus|xml)$/i.test(file.name) ? "scan" : "inventory") : kind, lobId, filename: file.name, size: file.size,
+    phase: "uploading", uploadPct: 0, sentBytes: 0, uploadStartMs: startMs, startedAt: new Date(startMs).toISOString(), staging: true });
+  try {
+    const staged = await api.imports.stage(file, { kind, sheet: o.sheet, headerRow: o.headerRow }, (sent, total) => {
+      patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100, sentBytes: total ? sent : file.size });
+      const j = get(key);
+      if (j && onProgress) onProgress(j);
+    }, signal);
+    return { staged, uploadSec: (Date.now() - startMs) / 1000 };
+  } finally {
+    importJobsSlice.set((l) => l.filter((j) => j.key !== key));
+  }
+}
 
 const SCAN_ACTIVE = /^(pending|queued|parsing|normalizing|deduping)$/;
 const INV_ACTIVE = /^(queued|matching)$/;
@@ -193,17 +260,21 @@ function fromScan(s: api.LiveScanImport): Partial<ImportJob> {
     id: s.id, status: s.status, stage: p.stage ?? s.status, percent: p.percent ?? undefined, rows: p.rows ?? undefined, rowsTotal: p.rows_total ?? null,
     findings: p.findings ?? s.finding_count, skipped: p.skipped_rows ?? null, scored: p.scored, toScore: p.to_score,
     unique: s.groups_total, prioritized: s.groups_prioritized, hosts: s.host_count ?? null, note: s.status === "complete" ? s.error_message ?? undefined : undefined,
+    stageSeconds: p.stage_seconds ?? undefined,
   };
 }
 
 /** Upload a scan file for a LOB and follow it to the end. Resolves once the upload is accepted (or refused). */
-export async function startScanImport(file: File, lobId: string, opts: api.ImportOptions = {}): Promise<ImportJob> {
+export async function startScanImport(file: File, lobId: string, opts: api.ImportOptions = {}, uploaded?: { uploadSec: number; startedAt: string }): Promise<ImportJob> {
   const key = `scan-${Date.now()}-${++seq}`;
-  const job: ImportJob = { key, kind: "scan", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: 0, startedAt: new Date().toISOString() };
+  const staged = !!opts.uploadId;
+  const job: ImportJob = { key, kind: "scan", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: staged ? 100 : 0,
+    sentBytes: staged ? file.size : 0, uploadStartMs: Date.now(), uploadSec: uploaded?.uploadSec, startedAt: uploaded?.startedAt ?? new Date().toISOString() };
   add(job);
-  rememberUpload(job);
+  if (!staged) rememberUpload(job);
   try {
-    const s = await api.scans.uploadWithProgress(file, lobId, opts, (sent, total) => patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100 }));
+    const s = await api.scans.uploadWithProgress(file, lobId, opts, (sent, total) => patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100, sentBytes: total ? sent : file.size }));
+    if (!staged) patch(key, { uploadSec: (Date.now() - (get(key)?.uploadStartMs ?? Date.now())) / 1000 });
     forgetUpload(key);
     patch(key, { ...fromScan(s), phase: "processing", uploadPct: 100 });
     watch(s.id);
@@ -308,17 +379,21 @@ function fromInventory(r: api.InventoryImportRecord): Partial<ImportJob> {
   return {
     id: r.id, status: r.status, stage: p.stage ?? r.status, percent: p.percent ?? undefined, rows: p.rows ?? undefined,
     rowsTotal: p.rows_total ?? r.row_count ?? null, scored: p.scored, toScore: p.to_score, matched: r.matched_count, unmatched: r.unmatched_count,
+    stageSeconds: p.stage_seconds ?? undefined,
   };
 }
 
 /** Upload an inventory for a LOB with its column mapping and follow the match to the end. */
-export async function startInventoryImport(file: File, lobId: string, opts: api.ImportOptions = {}): Promise<ImportJob> {
+export async function startInventoryImport(file: File, lobId: string, opts: api.ImportOptions = {}, uploaded?: { uploadSec: number; startedAt: string }): Promise<ImportJob> {
   const key = `inv-${Date.now()}-${++seq}`;
-  const job: ImportJob = { key, kind: "inventory", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: 0, startedAt: new Date().toISOString() };
+  const staged = !!opts.uploadId;
+  const job: ImportJob = { key, kind: "inventory", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: staged ? 100 : 0,
+    sentBytes: staged ? file.size : 0, uploadStartMs: Date.now(), uploadSec: uploaded?.uploadSec, startedAt: uploaded?.startedAt ?? new Date().toISOString() };
   add(job);
-  rememberUpload(job);
+  if (!staged) rememberUpload(job);
   try {
-    const r = await api.inventory.upload(lobId, file, opts, (sent, total) => patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100 }));
+    const r = await api.inventory.upload(lobId, file, opts, (sent, total) => patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100, sentBytes: total ? sent : file.size }));
+    if (!staged) patch(key, { uploadSec: (Date.now() - (get(key)?.uploadStartMs ?? Date.now())) / 1000 });
     forgetUpload(key);
     patch(key, { ...fromInventory(r), phase: "processing", uploadPct: 100 });
     watch(r.id);

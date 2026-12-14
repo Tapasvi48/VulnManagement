@@ -112,6 +112,11 @@ def _fail_interrupted_jobs(db) -> None:
         if mark_interrupted(db):
             logger.warning("Marked interrupted scan imports as resumable")
 
+        # Staged uploads (POST /api/imports/uploads) nobody imported within a day.
+        from app.ingestion import staging
+
+        staging.cleanup()
+
         from app.prioritization import telecom_intel
 
         telecom_intel.ensure_seeded(db)

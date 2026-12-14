@@ -104,6 +104,19 @@ class Table:
     total_rows: int | None = None   # data rows when known up front (Excel), else None
     notes: list[str] = field(default_factory=list)
     _close: Callable[[], None] | None = None
+    # Works out the number of data rows on demand (an Excel sheet without a dimension tag
+    # needs its XML scanned; a CSV its bytes).
+    _count: Callable[[], int | None] | None = None
+
+    def count_rows(self) -> int | None:
+        """Data rows (blank ones included for Excel), worked out once on demand."""
+        if self.total_rows is None and self._count is not None:
+            try:
+                self.total_rows = self._count()
+            except Exception:  # noqa: BLE001 - a hint only
+                self.total_rows = None
+            self._count = None
+        return self.total_rows
 
     def close(self) -> None:
         if self._close is not None:
@@ -216,7 +229,101 @@ def open_csv(stream_factory: Callable[[], io.BufferedIOBase], *, header_row: int
 def open_xlsx(source, *, sheet: str | None = None, header_row: int | None = None,
               known: Callable[[str], bool] | None = None) -> Table:
     """A table from one sheet of a workbook (a path or a binary stream). Without `sheet`, the
-    sheet whose header names the most known columns, else the first sheet with a header."""
+    sheet whose header names the most known columns, else the first sheet with a header.
+
+    Read with the streaming reader (app/ingestion/xlsx_fast.py); a workbook it cannot handle
+    is read with openpyxl instead."""
+    from app.ingestion.xlsx_fast import FastWorkbook, XlsxFormatError
+
+    try:
+        wb = FastWorkbook(source)
+    except zipfile.BadZipFile as exc:
+        raise TabularError("This is not a valid .xlsx workbook. If it is an old .xls or a CSV with an .xlsx name, "
+                           "save it as .xlsx or CSV and upload that.") from exc
+    except XlsxFormatError:
+        wb = None
+    if wb is not None:
+        try:
+            return _open_fast(wb, sheet=sheet, header_row=header_row, known=known)
+        except TabularError:
+            wb.close()
+            raise
+        except Exception:  # noqa: BLE001 - an unusual workbook: openpyxl reads it
+            wb.close()
+            if hasattr(source, "seek"):
+                source.seek(0)
+    return _open_openpyxl(source, sheet=sheet, header_row=header_row, known=known)
+
+
+def _choose_sheet(candidates, first_rows, *, sheet, header_row, known):
+    """(score, sheet, header index, first rows) of the best sheet, or None."""
+    chosen = None
+    for ws in candidates:
+        first = first_rows(ws)
+        if not first:
+            continue
+        if header_row:
+            index = header_row - 1 if header_row - 1 < len(first) else None
+        else:
+            index = pick_header_row(first, known)
+            if index is None:
+                index = next((i for i, r in enumerate(first) if any(c for c in r)), None)
+        if index is None:
+            continue
+        # The sheet whose header names the most known columns, then the widest table (a
+        # workbook may open on a summary or cover sheet).
+        score = (sum(1 for c in first[index] if c and known(c)) if known else 0) * 1000 + sum(1 for c in first[index] if c)
+        if chosen is None or score > chosen[0]:
+            chosen = (score, ws, index, first)
+        if sheet:
+            break
+    return chosen
+
+
+def _no_header(names, sheet, header_row):
+    where = f"sheet '{sheet}'" if sheet else "any sheet"
+    if header_row:
+        return TabularError(f"Row {header_row} of {where} is empty or past the end; pick the row that holds the column names.")
+    return TabularError(f"No header row found in {where} of the workbook (sheets: {', '.join(names)}): "
+                        "the first 30 rows are empty.")
+
+
+def _open_fast(wb, *, sheet, header_row, known) -> Table:
+    names = list(wb.sheetnames)
+    if sheet:
+        if sheet not in names:
+            raise TabularError(f"Sheet '{sheet}' is not in the workbook. Sheets: {', '.join(names)}.")
+        candidates = [sheet]
+    else:
+        candidates = names
+
+    def first_rows(name):
+        rows = [cells for _n, cells in wb.rows(name, max_row=HEADER_SCAN_ROWS)]
+        while rows and not any(rows[-1]):
+            rows.pop()
+        return rows
+
+    chosen = _choose_sheet(candidates, first_rows, sheet=sheet, header_row=header_row, known=known)
+    if chosen is None:
+        raise _no_header(names, sheet, header_row)
+    _, name, index, first = chosen
+    columns = clean_headers(first[index])
+    if not columns:
+        raise TabularError(f"Row {index + 1} of sheet '{name}' is empty; pick the row that holds the column names.")
+    dim = wb.dimension_rows(name)
+
+    def rows() -> Iterator[tuple[int, list[str]]]:
+        yield from wb.rows(name, min_row=index + 2)
+
+    def count() -> int | None:
+        last = dim if dim is not None else wb.row_count(name)
+        return max(0, last - (index + 1))
+
+    return Table(format="xlsx", columns=columns, header_row=index + 1, rows=rows(), sheets=names, sheet=name,
+                 total_rows=max(0, dim - (index + 1)) if dim is not None else None, _close=wb.close, _count=count)
+
+
+def _open_openpyxl(source, *, sheet, header_row, known) -> Table:
     from openpyxl import load_workbook
 
     try:
@@ -235,58 +342,59 @@ def open_xlsx(source, *, sheet: str | None = None, header_row: int | None = None
     else:
         candidates = list(wb.worksheets)
 
-    chosen = None  # (score, sheet, index, first rows)
-    for ws in candidates:
-        first = [[_cell(c) for c in row] for row in ws.iter_rows(values_only=True, max_row=HEADER_SCAN_ROWS)]
-        if not first:
-            continue
-        if header_row:
-            index = header_row - 1 if header_row - 1 < len(first) else None
-        else:
-            index = pick_header_row(first, known)
-            if index is None:
-                index = next((i for i, r in enumerate(first) if any(c for c in r)), None)
-        if index is None:
-            continue
-        # The sheet whose header names the most known columns, then the widest table (a
-        # workbook may open on a summary or cover sheet).
-        score = (sum(1 for c in first[index] if c and known(c)) if known else 0) * 1000 + sum(1 for c in first[index] if c)
-        if chosen is None or score > chosen[0]:
-            chosen = (score, ws, index, first)
-        if sheet:
-            break
+    chosen = _choose_sheet(
+        candidates,
+        lambda ws: [[_cell(c) for c in row] for row in ws.iter_rows(values_only=True, max_row=HEADER_SCAN_ROWS)],
+        sheet=sheet, header_row=header_row, known=known)
     if chosen is None:
         wb.close()
-        where = f"sheet '{sheet}'" if sheet else "any sheet"
-        if header_row:
-            raise TabularError(f"Row {header_row} of {where} is empty or past the end; pick the row that holds the column names.")
-        raise TabularError(f"No header row found in {where} of the workbook (sheets: {', '.join(names)}): "
-                           "the first 30 rows are empty.")
+        raise _no_header(names, sheet, header_row)
     _, ws, index, first = chosen
     columns = clean_headers(first[index])
     if not columns:
         wb.close()
         raise TabularError(f"Row {index + 1} of sheet '{ws.title}' is empty; pick the row that holds the column names.")
-    total = None
-    try:
-        if ws.max_row:
-            total = max(0, int(ws.max_row) - (index + 1))
-    except Exception:  # noqa: BLE001 - the dimension tag is optional
-        total = None
+
+    def count() -> int | None:
+        # Asking openpyxl for max_row reads the whole sheet when it has no dimension tag, so
+        # only when someone needs the total.
+        try:
+            return max(0, int(ws.max_row) - (index + 1)) if ws.max_row else None
+        except Exception:  # noqa: BLE001 - the dimension tag is optional
+            return None
 
     def rows() -> Iterator[tuple[int, list[str]]]:
         for number, row in enumerate(ws.iter_rows(values_only=True, min_row=index + 2), start=index + 2):
             yield number, [_cell(c) for c in row]
 
     return Table(format="xlsx", columns=columns, header_row=index + 1, rows=rows(), sheets=names, sheet=ws.title,
-                 total_rows=total, _close=wb.close)
+                 total_rows=None, _close=wb.close, _count=count)
 
 
 def open_table(path: str | None = None, *, content: bytes | None = None, fmt: str, sheet: str | None = None,
                header_row: int | None = None, known: Callable[[str], bool] | None = None) -> Table:
     if fmt == "csv":
         factory = (lambda: open(path, "rb")) if path else (lambda: io.BytesIO(content or b""))
-        return open_csv(factory, header_row=header_row, known=known)
+        table = open_csv(factory, header_row=header_row, known=known)
+        if path:
+            lines_of = path
+
+            def count() -> int | None:
+                import os
+
+                lines = count_csv_rows(lines_of)
+                if lines is None:
+                    return None
+                size = os.path.getsize(lines_of)
+                if size:
+                    with open(lines_of, "rb") as fh:
+                        fh.seek(size - 1)
+                        if fh.read(1) not in (b"\n", b"\r"):
+                            lines += 1  # the last row has no line break after it
+                return max(0, lines - table.header_row)
+
+            table._count = count
+        return table
     if fmt == "xlsx":
         return open_xlsx(path if path else io.BytesIO(content or b""), sheet=sheet, header_row=header_row, known=known)
     if fmt == "xls":
@@ -307,7 +415,7 @@ def preview(table: Table, limit: int = 5, count_all: bool = True, max_count: int
             sample.append([(cells[i] if i < len(cells) else "") for i in range(width)])
         elif not count_all or count >= max_count:
             break
-    total = count if count_all and count < max_count else table.total_rows
+    total = count if count_all and count < max_count else table.count_rows()
     return {"format": table.format, "sheets": table.sheets, "sheet": table.sheet, "header_row": table.header_row,
             "columns": table.columns, "rows": sample, "total_rows": total, "encoding": table.encoding,
             "delimiter": table.delimiter, "notes": table.notes}

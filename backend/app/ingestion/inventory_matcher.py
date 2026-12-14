@@ -16,7 +16,6 @@ from datetime import datetime, timezone
 from sqlalchemy.orm import Session
 
 from app.grouping.pipeline import regroup_lob
-from app.ingestion.inventory_parser import parse_inventory
 from app.models.host_asset import HostAsset
 from app.models.inventory_import import InventoryImport, InventoryRecord
 from app.models.line_of_business import LineOfBusiness
@@ -214,13 +213,15 @@ def _host_names(host: HostAsset) -> set[str]:
 class _TemplateIndex:
     """This LOB's assets (and unassigned ones) by name, by FQDN and by IP."""
 
-    def __init__(self, db: Session, lob_name: str):
+    def __init__(self, db: Session, lob_name: str, hosts: list | None = None):
         from sqlalchemy import or_
 
         self.by_name: dict[str, list[HostAsset]] = {}
         self.by_fqdn: dict[str, list[HostAsset]] = {}
         self.by_ip: dict[str, list[HostAsset]] = {}
-        for host in db.query(HostAsset).filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None))).all():
+        if hosts is None:
+            hosts = db.query(HostAsset).filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None))).all()
+        for host in hosts:
             self.add(host)
 
     def add(self, host: HostAsset) -> None:
@@ -347,49 +348,191 @@ def _write_records(db: Session, records: list[dict]) -> None:
         db.execute(insert(InventoryRecord), records[start:start + 2000])
 
 
-def _match_template(db: Session, inv: InventoryImport, rows: list[dict], fields: dict[str, str], lob_name: str,
-                    on_rows: Callable[[int], None] | None = None) -> tuple[int, int, int]:
-    """Matches every row with the field-first mapping. Only the mapped columns are read.
-    `on_rows(n)` is called every 500 rows (the job's progress)."""
-    index = _TemplateIndex(db, lob_name)
+class _Light:
+    """An asset as the bulk inventory match needs it: plain attributes instead of an ORM
+    object (80,000 ORM objects, their identity map and one INSERT / UPDATE each were most of
+    the time an 80k-row inventory took). The matching helpers above read the same names."""
+
+    __slots__ = ("id", "host_key", "host_ip", "host_fqdn", "netbios_name", "identifiers", "custom_fields",
+                 "scan_count", "last_scanned_at", "node_type", "owner", "lob", "criticality", "internet_exposed",
+                 "edr_installed", "oem", "support_org", "software_version", "inventory_attributes",
+                 "inventory_import_id", "new", "touched", "orig", "orig_facts")
+
+    WRITTEN = ("host_ip", "host_fqdn", "netbios_name", "node_type", "lob", "oem", "support_org", "software_version",
+               "custom_fields", "inventory_attributes", "inventory_import_id")
+
+    def __init__(self, **values):
+        for name in self.__slots__:
+            setattr(self, name, values.get(name))
+        self.new = bool(values.get("new"))
+        self.touched = False
+        self.custom_fields = dict(self.custom_fields or {})
+        self.identifiers = self.identifiers or {}
+        self.inventory_attributes = dict(self.inventory_attributes or {})
+        self.orig = None if self.new else self.snapshot()
+        self.orig_facts = None if self.new else self.facts()
+
+    def snapshot(self) -> tuple:
+        return tuple(repr(getattr(self, n)) for n in self.WRITTEN)
+
+    def facts(self) -> tuple:
+        """What grouping and scoring read (see _host_facts)."""
+        return (self.node_type, self.owner, self.lob, self.criticality, self.internet_exposed, self.edr_installed,
+                self.custom_fields)
+
+
+def _load_light_hosts(db: Session, lob_name: str) -> list[_Light]:
+    from sqlalchemy import or_
+
+    cols = (HostAsset.id, HostAsset.host_key, HostAsset.host_ip, HostAsset.host_fqdn, HostAsset.netbios_name,
+            HostAsset.identifiers, HostAsset.custom_fields, HostAsset.scan_count, HostAsset.last_scanned_at,
+            HostAsset.node_type, HostAsset.owner, HostAsset.lob, HostAsset.criticality, HostAsset.internet_exposed,
+            HostAsset.edr_installed, HostAsset.oem, HostAsset.support_org, HostAsset.software_version,
+            HostAsset.inventory_attributes, HostAsset.inventory_import_id)
+    names = [c.key for c in cols]
+    return [_Light(**dict(zip(names, row)))
+            for row in db.query(*cols).filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None)))]
+
+
+def _copy_rows(db: Session, table: str, columns: tuple, types: tuple, rows) -> None:
+    conn = db.connection().connection.driver_connection
+    with conn.cursor() as cur:
+        with cur.copy(f"COPY {table} ({', '.join(columns)}) FROM STDIN") as copy:
+            copy.set_types(list(types))
+            for row in rows:
+                copy.write_row(row)
+
+
+_HOST_INSERT = ("id", "host_key", "host_ip", "host_fqdn", "netbios_name", "node_type", "lob", "oem", "support_org",
+                "software_version", "custom_fields", "identifiers", "scan_count", "inventory_attributes",
+                "inventory_import_id")
+_HOST_INSERT_TYPES = ("uuid", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar",
+                      "varchar", "jsonb", "jsonb", "int4", "jsonb", "uuid")
+_HOST_UPDATE = ("id", "host_ip", "host_fqdn", "netbios_name", "node_type", "lob", "oem", "support_org",
+                "software_version", "custom_fields", "inventory_attributes", "inventory_import_id")
+_HOST_UPDATE_TYPES = ("uuid", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar",
+                      "jsonb", "jsonb", "uuid")
+
+
+def _write_light_hosts(db: Session, hosts: list[_Light]) -> tuple[int, int]:
+    """New assets with COPY; changed ones with one UPDATE ... FROM a COPY-filled temp table."""
+    from psycopg.types.json import Jsonb
+    from sqlalchemy import text
+
+    new = [h for h in hosts if h.new]
+    changed = [h for h in hosts if not h.new and h.touched and h.snapshot() != h.orig]
+    if new:
+        _copy_rows(db, "host_asset", _HOST_INSERT, _HOST_INSERT_TYPES, (
+            (h.id, h.host_key, h.host_ip, h.host_fqdn, h.netbios_name, h.node_type, h.lob, h.oem, h.support_org,
+             h.software_version, Jsonb(h.custom_fields or {}), Jsonb(h.identifiers or {}), 0,
+             Jsonb(h.inventory_attributes or {}), h.inventory_import_id) for h in new))
+    if changed:
+        db.execute(text(
+            "CREATE TEMP TABLE _inv_host_update (id uuid PRIMARY KEY, host_ip varchar, host_fqdn varchar, "
+            "netbios_name varchar, node_type varchar, lob varchar, oem varchar, support_org varchar, "
+            "software_version varchar, custom_fields jsonb, inventory_attributes jsonb, inventory_import_id uuid) "
+            "ON COMMIT DROP"))
+        _copy_rows(db, "_inv_host_update", _HOST_UPDATE, _HOST_UPDATE_TYPES, (
+            (h.id, h.host_ip, h.host_fqdn, h.netbios_name, h.node_type, h.lob, h.oem, h.support_org,
+             h.software_version, Jsonb(h.custom_fields or {}), Jsonb(h.inventory_attributes or {}),
+             h.inventory_import_id) for h in changed))
+        db.execute(text(
+            "UPDATE host_asset h SET host_ip = u.host_ip, host_fqdn = u.host_fqdn, netbios_name = u.netbios_name, "
+            "node_type = u.node_type, lob = u.lob, oem = u.oem, support_org = u.support_org, "
+            "software_version = u.software_version, custom_fields = u.custom_fields, "
+            "inventory_attributes = u.inventory_attributes, inventory_import_id = u.inventory_import_id "
+            "FROM _inv_host_update u WHERE h.id = u.id"))
+    from app import cache
+
+    cache.mark_dirty(db, "data")  # COPY bypasses the ORM's write tracking
+    return len(new), len(changed)
+
+
+def _write_records(db: Session, records: list[tuple]) -> None:
+    """The run's inventory_record rows with COPY (after the hosts they point at are written)."""
+    from psycopg.types.json import Jsonb
+
+    _copy_rows(db, "inventory_record",
+               ("id", "inventory_import_id", "host_identifier", "matched_host_asset_id", "row", "mapped_fields"),
+               ("uuid", "uuid", "varchar", "uuid", "jsonb", "jsonb"),
+               ((rid, iid, ident[:512] if ident else None, hid, Jsonb(row), Jsonb(values))
+                for rid, iid, ident, hid, row, values in records))
+
+
+def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows, fields: dict[str, str],
+                    lob_name: str, on_rows: Callable[[int], None] | None = None) -> tuple[int, int, int, set]:
+    """Matches every row with the field-first mapping and writes the result in bulk.
+
+    `rows` yields (row number, cells) in `columns` order. The seven template fields go where
+    they always did (node type, OEM, MSP, OS / software version on the asset; node name,
+    domain name and IP identify it); every other column is kept on the asset as an inventory
+    attribute under its own header. Returns (matched, unmatched, ambiguous, the ids of
+    scanned assets whose grouping / scoring facts changed). `on_rows(n)` every 5,000 rows."""
+    hosts = _load_light_hosts(db, lob_name)
+    index = _TemplateIndex(db, lob_name, hosts)
     keys = _HostKeys(db, lob_name)
+    position = {c: i for i, c in enumerate(columns)}
+    wanted = [(key, position[col]) for key, col in fields.items() if col and col in position]
+    mapped_cols = {col for col in fields.values() if col}
+    extra = [(col, i) for i, col in enumerate(columns) if col not in mapped_cols]
     matched = unmatched = ambiguous = 0
-    records: list[dict] = []
+    records: list[tuple] = []
+    created: list[_Light] = []
+    inv_id = inv.id
 
-    def record(identifier, host_id, values):
-        records.append({"id": uuid.uuid4(), "inventory_import_id": inv.id, "host_identifier": identifier,
-                        "matched_host_asset_id": host_id, "row": values, "mapped_fields": values})
-
-    for n, row in enumerate(rows, 1):
-        if on_rows is not None and n % 500 == 0:
+    n = 0
+    for _number, cells in rows:
+        width = len(cells)
+        if not any(cells):
+            continue
+        n += 1
+        if on_rows is not None and n % 5000 == 0:
             on_rows(n)
-        values = {key: str(row.get(column, "") or "").strip() for key, column in fields.items() if column}
+        values = {key: (cells[i].strip() if i < width and cells[i] else "") for key, i in wanted}
         node_name, domain, ip = values.get("node_name", ""), values.get("domain_name", ""), values.get("ip", "")
         identifier = node_name or domain or ip
         if not identifier:
             unmatched += 1
-            record(None, None, values)
+            records.append((uuid.uuid4(), inv_id, None, None, values, values))
             continue
-        hosts, unclear = match_template_row(index, node_name, domain, ip)
+        found, unclear = match_template_row(index, node_name, domain, ip)
         if unclear:
             ambiguous += 1
             unmatched += 1
-            record(identifier, None, values)
+            records.append((uuid.uuid4(), inv_id, identifier, None, values, values))
             continue
-        if not hosts:
-            host = _new_template_host(db, node_name, domain, ip, lob_name, keys)
-            hosts = [host]
-        host = hosts[0]
+        if found:
+            host = found[0]
+        else:
+            primary = (node_name or domain or ip).strip()
+            host = _Light(id=uuid.uuid4(), host_key=keys.new(f"{lob_name.lower()}|{primary.lower()}"), lob=lob_name,
+                          identifiers={}, custom_fields={}, scan_count=0, new=True)
+            created.append(host)
         if (host.scan_count or 0) > 0 or host.last_scanned_at:
             matched += 1
         else:
             unmatched += 1
         _fill_identity(host, node_name, domain, ip)
         apply_template_fields(host, values, lob_name)
+        attrs = {col: cells[i].strip() for col, i in extra if i < width and cells[i] and cells[i].strip()}
+        if host.inventory_import_id != inv_id or not host.touched:
+            # The first row of this inventory for the asset replaces what an earlier
+            # inventory left; a second row for the same asset adds to it.
+            host.inventory_attributes = attrs
+        else:
+            host.inventory_attributes = {**host.inventory_attributes, **attrs}
+        host.inventory_import_id = inv_id
+        host.touched = True
         index.add(host)
-        record(identifier, host.id, values)
+        records.append((uuid.uuid4(), inv_id, identifier, host.id, values, values))
+    if on_rows is not None:
+        on_rows(n)
+
+    changed = {h.id for h in hosts if h.touched and ((h.scan_count or 0) > 0 or h.last_scanned_at)
+               and h.orig_facts is not None and h.facts() != h.orig_facts}
+    _write_light_hosts(db, hosts + created)
     _write_records(db, records)
-    return matched, unmatched, ambiguous
+    return matched, unmatched, ambiguous, changed
 
 
 # What a host change must touch: its groups (node type, owner, LOB and the template fields
@@ -583,66 +726,83 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     progress.update("reading")
     db.commit()
 
-    rows = _take_parsed(inv.id, mapping.get("sheet"), mapping.get("header_row"))
-    if rows is None:
-        with open(inv.storage_path, "rb") as fh:
-            contents = fh.read()
-        _columns, rows = parse_inventory(contents, inv.file_format, sheet=mapping.get("sheet") or None,
-                                         header_row=mapping.get("header_row") or None)
-    total = len(rows)
-    # A re-run (apply-mapping again, resume) starts from a clean slate of its own records.
-    db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
-    progress.update("matching", 0, total, rows_total=total)
-    db.commit()
+    from app.ingestion.inventory_parser import is_inventory_header
+    from app.ingestion.tabular import open_table
 
-    before = _host_facts(db, lob_name)
-    on_rows = lambda n: progress.publish("matching", n, total)  # noqa: E731
-    matched = unmatched = ambiguous = 0
-    if template_fields is not None:
-        matched, unmatched, ambiguous = _match_template(db, inv, rows, template_fields, lob_name, on_rows)
-    else:
-        host_index = _build_host_index(db, host_attr, lob_name) if rows else {}
-        keys = _HostKeys(db, lob_name)
-        records: list[dict] = []
-        for n, row in enumerate(rows, 1):
-            if n % 500 == 0:
-                on_rows(n)
-            identifier = (row.get(host_id_column) or "").strip()
-            mapped = {
-                field_key: row.get(column, "")
-                for field_key, column in field_map.items()
-                if column
-            }
-            candidates = host_index.get(identifier.lower(), []) if identifier else []
-            hosts = _disambiguate(candidates, row, host_attr)
-            if candidates and not hosts:
-                # Shared IP and nothing else on the row to tell the assets apart: classify
-                # none of them rather than stamp one machine's node type onto another.
-                ambiguous += 1
-                unmatched += 1
-                records.append({"id": uuid.uuid4(), "inventory_import_id": inv.id,
-                                "host_identifier": identifier or None, "matched_host_asset_id": None,
-                                "row": row, "mapped_fields": mapped})
-                continue
-            # "Matched" = a scanned host has this identifier. The rest are not in any scan
-            # yet: they still become assets, so the inventory is complete in Assets.
-            scanned = [h for h in hosts if (h.scan_count or 0) > 0 or h.last_scanned_at]
-            if scanned:
-                matched += 1
-            else:
-                unmatched += 1
-            if not hosts and identifier:
-                host = _new_inventory_host(db, host_attr, identifier, lob_name, keys)
-                host_index.setdefault(identifier.lower(), []).append(host)
-                hosts = [host]
+    # Streamed from the stored file (the upload request no longer parses it): the rows are
+    # read once, here, as lists of cells.
+    table = open_table(inv.storage_path, fmt=inv.file_format, sheet=mapping.get("sheet") or None,
+                       header_row=mapping.get("header_row") or None, known=is_inventory_header)
+    try:
+        total = table.count_rows() or inv.row_count or 0
+        # A re-run (apply-mapping again, resume) starts from a clean slate of its own records.
+        db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
+        progress.update("matching", 0, total, rows_total=total)
+        db.commit()
 
-            records.append({"id": uuid.uuid4(), "inventory_import_id": inv.id,
-                            "host_identifier": identifier or None,
-                            "matched_host_asset_id": hosts[0].id if hosts else None,
-                            "row": row, "mapped_fields": mapped})
-            for host in hosts:
-                _apply_fields(host, mapped, lob_name)
-        _write_records(db, records)
+        on_rows = lambda n: progress.publish("matching", n, max(total, n))  # noqa: E731
+        matched = unmatched = ambiguous = 0
+        counted = [0]
+
+        def counting(rows):
+            for item in rows:
+                if any(item[1]):
+                    counted[0] += 1
+                yield item
+
+        if template_fields is not None:
+            matched, unmatched, ambiguous, changed = _match_template(
+                db, inv, table.columns, counting(table.rows), template_fields, lob_name, on_rows)
+            before = after = None
+        else:
+            before = _host_facts(db, lob_name)
+            rows = [row for _number, row in table.records()]
+            counted[0] = len(rows)
+            mapped_columns = {c for c in field_map.values() if c} | {host_id_column}
+            host_index = _build_host_index(db, host_attr, lob_name) if rows else {}
+            keys = _HostKeys(db, lob_name)
+            records: list[tuple] = []
+            for n, row in enumerate(rows, 1):
+                if n % 500 == 0:
+                    on_rows(n)
+                identifier = (row.get(host_id_column) or "").strip()
+                mapped = {
+                    field_key: row.get(column, "")
+                    for field_key, column in field_map.items()
+                    if column
+                }
+                candidates = host_index.get(identifier.lower(), []) if identifier else []
+                hosts = _disambiguate(candidates, row, host_attr)
+                if candidates and not hosts:
+                    # Shared IP and nothing else on the row to tell the assets apart: classify
+                    # none of them rather than stamp one machine's node type onto another.
+                    ambiguous += 1
+                    unmatched += 1
+                    records.append((uuid.uuid4(), inv.id, identifier or None, None, row, mapped))
+                    continue
+                # "Matched" = a scanned host has this identifier. The rest are not in any scan
+                # yet: they still become assets, so the inventory is complete in Assets.
+                scanned = [h for h in hosts if (h.scan_count or 0) > 0 or h.last_scanned_at]
+                if scanned:
+                    matched += 1
+                else:
+                    unmatched += 1
+                if not hosts and identifier:
+                    host = _new_inventory_host(db, host_attr, identifier, lob_name, keys)
+                    host_index.setdefault(identifier.lower(), []).append(host)
+                    hosts = [host]
+
+                records.append((uuid.uuid4(), inv.id, identifier or None, hosts[0].id if hosts else None, row, mapped))
+                attrs = {k: str(v).strip() for k, v in row.items() if k not in mapped_columns and v and str(v).strip()}
+                for host in hosts:
+                    _apply_fields(host, mapped, lob_name)
+                    host.inventory_attributes = attrs
+                    host.inventory_import_id = inv.id
+            db.flush()
+            _write_records(db, records)
+        total = counted[0]
+    finally:
+        table.close()
 
     inv.row_count = total
     inv.matched_count = matched
@@ -662,7 +822,8 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
             "Map the host-name column as the identifier instead."
         )
     db.flush()
-    changed = _changed_hosts(before, _host_facts(db, lob_name))
+    if before is not None:
+        changed = _changed_hosts(before, _host_facts(db, lob_name))
     progress.update("regrouping", rows=total)
     db.commit()
 

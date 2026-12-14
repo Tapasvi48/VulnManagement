@@ -183,6 +183,7 @@ export function mapAsset(h: AssetSummary): Asset {
   const hostTypeRaw = (x.host_type ?? pickField(cf, ["hosttype", "platform", "virtualization", "devicetype"]) ?? "").toLowerCase();
   const hostType: Asset["hostType"] = /kvm|hypervisor|esx/.test(hostTypeRaw) ? "KVM host" : /vm|virtual/.test(hostTypeRaw) ? "Virtual machine" : /container|k8s|kube/.test(hostTypeRaw) ? "Container host" : /cloud|ec2|azure|gcp/.test(hostTypeRaw) ? "Cloud instance" : /bare|physical/.test(hostTypeRaw) ? "Bare metal" : /endpoint|laptop|workstation|desktop/.test(hostTypeRaw) ? "Endpoint" : undefined;
   const name = h.host_fqdn ?? h.netbios_name ?? h.host_ip ?? h.id;
+  const y = h as AssetSummary & { inventory_attributes?: Record<string, string>; inventory_source?: { filename: string; uploaded_at: string | null } | null; end_of_life?: boolean };
   return {
     id: h.id,
     displayName: name,
@@ -219,6 +220,11 @@ export function mapAsset(h: AssetSummary): Asset {
     lastSeen: h.last_scanned_at ?? new Date().toISOString(),
     // Seen in a scan, absent from the LOB's inventory (the backend says so when the LOB has one).
     tags: x.in_inventory === false ? ["not-in-inventory"] : [],
+    inventoryAttributes: y.inventory_attributes && Object.keys(y.inventory_attributes).length ? y.inventory_attributes : undefined,
+    inventorySource: y.inventory_source ? { filename: y.inventory_source.filename, uploadedAt: y.inventory_source.uploaded_at } : undefined,
+    nodeName: typeof cf.node_name === "string" ? cf.node_name : undefined,
+    inInventory: typeof x.in_inventory === "boolean" ? x.in_inventory : undefined,
+    endOfLife: y.end_of_life || undefined,
   };
 }
 

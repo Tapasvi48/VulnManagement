@@ -1,6 +1,7 @@
 /**
  * The top bar's import indicator: while scans or inventories import (started here, or picked up
- * again after a reload) a compact pill with a progress ring - "Importing 2 files · 64%". A click
+ * again after a reload) a compact pill with a progress ring - "Importing 2 files · 64%". While a
+ * file's bytes are sent the row shows "12.4 of 20.1 MB · 4.2 MB/s · 3 s left". A click
  * opens the list of imports: file, line of business, kind, stage, percent, rows, time elapsed and
  * where to look at the result (or the reason it failed). When the last one ends the pill shows a
  * check (or an alert) for a few seconds, then goes; the bell keeps the notification.
@@ -12,7 +13,7 @@ import { Icon } from "../ui/icons";
 import { lobsSlice } from "../data/core";
 import { liveDataSlice, isLive } from "./sync";
 import {
-  importJobsSlice, isRunning, overallPct, hasPercent, stageLabel, elapsedSec, fmtElapsed, clearFinished, type ImportJob,
+  importJobsSlice, isRunning, overallPct, hasPercent, stageLabel, elapsedSec, fmtElapsed, clearFinished, uploadLine, type ImportJob,
 } from "./imports";
 
 /** The current time, re-read every second while `active` (elapsed times). */
@@ -97,8 +98,9 @@ export function ImportIndicator() {
             const run = isRunning(j);
             const det = hasPercent(j);
             const p = Math.round(jobPct(j));
-            const rows = j.rows != null && j.rowsTotal ? `${j.rows.toLocaleString()} of ${j.rowsTotal.toLocaleString()} rows`
-              : j.rowsTotal ? `${j.rowsTotal.toLocaleString()} rows` : "";
+            const rows = j.phase === "uploading" ? uploadLine(j, now)
+              : j.rows != null && j.rowsTotal ? `${j.rows.toLocaleString()} of ${j.rowsTotal.toLocaleString()} rows`
+                : j.rowsTotal ? `${j.rowsTotal.toLocaleString()} rows` : "";
             return (
               <button key={j.key} className={cx("menu-item imp-pop-row", j.phase)} onClick={() => { close(); nav(linkOf(j)); }}>
                 <span className={cx("imp-pop-ico", j.phase)}>
@@ -106,7 +108,7 @@ export function ImportIndicator() {
                 </span>
                 <span className="grow" style={{ minWidth: 0 }}>
                   <span className="nm" title={j.filename}>{j.filename}</span>
-                  <span className="sub">{j.kind === "scan" ? "Scan" : "Inventory"}{lobName(j) ? ` · ${lobName(j)}` : ""}</span>
+                  <span className="sub">{j.staging ? "File" : j.kind === "scan" ? "Scan" : "Inventory"}{lobName(j) ? ` · ${lobName(j)}` : ""}</span>
                   {run && <Progress value={p} indeterminate={!det} style={{ height: 4, margin: "5px 0 3px" }} />}
                   <span className="sub">
                     {stageLabel(j)}{run && det ? ` · ${p}%` : ""}{rows ? ` · ${rows}` : ""} · {fmtElapsed(elapsedSec(j, now))}{run ? " elapsed" : ""}

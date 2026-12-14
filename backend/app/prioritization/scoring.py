@@ -50,15 +50,30 @@ EPSS_MEDIUM = 0.01
 CVSS_CRITICAL = 9.0
 CVSS_HIGH = 7.0
 
+# Tenable's Vulnerability Priority Rating (0.1-10) thresholds - a floor on the public rating
+# only (it never overrides a CrowdStrike ExPRT rating, and adds no weight of its own).
+VPR_HIGH = 9.0
+VPR_MEDIUM = 7.0
+
 # Shown on the Risk scoring page; must match public_rating() below.
 PUBLIC_RATING_RULES = [
     ("CRITICAL", "Known exploited (CISA / VulnCheck KEV, GreyNoise, telecom watchlist), "
                  "or a weaponized exploit for a CVSS 9.0+ CVE"),
-    ("HIGH", "Weaponized exploit (Metasploit / ExploitDB), or a public PoC for a CVSS 7.0+ CVE, "
-             "or EPSS 10%+, or CVSS 9.0+"),
-    ("MEDIUM", "Public PoC, or EPSS 1%+, or CVSS 7.0+, or a telecom weak-configuration pattern"),
+    ("HIGH", "Weaponized exploit (Metasploit / ExploitDB, or an exploit framework the scanner "
+             "names - Metasploit, Core Impact, CANVAS), or a public PoC or the scanner's "
+             "\"Exploit?\" for a CVSS 7.0+ CVE, or EPSS 10%+, or CVSS 9.0+, or Tenable VPR 9.0+"),
+    ("MEDIUM", "Public PoC, or the scanner reports an exploit (\"Exploit?\" = Yes, or Exploit Ease "
+               "\"Exploits are available\"), or EPSS 1%+, or CVSS 7.0+, or Tenable VPR 7.0+, "
+               "or a telecom weak-configuration pattern"),
     ("LOW", "Anything else"),
 ]
+
+# Evidence from the scanner's own columns. Not weighted tiers (they are not in the tier table
+# and do not change its weights); they feed public_rating() above.
+SCANNER_EVIDENCE_LABELS = {
+    "scanner_exploit": "Scanner reports an exploit (Exploit? / Exploit Ease)",
+    "scanner_framework": "Exploit framework named by the scanner (Metasploit, Core Impact, CANVAS)",
+}
 
 # How strongly each kind of evidence counts, 0..1. The strongest applicable tier wins - they
 # are not additive, since "in KEV and has a PoC" is not meaningfully worse than "in KEV".
@@ -218,6 +233,8 @@ class ScoreInput:
     rating_cvss: float | None = None
     # cvss_v3 was estimated from the scanner's severity (the finding has no CVSS) - say so.
     cvss_from_severity: str | None = None
+    # Tenable VPR (highest across the findings), None when the export has none.
+    vpr_score: float | None = None
     # Which evidence tiers apply, e.g. {"cisa_kev", "public_poc"}.
     evidence: set[str] = field(default_factory=set)
     # How many distinct CVEs behind this finding carry exploitation evidence.
@@ -424,11 +441,14 @@ def public_rating(inp: ScoreInput) -> tuple[str, list[str]]:
         ("active_exploitation", "GreyNoise active exploitation"),
         ("telecom_campaign", "telecom watchlist"), ("telecom_threat_actor", "telecom adversary"),
     ) if tier in ev]
-    weaponized = "weaponized_exploit" in ev
+    weaponized = bool({"weaponized_exploit", "scanner_framework"} & ev)
     poc = bool({"public_poc", "nvd_poc", "scanner_exploit"} & ev)
+    vpr = inp.vpr_score
     facts = exploited[:]
-    if weaponized:
+    if "weaponized_exploit" in ev:
         facts.append("weaponized exploit")
+    elif weaponized:
+        facts.append("exploit framework (scanner)")
     elif poc:
         facts.append("scanner reports an exploit" if ev & {"public_poc", "nvd_poc"} == set() else "public PoC")
     if epss is not None:
@@ -437,12 +457,16 @@ def public_rating(inp: ScoreInput) -> tuple[str, list[str]]:
         facts.append(f"scanner severity {inp.cvss_from_severity} (no CVSS)" if inp.cvss_from_severity else f"CVSS {cvss:.1f}")
     if "telecom_weakness" in ev:
         facts.append("telecom weak configuration")
+    if vpr is not None and vpr >= VPR_MEDIUM:
+        facts.append(f"VPR {vpr:.1f}")
 
     if exploited or (weaponized and (cvss or 0) >= CVSS_CRITICAL):
         return "CRITICAL", facts
-    if weaponized or (poc and (cvss or 0) >= CVSS_HIGH) or (epss or 0) >= EPSS_HIGH or (cvss or 0) >= CVSS_CRITICAL:
+    if (weaponized or (poc and (cvss or 0) >= CVSS_HIGH) or (epss or 0) >= EPSS_HIGH
+            or (cvss or 0) >= CVSS_CRITICAL or (vpr or 0) >= VPR_HIGH):
         return "HIGH", facts
-    if poc or (epss or 0) >= EPSS_MEDIUM or (cvss or 0) >= CVSS_HIGH or "telecom_weakness" in ev:
+    if (poc or (epss or 0) >= EPSS_MEDIUM or (cvss or 0) >= CVSS_HIGH or "telecom_weakness" in ev
+            or (vpr or 0) >= VPR_MEDIUM):
         return "MEDIUM", facts
     return "LOW", facts or ["no CVSS, EPSS or exploit data"]
 

@@ -9,6 +9,8 @@ matched on everything the scanner reports, strongest identifier first, and only 
 asset's domain (the LOB its scanner belongs to - each domain has its own scanner):
 
   1. scanner UUID (Tenable host / agent UUID)       - unique and stable; matched anywhere
+     ("Host ID" in a Tenable.sc export)
+  1b. Nessus Agent ID ("Agent ID")                  - unique to the agent; within the LOB
   2. FQDN                                           - within the LOB
   3. NetBIOS name                                   - within the LOB
   4. MAC address                                    - within the LOB
@@ -61,7 +63,7 @@ def _norm(kind: str, value: str | None) -> str | None:
         return None
     if kind == "mac":
         return value.lower().replace("-", ":")
-    if kind in ("fqdn", "netbios", "scanner_uuid"):
+    if kind in ("fqdn", "netbios", "scanner_uuid", "agent"):
         return value.lower()
     return value
 
@@ -74,6 +76,7 @@ def _macs(value: str | None) -> set[str]:
 @dataclass
 class HostIds:
     scanner_uuid: str | None = None
+    agent: str | None = None
     fqdn: str | None = None
     netbios: str | None = None
     macs: set[str] = field(default_factory=set)
@@ -85,6 +88,7 @@ class HostIds:
         uuid = next((props[t] for t in UUID_TAGS if props.get(t)), None) or item.host_id_ext
         return cls(
             scanner_uuid=_norm("scanner_uuid", uuid),
+            agent=_norm("agent", getattr(item, "agent_id", None)),
             fqdn=_norm("fqdn", item.host_fqdn),
             netbios=_norm("netbios", item.netbios_name),
             macs=_macs(item.mac_address),
@@ -94,6 +98,8 @@ class HostIds:
     def primary(self) -> str | None:
         if self.scanner_uuid:
             return f"uuid:{self.scanner_uuid}"
+        if self.agent:
+            return f"agent:{self.agent}"
         return self.fqdn or self.netbios or (sorted(self.macs)[0] if self.macs else None) or self.ip
 
 
@@ -102,6 +108,7 @@ def _host_ids(host: HostAsset) -> dict[str, set[str]]:
     known = host.identifiers or {}
     ids = {
         "scanner_uuid": {_norm("scanner_uuid", host.scanner_uuid)} - {None},
+        "agent": {_norm("agent", v) for v in known.get("agent", [])} - {None},
         "fqdn": {_norm("fqdn", v) for v in [host.host_fqdn, *known.get("fqdn", [])]} - {None},
         "netbios": {_norm("netbios", v) for v in [host.netbios_name, *known.get("netbios", [])]} - {None},
         "mac": _macs(host.mac_address) | {m for v in known.get("mac", []) for m in _macs(v)},
@@ -114,6 +121,7 @@ def _contradicts(existing: dict[str, set[str]], incoming: HostIds) -> bool:
     """True when both sides report an identifier of the same kind and the values differ."""
     pairs = (
         ("scanner_uuid", {incoming.scanner_uuid} - {None}),
+        ("agent", {incoming.agent} - {None}),
         ("fqdn", {incoming.fqdn} - {None}),
         ("netbios", {incoming.netbios} - {None}),
         ("mac", incoming.macs),
@@ -171,7 +179,7 @@ class AssetResolver:
             other = self.db.get(HostAsset, other_id) if other_id is not None else None
             if other is not None:
                 return other
-        lookups = [("fqdn", ids.fqdn), ("netbios", ids.netbios), *(("mac", m) for m in sorted(ids.macs)), ("ip", ids.ip)]
+        lookups = [("agent", ids.agent), ("fqdn", ids.fqdn), ("netbios", ids.netbios), *(("mac", m) for m in sorted(ids.macs)), ("ip", ids.ip)]
         for kind, value in lookups:
             if not value:
                 continue
@@ -196,7 +204,7 @@ class AssetResolver:
     def resolve(self, item: ParsedHostFinding) -> HostAsset:
         # Rows of one host arrive together: the same identity as the previous row (same
         # HostProperties block for a .nessus host) is the same asset, without re-deriving it.
-        quick = (item.host_ip, item.host_fqdn, item.netbios_name, item.mac_address, item.host_id_ext)
+        quick = (item.host_ip, item.host_fqdn, item.netbios_name, item.mac_address, item.host_id_ext, item.agent_id)
         last = self._last
         if last is not None and last[0] == quick and last[1] is item.host_properties:
             return last[2]
@@ -206,7 +214,7 @@ class AssetResolver:
 
     def _resolve(self, item: ParsedHostFinding) -> HostAsset:
         ids = HostIds.from_item(item)
-        seen_key = (ids.scanner_uuid, ids.fqdn, ids.netbios, frozenset(ids.macs), ids.ip)
+        seen_key = (ids.scanner_uuid, ids.agent, ids.fqdn, ids.netbios, frozenset(ids.macs), ids.ip)
         cached = self._seen.get(seen_key)
         if cached is not None:
             return cached
@@ -233,7 +241,9 @@ class AssetResolver:
         """Keeps the asset's current identifiers up to date and remembers every past one."""
         known = {k: list(v) for k, v in (host.identifiers or {}).items()}
         for kind, value in (("ip", item.host_ip), ("fqdn", item.host_fqdn),
-                            ("netbios", item.netbios_name), *(("mac", m) for m in ids.macs)):
+                            ("netbios", item.netbios_name), ("agent", ids.agent),
+                            ("repository", getattr(item, "repository", None)),
+                            *(("mac", m) for m in ids.macs)):
             if value and value not in known.setdefault(kind, []):
                 known[kind] = (known[kind] + [value])[-20:]
         host.identifiers = known

@@ -2,7 +2,7 @@ import os
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -80,8 +80,11 @@ def _check_table(path: Path, file_format: str, options: dict) -> dict:
 @router.post("/upload", response_model=ScanImportOut)
 async def upload_scan(
     background_tasks: BackgroundTasks,
-    file: UploadFile,
+    file: UploadFile | None = File(None),
     lob_id: uuid.UUID = Form(...),
+    # A file already sent to POST /api/imports/uploads (and previewed from there): moved into
+    # place instead of being uploaded again.
+    upload_id: str | None = Form(None),
     # CSV / Excel only (from POST /api/imports/preview): {column: field or ""} as JSON, the
     # sheet and the 1-based header row. Without them the headers are matched by name.
     mapping: str | None = Form(None),
@@ -89,7 +92,19 @@ async def upload_scan(
     header_row: int | None = Form(None),
     db: Session = Depends(get_db),
 ) -> ScanImportOut:
-    suffix = Path(file.filename or "").suffix.lower()
+    staged = None
+    if upload_id:
+        from app.ingestion import staging
+
+        staged = staging.get(upload_id)
+        if staged is None:
+            raise HTTPException(status_code=404, detail="That upload is no longer here (uploads are kept for 24 hours); choose the file again.")
+        filename = staged[1].get("filename") or "unknown"
+    elif file is not None:
+        filename = file.filename or "unknown"
+    else:
+        raise HTTPException(status_code=400, detail="Send the file, or the upload_id of a file sent to POST /api/imports/uploads.")
+    suffix = Path(filename).suffix.lower()
     file_format = _SUPPORTED_EXTENSIONS.get(suffix)
     if file_format is None:
         hint = " Save an old Excel .xls workbook as .xlsx or CSV." if suffix == ".xls" else ""
@@ -110,21 +125,33 @@ async def upload_scan(
     # Streamed to disk in 1 MB chunks: a 10-lakh-finding .nessus is over a gigabyte, and
     # reading it whole held all of it in the API process.
     written = 0
-    try:
-        with storage_path.open("wb") as out:
-            while chunk := await file.read(_UPLOAD_CHUNK):
-                written += len(chunk)
-                if written > MAX_UPLOAD_BYTES:
-                    raise HTTPException(
-                        status_code=413,
-                        detail=f"File is larger than the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.",
-                    )
-                out.write(chunk)
-    except BaseException:
-        storage_path.unlink(missing_ok=True)
-        raise
+    if staged is not None:
+        from app.ingestion import staging
 
-    if file_format in ("tenable_csv", "tenable_xlsx"):
+        written = int(staged[1].get("size") or 0)
+        if file_format in ("tenable_csv", "tenable_xlsx"):
+            from starlette.concurrency import run_in_threadpool
+
+            # Checked where it is staged: a mapping problem leaves the upload there to retry with.
+            options = await run_in_threadpool(_check_table, staged[0], file_format, options)
+        if staging.take(upload_id, storage_path) is None:
+            raise HTTPException(status_code=404, detail="That upload is no longer here; choose the file again.")
+    else:
+        try:
+            with storage_path.open("wb") as out:
+                while chunk := await file.read(_UPLOAD_CHUNK):
+                    written += len(chunk)
+                    if written > MAX_UPLOAD_BYTES:
+                        raise HTTPException(
+                            status_code=413,
+                            detail=f"File is larger than the {MAX_UPLOAD_BYTES // (1024 * 1024)} MB upload limit.",
+                        )
+                    out.write(chunk)
+        except BaseException:
+            storage_path.unlink(missing_ok=True)
+            raise
+
+    if file_format in ("tenable_csv", "tenable_xlsx") and staged is None:
         from starlette.concurrency import run_in_threadpool
 
         try:
@@ -138,7 +165,7 @@ async def upload_scan(
     scan_import = ScanImport(
         id=scan_id,
         lob_id=lob_id,
-        filename=file.filename or "unknown",
+        filename=filename,
         file_format=file_format,
         storage_path=str(storage_path),
         status="pending",

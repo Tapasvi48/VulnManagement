@@ -339,6 +339,28 @@ export interface VulnerabilityDetails {
   vuln_publication_date: string | null;
   patch_publication_date: string | null;
   remarks: string[];
+  // The rest of a Tenable.sc export (newer backends).
+  risk_factor?: string | null;
+  stig_severity?: string | null;
+  vpr_score?: number | null;
+  exploit_available?: boolean | null;
+  exploit_frameworks?: string[];
+  cvss_v3_vector?: string | null;
+  cvss_v2_vector?: string | null;
+  cvss_v3_temporal_score?: number | null;
+  cpe?: string[];
+  bid?: string[];
+  cross_references?: string[];
+  check_type?: string | null;
+  plugin_version?: string | null;
+  plugin_publication_date?: string | null;
+  plugin_modification_date?: string | null;
+  patch_age_days?: number | null;
+  security_eol_date?: string | null;
+  end_of_life?: boolean;
+  accept_risk_comments?: string[];
+  recast_risk_comments?: string[];
+  repositories?: string[];
   crowdstrike?: {
     cve_id: string;
     exprt_rating: string | null;
@@ -363,6 +385,9 @@ export interface VulnerabilityOccurrence {
   plugin_id: string | null;
   plugin_output: string | null;
   state: "open" | "fixed" | null;
+  repository?: string | null;
+  accept_risk_comment?: string | null;
+  recast_risk_comment?: string | null;
   last_observed: string | null;
   scan_date: string | null;
 }

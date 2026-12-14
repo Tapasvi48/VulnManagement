@@ -1,6 +1,10 @@
 """Import preview and saved column mappings for scan and inventory files.
 
-POST   /api/imports/preview                 multipart: file, kind (auto | scan | inventory),
+POST   /api/imports/uploads?filename=&kind= the file as the request body (or multipart `file`), sent
+                                            ONCE: streamed to disk, answered with {upload_id, size,
+                                            preview}; staged files are removed after 24 h.
+DELETE /api/imports/uploads/{upload_id}      discard a staged file
+POST   /api/imports/preview                 multipart: upload_id (or file), kind (auto | scan | inventory),
                                             sheet, header_row. The detected sheet and header
                                             row, the columns, the first 5 data rows, the row
                                             count, the fields a column can be mapped to and the
@@ -17,7 +21,8 @@ GET    /api/imports/jobs?since_hours=24    scan and inventory imports of the LOB
                                             `since_hours`, one shape for both kinds (the console's
                                             import indicator, and how it picks up after a reload)
 
-The import itself: POST /api/scans/upload (mapping, sheet, header_row form fields) and
+The import itself (upload_id instead of the file: the staged file is moved into place, nothing
+is sent twice): POST /api/scans/upload (mapping, sheet, header_row form fields) and
 POST /api/lobs/{lob_id}/inventory/upload (`fields` = {template field: column} for the seven inventory
 template fields - IP, Domain name, Node type, Node name, OEM, MSP, OS / software version; the older
 `mapping` = {column: target} still works; with either the inventory is applied at once).
@@ -27,7 +32,7 @@ from __future__ import annotations
 
 import json
 
-from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -57,66 +62,51 @@ def _kind(kind: str) -> str:
     return kind
 
 
-@router.post("/preview")
-async def preview(
-    file: UploadFile = File(...),
-    kind: str = Form("auto"),
-    sheet: str | None = Form(None),
-    header_row: int | None = Form(None),
-    mapping: str | None = Form(None),
-    fields: str | None = Form(None),
-    db: Session = Depends(get_db),
-) -> dict:
-    fmt = file_kind(file.filename)
-    if fmt is None:
-        raise HTTPException(status_code=400, detail=f"Unsupported file type for '{file.filename}'. Use .csv, .xlsx or .nessus.")
-    content = await file.read(PREVIEW_MAX_BYTES + 1)
-    truncated = len(content) > PREVIEW_MAX_BYTES
-    content = content[:PREVIEW_MAX_BYTES]
-    if not content.strip():
-        raise HTTPException(status_code=400, detail="The file is empty.")
-    if fmt in ("nessus", "json"):
-        if fmt == "nessus" and b"NessusClientData" not in content[:65536]:
-            raise HTTPException(status_code=400, detail="This is not a Nessus v2 export (.nessus): no NessusClientData_v2 element.")
-        return {"kind": "scan", "kind_guess": "scan", "format": fmt, "columns": [], "rows": [], "sheets": [], "sheet": None,
-                "header_row": None, "total_rows": None, "notes": [], "mappable": False,
-                "scan": {"fields": SCAN_FIELDS, "mapping": {}, "problems": []},
-                "inventory": None}
-    if fmt == "xlsx" and truncated:
-        raise HTTPException(status_code=413, detail="The workbook is too large to preview (over 64 MB). Save it as CSV.")
+def _json_arg(raw: str | None, what: str) -> dict | None:
+    if not raw:
+        return None
+    try:
+        value = json.loads(raw)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=f"{what}.") from exc
+    if not isinstance(value, dict):
+        raise HTTPException(status_code=400, detail=f"{what}.")
+    return value
+
+
+def _nessus_preview(fmt: str) -> dict:
+    return {"kind": "scan", "kind_guess": "scan", "format": fmt, "columns": [], "rows": [], "sheets": [], "sheet": None,
+            "header_row": None, "total_rows": None, "notes": [], "mappable": False,
+            "scan": {"fields": SCAN_FIELDS, "mapping": {}, "problems": []},
+            "inventory": None}
+
+
+def _read_table(fmt: str, kind: str, sheet: str | None, header_row: int | None, *, path: str | None = None,
+                content: bytes | None = None, count_all: bool = False) -> dict:
+    """Header, first rows and the row count of a CSV / Excel file (blocking - run it off the
+    event loop). From a stored file only the first rows are read; the count comes from the
+    sheet's dimension or a byte scan, never from parsing every row."""
     known = (lambda c: is_known_header(c) or is_inventory_header(c)) if kind == "auto" else (
         is_known_header if kind == "scan" else is_inventory_header)
     try:
-        table = open_table(content=content, fmt=fmt, sheet=sheet or None, header_row=header_row or None, known=known)
+        table = open_table(path, content=content, fmt=fmt, sheet=sheet or None, header_row=header_row or None, known=known)
     except TabularError as exc:
         raise HTTPException(status_code=400, detail=f"Could not read the file: {exc}") from exc
     try:
-        out = table_preview(table, limit=5, count_all=not truncated)
+        return table_preview(table, limit=5, count_all=count_all)
+    except HTTPException:
+        raise
     except Exception as exc:  # noqa: BLE001 - a broken row deep in the file
         raise HTTPException(status_code=400, detail=f"Could not read the file past its header: {exc}") from exc
     finally:
         table.close()
-    if truncated:
-        out["notes"].append("Only the first 64 MB was read for this preview; the row count is not known yet.")
+
+
+def _mapping_preview(out: dict, kind: str, mapping: str | None, fields: str | None, db: Session) -> dict:
+    """The preview plus the guessed / saved / chosen column mapping for both kinds."""
     columns = out["columns"]
-
-    chosen: dict | None = None
-    if mapping:
-        try:
-            chosen = json.loads(mapping)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.") from exc
-        if not isinstance(chosen, dict):
-            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.")
-
-    chosen_fields: dict | None = None
-    if fields:
-        try:
-            chosen_fields = json.loads(fields)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.") from exc
-        if not isinstance(chosen_fields, dict):
-            raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.")
+    chosen = _json_arg(mapping, "mapping must be a JSON object of {column: field}")
+    chosen_fields = _json_arg(fields, "fields must be a JSON object of {template field: column}")
 
     scan_guess = guess_mapping(columns)
     kind_guess = import_mapping.guess_kind(scan_guess)
@@ -138,16 +128,167 @@ async def preview(
     tmpl_default = dict(inv_profile[1]["fields"]) if inv_profile else tmpl_guess
     tmpl_map, tmpl_problems = import_mapping.check_template_mapping(
         columns, chosen_fields if chosen_fields is not None else tmpl_default)
+    # Every column not mapped to a template field is kept on the asset as an inventory attribute.
+    extra = [c for c in columns if c not in set(tmpl_map.values())]
 
     return {
         **out, "kind": final_kind, "kind_guess": kind_guess, "mappable": True,
         "scan": {"fields": SCAN_FIELDS, "mapping": scan_map, "guessed": scan_guess, "problems": scan_problems,
-                 "profile": scan_profile[0] if scan_profile else None},
+                 "profile": scan_profile[0] if scan_profile else None,
+                 "unmapped": [c for c in columns if not scan_map.get(c)]},
         "inventory": {"fields": inv_fields, "mapping": inv_map, "guessed": inv_guess, "problems": inv_problems,
                       "template": import_mapping.INVENTORY_TEMPLATE, "template_mapping": tmpl_map,
                       "template_guessed": tmpl_guess, "template_problems": tmpl_problems,
-                      "profile": inv_profile[0] if inv_profile else None},
+                      "profile": inv_profile[0] if inv_profile else None, "extra_columns": extra},
     }
+
+
+async def _staged_preview(upload_id: str, kind: str, sheet, header_row, mapping, fields, db: Session) -> dict:
+    from starlette.concurrency import run_in_threadpool
+
+    from app.ingestion import staging
+
+    found = staging.get(upload_id)
+    if found is None:
+        raise HTTPException(status_code=404, detail="That upload is no longer here (uploads are kept for 24 hours); choose the file again.")
+    path, meta = found
+    fmt = file_kind(meta.get("filename"))
+    if fmt in ("nessus", "json"):
+        with open(path, "rb") as fh:
+            head = fh.read(65536)
+        if fmt == "nessus" and b"NessusClientData" not in head:
+            raise HTTPException(status_code=400, detail="This is not a Nessus v2 export (.nessus): no NessusClientData_v2 element.")
+        return _nessus_preview(fmt)
+    out = await run_in_threadpool(_read_table, fmt, kind, sheet, header_row, path=str(path))
+    return _mapping_preview(out, kind, mapping, fields, db)
+
+
+@router.post("/uploads")
+async def stage_upload(
+    request: Request,
+    filename: str | None = None,
+    kind: str = "auto",
+    sheet: str | None = None,
+    header_row: int | None = None,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Send a scan or inventory file once: the body is the file itself (any content type but
+    multipart, with ?filename=) or a multipart form with a `file` field. Streamed to disk as it
+    arrives; the answer is the upload id and the preview (columns, first rows, row count,
+    guessed mapping) read from the stored file. Import it with upload_id on POST
+    /api/scans/upload or POST /api/lobs/{lob_id}/inventory/upload."""
+    import time as _time
+
+    from starlette.concurrency import run_in_threadpool
+
+    from app.config import settings
+    from app.ingestion import staging
+
+    limit = settings.max_upload_mb * 1024 * 1024
+    ctype = request.headers.get("content-type", "")
+    form_file = None
+    if ctype.startswith("multipart/"):
+        form = await request.form()
+        form_file = form.get("file")
+        if form_file is None or not hasattr(form_file, "read"):
+            raise HTTPException(status_code=400, detail="Send the file as the request body, or as a form field named file.")
+        filename = getattr(form_file, "filename", None) or filename
+    fmt = file_kind(filename)
+    if fmt is None:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type for '{filename or 'the file'}'. Use .csv, .xlsx or .nessus.")
+    if fmt == "xls":
+        raise HTTPException(status_code=400, detail="Old Excel 97-2003 workbooks (.xls) are not supported. Save it as .xlsx or CSV and upload that.")
+    await run_in_threadpool(staging.cleanup)
+    upload_id, path = staging.new_upload(filename)
+    started = _time.perf_counter()
+    written = 0
+    buffer = bytearray()
+    try:
+        with open(path, "wb") as out:
+            async def chunks():
+                if form_file is not None:
+                    while chunk := await form_file.read(4 * 1024 * 1024):
+                        yield chunk
+                else:
+                    async for chunk in request.stream():
+                        yield chunk
+
+            async for chunk in chunks():
+                written += len(chunk)
+                if written > limit:
+                    raise HTTPException(status_code=413, detail=f"File is larger than the {settings.max_upload_mb} MB upload limit.")
+                buffer += chunk
+                # Written in 8 MB pieces off the event loop: other requests (progress polls of
+                # running imports) are not held up by the disk.
+                if len(buffer) >= 8 * 1024 * 1024:
+                    data, buffer = bytes(buffer), bytearray()
+                    await run_in_threadpool(out.write, data)
+            if buffer:
+                await run_in_threadpool(out.write, bytes(buffer))
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    if not written:
+        path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="The file is empty.")
+    seconds = round(_time.perf_counter() - started, 3)
+    from datetime import datetime, timezone
+
+    staging.save_meta(upload_id, {"filename": filename, "size": written, "uploaded_at": datetime.now(timezone.utc).isoformat()})
+    result = {"upload_id": upload_id, "filename": filename, "size": written, "format": fmt, "receive_seconds": seconds,
+              "preview": None, "preview_error": None}
+    try:
+        result["preview"] = await _staged_preview(upload_id, kind, sheet, header_row, None, None, db)
+    except HTTPException as exc:
+        # The bytes are here; the user can still pick another sheet or header row.
+        result["preview_error"] = exc.detail
+    return result
+
+
+@router.delete("/uploads/{upload_id}", status_code=204)
+def discard_upload(upload_id: str) -> None:
+    from app.ingestion import staging
+
+    staging.discard(upload_id)
+
+
+@router.post("/preview")
+async def preview(
+    file: UploadFile | None = File(None),
+    upload_id: str | None = Form(None),
+    kind: str = Form("auto"),
+    sheet: str | None = Form(None),
+    header_row: int | None = Form(None),
+    mapping: str | None = Form(None),
+    fields: str | None = Form(None),
+    db: Session = Depends(get_db),
+) -> dict:
+    """The preview of a staged upload (upload_id - read from the stored file, nothing sent
+    again) or of a file sent with this request (older consoles)."""
+    if upload_id:
+        return await _staged_preview(upload_id, kind, sheet, header_row, mapping, fields, db)
+    if file is None:
+        raise HTTPException(status_code=400, detail="Send upload_id (POST /api/imports/uploads) or the file.")
+    fmt = file_kind(file.filename)
+    if fmt is None:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type for '{file.filename}'. Use .csv, .xlsx or .nessus.")
+    content = await file.read(PREVIEW_MAX_BYTES + 1)
+    truncated = len(content) > PREVIEW_MAX_BYTES
+    content = content[:PREVIEW_MAX_BYTES]
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="The file is empty.")
+    if fmt in ("nessus", "json"):
+        if fmt == "nessus" and b"NessusClientData" not in content[:65536]:
+            raise HTTPException(status_code=400, detail="This is not a Nessus v2 export (.nessus): no NessusClientData_v2 element.")
+        return _nessus_preview(fmt)
+    if fmt == "xlsx" and truncated:
+        raise HTTPException(status_code=413, detail="The workbook is too large to preview (over 64 MB). Save it as CSV.")
+    from starlette.concurrency import run_in_threadpool
+
+    out = await run_in_threadpool(_read_table, fmt, kind, sheet, header_row, content=content, count_all=not truncated)
+    if truncated:
+        out["notes"].append("Only the first 64 MB was read for this preview; the row count is not known yet.")
+    return _mapping_preview(out, kind, mapping, fields, db)
 
 
 @router.get("/profiles")

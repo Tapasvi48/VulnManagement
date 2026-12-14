@@ -57,6 +57,28 @@ class FindingOut(BaseModel):
     cvss_v3_temporal_score: float | None = None
     cvss_v2_vector: str | None = None
     cvss_v3_vector: str | None = None
+    # --- the rest of a Tenable.sc export (raw_finding.raw_row) ---------------------------
+    risk_factor: str | None = None
+    stig_severity: str | None = None
+    exploit_frameworks: str | None = None
+    repository: str | None = None
+    see_also: str | None = None
+    synopsis: str | None = None
+    bid: str | None = None
+    cross_references: str | None = None
+    check_type: str | None = None
+    plugin_version: str | None = None
+    plugin_publication_date: str | None = None
+    plugin_modification_date: str | None = None
+    vuln_publication_date: str | None = None
+    patch_publication_date: str | None = None
+    security_eol_date: str | None = None
+    first_discovered: str | None = None
+    last_observed: str | None = None
+    accept_risk_comment: str | None = None
+    recast_risk_comment: str | None = None
+    agent_id: str | None = None
+    scanner_host_id: str | None = None
 
     # --- inventory-sourced classification attached by the inventory match ---------------
     # node_type/owner are promoted to real host_asset columns; every other inventory

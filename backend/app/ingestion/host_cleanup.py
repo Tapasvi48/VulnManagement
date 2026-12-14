@@ -132,6 +132,10 @@ def revert_inventory_fields(db: Session, records: list[InventoryRecord], keep_im
                 else:
                     custom[key] = replacement
         host.custom_fields = custom
+        if host.inventory_import_id == record.inventory_import_id:
+            # The extra columns came from this inventory; they go with it.
+            host.inventory_attributes = {}
+            host.inventory_import_id = None
         touched.append(host.id)
     db.commit()
     return touched

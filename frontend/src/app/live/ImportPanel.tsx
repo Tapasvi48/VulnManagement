@@ -11,8 +11,10 @@
  *   3 Import - what will be imported, the progress through the job's stages, then the counts and
  *     links to the vulnerabilities / assets.
  *
- * Live mode reads the file with POST /api/imports/preview and imports through the backend; the
- * demo reads it in the browser (CSV, or the first sheet of an .xlsx) and simulates the import.
+ * Live mode sends the file once, as soon as it is chosen (POST /api/imports/uploads, with real
+ * progress: bytes, speed, time left); the backend stores it and previews the stored copy, and the
+ * mapping and the import refer to it by id - nothing is uploaded twice. The demo reads the file in
+ * the browser (CSV, or the first sheet of an .xlsx) and simulates the import.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
@@ -28,7 +30,7 @@ import * as api from "./api";
 import { readLocalTable, demoProfilesSlice } from "./localImport";
 import {
   importJobsSlice, startScanImport, startInventoryImport, simulateImport, clearFinished, resumeJob, stageIndex, stageLabel, overallPct, hasPercent, isRunning,
-  elapsedSec, fmtElapsed, SCAN_STAGES, INVENTORY_STAGES, type ImportJob,
+  elapsedSec, fmtElapsed, stageFile, uploadLine, stageDuration, SCAN_STAGES, INVENTORY_STAGES, type ImportJob,
 } from "./imports";
 import { useNow } from "./ImportIndicator";
 
@@ -38,6 +40,9 @@ const TABULAR = /\.(csv|tsv|txt|xlsx|xlsm|xls)$/i;
 const ACCEPT = ".csv,.tsv,.txt,.xlsx,.xlsm,.xls,.nessus,.xml";
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const fmtBytes = (n: number) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+const fmtSec = (s: number) => (s < 10 ? `${s.toFixed(1)} s` : s < 60 ? `${Math.round(s)} s` : fmtElapsed(Math.round(s)));
+/** The file sent once and stored by the backend (live mode): what the import refers to. */
+interface Staged { uploadId: string; uploadSec: number; startedAt: string }
 const clean = (m: FieldMapping) => Object.fromEntries(Object.entries(m).filter(([, v]) => v)) as FieldMapping;
 
 /** What the panel works from, live (backend preview) or demo (read in the browser). */
@@ -109,6 +114,9 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
   const [submitting, setSubmitting] = useState(false);
   const [jobKey, setJobKey] = useState<string | null>(null);
   const [over, setOver] = useState(false);
+  const [staged, setStaged] = useState<Staged | null>(null);
+  const [sending, setSending] = useState<ImportJob | null>(null);
+  const abort = useRef<AbortController | null>(null);
   const input = useRef<HTMLInputElement>(null);
   const reqSeq = useRef(0);
   const demoProfiles = demoProfilesSlice.use();
@@ -151,7 +159,8 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
     try {
       let next: Pv;
       if (live) {
-        next = fromLive(await api.imports.preview(f, { kind: "auto", sheet: o.sheet ?? undefined, headerRow: o.headerRow ?? undefined }));
+        if (!staged) throw new Error("The file has not been uploaded yet.");
+        next = fromLive(await api.imports.preview({ uploadId: staged.uploadId }, { kind: "auto", sheet: o.sheet ?? undefined, headerRow: o.headerRow ?? undefined }));
       } else {
         const t = await readLocalTable(f);
         const s = splitScan(Object.fromEntries(Object.entries(t.scan).map(([k, c]) => [c, k])));
@@ -178,11 +187,42 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
     } finally { if (my === reqSeq.current) setPreviewing(false); }
   };
 
+  /** Live: send the file now, once - the preview comes back with it. */
+  const sendFile = async (f: File) => {
+    const my = ++reqSeq.current;
+    const ctrl = new AbortController();
+    abort.current = ctrl;
+    setPreviewing(true); setError("");
+    try {
+      const { staged: up, uploadSec } = await stageFile(f, lob, kind, {}, ctrl.signal, (j) => { if (my === reqSeq.current) setSending(j); });
+      if (my !== reqSeq.current) { void api.imports.discard(up.upload_id).catch(() => undefined); return; }
+      setStaged({ uploadId: up.upload_id, uploadSec, startedAt: new Date(Date.now() - uploadSec * 1000).toISOString() });
+      if (up.preview) {
+        const next = fromLive(up.preview);
+        setPv(next); setSheet(next.sheet); setHeaderRow(next.headerRow); setInv({ ...next.inv }); setScan({ ...next.scan });
+        const auto = [next.invProfile && `inventory mapping "${next.invProfile}"`, next.scanProfile && `scan mapping "${next.scanProfile}"`].filter(Boolean);
+        setProfileMsg(auto.length ? `Applied the saved ${auto.join(" and ")}: its columns are all in this file.` : "");
+      } else if (up.preview_error) setError(up.preview_error);
+    } catch (e) {
+      if (my === reqSeq.current && !ctrl.signal.aborted) { setPv(null); setError(errText(e)); }
+    } finally {
+      if (my === reqSeq.current) { setPreviewing(false); setSending(null); }
+    }
+  };
+  const dropStaged = () => {
+    abort.current?.abort(); abort.current = null;
+    if (staged && !jobKey) void api.imports.discard(staged.uploadId).catch(() => undefined);
+    setStaged(null); setSending(null);
+  };
   const pick = (f: File | null) => {
-    setFile(f); setPv(null); setError(""); setInv({}); setScan({}); setSheet(null); setHeaderRow(null); setProfileMsg(""); setJobKey(null);
+    dropStaged();
+    reqSeq.current++;
+    setFile(f); setPv(null); setError(""); setInv({}); setScan({}); setSheet(null); setHeaderRow(null); setProfileMsg(""); setJobKey(null); setPreviewing(false);
     if (!f) { if (input.current) input.current.value = ""; return; }
-    if (TABULAR.test(f.name)) void readFile(f);
-    else if (!/\.(nessus|xml)$/i.test(f.name)) setError(`Unsupported file type for '${f.name}'. Use .csv, .xlsx or .nessus.`);
+    const known = TABULAR.test(f.name) || /\.(nessus|xml)$/i.test(f.name);
+    if (!known) { setError(`Unsupported file type for '${f.name}'. Use .csv, .xlsx or .nessus.`); return; }
+    if (live) void sendFile(f);
+    else if (TABULAR.test(f.name)) void readFile(f);
   };
   const reset = () => { pick(null); setKind(defaultKind); };
 
@@ -218,7 +258,8 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
   const mappedCount = fields.filter((f) => value[f.key]).length;
   const blocker = !file ? "Choose a file first."
     : error && !pv ? "Fix the file problem above."
-      : previewing ? "Reading the file…"
+      : previewing ? (sending ? "Uploading the file…" : "Reading the file…")
+        : live && !staged ? "The file has not been uploaded."
         : !lob ? "Pick the line of business."
           : nessus && kind === "inventory" ? "An inventory must be a CSV or Excel file."
             : tabular && !pv ? "The file could not be read."
@@ -236,10 +277,13 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
         setJobKey(simulateImport(file, lobObj, effKind, table, map).key);
         return;
       }
-      const opts: api.ImportOptions = !tabular ? {} : effKind === "inventory"
-        ? { fields: clean(inv), sheet, headerRow }
-        : { mapping: scanColumnMapping(scan, pv!.scanExtras), sheet, headerRow };
-      const j = effKind === "inventory" ? await startInventoryImport(file, lob, opts) : await startScanImport(file, lob, opts);
+      const opts: api.ImportOptions = !tabular ? { uploadId: staged?.uploadId } : effKind === "inventory"
+        ? { fields: clean(inv), sheet, headerRow, uploadId: staged?.uploadId }
+        : { mapping: scanColumnMapping(scan, pv!.scanExtras), sheet, headerRow, uploadId: staged?.uploadId };
+      const uploaded = staged ? { uploadSec: staged.uploadSec, startedAt: staged.startedAt } : undefined;
+      const j = effKind === "inventory" ? await startInventoryImport(file, lob, opts, uploaded) : await startScanImport(file, lob, opts, uploaded);
+      // The staged file now belongs to the import (or stays for a retry when it was refused).
+      if (j.phase !== "failed") setStaged(null);
       setJobKey(j.key);
     } catch (e) { setError(errText(e)); } finally { setSubmitting(false); }
   };
@@ -286,7 +330,9 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
                 </div>
               )}
               <input ref={input} type="file" hidden accept={ACCEPT} onChange={(e) => pick(e.target.files?.[0] ?? null)} />
-              {previewing && <div className="imp-busy"><Progress value={0} indeterminate label="Reading the file" style={{ width: 140, flex: "none" }} />Reading the file's headers and first rows…</div>}
+              {previewing && sending && <UploadBar job={sending} />}
+              {previewing && !sending && <div className="imp-busy"><Progress value={0} indeterminate label="Reading the file" style={{ width: 140, flex: "none" }} />Reading the file's headers and first rows…</div>}
+              {staged && !previewing && !started && <div className="imp-sent"><Icon name="checkCircle" size={13} />Uploaded in {fmtSec(staged.uploadSec)}. The import uses this copy; nothing is sent again.</div>}
               {error && (
                 <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>{pv || !file ? "The import could not start" : "The file could not be read"}</b><span className="why">{error}</span></div></div>
               )}
@@ -406,6 +452,26 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
   );
 }
 
+/** What a finished step says: the upload's size and time, a backend stage's seconds. */
+function stepDone(job: ImportJob, key: string): string {
+  if (key === "uploading") return job.size ? `${fmtBytes(job.size)}${job.uploadSec != null ? ` in ${fmtSec(job.uploadSec)}` : ""}` : "";
+  const sec = stageDuration(job, key);
+  return sec != null ? fmtSec(sec) : "";
+}
+
+/** The bytes of a file being sent: a determinate bar, percent, "12.4 of 20.1 MB · speed · time left". */
+export function UploadBar({ job }: { job: ImportJob }) {
+  const now = useNow(true);
+  const pct = Math.round(job.uploadPct);
+  return (
+    <div className="imp-upload" aria-live="polite">
+      <div className="row"><span className="strong small">Uploading {job.filename}</span><span className="spacer grow" /><span className="pct">{pct}%</span></div>
+      <Progress value={job.uploadPct} label={`Uploading ${job.filename}`} style={{ height: 8 }} />
+      <div className="imp-job-meta"><span>{uploadLine(job, now)}</span><span className="el" title="Time elapsed"><Icon name="clock" size={12} />{fmtElapsed(elapsedSec(job, now))}</span></div>
+    </div>
+  );
+}
+
 /** One import: a determinate bar with its percent (a shimmer while the backend gives none), the
  *  stage it is in, the stages as a checklist, rows read of the total and the time elapsed; then the
  *  counts and where to look, or the reason it failed (and a way to resume it). */
@@ -418,7 +484,7 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
   const determinate = hasPercent(job);
   const pct = Math.round(job.phase === "uploading" ? job.uploadPct : overallPct(job));
   const rowsLine = job.phase === "uploading"
-    ? (job.size ? `${fmtBytes((job.size * job.uploadPct) / 100)} of ${fmtBytes(job.size)} sent` : "")
+    ? uploadLine(job, now)
     : job.rows != null && job.rowsTotal ? `${job.rows.toLocaleString()} of ${job.rowsTotal.toLocaleString()} rows`
       : job.rows ? `${job.rows.toLocaleString()} rows read` : job.rowsTotal ? `${job.rowsTotal.toLocaleString()} rows` : "";
   const scoring = job.stage === "scoring" && job.toScore ? `${(job.scored ?? 0).toLocaleString()} of ${job.toScore.toLocaleString()} scored` : "";
@@ -449,6 +515,9 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
                 <li key={s.key} className={cx(i < at && "done", i === at && "on")} aria-current={i === at ? "step" : undefined}>
                   <span className="tick">{i < at ? <Icon name="check" size={11} stroke={2.5} /> : null}</span>
                   <span className="lbl">{s.label}</span>
+                  {i === at && rowsLine && s.key !== "scoring" && <span className="rows">{rowsLine}</span>}
+                  {i === at && scoring && <span className="rows">{scoring}</span>}
+                  {i < at && <span className="dur">{stepDone(job, s.key)}</span>}
                   {i === at && <span className="now">{job.stage === "queued" ? "waiting" : "now"}</span>}
                 </li>
               ))}

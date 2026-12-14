@@ -1,7 +1,7 @@
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, UploadFile, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile, Query
 from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
@@ -10,7 +10,6 @@ from app.db.lob_scope import get_scoped
 from app.config import settings
 from app.db.session import SessionLocal
 from app.ingestion.inventory_matcher import run_inventory_match
-from app.ingestion.inventory_parser import parse_inventory
 from app.models.finding import RawFinding
 from app.models.host_asset import HostAsset
 from app.models.inventory_import import InventoryImport, InventoryRecord
@@ -31,11 +30,41 @@ _SUPPORTED_EXTENSIONS = {".csv": "csv", ".xlsx": "xlsx"}
 _SAMPLE_ROWS = 5
 
 
+def _read_inventory_head(path: str, file_format: str, sheet: str | None, header_row: int | None) -> dict:
+    """Columns, the first rows and the row count of a stored inventory - read from the top of
+    the file; the rows themselves are read by the job (blocking: run it off the event loop)."""
+    from app.ingestion.inventory_parser import is_inventory_header
+    from app.ingestion.tabular import TabularError, open_table
+
+    try:
+        table = open_table(path, fmt=file_format, sheet=sheet, header_row=header_row, known=is_inventory_header)
+    except TabularError as exc:
+        if str(exc) == "The file is empty.":
+            return {"columns": [], "sample": [], "total": 0, "sheet": None, "header_row": None}
+        raise
+    try:
+        sample = []
+        for _number, row in table.records():
+            sample.append(row)
+            if len(sample) >= _SAMPLE_ROWS:
+                break
+        total = table.count_rows()
+        if total is None or (total == 0 and sample):
+            total = len(sample)
+        return {"columns": table.columns, "sample": sample, "total": total, "sheet": table.sheet,
+                "header_row": table.header_row}
+    finally:
+        table.close()
+
+
 @router.post("/lobs/{lob_id}/inventory/upload", response_model=InventoryUploadOut)
 async def upload_inventory(
     lob_id: uuid.UUID,
-    file: UploadFile,
     background_tasks: BackgroundTasks,
+    file: UploadFile | None = File(None),
+    # A file already sent to POST /api/imports/uploads (and previewed from there): moved into
+    # place instead of being uploaded again.
+    upload_id: str | None = Form(None),
     # From the import preview (POST /api/imports/preview): the sheet, the 1-based header row
     # and {column: target} (target = an inventory field key or host_id:fqdn|ip|netbios). With
     # a mapping the import is matched at once; without one it waits for apply-mapping.
@@ -43,13 +72,14 @@ async def upload_inventory(
     header_row: int | None = Form(None),
     mapping: str | None = Form(None),
     # Field-first mapping: {template field: column} for the seven inventory template fields
-    # (ip, domain_name, node_type, node_name, oem, msp, os_version); only those columns are
-    # imported. Takes precedence over `mapping`.
+    # (ip, domain_name, node_type, node_name, oem, msp, os_version). Every other column is kept
+    # on the asset as an inventory attribute. Takes precedence over `mapping`.
     fields: str | None = Form(None),
     db: Session = Depends(get_db),
 ) -> InventoryUploadOut:
     import json
 
+    from app.ingestion import staging
     from app.ingestion.import_mapping import check_template_mapping, inventory_column_mapping, inventory_fields
     from app.ingestion.tabular import TabularError
 
@@ -57,7 +87,18 @@ async def upload_inventory(
     if lob is None:
         raise HTTPException(status_code=404, detail="LOB not found")
 
-    suffix = Path(file.filename or "").suffix.lower()
+    staged = None
+    if upload_id:
+        staged = staging.get(upload_id)
+        if staged is None:
+            raise HTTPException(status_code=404, detail="That upload is no longer here (uploads are kept for 24 hours); choose the file again.")
+        filename = staged[1].get("filename") or "unknown"
+    elif file is not None:
+        filename = file.filename or "unknown"
+    else:
+        raise HTTPException(status_code=400, detail="Send the file, or the upload_id of a file sent to POST /api/imports/uploads.")
+
+    suffix = Path(filename).suffix.lower()
     file_format = _SUPPORTED_EXTENSIONS.get(suffix)
     if file_format is None:
         hint = " Save an old Excel .xls workbook as .xlsx or CSV." if suffix == ".xls" else ""
@@ -66,76 +107,96 @@ async def upload_inventory(
             detail=f"Unsupported file type '{suffix or 'none'}'. Upload a .csv or .xlsx inventory.{hint}",
         )
 
-    contents = await file.read()
-    if not contents.strip():
-        raise HTTPException(status_code=400, detail="The file is empty.")
+    upload_dir = Path(settings.upload_dir)
+    upload_dir.mkdir(parents=True, exist_ok=True)
+    inv_id = uuid.uuid4()
+    storage_path = upload_dir / f"inventory_{inv_id}{suffix}"
+    if staged is not None:
+        source = staged[0]
+    else:
+        # Streamed to disk (an older console sends the file with the import).
+        source = storage_path
+        written = 0
+        with storage_path.open("wb") as out:
+            while chunk := await file.read(4 * 1024 * 1024):
+                written += len(chunk)
+                out.write(chunk)
+        if not written:
+            storage_path.unlink(missing_ok=True)
+            raise HTTPException(status_code=400, detail="The file is empty.")
+
+    def _drop_unstaged() -> None:
+        if staged is None:
+            storage_path.unlink(missing_ok=True)
+
     try:
-        # Off the event loop: reading a 5,000-row workbook takes a second, and every other
-        # request (the progress polls of running imports included) waited for it.
-        columns, rows = await run_in_threadpool(
-            parse_inventory, contents, file_format, sheet=sheet or None, header_row=header_row or None)
+        # Off the event loop, and only the top of the file: the header, five rows and the row
+        # count. The rows are read once, by the job.
+        head = await run_in_threadpool(_read_inventory_head, str(source), file_format, sheet or None, header_row or None)
     except TabularError as exc:
+        _drop_unstaged()
         raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}") from exc
     except Exception as exc:  # noqa: BLE001
+        _drop_unstaged()
         raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}")
-
+    columns, sample = head["columns"], head["sample"]
     if not columns:
+        _drop_unstaged()
         raise HTTPException(status_code=400, detail="Inventory file has no header row")
-    if not rows:
+    if not sample:
+        _drop_unstaged()
         raise HTTPException(status_code=400, detail="The inventory has a header row but no data rows below it.")
 
     column_mapping: dict = {}
-    if fields:
-        try:
-            by_field = json.loads(fields)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.") from exc
-        clean, problems = check_template_mapping(columns, by_field)
-        if problems:
-            raise HTTPException(status_code=400, detail=" ".join(problems))
-        column_mapping = {"fields": clean}
-    elif mapping:
-        try:
-            by_column = json.loads(mapping)
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.") from exc
-        if not isinstance(by_column, dict):
-            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.")
-        column_mapping, problems = inventory_column_mapping(columns, by_column, inventory_fields(db))
-        if problems:
-            raise HTTPException(status_code=400, detail=" ".join(problems))
+    try:
+        if fields:
+            try:
+                by_field = json.loads(fields)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.") from exc
+            clean, problems = check_template_mapping(columns, by_field)
+            if problems:
+                raise HTTPException(status_code=400, detail=" ".join(problems))
+            column_mapping = {"fields": clean}
+        elif mapping:
+            try:
+                by_column = json.loads(mapping)
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.") from exc
+            if not isinstance(by_column, dict):
+                raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.")
+            column_mapping, problems = inventory_column_mapping(columns, by_column, inventory_fields(db))
+            if problems:
+                raise HTTPException(status_code=400, detail=" ".join(problems))
+    except HTTPException:
+        _drop_unstaged()  # a staged file stays, to retry with another mapping
+        raise
 
-    upload_dir = Path(settings.upload_dir)
-    upload_dir.mkdir(parents=True, exist_ok=True)
+    if staged is not None and staging.take(upload_id, storage_path) is None:
+        raise HTTPException(status_code=404, detail="That upload is no longer here; choose the file again.")
 
-    inv_id = uuid.uuid4()
-    storage_path = upload_dir / f"inventory_{inv_id}{suffix}"
-    storage_path.write_bytes(contents)
-
+    total = head["total"]
     where = {k: v for k, v in (("sheet", sheet or None), ("header_row", header_row or None)) if v}
     inv = InventoryImport(
         id=inv_id,
         lob_id=lob_id,
-        filename=file.filename or "unknown",
+        filename=filename,
         file_format=file_format,
         storage_path=str(storage_path),
         status="matching" if column_mapping else "awaiting_mapping",
         detected_columns=columns,
         column_mapping={**column_mapping, **where},
-        row_count=len(rows),
-        progress={"stage": "pending", "percent": 0.0, "rows": 0, "rows_total": len(rows)} if column_mapping else None,
+        row_count=total,
+        progress={"stage": "pending", "percent": 0.0, "rows": 0, "rows_total": total} if column_mapping else None,
     )
     db.add(inv)
     db.commit()
     db.refresh(inv)
     if column_mapping:
-        from app.ingestion.inventory_matcher import remember_parsed
-
-        remember_parsed(inv.id, sheet or None, header_row or None, rows)
         background_tasks.add_task(run_inventory_match, inv.id, SessionLocal)
 
     out = InventoryUploadOut.model_validate(inv)
-    out.sample_rows = rows[:_SAMPLE_ROWS]
+    out.sample_rows = sample
     return out
 
 
@@ -312,10 +373,9 @@ def get_inventory(inventory_id: uuid.UUID, sample: bool = True, db: Session = De
         return out
     try:
         cm = inv.column_mapping or {}
-        with open(inv.storage_path, "rb") as fh:
-            _columns, rows = parse_inventory(fh.read(), inv.file_format, sheet=cm.get("sheet") or None,
-                                             header_row=cm.get("header_row") or None)
-        out.sample_rows = rows[:_SAMPLE_ROWS]
+        head = _read_inventory_head(inv.storage_path, inv.file_format, cm.get("sheet") or None,
+                                    cm.get("header_row") or None)
+        out.sample_rows = head["sample"]
     except Exception:  # noqa: BLE001
         # The file is gone or unreadable; the import's own metadata is still worth serving.
         out.sample_rows = []

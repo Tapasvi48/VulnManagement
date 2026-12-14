@@ -68,6 +68,8 @@ export interface LiveData {
   rawFindings?: { total: number; items: api.ApiFinding[] };
   apiLobs?: api.LineOfBusiness[];
   reprioritize?: api.ReprioritizeStatus;
+  /** How the whole asset estate splits (GET /api/hosts/counts) - the totals pages show. */
+  hostCounts?: api.HostCounts;
   /** Backend SLA deadline per unified vulnerability id. */
   deadlines?: Record<string, { due: string | null; state: string; slaDays: number | null }>;
 }
@@ -131,12 +133,33 @@ export async function loadCounts() {
   return track("counts", async () => { const c = await api.vulns.counts(); setLiveData({ counts: c }); return c; });
 }
 
+/** Assets held in the browser for the vulnerability views, LOB pages and dashboards: every asset
+ *  that has a vulnerability (whatever the estate's size), then the others up to 20,000. The asset
+ *  list itself pages the whole estate on the backend (LiveAssets), and the totals come from
+ *  GET /api/hosts/counts - an 80,000-asset inventory is never loaded into the page. */
+export const ASSET_BROWSER_CAP = 20000;
 export async function loadAssets() {
   return track("assets", async () => {
-    const { items, total } = await api.hosts.all();
+    const counts = await api.hosts.counts().catch(() => undefined);
+    if (!counts) { // an older backend: no counts, no has_vulns filter - the ranked list as before
+      const { items, total } = await api.hosts.all();
+      assetsSlice.set(linkHypervisors(items.map(mapAsset)));
+      return total;
+    }
+    setLiveData({ hostCounts: counts });
+    const withVulns = await api.hosts.all({ has_vulns: "yes", attributes: "false" }, 200000);
+    let items = withVulns.items;
+    const total = counts?.total ?? withVulns.total;
+    if (items.length < ASSET_BROWSER_CAP && total > items.length) {
+      const rest = await api.hosts.all({ has_vulns: "no", attributes: "false" }, ASSET_BROWSER_CAP - items.length);
+      items = [...items, ...rest.items];
+    }
     assetsSlice.set(linkHypervisors(items.map(mapAsset)));
     return total;
   }, (x) => x);
+}
+export async function loadHostCounts() {
+  try { setLiveData({ hostCounts: await api.hosts.counts() }); } catch { /* keeps the last counts */ }
 }
 
 export async function loadTickets() {
