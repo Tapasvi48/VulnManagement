@@ -361,6 +361,7 @@ export function VulnsPage() {
   return (
     <div className="page vx-page">
       <PageHeader title="Vulnerabilities" actions={<>
+        <button className="btn" onClick={() => nav("/vulnerabilities/new")}><Icon name="zap" size={15} />New this week</button>
         <button className="btn" onClick={() => nav("/vulnerabilities/advisories")}><Icon name="file" size={15} />Advisories</button>
         {live && <button className="btn" onClick={() => nav("/vulnerabilities/imports")}><Icon name="upload" size={15} />Scan imports</button>}
         {live && tab !== "trends" && <button className="btn" onClick={() => void exportLive()} title="Download the unified vulnerabilities of this tab from the backend (CSV)"><Icon name="download" size={15} />Export CSV</button>}

@@ -423,3 +423,13 @@ passes on the live tree, 495 tests. With another `TEST_DATABASE_URL` only the kn
 * Advisory sources default to every 24 h (OSV, GHSA, RSS were shorter).
 * Tests: `tests/test_vendor_tickets.py`, `tests/test_targeted_scans.py`.
 * Details in `integrations-checklist.md`, "Remediation cases".
+* Fix: creating a case from vulnerabilities plus their CVE to watch (what "New this week" sends)
+  linked the same group twice (unique violation); `add_vulnerabilities` now de-duplicates and
+  flushes. Test: `test_cases.py::test_create_from_vulnerabilities_and_their_cve_does_not_link_twice`.
+* Console: `/remediation/vendors` (vendor buckets, `GET /api/cases/by-vendor`),
+  `/vulnerabilities/new` ("New this week", `GET /api/intel/new`, Create case / Run Tenable scan),
+  targeted-scan settings card on the Tenable.io / Tenable.sc integration Settings tab
+  (`/api/scans/targeted/settings`), advisory source schedule on `/configure/intel-feeds`
+  (`GET /api/advisories/sources`), "Run Tenable scan" on cases, vulnerabilities and advisories.
+* vuln_platform at 0050 with ownership rules (OEM Ericsson / Nokia, node type Workstation ->
+  Accenture) and CASE-0002..0004 (OpenSSH, Log4Shell, glibc) split into vendor + internal tickets.

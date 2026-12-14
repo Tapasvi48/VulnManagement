@@ -116,9 +116,12 @@ def add_vulnerabilities(db: Session, case: RemediationCase, groups, added_by: st
                         actor: str = "user", detail: str | None = None) -> int:
     have = {r[0] for r in db.query(RemediationCaseVulnerability.vulnerability_group_id)
             .filter(RemediationCaseVulnerability.case_id == case.id)}
-    added = [g for g in groups if g.id not in have]
+    added = list({g.id: g for g in groups if g.id not in have}.values())
     for g in added:
         db.add(RemediationCaseVulnerability(case_id=case.id, vulnerability_group_id=g.id, added_by=added_by))
+    if added:
+        # Flush so a second call in the same transaction (picked + watched + advisory groups) sees them.
+        db.flush()
     if added:
         n = len(added)
         event(db, case, "watch" if added_by == "watch" else "linked",

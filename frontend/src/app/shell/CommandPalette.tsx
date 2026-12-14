@@ -13,6 +13,8 @@ const EXTRA: Hit[] = [
   { group: "Pages", label: "Prioritized vulnerabilities", to: "/vulnerabilities?tab=prioritized", icon: "flag" },
   { group: "Pages", label: "Remediation plans", to: "/vulnerabilities?tab=remediation", icon: "wrench" },
   { group: "Pages", label: "Vendor advisories", sub: "CSAF, OSV, GitHub, MSRC and PSIRT feeds matched to the estate", to: "/vulnerabilities/advisories", icon: "file", keys: "csaf osv ghsa msrc psirt advisory advisories cisco nokia ericsson juniper fortinet red hat php" },
+  { group: "Pages", label: "New this week", sub: "New CVEs, KEV entries and advisories that hit the estate: create a case or run a Tenable scan", to: "/vulnerabilities/new", icon: "zap", keys: "new vulnerabilities inbox threat intel advisory kev nvd daily php scan tenable" },
+  { group: "Pages", label: "Vendor buckets", sub: "Each OEM / MSP with every case it holds a ticket in", to: "/remediation/vendors", icon: "package", keys: "vendor oem msp bucket partner ericsson nokia accenture tickets" },
   { group: "Pages", label: "New remediation case", sub: "Open a case by hand: from CVEs to watch, vulnerabilities or an advisory", to: "/remediation/cases?new=1", icon: "plus", keys: "case new case manual watch cve create" },
   { group: "Pages", label: "Network inventory", sub: "Devices by node type, OEM, EDR coverage", to: "/inventory", icon: "server", keys: "devices nodes edr hosts" },
   { group: "Pages", label: "External ASM", sub: "Internet-facing assets and exposures", to: "/easm", icon: "globe", keys: "easm external attack surface domains" },

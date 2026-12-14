@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from "react";
-import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
+import { Link, useParams, useSearchParams } from "react-router-dom";
 import {
   casesSlice, findingsSlice, ousSlice, ticketsSlice, usersSlice, useAssetMap, useScoredVulns, CASE_ORIGIN_LABEL, CLOSURE_LABEL, STATUS_LABEL, fmtDate, personName,
   assetParty, partyLabel, ago, INTERNAL_PARTY,
@@ -53,7 +53,6 @@ function Stepper({ status }: { status: CaseStatus }) {
 
 export function CaseDetail() {
   const { caseId = "" } = useParams();
-  const nav = useNavigate();
   const toast = useToast();
   const cases = casesSlice.use();
   const ous = ousSlice.use();
@@ -247,7 +246,7 @@ export function CaseDetail() {
                   const ts = byParty.get(p)!;
                   return (
                     <div key={p} className="col" style={{ gap: 6 }}>
-                      <div className="row small" style={{ gap: 8 }}><span className="strong">{partyLabel(p)}</span>{p === INTERNAL_PARTY ? <span className="faint xs">LOB owner</span> : <Tag tone={p.includes("MSP") ? "high" : "violet"}>{p.includes("MSP") ? "MSP" : "OEM"}</Tag>}<span className="faint xs">{ts.length} ticket{ts.length === 1 ? "" : "s"}</span></div>
+                      <div className="row small" style={{ gap: 8 }}>{p === INTERNAL_PARTY ? <span className="strong">{partyLabel(p)}</span> : <Link className="strong" to={`/remediation/vendors?org=${encodeURIComponent(p)}`} title="Open the vendor's bucket">{partyLabel(p)}</Link>}{p === INTERNAL_PARTY ? <span className="faint xs">LOB owner</span> : <Tag tone={p.includes("MSP") ? "high" : "violet"}>{p.includes("MSP") ? "MSP" : "OEM"}</Tag>}<span className="faint xs">{ts.length} ticket{ts.length === 1 ? "" : "s"}</span></div>
                       {ts.map((t) => { const pr = ticketProgress(t, findings); const vu = latestVendor(vendorUpdates, t.id).get(""); return (
                         <Link key={t.id} to={`/remediation/tickets/${t.id}`} className="card flat hover row" style={{ padding: "8px 12px", gap: 10, flexWrap: "wrap" }}>
                           <Icon name="ticket" size={14} /><span className="mono small strong">{t.id}</span>

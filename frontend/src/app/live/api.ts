@@ -394,10 +394,10 @@ export interface ApiVendorBucket {
 
 /* ------------------------------------------------------------------ new this week, targeted scans */
 export interface ApiNewItem {
-  key: string; cve: string | null; title: string; sources: ("nvd" | "kev" | "advisory" | "scan")[]; at: string;
+  key: string; cve: string | null; title: string; /** "nvd", "kev", "scan" or "advisory:<vendor>". */ sources: string[]; at: string;
   severity: string | null; cvss: number | null; epss: number | null; kev: boolean; products: string[];
-  affected: { total: number; by_lob: Record<string, number>; basis: "scan" | "product" | "none" }; confirmed: boolean;
-  vulnerability_ids: string[]; lobs: string[]; advisories: { id: string; source: string; title: string; vendor: string | null }[];
+  affected: { total: number; by_lob: Record<string, number>; basis: "scan" | "product" | "none" | null }; confirmed: boolean;
+  vulnerability_ids: string[]; lobs: string[]; advisories: { id: string; source: string; source_id?: string | null; title: string; vendor: string | null; url?: string | null; severity?: string | null }[];
   case: { id: string; ref: string; title: string; status: string } | null; scan: ApiTargetedScan | null; last_seen_at: string | null;
 }
 export interface ApiNewPage {

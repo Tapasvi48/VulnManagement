@@ -12,6 +12,7 @@ import { TicketDetail } from "./TicketDetail";
 import { ExceptionsPage } from "./ExceptionsPage";
 import { DeadlinesPage } from "./DeadlinesPage";
 import { PortalPage } from "./PortalPage";
+import { VendorsPage } from "./VendorsPage";
 
 /** /remediation is the cases list; keep any query string (e.g. ?status=open&overdue=1). */
 function ToCases() {
@@ -32,6 +33,7 @@ function Subnav() {
     return <SubnavPanel title="Partner portal" groups={[{ items: [{ label: "My tickets", to: "/remediation/portal", icon: "building", count: portalCount }] }]} />;
   }
   const openCases = cases.filter((c) => c.status !== "resolved").length;
+  const vendorCount = new Set(tickets.filter((t) => t.caseId && t.organization && t.status !== "Done").map((t) => t.organization)).size;
   const openTickets = tickets.filter((t) => t.status !== "Done").length;
   const pending = exceptions.filter((e) => exceptionStatus(e) === "requested").length;
   const excepted = exceptedVulnIds(exceptions);
@@ -48,6 +50,7 @@ function Subnav() {
         { label: "SLA deadlines", to: "/remediation/deadlines", icon: "clock", count: overdue },
       ] },
       { label: "Partners", items: [
+        { label: "Vendor buckets", to: "/remediation/vendors", icon: "package", count: vendorCount || undefined },
         { label: "Partner portal", to: "/remediation/portal", icon: "building", count: portalCount },
       ] },
     ]} />
@@ -68,6 +71,7 @@ export const area: Area = {
       <Route path="/remediation/exceptions" element={<ExceptionsPage />} />
       <Route path="/remediation/deadlines" element={<DeadlinesPage />} />
       <Route path="/remediation/portal" element={<PortalPage />} />
+      <Route path="/remediation/vendors" element={<VendorsPage />} />
       <Route path="/remediation/*" element={<Navigate to="/remediation" replace />} />
     </>
   ),

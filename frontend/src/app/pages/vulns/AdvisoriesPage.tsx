@@ -13,6 +13,7 @@ import { useNavigate } from "react-router-dom";
 import { vulnsSlice, type Vulnerability } from "../../data/core";
 import { ADVISORY_SOURCE_LABEL, advisoriesSlice, type Advisory, type AdvisorySeverity, type AdvisorySource } from "../../data/advisories";
 import { NewCaseModal } from "../../components/NewCaseModal";
+import { TargetedScanModal } from "../../components/TargetedScanModal";
 import {
   Callout, CvssPill, DataTable, Drawer, FilterChip, Kpi, PageHeader, SearchInput, SeverityBadge, Tag, useToast, type Column,
 } from "../../ui/kit";
@@ -182,6 +183,7 @@ function AdvisoryDrawer({ row, onClose, onCase }: { row: Row | null; onClose: ()
   const [detail, setDetail] = useState<api.ApiAdvisoryDetail | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [caseOpen, setCaseOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
 
   useEffect(() => {
     setDetail(null); setError(null);
@@ -206,7 +208,10 @@ function AdvisoryDrawer({ row, onClose, onCase }: { row: Row | null; onClose: ()
   return (
     <Drawer open onClose={onClose} wide title={row.title}
       sub={<span className="row wrap" style={{ gap: 6 }}><span className="mono">{row.sourceId}</span>· {row.vendor} · {ADVISORY_SOURCE_LABEL[row.source] ?? row.source} · published {fmtDate(row.published)}</span>}
-      actions={<button className="btn primary" onClick={() => setCaseOpen(true)}><Icon name="folderOpen" size={15} />Create case</button>}>
+      actions={<>
+        <button className="btn" disabled={!live && !matches.some((m) => m.open)} title="Ask Tenable to rescan the hosts that carry it or run the product" onClick={() => setScanOpen(true)}><Icon name="refresh" size={15} />Run Tenable scan</button>
+        <button className="btn primary" onClick={() => setCaseOpen(true)}><Icon name="folderOpen" size={15} />Create case</button>
+      </>}>
       <div className="col" style={{ gap: 16 }}>
         {error && <Callout tone="warn" title="Could not load the advisory">{error}</Callout>}
         <div className="row wrap" style={{ gap: 8 }}>
@@ -270,6 +275,9 @@ function AdvisoryDrawer({ row, onClose, onCase }: { row: Row | null; onClose: ()
         vulnIds={live ? [] : matches.filter((m) => m.open).map((m) => m.id)}
         advisory={{ id: row.id, liveId: row.liveId, sourceId: row.sourceId, title: row.title, vendor: row.vendor, product: row.products[0]?.product, cves: row.cves, severity: row.severity }}
         onCreated={(c) => onCase(c.id)} />
+      <TargetedScanModal open={scanOpen} onClose={() => setScanOpen(false)}
+        target={scanOpen ? { label: row.sourceId, cves: row.cves, vulnIds: live ? [] : matches.filter((m) => m.open).map((m) => m.id), advisoryId: row.liveId, product: row.products[0]?.product, vendor: row.vendor, itemKey: row.cves[0] ? `cve:${row.cves[0]}` : `adv:${row.id}`,
+          lobs: live ? [...new Set(matches.filter((m) => m.open).map((m) => m.lob))].filter((l) => l !== "—").map((l) => ({ lob: l, hosts: matches.filter((m) => m.open && m.lob === l).length, basis: "affected" as const })) : undefined } : null} />
     </Drawer>
   );
 }

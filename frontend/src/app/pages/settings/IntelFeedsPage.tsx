@@ -9,6 +9,7 @@
  * settings API. Demo mode shows believable sample status and simulates a refresh.
  */
 import { useEffect, useRef, useState } from "react";
+import { Link } from "react-router-dom";
 import { Icon } from "../../ui/icons";
 import { Badge, Callout, Progress, useToast } from "../../ui/kit";
 import { isLive } from "../../live/sync";
@@ -224,6 +225,58 @@ function NewCveSync({ admin, now }: { admin: boolean; now: number }) {
   );
 }
 
+/**
+ * Vendor advisory sources (CSAF, OSV, GitHub, MSRC, PSIRT RSS): each syncs on its own interval,
+ * daily by default, run by the same scheduler as the intel refresh. New advisories that touch the
+ * estate show up in Vulnerabilities → New this week. Live: GET /api/advisories/sources.
+ */
+const DEMO_ADV_SOURCES: [string, string, number][] = [["csaf", "CSAF providers (Cisco, Nokia, Red Hat, Siemens)", 5], ["osv", "OSV.dev", 3], ["ghsa", "GitHub advisories", 4], ["msrc", "Microsoft MSRC", 6], ["rss", "PSIRT RSS (Ericsson, Juniper, Fortinet)", 2]];
+function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
+  const live = isLive();
+  const toast = useToast();
+  const [rows, setRows] = useState<api.AdvisorySourceStatus[] | null>(() => (live ? null : DEMO_ADV_SOURCES.map(([source, label, h]) => ({
+    source, feed: source, label, enabled: true, interval_hours: 24, last_attempt_at: new Date(now - h * HOUR).toISOString(), last_success_at: new Date(now - h * HOUR).toISOString(),
+    last_error: null, ok: true, item_count: 0, next_run_at: new Date(now + (24 - h) * HOUR).toISOString(),
+  }))));
+  const [err, setErr] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    if (!live) return;
+    let alive = true;
+    api.advisories.sources().then((r) => { if (alive) { setRows(r.sources); setErr(null); } }).catch((e) => { if (alive) setErr(msg(e)); });
+    return () => { alive = false; };
+  }, [live]);
+  const sync = async () => {
+    if (!live) { toast("Demo data: advisories are seeded, nothing to sync", "info"); return; }
+    setBusy(true);
+    try { await api.advisories.sync(); toast("Advisory sync started", "refresh"); } catch (e) { toast(msg(e), "alert"); } finally { setBusy(false); }
+  };
+  return (
+    <Section title="Vendor advisories" icon="file"
+      sub={<>Each source syncs on its own schedule (daily by default). New advisories that touch the estate land in <Link className="link" to="/vulnerabilities/new">New this week</Link>, where you open a case or run a Tenable scan.</>}
+      right={admin ? <button className="btn sm" disabled={busy} onClick={() => void sync()}><Icon name="refresh" size={13} /> {busy ? "Starting…" : "Sync advisories"}</button> : undefined}>
+      {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the advisory sources: {err}</div>}
+      {!rows && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+      {rows && (
+        <table className="lv-table">
+          <thead><tr><th>Source</th><th>Status</th><th>Schedule</th><th>Last sync</th><th>Next run</th></tr></thead>
+          <tbody>
+            {rows.map((r) => (
+              <tr key={r.source}>
+                <td><div className="strong">{r.label}</div>{r.last_error && <div className="small" style={{ color: r.ok ? undefined : "var(--crit)" }}>{r.last_error}</div>}</td>
+                <td>{!r.enabled ? <Badge>Off</Badge> : r.ok ? <Badge tone="low">OK</Badge> : <Badge tone="crit">Failed</Badge>}</td>
+                <td className="small">{!r.enabled || !r.interval_hours ? "—" : r.interval_hours === 24 ? "Daily" : `Every ${r.interval_hours} h`}</td>
+                <td className="small">{r.last_success_at ? relTime(r.last_success_at, now) : "never"}</td>
+                <td className="small">{r.enabled && r.next_run_at ? relTime(r.next_run_at, now) : "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </Section>
+  );
+}
+
 /* ------------------------------------------------------------------ page */
 export function IntelFeedsPage() {
   const live = isLive();
@@ -368,6 +421,7 @@ export function IntelFeedsPage() {
       )}
 
       {(status || loadError) && <NewCveSync admin={admin} now={now} />}
+      {(status || loadError) && <AdvisorySources admin={admin} now={now} />}
 
       {status && (
         <Section title="Feeds" icon="database" sub="Each feed keeps its last good data when a pull fails; the error is shown here until the next successful pull.">

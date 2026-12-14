@@ -14,6 +14,7 @@ import {
 } from "../../data/platform";
 import { completeStep } from "../../shell/onboarding";
 import { Monogram, RowMenu } from "./common";
+import { TargetedScanSettingsCard } from "../../components/TargetedScanSettings";
 import { BackendCard, ModeBadge, FocusConfigPanel, testConnection, backendSync, applyWizard, type ActionResult } from "./IntegrationConfig";
 
 const ME = "tapasvi@telecomsec.io";
@@ -427,6 +428,7 @@ function IntegrationDetail({ def, s }: { def: IntegrationDef; s: IntegrationStat
               </div>
             </Card>
           )}
+          {tab === "settings" && (def.id === "tenable-io" || def.id === "tenable-sc") && <TargetedScanSettingsCard source={def.id === "tenable-io" ? "tenable_io" : "tenable_sc"} />}
         </>
       )}
 

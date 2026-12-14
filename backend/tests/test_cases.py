@@ -57,6 +57,18 @@ def test_create_from_vulnerabilities_and_work_it(client, db):
     assert client.post(f"/api/cases/{c['id']}/vulnerabilities", json={"ids": [str(other.id)]}).status_code == 422
 
 
+def test_create_from_vulnerabilities_and_their_cve_does_not_link_twice(client, db):
+    # "New this week" -> Create case sends the found vulnerabilities and their CVE to watch.
+    a = group(db, "PHP-CGI argument injection", cves=["CVE-2024-4577"], product="PHP")
+    b = group(db, "PHP-CGI argument injection", lob="IT", cves=["CVE-2024-4577"], product="PHP")
+    r = client.post("/api/cases", json={"vulnerability_ids": [str(a.id), str(b.id)], "cve_ids": ["CVE-2024-4577"],
+                                        "product": "PHP", "title": "PHP CVE-2024-4577 across the estate"})
+    assert r.status_code == 201, r.text
+    c = r.json()
+    assert c["vulnerabilities"] == 2 and c["watch_cves"] == ["CVE-2024-4577"]
+    assert sorted(v["added_by"] for v in c["vulnerability_items"]) == ["manual", "manual"]
+
+
 def test_create_from_cves_watches_and_links_after_ingestion(client, db):
     # A new PHP CVE no scan has found yet.
     c = client.post("/api/cases", json={"cve_ids": "CVE-2026-9001, cve-2026-9002", "product": "PHP",

@@ -133,3 +133,18 @@ export async function requestTargetedScan(r: ScanRequest, actor = "tapasvi@telec
 export function lastScan(scans: TargetedScan[], f: { caseId?: string; vulnId?: string; itemKey?: string; cve?: string }): TargetedScan | undefined {
   return scans.find((s) => (f.caseId && s.caseId === f.caseId) || (f.vulnId && s.vulnIds.includes(f.vulnId)) || (f.itemKey && s.itemKey === f.itemKey) || (f.cve && s.cves.includes(f.cve)));
 }
+
+/** Live: read the targeted scan settings (admins and analysts may read; only admins save). */
+export async function loadTargetedScanSettings(): Promise<TargetedScanSettings> {
+  const s = await api.targetedScans.settings();
+  targetedScanSettingsSlice.set(s);
+  return s;
+}
+
+/** Save the targeted scan settings (live: PUT /api/scans/targeted/settings; demo: local). */
+export async function saveTargetedScanSettings(s: TargetedScanSettings): Promise<TargetedScanSettings> {
+  const clean: TargetedScanSettings = { ...s, lobs: s.lobs.filter((l) => l.lob.trim()).map((l) => ({ ...l, lob: l.lob.trim() })) };
+  const saved = isLive() ? await api.targetedScans.saveSettings(clean) : clean;
+  targetedScanSettingsSlice.set(saved);
+  return saved;
+}

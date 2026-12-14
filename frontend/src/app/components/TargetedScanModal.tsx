@@ -2,7 +2,7 @@ import { useEffect, useMemo, useState } from "react";
 import { Callout, Modal, Seg, navigateTo, useToast } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { isLive, reportLiveError } from "../live/writes";
-import { SCAN_SOURCE_LABEL, requestTargetedScan, scanLobs, targetedScanSettingsSlice, type ScanRequest, type ScanSource } from "../data/scans";
+import { SCAN_SOURCE_LABEL, loadTargetedScanSettings, requestTargetedScan, scanLobs, targetedScanSettingsSlice, type ScanRequest, type ScanSource } from "../data/scans";
 
 export interface ScanTarget extends Omit<ScanRequest, "lob" | "source"> {
   /** What is being rescanned, for the title ("CVE-2024-4577", "CASE-1001"). */
@@ -23,9 +23,10 @@ export function TargetedScanModal({ open, onClose, target, onDone }: { open: boo
   const [busy, setBusy] = useState(false);
   const [errors, setErrors] = useState<string[]>([]);
   const lobs = useMemo(() => (target ? target.lobs ?? (isLive() ? [] : scanLobs(target)) : []), [target]);
+  useEffect(() => { if (open && isLive()) void loadTargetedScanSettings().catch(() => undefined); }, [open]);
   useEffect(() => { if (open) { setChosen(lobs.map((l) => l.lob).slice(0, 1)); setErrors([]); setSource(cfg.default_source); } }, [open, lobs, cfg.default_source]);
   if (!target) return null;
-  const offInDemo = !isLive() && !cfg.enabled;
+  const offInDemo = !cfg.enabled;
 
   const run = async () => {
     setBusy(true); setErrors([]);

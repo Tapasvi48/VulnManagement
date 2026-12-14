@@ -15,6 +15,8 @@ import { Icon } from "../../ui/icons";
 import { Avatar, ConfirmDialog, Field, Menu, Modal, Seg, Select, copyText, cx, navigateTo, useToast } from "../../ui/kit";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
+import { TargetedScanModal } from "../../components/TargetedScanModal";
+import { isLive as liveMode } from "../../live/writes";
 import { LiveScoreBreakdown } from "../../live/ui";
 
 /* ------------------------------------------------------------------ small cells */
@@ -283,6 +285,7 @@ export function VulnActions({ v, size, primaryTicket = true, onNavigate, emailIn
   const [excOpen, setExcOpen] = useState(false);
   const [fpOpen, setFpOpen] = useState(false);
   const [emailOpen, setEmailOpen] = useState(false);
+  const [scanOpen, setScanOpen] = useState(false);
   const ids = useMemo(() => [v.id], [v.id]);
   const btn = cx("btn", size);
   return (
@@ -296,6 +299,7 @@ export function VulnActions({ v, size, primaryTicket = true, onNavigate, emailIn
       <button className={cx(btn, primaryTicket && "primary")} onClick={() => setTicketOpen(true)}><Icon name="ticket" size={15} />Create ticket</button>
       <Menu items={[
         ...(emailInMenu ? [{ label: "Send email", icon: "mail", onClick: () => setEmailOpen(true) }] : []),
+        { label: "Run Tenable scan", icon: "refresh", onClick: () => setScanOpen(true), disabled: v.status === "resolved" },
         { label: "Mark false positive", icon: "x", onClick: () => setFpOpen(true), disabled: v.status === "resolved" && v.resolution === "false_positive" },
         ...(v.status === "resolved" ? [{ label: "Reopen", icon: "refresh", onClick: () => { setVulnStatus(ids, "open"); toast(`${v.cve} reopened`); } }] : []),
         { sep: true, label: "" },
@@ -309,6 +313,8 @@ export function VulnActions({ v, size, primaryTicket = true, onNavigate, emailIn
         onCreated={(t) => { linkTicket(t.id, ids); completeStep("ticket"); toast(`Ticket ${t.id} created`, "ticket"); }} />
       <SendEmailModal open={emailOpen} onClose={() => setEmailOpen(false)} context={{ kind: "vuln", id: v.id }} defaultTo={v.assignee ? [v.assignee] : undefined} />
       <CreateExceptionModal open={excOpen} onClose={() => setExcOpen(false)} vulnIds={ids} onCreated={() => toast("Exception requested", "shieldCheck")} />
+      <TargetedScanModal open={scanOpen} onClose={() => setScanOpen(false)} target={scanOpen ? { label: v.cve, cves: v.cve.startsWith("CVE-") ? [v.cve] : [], vulnIds: ids, vulnLiveId: liveMode() ? v.id : undefined, product: v.product, vendor: v.vendor, caseId: v.caseId,
+        lobs: liveMode() && v.lob ? [{ lob: v.lob, hosts: v.assetIds.length, basis: "affected" }] : undefined } : null} />
       <ConfirmDialog open={fpOpen} onClose={() => setFpOpen(false)} title="Mark as false positive?" confirmLabel="Mark false positive"
         body={<>{v.cve} will be resolved as a false positive on all {v.assetIds.length} affected assets and drop out of the prioritized list. You can reopen it later.</>}
         onConfirm={() => { setVulnStatus(ids, "resolved", "false_positive"); toast(`${v.cve} marked as false positive`); }} />

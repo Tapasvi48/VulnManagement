@@ -15,13 +15,15 @@ export interface NewCaseProps {
   onClose: () => void;
   vulnIds?: string[];
   advisory?: NewCaseAdvisory;
+  /** Prefilled fields, e.g. from a "New this week" item: a CVE no case covers yet. */
+  prefill?: { title?: string; product?: string; vendor?: string; cves?: string[]; lob?: string; severity?: string };
   onCreated?: (c: RemediationCase) => void;
 }
 
 const PRIOS: CasePriority[] = ["Critical", "High", "Medium", "Low"];
 const iso = (d: Date) => d.toISOString().slice(0, 10);
 
-export function NewCaseModal({ open, onClose, vulnIds = [], advisory, onCreated }: NewCaseProps) {
+export function NewCaseModal({ open, onClose, vulnIds = [], advisory, prefill, onCreated }: NewCaseProps) {
   const toast = useToast();
   const lobs = lobsSlice.use();
   const users = usersSlice.use();
@@ -42,18 +44,19 @@ export function NewCaseModal({ open, onClose, vulnIds = [], advisory, onCreated 
   useEffect(() => {
     if (!open) return;
     const lobsOf = [...new Set(picked.map((v) => v.lob))];
-    const prio: CasePriority = advisory
-      ? (({ critical: "Critical", high: "High", medium: "Medium", low: "Low" } as Record<string, CasePriority>)[advisory.severity ?? ""] ?? "High")
-      : picked.length ? priorityOf(picked) : "High";
-    setTitle(advisory?.title ?? (picked.length === 1 ? picked[0].title : picked.length ? `${picked[0].product || picked[0].vendor || "Fix"}: ${picked.length} vulnerabilities` : ""));
-    setProduct(advisory?.product ?? (new Set(picked.map((v) => v.product)).size === 1 ? picked[0]?.product ?? "" : ""));
-    setVendor(advisory?.vendor ?? (new Set(picked.map((v) => v.vendor)).size === 1 ? picked[0]?.vendor ?? "" : ""));
-    setLob(lobsOf.length === 1 ? lobsOf[0] : "");
+    const sevPrio = (s?: string) => ({ critical: "Critical", high: "High", medium: "Medium", low: "Low" } as Record<string, CasePriority>)[(s ?? "").toLowerCase()];
+    const prio: CasePriority = (prefill?.severity && sevPrio(prefill.severity)) || (advisory
+      ? sevPrio(advisory.severity) ?? "High"
+      : picked.length ? priorityOf(picked) : "High");
+    setTitle(prefill?.title ?? advisory?.title ?? (picked.length === 1 ? picked[0].title : picked.length ? `${picked[0].product || picked[0].vendor || "Fix"}: ${picked.length} vulnerabilities` : ""));
+    setProduct(prefill?.product ?? advisory?.product ?? (new Set(picked.map((v) => v.product)).size === 1 ? picked[0]?.product ?? "" : ""));
+    setVendor(prefill?.vendor ?? advisory?.vendor ?? (new Set(picked.map((v) => v.vendor)).size === 1 ? picked[0]?.vendor ?? "" : ""));
+    setLob(prefill?.lob ?? (lobsOf.length === 1 ? lobsOf[0] : ""));
     setPriority(prio);
     const days = sla[prio.toLowerCase() as "critical" | "high" | "medium" | "low"] ?? 30;
     setDue(iso(new Date(Date.now() + days * 86400000)));
-    setOwner(""); setCveText(advisory?.cves.join(", ") ?? ""); setError(""); setBusy(false);
-  }, [open, picked, advisory, sla]);
+    setOwner(""); setCveText([...new Set([...(prefill?.cves ?? []), ...(advisory?.cves ?? [])])].join(", ")); setError(""); setBusy(false);
+  }, [open, picked, advisory, prefill, sla]);
 
   if (!open) return null;
   const { cves, invalid } = parseCves(cveText);
