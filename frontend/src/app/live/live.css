@@ -82,3 +82,24 @@ button.lv-kpi:not(:disabled):hover { border-color: var(--accent); }
 .lv-kpi-v { font: 700 22px/1.1 var(--mono, ui-monospace, monospace); }
 .lv-kpi-l { font-size: 12.5px; font-weight: 600; }
 .lv-kpi-m { font-size: 11.5px; color: var(--ink-3); }
+
+/* ---------------------------------------------------------------- top bar import indicator */
+.imp-pill { gap: 7px; color: var(--ink-2); max-width: 260px; }
+.imp-pill .lbl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.imp-pill.ended.ok { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 35%, var(--line)); background: var(--accent-soft); }
+.imp-pill.ended.fail { color: var(--crit); border-color: color-mix(in srgb, var(--crit) 35%, var(--line)); background: var(--crit-soft); }
+.imp-ring { flex: none; display: block; }
+.imp-ring circle { fill: none; stroke-width: 2.5; }
+.imp-ring .track { stroke: var(--surface-3); }
+.imp-ring .bar { stroke: var(--accent); stroke-linecap: round; transition: stroke-dashoffset .4s ease; }
+.imp-ring.spin { animation: lv-spin 1s linear infinite; }
+.imp-pop { display: flex; flex-direction: column; gap: 2px; }
+.imp-pop-row { align-items: flex-start; gap: 10px; text-align: left; }
+.imp-pop-row .nm { display: block; font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.imp-pop-row .sub { display: block; font-size: 12px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.imp-pop-row .why { display: block; font-size: 12px; color: var(--crit); white-space: normal; }
+.imp-pop-ico { flex: none; width: 20px; display: flex; justify-content: center; margin-top: 1px; color: var(--accent); }
+.imp-pop-ico.failed { color: var(--crit); }
+.imp-pop-go { color: var(--ink-4); margin-top: 3px; flex: none; }
+@media (max-width: 720px) { .imp-pill .lbl { display: none; } }
+@media (prefers-reduced-motion: reduce) { .imp-ring.spin { animation-duration: 3s; } }

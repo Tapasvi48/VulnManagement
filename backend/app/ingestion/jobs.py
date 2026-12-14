@@ -166,29 +166,100 @@ def check_cancel(db: Session, scan_id) -> None:
         raise JobCancelled()
 
 
-def mark_interrupted(db: Session) -> int:
-    """At startup: jobs left mid-run by a stopped process become 'interrupted' (resumable)."""
-    from app.models.scan_import import ScanImport
+def _lob_job_alive(db: Session, lob_key: str) -> bool | None:
+    """Whether some live process holds this LOB's heavy-job advisory lock (a job of it is
+    running or waiting there). None when that cannot be told (no engine, e.g. the tests)."""
+    from sqlalchemy.engine import Engine
 
+    bind = db.get_bind()
+    if not isinstance(bind, Engine):
+        return None
+    key = {"k": "ingest:" + lob_key}
+    try:
+        with bind.connect() as conn:
+            got = conn.execute(text("SELECT pg_try_advisory_lock(hashtextextended(:k, 0))"), key).scalar()
+            if got:
+                conn.execute(text("SELECT pg_advisory_unlock(hashtextextended(:k, 0))"), key)
+            conn.commit()
+            return not got
+    except Exception:  # noqa: BLE001
+        logger.debug("advisory lock probe failed", exc_info=True)
+        return None
+
+
+def mark_interrupted(db: Session) -> int:
+    """At startup: jobs a stopped process left mid-run get a clear end state, so nothing shows
+    "running" forever and the console stops following them.
+
+    * a scan import mid-file / mid-grouping becomes 'interrupted' (resumable: POST /resume
+      continues from its last committed batch);
+    * a scan whose findings were complete and that was only scoring becomes complete with its
+      scoring marked interrupted - the vulnerabilities are listed, and whatever stayed unscored
+      is scored by the startup run (score_unscored);
+    * an inventory import still applying becomes 'failed' with the reason - nothing of a
+      half-applied match was committed; POST /api/inventory/{id}/resume runs it again.
+
+    A job is left alone when another live process still holds its LOB's job lock (a second
+    API worker or a CLI import is running it), or - where the lock cannot be probed - when its
+    heartbeat moved in the last 30 s."""
     from datetime import timedelta
 
-    from sqlalchemy import func
+    from sqlalchemy import and_, func, or_
 
-    # A job whose heartbeat moved in the last 30 s may belong to another live process (a CLI
-    # import); leave it alone.
+    from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES, InventoryImport
+    from app.models.scan_import import ScanImport
+
     recent = datetime.now(timezone.utc) - timedelta(seconds=30)
-    rows = (
+    now = datetime.now(timezone.utc)
+    alive: dict[str, bool | None] = {}
+
+    def dead(lob_id, heartbeat) -> bool:
+        k = str(lob_id or "unassigned")
+        if k not in alive:
+            alive[k] = _lob_job_alive(db, k)
+        if alive[k] is None:
+            return heartbeat is None or heartbeat < recent
+        return not alive[k]
+
+    count = 0
+    scans = (
         db.query(ScanImport)
-        .filter(ScanImport.status.in_(ACTIVE_STATUSES))
-        .filter(func.coalesce(ScanImport.heartbeat_at, ScanImport.uploaded_at) < recent)
+        .filter(or_(ScanImport.status.in_(ACTIVE_STATUSES),
+                    and_(ScanImport.status == "complete",
+                         ScanImport.progress["stage"].astext == "scoring")))
         .all()
     )
-    for scan in rows:
+    for scan in scans:
+        if not dead(scan.lob_id, scan.heartbeat_at or scan.uploaded_at):
+            continue
+        count += 1
+        if scan.status == "complete":
+            progress = dict(scan.progress or {})
+            progress.update(stage="done", percent=100.0, scoring_interrupted=True)
+            scan.progress = progress
+            scan.finished_at = scan.finished_at or now
+            note = ("Scoring was interrupted by a restart; the vulnerabilities are listed and the rest are "
+                    "scored in the background.")
+            scan.error_message = f"{scan.error_message} {note}" if scan.error_message else note
+            continue
         scan.status = "interrupted"
+        scan.finished_at = now
         scan.error_message = (
             f"Interrupted by a restart after {scan.rows_committed or 0} rows. Resume it to continue "
             "from there."
         )
-    if rows:
+    inventories = db.query(InventoryImport).filter(InventoryImport.status.in_(INVENTORY_ACTIVE_STATUSES)).all()
+    for inv in inventories:
+        if not dead(inv.lob_id, inv.heartbeat_at or inv.uploaded_at):
+            continue
+        count += 1
+        inv.status = "failed"
+        inv.finished_at = now
+        inv.progress = {**(inv.progress or {}), "stage": "failed", "interrupted": True}
+        inv.error_message = (
+            "Interrupted by a restart before it finished; nothing of it was applied. "
+            "Resume it to apply the file again."
+        )
+    if count:
         db.commit()
-    return len(rows)
+    return count

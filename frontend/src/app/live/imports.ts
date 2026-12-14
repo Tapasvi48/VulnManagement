@@ -1,11 +1,18 @@
 /**
- * Scan and inventory imports in live mode, followed from the first byte to the end of the job:
- * the upload's real progress (XMLHttpRequest), then the backend job's stages (reading the file,
- * matching hosts, deduplicating, scoring) with rows read of the total. The polling lives here,
- * at module level, so it goes on when the user leaves the page; when a job ends the bell gets a
- * notification ("Scan X imported: N findings, M unique vulnerabilities, K prioritized" or
- * "failed: reason"), a toast shows, and the vulnerabilities, assets, LOB pages and dashboard are
- * re-read so the results show at once.
+ * Scan and inventory imports, followed from the first byte to the end of the job: the upload's
+ * real progress (XMLHttpRequest), then the backend job's stages (reading the file, matching
+ * hosts, deduplicating, scoring) with rows read of the total. The polling lives here, at module
+ * level, so it goes on when the user leaves the page.
+ *
+ * A refresh does not lose an import: when the console starts (live mode, after sign-in) it reads
+ * GET /api/imports/jobs - the scans and inventories still running in every line of business the
+ * user sees, and those ended in the last hours - and follows the running ones again. An upload
+ * cut off by the refresh (its bytes never all reached the backend, so there is no job) shows as
+ * "Upload interrupted"; the browser warns before leaving only while bytes are being sent.
+ *
+ * When a job ends the bell gets one notification ("Scan X imported: N findings..." or "failed:
+ * reason") - once, also when it ended while the page was reloading, never again for old jobs -
+ * a toast shows, and the vulnerabilities, assets, LOB pages and dashboard are re-read.
  */
 import { createSlice } from "../data/store";
 import { notificationsSlice, type AppNotification, type Asset } from "../data/core";
@@ -22,6 +29,12 @@ export interface ImportJob {
   scored?: number; toScore?: number; unique?: number | null; prioritized?: number | null; hosts?: number | null;
   matched?: number; unmatched?: number; status?: string; error?: string; note?: string;
   startedAt: string; finishedAt?: string;
+  /** The LOB's name as the backend gave it (jobs picked up after a refresh). */
+  lobName?: string;
+  /** Cut off: the upload by a refresh, or the job by a backend restart. */
+  interrupted?: boolean;
+  /** The backend can continue / re-apply it (POST .../resume). */
+  resumable?: boolean;
 }
 export const importJobsSlice = createSlice<ImportJob[]>("live.importJobs", () => [], { persist: false, live: "shared" });
 
@@ -37,26 +50,56 @@ export const SCAN_STAGES: { key: string; label: string }[] = [
 ];
 export const INVENTORY_STAGES: { key: string; label: string }[] = [
   { key: "uploading", label: "Uploading" },
-  { key: "matching", label: "Matching rows to assets, regrouping, rescoring" },
+  { key: "reading", label: "Reading the file" },
+  { key: "matching", label: "Matching rows to assets" },
+  { key: "regrouping", label: "Regrouping vulnerabilities by node type" },
+  { key: "scoring", label: "Rescoring" },
   { key: "done", label: "Done" },
 ];
+const WAITING = /^(queued|uploaded|pending)$/;
 export function stageIndex(job: ImportJob): number {
   const list = job.kind === "scan" ? SCAN_STAGES : INVENTORY_STAGES;
   if (job.phase === "uploading") return 0;
   if (job.phase === "done") return list.length - 1;
-  const st = job.stage === "queued" || job.stage === "uploaded" ? "parsing" : job.stage ?? "";
+  const st = WAITING.test(job.stage ?? "") ? list[1]!.key : job.stage ?? "";
   const i = list.findIndex((s) => s.key === st);
   return i < 0 ? 1 : i;
+}
+/** What the job is doing now, in words. */
+export function stageLabel(job: ImportJob): string {
+  if (job.phase === "uploading") return "Uploading";
+  if (job.phase === "done") return "Done";
+  if (job.phase === "failed") return job.interrupted ? "Interrupted" : "Failed";
+  if (job.stage === "queued") return "Waiting for another import of this line of business";
+  if (job.stage === "uploaded" || job.stage === "pending") return "Starting";
+  const list = job.kind === "scan" ? SCAN_STAGES : INVENTORY_STAGES;
+  return list[stageIndex(job)]?.label ?? job.stage ?? "Working";
+}
+/** Whether the job has a percent to show (older backends give none for inventories; a queued job is only waiting). */
+export function hasPercent(job: ImportJob): boolean {
+  return job.phase !== "processing" || (job.percent != null && job.stage !== "queued");
 }
 /** Overall 0–100: the upload is the first 10 %, the job the rest. */
 export function overallPct(job: ImportJob): number {
   if (job.phase === "done") return 100;
   if (job.phase === "uploading") return job.uploadPct * 0.1;
-  if (job.kind === "inventory") return 55;
-  return 10 + (job.percent ?? 0) * 0.9;
+  return 10 + Math.max(0, Math.min(100, job.percent ?? 0)) * 0.9;
 }
+/** Seconds since the job started (to its end once it ended). */
+export function elapsedSec(job: ImportJob, now = Date.now()): number {
+  const start = Date.parse(job.startedAt);
+  const end = job.finishedAt ? Date.parse(job.finishedAt) : now;
+  return Number.isFinite(start) && Number.isFinite(end) ? Math.max(0, Math.round((end - start) / 1000)) : 0;
+}
+export function fmtElapsed(sec: number): string {
+  const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
+  return h ? `${h}:${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}` : `${m}:${String(s).padStart(2, "0")}`;
+}
+export const isRunning = (j: ImportJob) => j.phase === "uploading" || j.phase === "processing";
 
-const ACTIVE = /^(pending|queued|parsing|normalizing|deduping)$/;
+const SCAN_ACTIVE = /^(pending|queued|parsing|normalizing|deduping)$/;
+const INV_ACTIVE = /^(queued|matching)$/;
+export const UPLOAD_INTERRUPTED = "Upload interrupted – upload the file again.";
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 let seq = 0;
 const polling = new Set<string>();
@@ -65,11 +108,16 @@ function patch(key: string, p: Partial<ImportJob>) {
   importJobsSlice.set((l) => l.map((j) => (j.key === key ? { ...j, ...p } : j)));
 }
 function get(key: string) { return importJobsSlice.get().find((j) => j.key === key); }
-function add(job: ImportJob) { importJobsSlice.set((l) => [job, ...l.filter((j) => j.key !== job.key)].slice(0, 30)); }
+function add(job: ImportJob) {
+  guardUnload();
+  importJobsSlice.set((l) => [job, ...l.filter((j) => j.key !== job.key)].slice(0, 30));
+}
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
+/** A notification in the bell and a toast - once per id: a job's end is never announced twice. */
 function notify(title: string, body: string, tone: AppNotification["tone"], link: string, id = `imp-${Date.now()}-${++seq}`) {
-  notificationsSlice.set((l) => [{ id, title, body, at: new Date().toISOString(), read: false, link, tone }, ...l.filter((n) => n.id !== id)].slice(0, 100));
+  if (notificationsSlice.get().some((n) => n.id === id)) return;
+  notificationsSlice.set((l) => [{ id, title, body, at: new Date().toISOString(), read: false, link, tone }, ...l].slice(0, 100));
   try { window.dispatchEvent(new CustomEvent(tone === "crit" ? LIVE_ERROR_EVENT : LIVE_INFO_EVENT, { detail: `${title}: ${body}` })); } catch { /* no window */ }
 }
 
@@ -78,6 +126,64 @@ async function refreshAfter(kind: ImportKind) {
   if (kind === "scan") void loadScans();
   const { reloadVulnData } = await import("./writes");
   await reloadVulnData();
+}
+
+/* ------------------------------------------------------------------ what survives a refresh */
+const UPLOADS_KEY = "tsuvm.v2.live.importUploads";
+const WATCH_KEY = "tsuvm.v2.live.importWatch";
+interface PendingUpload { kind: ImportKind; lobId: string; filename: string; size: number; startedAt: string; beat: number }
+function readJson<T>(k: string, fallback: T): T {
+  try { const raw = window.localStorage.getItem(k); return raw ? (JSON.parse(raw) as T) : fallback; } catch { return fallback; }
+}
+function writeJson(k: string, v: unknown) { try { window.localStorage.setItem(k, JSON.stringify(v)); } catch { /* storage full or blocked */ } }
+
+/** Uploads whose bytes are being sent by this tab; their heartbeat tells another tab (or this one
+ *  after a reload) whether they are still going. */
+let beatTimer: ReturnType<typeof setInterval> | undefined;
+function rememberUpload(job: ImportJob) {
+  if (typeof window === "undefined") return;
+  const all = readJson<Record<string, PendingUpload>>(UPLOADS_KEY, {});
+  all[job.key] = { kind: job.kind, lobId: job.lobId, filename: job.filename, size: job.size, startedAt: job.startedAt, beat: Date.now() };
+  writeJson(UPLOADS_KEY, all);
+  beatTimer ??= setInterval(() => {
+    const mine = importJobsSlice.get().filter((j) => j.phase === "uploading").map((j) => j.key);
+    const cur = readJson<Record<string, PendingUpload>>(UPLOADS_KEY, {});
+    for (const k of mine) if (cur[k]) cur[k]!.beat = Date.now();
+    writeJson(UPLOADS_KEY, cur);
+    if (!mine.length) { clearInterval(beatTimer); beatTimer = undefined; }
+  }, 2000);
+}
+function forgetUpload(key: string) {
+  if (typeof window === "undefined") return;
+  const all = readJson<Record<string, PendingUpload>>(UPLOADS_KEY, {});
+  if (all[key]) { delete all[key]; writeJson(UPLOADS_KEY, all); }
+}
+/** Jobs whose end this browser still has to announce (kept across a reload). */
+function watch(id: string) {
+  if (typeof window === "undefined") return;
+  const l = readJson<string[]>(WATCH_KEY, []);
+  if (!l.includes(id)) writeJson(WATCH_KEY, [id, ...l].slice(0, 50));
+}
+function unwatch(id: string) {
+  if (typeof window === "undefined") return;
+  writeJson(WATCH_KEY, readJson<string[]>(WATCH_KEY, []).filter((x) => x !== id));
+}
+
+/** The browser asks before leaving only while a file's bytes are being sent: a running job goes
+ *  on in the backend and is picked up again after a reload. */
+let unloadWatching = false;
+let unloadOn = false;
+const onBeforeUnload = (e: BeforeUnloadEvent) => { e.preventDefault(); e.returnValue = ""; return ""; };
+function guardUnload() {
+  if (unloadWatching || typeof window === "undefined") return;
+  unloadWatching = true;
+  importJobsSlice.subscribe(() => {
+    const uploading = importJobsSlice.get().some((j) => j.phase === "uploading" && !j.key.startsWith("demo-"));
+    if (uploading === unloadOn) return;
+    unloadOn = uploading;
+    if (uploading) window.addEventListener("beforeunload", onBeforeUnload);
+    else window.removeEventListener("beforeunload", onBeforeUnload);
+  });
 }
 
 /* ------------------------------------------------------------------ scans */
@@ -93,13 +199,18 @@ function fromScan(s: api.LiveScanImport): Partial<ImportJob> {
 /** Upload a scan file for a LOB and follow it to the end. Resolves once the upload is accepted (or refused). */
 export async function startScanImport(file: File, lobId: string, opts: api.ImportOptions = {}): Promise<ImportJob> {
   const key = `scan-${Date.now()}-${++seq}`;
-  add({ key, kind: "scan", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: 0, startedAt: new Date().toISOString() });
+  const job: ImportJob = { key, kind: "scan", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: 0, startedAt: new Date().toISOString() };
+  add(job);
+  rememberUpload(job);
   try {
     const s = await api.scans.uploadWithProgress(file, lobId, opts, (sent, total) => patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100 }));
+    forgetUpload(key);
     patch(key, { ...fromScan(s), phase: "processing", uploadPct: 100 });
+    watch(s.id);
     void pollScan(key, s.id);
     void import("./sync").then((m) => m.loadScans()).catch(() => undefined); // the history shows it at once
   } catch (e) {
+    forgetUpload(key);
     const error = errText(e);
     patch(key, { phase: "failed", error, finishedAt: new Date().toISOString() });
     notify(`Scan ${file.name} failed`, error, "crit", "/vulnerabilities/imports");
@@ -109,9 +220,10 @@ export async function startScanImport(file: File, lobId: string, opts: api.Impor
 
 /** Follow a scan job started elsewhere (another tab, before a reload). */
 export function trackScan(s: api.LiveScanImport) {
-  if (polling.has(s.id) || importJobsSlice.get().some((j) => j.id === s.id && j.phase !== "failed")) return;
-  const key = `scan-${s.id}`;
+  if (polling.has(s.id) || importJobsSlice.get().some((j) => j.id === s.id && isRunning(j))) return;
+  const key = importJobsSlice.get().find((j) => j.id === s.id)?.key ?? `scan-${s.id}`;
   add({ key, kind: "scan", lobId: s.lob_id ?? "", filename: s.filename, size: 0, phase: "processing", uploadPct: 100, startedAt: s.uploaded_at, ...fromScan(s) });
+  watch(s.id);
   void pollScan(key, s.id);
 }
 
@@ -124,13 +236,14 @@ async function pollScan(key: string, id: string) {
   try {
     await sleep(300);
     while (Date.now() - started < 12 * 3600_000) {
+      if (!get(key)) return; // cleared
       let s: api.LiveScanImport;
       try { s = await api.scans.job(id); failures = 0; }
       catch (e) {
         if (++failures >= 20) { patch(key, { phase: "failed", error: `Lost track of the import: ${errText(e)}` }); return; }
         await sleep(Math.min(15000, 1000 * failures)); continue;
       }
-      patch(key, fromScan(s));
+      patch(key, { ...fromScan(s), phase: "processing" });
       const stage = s.progress?.stage;
       if (s.status === "complete" && !sawComplete) {
         // The findings and unique vulnerabilities are visible already; scoring follows.
@@ -138,16 +251,17 @@ async function pollScan(key: string, id: string) {
         if (stage !== "done") void refreshAfter("scan");
       }
       if (s.status === "complete" && (stage === "done" || !stage)) {
-        patch(key, { phase: "done", finishedAt: new Date().toISOString() });
-        const note = s.error_message ? ` (${s.error_message})` : "";
-        notify(`Scan ${s.filename} imported`, `${s.finding_count.toLocaleString()} findings, ${(s.groups_total ?? 0).toLocaleString()} unique vulnerabilities, ${(s.groups_prioritized ?? 0).toLocaleString()} prioritized${note}`, "low", "/vulnerabilities", `import:scan:${s.id}`);
+        patch(key, { phase: "done", percent: 100, finishedAt: s.finished_at ?? new Date().toISOString() });
+        unwatch(id);
+        notifyScanEnd(s);
         await refreshAfter("scan");
         return;
       }
-      if (!ACTIVE.test(s.status) && s.status !== "complete") {
+      if (!SCAN_ACTIVE.test(s.status) && s.status !== "complete") {
         const error = s.error_message || `The import ended with status ${s.status}`;
-        patch(key, { phase: "failed", error, finishedAt: new Date().toISOString() });
-        notify(`Scan ${s.filename} ${s.status === "failed" ? "failed" : s.status}`, error, "crit", "/vulnerabilities/imports", `import:scan:${s.id}`);
+        patch(key, { phase: "failed", error, interrupted: s.status === "interrupted", resumable: true, finishedAt: s.finished_at ?? new Date().toISOString() });
+        unwatch(id);
+        notifyScanEnd(s);
         const { loadScans } = await import("./sync");
         void loadScans();
         return;
@@ -156,12 +270,20 @@ async function pollScan(key: string, id: string) {
     }
   } finally { polling.delete(id); }
 }
+function notifyScanEnd(s: { id: string; filename: string; status: string; error_message?: string | null; finding_count?: number | null; groups_total?: number | null; groups_prioritized?: number | null }) {
+  if (s.status === "complete") {
+    const note = s.error_message ? ` (${s.error_message})` : "";
+    notify(`Scan ${s.filename} imported`, `${(s.finding_count ?? 0).toLocaleString()} findings, ${(s.groups_total ?? 0).toLocaleString()} unique vulnerabilities, ${(s.groups_prioritized ?? 0).toLocaleString()} prioritized${note}`, "low", "/vulnerabilities", `import:scan:${s.id}`);
+  } else {
+    notify(`Scan ${s.filename} ${s.status === "failed" ? "failed" : s.status}`, s.error_message || `The import ended with status ${s.status}`, "crit", "/vulnerabilities/imports", `import:scan:${s.id}`);
+  }
+}
 
 /** After the scan list loads: follow every job still running (so its notification still arrives),
  *  and add to the bell the imports that ended while this browser was away (from the backend's
  *  GET /api/system/notifications, last 24 h), once each. */
 export function resumeActive(scans: api.LiveScanImport[]) {
-  for (const s of scans) if (ACTIVE.test(s.status) || (s.status === "complete" && (s as api.LiveScanImport).progress?.stage === "scoring")) trackScan(s);
+  for (const s of scans) if (SCAN_ACTIVE.test(s.status) || (s.status === "complete" && s.progress?.stage === "scoring")) trackScan(s);
   void syncFinished();
 }
 let synced = 0;
@@ -181,15 +303,28 @@ async function syncFinished() {
 }
 
 /* ------------------------------------------------------------------ inventory */
+function fromInventory(r: api.InventoryImportRecord): Partial<ImportJob> {
+  const p = r.progress ?? {};
+  return {
+    id: r.id, status: r.status, stage: p.stage ?? r.status, percent: p.percent ?? undefined, rows: p.rows ?? undefined,
+    rowsTotal: p.rows_total ?? r.row_count ?? null, scored: p.scored, toScore: p.to_score, matched: r.matched_count, unmatched: r.unmatched_count,
+  };
+}
+
 /** Upload an inventory for a LOB with its column mapping and follow the match to the end. */
 export async function startInventoryImport(file: File, lobId: string, opts: api.ImportOptions = {}): Promise<ImportJob> {
   const key = `inv-${Date.now()}-${++seq}`;
-  add({ key, kind: "inventory", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: 0, startedAt: new Date().toISOString() });
+  const job: ImportJob = { key, kind: "inventory", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: 0, startedAt: new Date().toISOString() };
+  add(job);
+  rememberUpload(job);
   try {
     const r = await api.inventory.upload(lobId, file, opts, (sent, total) => patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100 }));
-    patch(key, { id: r.id, status: r.status, stage: r.status, rowsTotal: r.row_count, phase: "processing", uploadPct: 100 });
+    forgetUpload(key);
+    patch(key, { ...fromInventory(r), phase: "processing", uploadPct: 100 });
+    watch(r.id);
     void pollInventory(key, r.id);
   } catch (e) {
+    forgetUpload(key);
     const error = errText(e);
     patch(key, { phase: "failed", error, finishedAt: new Date().toISOString() });
     notify(`Inventory ${file.name} failed`, error, "crit", `/lobs/${lobId}?tab=imports`);
@@ -198,8 +333,9 @@ export async function startInventoryImport(file: File, lobId: string, opts: api.
 }
 /** Follow an inventory match (after apply-mapping on an earlier upload). */
 export function trackInventory(r: api.InventoryImportRecord) {
-  const key = `inv-${r.id}`;
-  add({ key, kind: "inventory", id: r.id, lobId: r.lob_id, filename: r.filename, size: 0, phase: "processing", uploadPct: 100, status: r.status, stage: r.status, rowsTotal: r.row_count, startedAt: new Date().toISOString() });
+  const key = importJobsSlice.get().find((j) => j.id === r.id)?.key ?? `inv-${r.id}`;
+  add({ key, kind: "inventory", lobId: r.lob_id, filename: r.filename, size: 0, phase: "processing", uploadPct: 100, startedAt: new Date().toISOString(), ...fromInventory(r) });
+  watch(r.id);
   void pollInventory(key, r.id);
 }
 
@@ -211,37 +347,147 @@ async function pollInventory(key: string, id: string) {
   try {
     await sleep(300);
     while (Date.now() - started < 6 * 3600_000) {
+      if (!get(key)) return;
       let r: api.InventoryImportRecord;
-      try { r = await api.inventory.get(id); failures = 0; }
+      try { r = await api.inventory.get(id, false); failures = 0; }
       catch (e) {
         if (++failures >= 20) { patch(key, { phase: "failed", error: `Lost track of the import: ${errText(e)}` }); return; }
         await sleep(Math.min(15000, 1000 * failures)); continue;
       }
-      patch(key, { status: r.status, stage: r.status, rowsTotal: r.row_count, matched: r.matched_count, unmatched: r.unmatched_count });
-      const link = `/lobs/${r.lob_id}?tab=imports`;
+      patch(key, fromInventory(r));
+      const finishedAt = r.finished_at ?? new Date().toISOString();
       if (r.status === "complete") {
-        patch(key, { phase: "done", finishedAt: new Date().toISOString(), note: r.error_message ?? undefined });
-        notify(`Inventory ${r.filename} applied`, `${r.row_count.toLocaleString()} rows: ${r.matched_count.toLocaleString()} matched scanned hosts, ${r.unmatched_count.toLocaleString()} not scanned yet${r.error_message ? `. ${r.error_message}` : ""}`, "low", link, `import:inventory:${r.id}`);
+        patch(key, { phase: "done", percent: 100, finishedAt, note: r.error_message ?? undefined });
+        unwatch(id);
+        notifyInventoryEnd(r);
         await refreshAfter("inventory");
         return;
       }
       if (r.status === "awaiting_mapping") {
-        patch(key, { phase: "done", finishedAt: new Date().toISOString(), note: "Uploaded; map its columns to apply it." });
+        patch(key, { phase: "done", finishedAt, note: "Uploaded; map its columns to apply it." });
+        unwatch(id);
         return;
       }
-      if (r.status === "failed") {
+      if (!INV_ACTIVE.test(r.status)) {
         const error = r.error_message || "The inventory match failed";
-        patch(key, { phase: "failed", error, finishedAt: new Date().toISOString() });
-        notify(`Inventory ${r.filename} failed`, error, "crit", link, `import:inventory:${r.id}`);
+        patch(key, { phase: "failed", error, interrupted: !!r.progress?.interrupted, resumable: true, finishedAt });
+        unwatch(id);
+        notifyInventoryEnd(r);
         return;
       }
-      await sleep(1200);
+      await sleep(Date.now() - started < 60_000 ? 1000 : 2500);
     }
   } finally { polling.delete(id); }
 }
+function notifyInventoryEnd(r: { id: string; lob_id: string | null; filename: string; status: string; error_message?: string | null; row_count?: number | null; matched_count?: number | null; unmatched_count?: number | null }) {
+  const link = r.lob_id ? `/lobs/${r.lob_id}?tab=imports` : "/vulnerabilities/imports";
+  if (r.status === "complete") {
+    notify(`Inventory ${r.filename} applied`, `${(r.row_count ?? 0).toLocaleString()} rows: ${(r.matched_count ?? 0).toLocaleString()} matched scanned hosts, ${(r.unmatched_count ?? 0).toLocaleString()} not scanned yet${r.error_message ? `. ${r.error_message}` : ""}`, "low", link, `import:inventory:${r.id}`);
+  } else {
+    notify(`Inventory ${r.filename} failed`, r.error_message || "The inventory match failed", "crit", link, `import:inventory:${r.id}`);
+  }
+}
+
+/* ------------------------------------------------------------------ after a reload */
+function fromRecord(r: api.ImportJobRecord): ImportJob {
+  const ended = !r.active;
+  const ok = r.status === "complete" || r.status === "awaiting_mapping";
+  return {
+    key: `${r.kind === "scan" ? "scan" : "inv"}-${r.id}`, kind: r.kind, id: r.id, lobId: r.lob_id ?? "", lobName: r.lob_name ?? undefined, filename: r.filename, size: 0,
+    phase: !ended ? "processing" : ok ? "done" : "failed", uploadPct: 100, status: r.status, stage: r.stage ?? r.status,
+    percent: r.percent ?? undefined, rows: r.rows ?? undefined, rowsTotal: r.rows_total ?? null,
+    findings: r.findings ?? undefined, hosts: r.hosts ?? null, unique: r.unique ?? null, prioritized: r.prioritized ?? null,
+    scored: r.scored ?? undefined, toScore: r.to_score ?? undefined, matched: r.matched ?? undefined, unmatched: r.unmatched ?? undefined,
+    error: ended && !ok ? r.error_message || `The import ended with status ${r.status}` : undefined,
+    note: ended && ok ? (r.status === "awaiting_mapping" ? "Uploaded; map its columns to apply it." : r.error_message ?? undefined) : undefined,
+    interrupted: r.status === "interrupted" || (ended && !ok && /restart/i.test(r.error_message ?? "")),
+    resumable: ended && !ok,
+    startedAt: r.uploaded_at, finishedAt: ended ? r.finished_at ?? undefined : undefined,
+  };
+}
+
+let resumedAt = 0;
+/**
+ * At start (live mode, signed in) and on "Reload data": picks up the imports of every line of
+ * business the user sees - follows those still running, lists those ended in the last day, marks
+ * uploads that a reload cut off, and announces (once) the ends this browser was waiting for.
+ */
+export async function resumeImports(): Promise<void> {
+  if (typeof window === "undefined" || Date.now() - resumedAt < 5000) return;
+  resumedAt = Date.now();
+  let items: api.ImportJobRecord[] | null = null;
+  try { items = (await api.imports.jobs(24)).items ?? []; } catch { /* older backend: the scan list still resumes scans */ }
+  recoverInterruptedUploads(items ?? []);
+  if (!items) return;
+  const watched = new Set(readJson<string[]>(WATCH_KEY, []));
+  for (const r of [...items].reverse()) { // oldest first, so the newest ends on top
+    const known = importJobsSlice.get().find((j) => j.id === r.id);
+    if (r.active) {
+      if (polling.has(r.id)) continue;
+      const job = fromRecord(r);
+      if (known) patch(known.key, { ...job, key: known.key, startedAt: known.startedAt, size: known.size || job.size });
+      else add(job);
+      watch(r.id);
+      const key = known?.key ?? job.key;
+      if (r.kind === "scan") void pollScan(key, r.id); else void pollInventory(key, r.id);
+      continue;
+    }
+    if (!known) add(fromRecord(r));
+    if (watched.has(r.id)) {
+      // Ended while the page was reloading: announce it now, once.
+      unwatch(r.id);
+      if (r.kind === "scan") notifyScanEnd({ id: r.id, filename: r.filename, status: r.status, error_message: r.error_message, finding_count: r.findings, groups_total: r.unique, groups_prioritized: r.prioritized });
+      else notifyInventoryEnd({ id: r.id, lob_id: r.lob_id, filename: r.filename, status: r.status, error_message: r.error_message, row_count: r.rows_total, matched_count: r.matched, unmatched_count: r.unmatched });
+      void refreshAfter(r.kind);
+    }
+  }
+  void syncFinished();
+}
+
+/** Uploads a reload (or a closed tab) cut off before the backend had the whole file: no job was
+ *  made, so they show as interrupted - unless the backend did make the job after all. */
+function recoverInterruptedUploads(items: api.ImportJobRecord[]) {
+  const all = readJson<Record<string, PendingUpload>>(UPLOADS_KEY, {});
+  const mine = new Set(importJobsSlice.get().filter((j) => j.phase === "uploading").map((j) => j.key));
+  let changed = false;
+  for (const [key, u] of Object.entries(all)) {
+    if (mine.has(key) || Date.now() - u.beat < 8000) continue; // still being sent, here or in another tab
+    delete all[key];
+    changed = true;
+    const since = Date.parse(u.startedAt) - 5000;
+    const made = items.some((r) => r.kind === u.kind && r.filename === u.filename && (r.lob_id ?? "") === u.lobId && Date.parse(r.uploaded_at) >= since);
+    if (made) continue;
+    add({ key, kind: u.kind, lobId: u.lobId, filename: u.filename, size: u.size, phase: "failed", uploadPct: 0, startedAt: u.startedAt,
+      finishedAt: new Date(u.beat).toISOString(), interrupted: true, error: UPLOAD_INTERRUPTED });
+    notify(`${u.kind === "scan" ? "Scan" : "Inventory"} ${u.filename} was not uploaded`, UPLOAD_INTERRUPTED, "high",
+      u.kind === "scan" ? "/vulnerabilities/imports" : `/lobs/${u.lobId}?tab=imports`, `import:upload:${key}`);
+  }
+  if (changed) writeJson(UPLOADS_KEY, all);
+}
+
+/** Continue a failed or interrupted job in the backend (scan: from the rows it committed;
+ *  inventory: applied again with its stored mapping) and follow it. */
+export async function resumeJob(job: ImportJob): Promise<void> {
+  if (!job.id) return;
+  try {
+    if (job.kind === "scan") {
+      const s = await api.scans.resume(job.id);
+      patch(job.key, { ...fromScan(s), phase: "processing", error: undefined, interrupted: false, resumable: false, finishedAt: undefined, startedAt: new Date().toISOString() });
+      watch(s.id);
+      void pollScan(job.key, s.id);
+    } else {
+      const r = await api.inventory.resume(job.id);
+      patch(job.key, { ...fromInventory(r), phase: "processing", error: undefined, interrupted: false, resumable: false, finishedAt: undefined, startedAt: new Date().toISOString() });
+      watch(r.id);
+      void pollInventory(job.key, r.id);
+    }
+  } catch (e) {
+    patch(job.key, { error: `Could not resume: ${errText(e)}` });
+  }
+}
 
 /** Forget finished jobs (the panel's "Clear"). */
-export function clearFinished() { importJobsSlice.set((l) => l.filter((j) => j.phase === "uploading" || j.phase === "processing")); }
+export function clearFinished() { importJobsSlice.set((l) => l.filter(isRunning)); }
 
 /* ------------------------------------------------------------------ demo (no backend) */
 /**

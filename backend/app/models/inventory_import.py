@@ -8,7 +8,10 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base
 
 # inventory_import.status lifecycle:
-#   awaiting_mapping -> (admin submits column mapping) -> matching -> complete | failed
+#   awaiting_mapping -> (admin submits column mapping) -> [queued ->] matching -> complete | failed
+# queued: another import of the same LOB is running (one heavy job per LOB, app/ingestion/jobs.py).
+# A job a restart cut off becomes failed with the reason; POST /api/inventory/{id}/resume reruns it.
+INVENTORY_ACTIVE_STATUSES = ("queued", "matching")
 
 
 class InventoryImport(Base):
@@ -45,6 +48,12 @@ class InventoryImport(Base):
     uploaded_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )
+    # Job progress (migration 0052): {"stage": queued|reading|matching|regrouping|scoring|done,
+    # "rows", "rows_total", "percent", "stage_seconds", "updated_at"}.
+    progress: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     records: Mapped[list["InventoryRecord"]] = relationship(
         back_populates="inventory_import", cascade="all, delete-orphan"
@@ -68,7 +77,7 @@ class InventoryRecord(Base):
     )
     host_identifier: Mapped[str | None] = mapped_column(String(512), nullable=True)
     matched_host_asset_id: Mapped[uuid.UUID | None] = mapped_column(
-        UUID(as_uuid=True), ForeignKey("host_asset.id"), nullable=True
+        UUID(as_uuid=True), ForeignKey("host_asset.id"), nullable=True, index=True
     )
     row: Mapped[dict] = mapped_column(JSONB, default=dict)
     mapped_fields: Mapped[dict] = mapped_column(JSONB, default=dict)

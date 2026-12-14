@@ -34,7 +34,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from sqlalchemy import func
+from sqlalchemy import func, update
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -1528,27 +1528,40 @@ def score_dedup_key(
     )
 
 
+def _score_values(group: VulnerabilityGroup, result: ScoreResult, open_count: int | None = None) -> dict:
+    """The columns a score writes onto one group, as {attribute: value} (the chunked run writes
+    them for a whole chunk in one executemany instead of an ORM UPDATE per group)."""
+    profile = (result.score_breakdown or {}).get("cve_profile") or {}
+    values = {
+        "epss_score": result.epss_score,
+        "is_kev": result.is_kev,
+        "tags": list(result.tags) + [t for t in (group.user_tags or []) if t not in result.tags],
+        "ai_risk_score": result.ai_risk_score,
+        "risk_score": result.risk_score,
+        "score_breakdown": result.score_breakdown or {},
+        "exploit_sources": result.exploit_sources,
+        "exploit_links": result.exploit_links,
+        "priority_bucket": result.priority_bucket,
+        "priority_source": result.priority_source,
+        "priority_rationale": result.priority_rationale,
+        "sop_rule_id": result.sop_rule_id,
+        "cwe_ids": result.cwe_ids if result.cwe_ids is not None else group.cwe_ids,
+        "rating_source": profile.get("rating_source") if result.risk_score is not None else None,
+    }
+    if open_count is not None:
+        values["open_host_count"] = open_count
+    return values
+
+
 def _apply_score_result(
     group: VulnerabilityGroup, result: ScoreResult, open_counts: tuple[int, int] | None = None
 ) -> None:
     """Writes a score onto one group. open_counts = (open, all) per-host state rows of this
     group when the caller already has them (a chunked run); otherwise they are queried."""
-    group.epss_score = result.epss_score
-    group.is_kev = result.is_kev
-    group.tags = list(result.tags) + [t for t in (group.user_tags or []) if t not in result.tags]
-    group.ai_risk_score = result.ai_risk_score
-    group.risk_score = result.risk_score
-    group.score_breakdown = result.score_breakdown or {}
-    group.exploit_sources = result.exploit_sources
-    group.exploit_links = result.exploit_links
-    group.priority_bucket = result.priority_bucket
-    group.priority_source = result.priority_source
-    group.priority_rationale = result.priority_rationale
-    group.sop_rule_id = result.sop_rule_id
-    if result.cwe_ids is not None:
-        group.cwe_ids = result.cwe_ids
-    profile = (result.score_breakdown or {}).get("cve_profile") or {}
-    group.rating_source = profile.get("rating_source") if result.risk_score is not None else None
+    for name, value in _score_values(group, result).items():
+        if name == "cwe_ids" and result.cwe_ids is None:
+            continue
+        setattr(group, name, value)
     # Open hosts of THIS group (its LOB); the score's blast radius sums every LOB sharing it.
     from sqlalchemy.orm import object_session
 
@@ -1759,6 +1772,7 @@ def _score_in_chunks(
             return done, True
         chunk = keys[start:start + SCORING_CHUNK_SIZE]
         by_key: dict[str, list[VulnerabilityGroup]] = {}
+        rows: list[dict] = []
         try:
             query = work.query(VulnerabilityGroup).filter(VulnerabilityGroup.dedup_key.in_(chunk))
             if open_only:
@@ -1783,7 +1797,13 @@ def _score_in_chunks(
                     logger.exception("Scoring failed for dedup_key %r", key)
                     continue
                 for group in groups:
-                    _apply_score_result(group, result, ctx.open_by_group_key.get(group.group_key, (0, 0)))
+                    n_open, n_all = ctx.open_by_group_key.get(group.group_key, (0, 0))
+                    rows.append({"id": group.id, **_score_values(group, result, n_open if n_all else (group.host_count or 0))})
+            # One executemany for the chunk's groups. Set on the ORM objects, each group was an
+            # UPDATE of its own (the onupdate timestamp keeps the ORM from batching them):
+            # ~40 % of a rescore's time.
+            if rows:
+                work.execute(update(VulnerabilityGroup), rows)
             work.commit()
             ctx.record_lookups(work)
         except Exception:
@@ -1841,10 +1861,26 @@ def _score_one_key(
 def _refresh_exceptions_for(db: Session, dedup_keys: set[str]) -> None:
     """Scored groups (often new ones, after a scan) get their exception flag. Best-effort."""
     try:
-        from app.remediation.exceptions import refresh_exception_flags
+        from sqlalchemy import String, any_, bindparam
+        from sqlalchemy.dialects.postgresql import ARRAY
 
-        groups = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.dedup_key.in_(list(dedup_keys))).all()
-        refresh_exception_flags(db, groups)
+        from app.remediation.exceptions import ExceptionIndex, refresh_exception_flags
+
+        keys = list(dedup_keys)
+        index = ExceptionIndex(db)
+        if not index.exceptions:
+            # No exception in force: only flags left from an expired or deleted one to clear -
+            # one UPDATE, not every scored group loaded to compare.
+            for start in range(0, len(keys), 20000):
+                part = bindparam("keys", keys[start:start + 20000], type_=ARRAY(String))
+                db.query(VulnerabilityGroup).filter(
+                    VulnerabilityGroup.dedup_key == any_(part),
+                    VulnerabilityGroup.exception_ref.isnot(None) | VulnerabilityGroup.exception_expires_at.isnot(None),
+                ).update({"exception_ref": None, "exception_expires_at": None}, synchronize_session=False)
+            db.commit()
+            return
+        groups = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.dedup_key.in_(keys)).all()
+        refresh_exception_flags(db, groups, index=index)
     except Exception:  # noqa: BLE001 - the scores themselves are saved
         logger.exception("Refreshing exception flags after scoring failed")
         db.rollback()

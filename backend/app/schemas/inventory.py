@@ -23,6 +23,11 @@ class InventoryImportOut(BaseModel):
     unmatched_count: int
     error_message: str | None
     uploaded_at: datetime
+    # Job progress (app/ingestion/inventory_matcher._Progress): stage, percent, rows / rows_total,
+    # scored / to_score, stage_seconds.
+    progress: dict | None = None
+    started_at: datetime | None = None
+    finished_at: datetime | None = None
 
 
 class InventoryUploadOut(InventoryImportOut):

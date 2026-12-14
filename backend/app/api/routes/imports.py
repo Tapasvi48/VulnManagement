@@ -12,6 +12,10 @@ PUT    /api/imports/profiles/{kind}/{name}  {"mapping": {column: field}, "sheet"
 A saved profile whose columns are all in the previewed file is applied automatically (its
 name comes back as scan.profile / inventory.profile).
 DELETE /api/imports/profiles/{kind}/{name}
+GET    /api/imports/jobs?since_hours=24    scan and inventory imports of the LOBs the user can see:
+                                            every running one plus those that ended in the last
+                                            `since_hours`, one shape for both kinds (the console's
+                                            import indicator, and how it picks up after a reload)
 
 The import itself: POST /api/scans/upload (mapping, sheet, header_row form fields) and
 POST /api/lobs/{lob_id}/inventory/upload (`fields` = {template field: column} for the seven inventory
@@ -166,3 +170,69 @@ def put_profile(kind: str, name: str, body: dict, db: Session = Depends(get_db))
 def delete_profile(kind: str, name: str, db: Session = Depends(get_db)) -> None:
     _writer()
     import_mapping.delete_profile(db, _kind(kind), name)
+
+
+def _scan_job(s, lob_names: dict) -> dict:
+    from app.ingestion.jobs import ACTIVE_STATUSES
+
+    p = s.progress or {}
+    active = s.status in ACTIVE_STATUSES or (s.status == "complete" and p.get("stage") == "scoring")
+    return {
+        "kind": "scan", "id": str(s.id), "lob_id": str(s.lob_id) if s.lob_id else None,
+        "lob_name": lob_names.get(s.lob_id), "filename": s.filename, "status": s.status,
+        "stage": p.get("stage") or s.status, "percent": p.get("percent"), "active": active,
+        "rows": p.get("rows"), "rows_total": p.get("rows_total"), "findings": p.get("findings", s.finding_count),
+        "hosts": s.host_count, "unique": s.groups_total, "prioritized": s.groups_prioritized,
+        "scored": p.get("scored"), "to_score": p.get("to_score"), "matched": None, "unmatched": None,
+        "error_message": s.error_message, "uploaded_at": s.uploaded_at, "started_at": s.started_at,
+        "finished_at": s.finished_at, "progress": p,
+    }
+
+
+def _inventory_job(i, lob_names: dict) -> dict:
+    from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES
+
+    p = i.progress or {}
+    return {
+        "kind": "inventory", "id": str(i.id), "lob_id": str(i.lob_id), "lob_name": lob_names.get(i.lob_id),
+        "filename": i.filename, "status": i.status, "stage": p.get("stage") or i.status,
+        "percent": p.get("percent"), "active": i.status in INVENTORY_ACTIVE_STATUSES,
+        "rows": p.get("rows"), "rows_total": p.get("rows_total") or i.row_count, "findings": None, "hosts": None,
+        "unique": None, "prioritized": None, "scored": p.get("scored"), "to_score": p.get("to_score"),
+        "matched": i.matched_count, "unmatched": i.unmatched_count, "error_message": i.error_message,
+        "uploaded_at": i.uploaded_at, "started_at": i.started_at, "finished_at": i.finished_at, "progress": p,
+    }
+
+
+@router.get("/jobs")
+def jobs(since_hours: int = 24, limit: int = 50, db: Session = Depends(get_db)) -> dict:
+    """Running imports and the ones that ended recently, newest first (LOB-scoped like every
+    list). An import still running is listed whatever its age."""
+    from datetime import datetime, timedelta, timezone
+
+    from sqlalchemy import and_, func, or_
+
+    from app.ingestion.jobs import ACTIVE_STATUSES
+    from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES, InventoryImport
+    from app.models.line_of_business import LineOfBusiness
+    from app.models.scan_import import ScanImport
+
+    since = datetime.now(timezone.utc) - timedelta(hours=max(0, min(since_hours, 24 * 30)))
+    limit = max(1, min(limit, 200))
+    lob_names = {r[0]: r[1] for r in db.query(LineOfBusiness.id, LineOfBusiness.name)}
+    scans = (
+        db.query(ScanImport)
+        .filter(or_(ScanImport.status.in_(ACTIVE_STATUSES),
+                    and_(ScanImport.status == "complete", ScanImport.progress["stage"].astext == "scoring"),
+                    func.coalesce(ScanImport.finished_at, ScanImport.uploaded_at) >= since))
+        .order_by(ScanImport.uploaded_at.desc()).limit(limit).all()
+    )
+    invs = (
+        db.query(InventoryImport)
+        .filter(or_(InventoryImport.status.in_(INVENTORY_ACTIVE_STATUSES),
+                    func.coalesce(InventoryImport.finished_at, InventoryImport.uploaded_at) >= since))
+        .order_by(InventoryImport.uploaded_at.desc()).limit(limit).all()
+    )
+    items = [_scan_job(s, lob_names) for s in scans] + [_inventory_job(i, lob_names) for i in invs]
+    items.sort(key=lambda j: j["uploaded_at"], reverse=True)
+    return {"items": items[:limit], "server_time": datetime.now(timezone.utc)}

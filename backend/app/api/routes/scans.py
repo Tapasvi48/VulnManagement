@@ -125,8 +125,12 @@ async def upload_scan(
         raise
 
     if file_format in ("tenable_csv", "tenable_xlsx"):
+        from starlette.concurrency import run_in_threadpool
+
         try:
-            options = _check_table(storage_path, file_format, options)
+            # Off the event loop (reading an Excel header can take seconds), so the progress
+            # polls of other imports are not held up.
+            options = await run_in_threadpool(_check_table, storage_path, file_format, options)
         except BaseException:
             storage_path.unlink(missing_ok=True)
             raise

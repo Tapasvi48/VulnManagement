@@ -314,13 +314,21 @@ def preview(table: Table, limit: int = 5, count_all: bool = True, max_count: int
 
 
 def count_csv_rows(path: str) -> int | None:
-    """Lines in a CSV, read in 4 MB blocks (an estimate of its rows: a quoted multi-line cell
-    counts twice). None when the file cannot be read."""
+    """Line breaks outside quoted cells in a CSV, read in 4 MB blocks - its rows plus the header
+    (a scanner's plugin output is a quoted cell of many lines; counting every newline made a
+    30,000-row export read "rows 16,000 of 60,000"). None when the file cannot be read."""
     try:
         with open(path, "rb") as fh:
             lines = 0
+            quoted = False  # inside a quoted cell at the start of the block
             while block := fh.read(4 * 1024 * 1024):
-                lines += block.count(b"\n")
+                parts = block.split(b'"')
+                # Segments alternate outside / inside quotes ("" inside a cell flips twice).
+                for i, part in enumerate(parts):
+                    if (i % 2 == 0) != quoted:
+                        lines += part.count(b"\n")
+                if len(parts) % 2 == 0:
+                    quoted = not quoted
         return lines
     except OSError:
         return None

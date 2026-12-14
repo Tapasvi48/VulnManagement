@@ -2,6 +2,7 @@ import uuid
 from pathlib import Path
 
 from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, UploadFile, Query
+from starlette.concurrency import run_in_threadpool
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -69,7 +70,10 @@ async def upload_inventory(
     if not contents.strip():
         raise HTTPException(status_code=400, detail="The file is empty.")
     try:
-        columns, rows = parse_inventory(contents, file_format, sheet=sheet or None, header_row=header_row or None)
+        # Off the event loop: reading a 5,000-row workbook takes a second, and every other
+        # request (the progress polls of running imports included) waited for it.
+        columns, rows = await run_in_threadpool(
+            parse_inventory, contents, file_format, sheet=sheet or None, header_row=header_row or None)
     except TabularError as exc:
         raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}") from exc
     except Exception as exc:  # noqa: BLE001
@@ -119,11 +123,15 @@ async def upload_inventory(
         detected_columns=columns,
         column_mapping={**column_mapping, **where},
         row_count=len(rows),
+        progress={"stage": "pending", "percent": 0.0, "rows": 0, "rows_total": len(rows)} if column_mapping else None,
     )
     db.add(inv)
     db.commit()
     db.refresh(inv)
     if column_mapping:
+        from app.ingestion.inventory_matcher import remember_parsed
+
+        remember_parsed(inv.id, sheet or None, header_row or None, rows)
         background_tasks.add_task(run_inventory_match, inv.id, SessionLocal)
 
     out = InventoryUploadOut.model_validate(inv)
@@ -245,6 +253,8 @@ def apply_mapping(
             )
         inv.column_mapping = {**payload.model_dump(exclude={"fields"}), **where}
     inv.status = "matching"
+    inv.progress = {"stage": "pending", "percent": 0.0, "rows": 0, "rows_total": inv.row_count or None}
+    inv.finished_at = None
     # Clear any records from a prior mapping attempt so re-applying is idempotent.
     db.query(InventoryRecord).filter(
         InventoryRecord.inventory_import_id == inv.id
@@ -256,9 +266,37 @@ def apply_mapping(
     return InventoryImportOut.model_validate(inv)
 
 
+@router.post("/inventory/{inventory_id}/resume", response_model=InventoryImportOut)
+def resume_inventory(
+    inventory_id: uuid.UUID, background_tasks: BackgroundTasks, db: Session = Depends(get_db)
+) -> InventoryImportOut:
+    """Run a failed inventory (a restart cut it off, or it failed) again with its mapping."""
+    from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES
+
+    inv = get_scoped(db, InventoryImport, inventory_id)
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Inventory import not found")
+    if inv.status in INVENTORY_ACTIVE_STATUSES:
+        raise HTTPException(status_code=409, detail="The inventory is being applied already.")
+    cm = inv.column_mapping or {}
+    if not (isinstance(cm.get("fields"), dict) or cm.get("host_id_column")):
+        raise HTTPException(status_code=409, detail="Map the inventory's columns first (apply-mapping).")
+    if not Path(inv.storage_path).exists():
+        raise HTTPException(status_code=410, detail="The uploaded file is no longer on disk; upload it again.")
+    inv.status = "matching"
+    inv.error_message = None
+    inv.finished_at = None
+    inv.progress = {"stage": "pending", "percent": 0.0, "rows": 0, "rows_total": inv.row_count or None}
+    db.commit()
+    db.refresh(inv)
+    background_tasks.add_task(run_inventory_match, inv.id, SessionLocal)
+    return InventoryImportOut.model_validate(inv)
+
+
 @router.get("/inventory/{inventory_id}", response_model=InventoryUploadOut)
-def get_inventory(inventory_id: uuid.UUID, db: Session = Depends(get_db)) -> InventoryUploadOut:
-    """The import plus a sample of its rows.
+def get_inventory(inventory_id: uuid.UUID, sample: bool = True, db: Session = Depends(get_db)) -> InventoryUploadOut:
+    """The import plus a sample of its rows (`sample=false`: the import alone - what a progress
+    poll needs; the sample re-reads the stored file).
 
     The sample is re-read from the stored file rather than persisted, so the mapping form
     can be reopened for an import uploaded at any time — mapping used to be reachable only
@@ -270,6 +308,8 @@ def get_inventory(inventory_id: uuid.UUID, db: Session = Depends(get_db)) -> Inv
         raise HTTPException(status_code=404, detail="Inventory import not found")
 
     out = InventoryUploadOut.model_validate(inv)
+    if not sample:
+        return out
     try:
         cm = inv.column_mapping or {}
         with open(inv.storage_path, "rb") as fh:

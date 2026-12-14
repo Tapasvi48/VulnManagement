@@ -26,7 +26,11 @@ import { liveDataSlice, isLive } from "./sync";
 import { useLiveSession } from "./ui";
 import * as api from "./api";
 import { readLocalTable, demoProfilesSlice } from "./localImport";
-import { importJobsSlice, startScanImport, startInventoryImport, simulateImport, clearFinished, stageIndex, overallPct, SCAN_STAGES, INVENTORY_STAGES, type ImportJob } from "./imports";
+import {
+  importJobsSlice, startScanImport, startInventoryImport, simulateImport, clearFinished, resumeJob, stageIndex, stageLabel, overallPct, hasPercent, isRunning,
+  elapsedSec, fmtElapsed, SCAN_STAGES, INVENTORY_STAGES, type ImportJob,
+} from "./imports";
+import { useNow } from "./ImportIndicator";
 
 type Kind = "auto" | "scan" | "inventory";
 type EffKind = "scan" | "inventory";
@@ -282,7 +286,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
                 </div>
               )}
               <input ref={input} type="file" hidden accept={ACCEPT} onChange={(e) => pick(e.target.files?.[0] ?? null)} />
-              {previewing && <div className="imp-busy"><span className="lv-spin" />Reading the file's headers and first rows…</div>}
+              {previewing && <div className="imp-busy"><Progress value={0} indeterminate label="Reading the file" style={{ width: 140, flex: "none" }} />Reading the file's headers and first rows…</div>}
               {error && (
                 <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>{pv || !file ? "The import could not start" : "The file could not be read"}</b><span className="why">{error}</span></div></div>
               )}
@@ -391,7 +395,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
 
           {others.length > 0 && (
             <div className="imp-recent">
-              <div className="row"><span className="strong small">Earlier imports in this session</span><span className="spacer grow" />
+              <div className="row"><span className="strong small">{fixedLob ? "Recent imports of this line of business" : "Recent imports"}</span><span className="spacer grow" />
                 {others.some((j) => j.phase === "done" || j.phase === "failed") && <button className="btn sm ghost" onClick={() => { clearFinished(); }}>Clear finished</button>}</div>
               {others.map((j) => <JobCard key={j.key} job={j} lobName={fixedLob ? undefined : lobName.get(j.lobId)} compact />)}
             </div>
@@ -402,32 +406,54 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
   );
 }
 
-/** One import: the stages with the current one, the progress bar, then the counts and where to look. */
+/** One import: a determinate bar with its percent (a shimmer while the backend gives none), the
+ *  stage it is in, the stages as a checklist, rows read of the total and the time elapsed; then the
+ *  counts and where to look, or the reason it failed (and a way to resume it). */
 export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: string; compact?: boolean }) {
   const stages = job.kind === "scan" ? SCAN_STAGES : INVENTORY_STAGES;
   const at = stageIndex(job);
-  const running = job.phase === "uploading" || job.phase === "processing";
+  const running = isRunning(job);
+  const now = useNow(running);
+  const [resuming, setResuming] = useState(false);
+  const determinate = hasPercent(job);
   const pct = Math.round(job.phase === "uploading" ? job.uploadPct : overallPct(job));
-  const rowsLine = job.rows ? `${job.rows.toLocaleString()}${job.rowsTotal ? ` of ${job.rowsTotal.toLocaleString()}` : ""} rows read` : "";
+  const rowsLine = job.phase === "uploading"
+    ? (job.size ? `${fmtBytes((job.size * job.uploadPct) / 100)} of ${fmtBytes(job.size)} sent` : "")
+    : job.rows != null && job.rowsTotal ? `${job.rows.toLocaleString()} of ${job.rowsTotal.toLocaleString()} rows`
+      : job.rows ? `${job.rows.toLocaleString()} rows read` : job.rowsTotal ? `${job.rowsTotal.toLocaleString()} rows` : "";
+  const scoring = job.stage === "scoring" && job.toScore ? `${(job.scored ?? 0).toLocaleString()} of ${job.toScore.toLocaleString()} scored` : "";
+  const elapsed = fmtElapsed(elapsedSec(job, now));
   const lobLink = `/lobs/${job.lobId}`;
+  const kindLabel = job.kind === "scan" ? "Scan" : "Inventory";
   return (
-    <div className={cx("imp-job", job.phase === "failed" && "failed", job.phase === "done" && "done")}>
+    <div className={cx("imp-job", job.phase === "failed" && "failed", job.phase === "done" && "done", running && "running")}>
       <div className="top">
-        {running ? <span className="lv-spin" /> : <Icon name={job.phase === "failed" ? "alert" : "checkCircle"} size={16} style={{ color: job.phase === "failed" ? "var(--crit)" : "var(--accent)" }} />}
-        <span className="nm" title={job.filename}>{job.kind === "scan" ? "Scan" : "Inventory"} · {job.filename}{lobName ? <span className="muted" style={{ fontWeight: 400 }}> · {lobName}</span> : null}</span>
-        <span className="pct">{job.phase === "failed" ? "Failed" : job.phase === "done" ? "Done" : `${pct}%`}</span>
+        <span className={cx("imp-job-ico", job.phase)}>
+          <Icon name={job.phase === "failed" ? "alert" : job.phase === "done" ? "checkCircle" : job.kind === "scan" ? "shield" : "table"} size={16} />
+        </span>
+        <span className="nm" title={job.filename}>{kindLabel} · {job.filename}{lobName ? <span className="muted" style={{ fontWeight: 400 }}> · {lobName}</span> : null}</span>
+        <span className="pct">{job.phase === "failed" ? (job.interrupted ? "Interrupted" : "Failed") : job.phase === "done" ? `Done in ${elapsed}` : determinate ? `${pct}%` : ""}</span>
       </div>
       {running && (
         <>
-          <Progress value={pct} />
+          <Progress value={pct} indeterminate={!determinate} label={`${kindLabel} ${job.filename}: ${stageLabel(job)}`} style={{ height: 8 }} />
+          <div className="imp-job-meta">
+            <span className="stage">{stageLabel(job)}</span>
+            {rowsLine && <span>{rowsLine}</span>}
+            {scoring && <span>{scoring}</span>}
+            <span className="el" title="Time elapsed"><Icon name="clock" size={12} />{elapsed}</span>
+          </div>
           {!compact && (
-            <div className="imp-stages">
+            <ol className="imp-checklist" aria-label="Stages">
               {stages.slice(0, -1).map((s, i) => (
-                <span key={s.key} className={cx("imp-stage", i < at && "done", i === at && "on")}>{i < at ? <Icon name="check" size={11} /> : null}{s.label}</span>
+                <li key={s.key} className={cx(i < at && "done", i === at && "on")} aria-current={i === at ? "step" : undefined}>
+                  <span className="tick">{i < at ? <Icon name="check" size={11} stroke={2.5} /> : null}</span>
+                  <span className="lbl">{s.label}</span>
+                  {i === at && <span className="now">{job.stage === "queued" ? "waiting" : "now"}</span>}
+                </li>
               ))}
-            </div>
+            </ol>
           )}
-          <div className="muted xs">{job.phase === "uploading" ? `Uploading${job.size ? ` ${fmtBytes(job.size)}` : ""}` : stages[at]?.label ?? job.stage}{rowsLine ? ` · ${rowsLine}` : ""}{job.stage === "scoring" && job.toScore ? ` · ${job.scored ?? 0} of ${job.toScore} scored` : ""}</div>
         </>
       )}
       {job.phase === "done" && job.kind === "scan" && (
@@ -447,7 +473,16 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
       ) : <div className="small muted">{job.note}</div>)}
       {job.phase === "done" && job.note && job.status === "complete" && <div className="imp-note"><Icon name="info" size={14} className="ico" />{job.note}</div>}
       {job.phase === "done" && job.kind === "scan" && job.note && <div className="imp-note"><Icon name="info" size={14} className="ico" />{job.note}</div>}
-      {job.phase === "failed" && <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>The import failed</b><span className="why">{job.error || "No reason was given."}</span></div></div>}
+      {job.phase === "failed" && (
+        <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" />
+          <div className="grow"><b>{job.interrupted ? (job.id ? "The import was interrupted" : "The upload was interrupted") : "The import failed"}</b><span className="why">{job.error || "No reason was given."}</span></div>
+          {job.resumable && job.id && (
+            <button className="btn sm" disabled={resuming} onClick={() => { setResuming(true); void resumeJob(job).finally(() => setResuming(false)); }}>
+              <Icon name="refresh" size={13} /> {resuming ? "Resuming…" : job.kind === "scan" ? "Resume import" : "Apply again"}
+            </button>
+          )}
+        </div>
+      )}
       {job.phase === "done" && !compact && (
         <div className="imp-links">
           {job.kind === "scan" ? <Link className="btn sm" to={`${lobLink}?tab=vulnerabilities`}><Icon name="shield" size={13} /> View vulnerabilities</Link>

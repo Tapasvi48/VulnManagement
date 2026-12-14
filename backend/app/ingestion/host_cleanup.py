@@ -59,14 +59,19 @@ def refresh_scan_stats(db: Session, host_ids: list | None = None) -> None:
 
 
 def prune_orphan_hosts(db: Session, lob_name: str | None = None) -> int:
-    """Deletes assets no scan and no inventory row refers to. Returns how many."""
-    backed = (
-        db.query(RawFinding.host_asset_id).filter(RawFinding.host_asset_id.isnot(None))
-        .union(db.query(HostScan.host_asset_id))
-        .union(db.query(InventoryRecord.matched_host_asset_id).filter(InventoryRecord.matched_host_asset_id.isnot(None)))
-        .union(db.query(VulnerabilityGroupInstance.host_asset_id))
+    """Deletes assets no scan and no inventory row refers to. Returns how many.
+
+    NOT EXISTS per asset (each an index probe) rather than NOT IN the union of every finding,
+    host scan, inventory row and group instance of the estate - that read all of them on each
+    inventory applied, seconds on a large database."""
+    from sqlalchemy import exists
+
+    query = db.query(HostAsset.id).filter(
+        ~exists().where(RawFinding.host_asset_id == HostAsset.id),
+        ~exists().where(HostScan.host_asset_id == HostAsset.id),
+        ~exists().where(InventoryRecord.matched_host_asset_id == HostAsset.id),
+        ~exists().where(VulnerabilityGroupInstance.host_asset_id == HostAsset.id),
     )
-    query = db.query(HostAsset.id).filter(~HostAsset.id.in_(backed))
     if lob_name is not None:
         query = query.filter((HostAsset.lob == lob_name) | HostAsset.lob.is_(None))
     orphan_ids = [row[0] for row in query.all()]

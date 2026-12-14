@@ -146,6 +146,8 @@ export const scans = {
     return upload<LiveScanImport>("/api/scans/upload", form, onProgress);
   },
   job: (id: string) => get<LiveScanImport>(`/api/scans/${id}`),
+  /** Continue a failed or interrupted import from the rows it had committed. */
+  resume: (id: string) => callDetail<LiveScanImport>("POST", `/api/scans/${id}/resume`),
 };
 
 /* ------------------------------------------------------------------ import preview, column mapping, inventory */
@@ -179,6 +181,20 @@ export interface InventoryImportRecord {
   id: string; lob_id: string; filename: string; file_format: string; status: string; detected_columns: string[];
   column_mapping: { host_id_column?: string; host_id_field?: string; field_map?: Record<string, string>; fields?: Record<string, string>; sheet?: string; header_row?: number };
   row_count: number; matched_count: number; unmatched_count: number; error_message: string | null; uploaded_at: string; sample_rows?: Record<string, string>[];
+  /** Newer backends: the job's stage (queued, reading, matching, regrouping, scoring, done, failed), percent and rows. */
+  progress?: InventoryProgress | null; started_at?: string | null; finished_at?: string | null;
+}
+export interface InventoryProgress {
+  stage?: string; percent?: number; rows?: number; rows_total?: number | null; scored?: number; to_score?: number;
+  regrouped?: boolean; rescored?: number; hosts_changed?: number; interrupted?: boolean; stage_seconds?: Record<string, number>;
+}
+/** One scan or inventory import as GET /api/imports/jobs lists it (running ones, and those ended in the last hours). */
+export interface ImportJobRecord {
+  kind: "scan" | "inventory"; id: string; lob_id: string | null; lob_name: string | null; filename: string; status: string;
+  stage: string | null; percent: number | null; active: boolean; rows: number | null; rows_total: number | null;
+  findings?: number | null; hosts?: number | null; unique?: number | null; prioritized?: number | null; scored?: number | null; to_score?: number | null;
+  matched?: number | null; unmatched?: number | null; error_message: string | null;
+  uploaded_at: string; started_at: string | null; finished_at: string | null;
 }
 function appendOptions(form: FormData, o: ImportOptions) {
   if (o.fields) form.append("fields", JSON.stringify(o.fields));
@@ -215,10 +231,15 @@ export const imports = {
   profiles: (kind: "scan" | "inventory") => get<{ kind: string; profiles: Record<string, ImportProfile> }>("/api/imports/profiles", { kind }),
   saveProfile: (kind: "scan" | "inventory", name: string, p: ImportProfile) => callDetail<ImportProfile>("PUT", `/api/imports/profiles/${kind}/${encodeURIComponent(name)}`, p),
   deleteProfile: (kind: "scan" | "inventory", name: string) => call<void>("DELETE", `/api/imports/profiles/${kind}/${encodeURIComponent(name)}`),
+  /** Running imports (scans and inventories, every LOB the user sees) and those ended in the last `sinceHours`. */
+  jobs: (sinceHours = 24) => get<{ items: ImportJobRecord[]; server_time?: string }>("/api/imports/jobs", { since_hours: sinceHours }),
 };
 export const inventory = {
   list: (lobId: string) => get<InventoryImportRecord[]>(`/api/lobs/${lobId}/inventory`),
-  get: (id: string) => get<InventoryImportRecord>(`/api/inventory/${id}`),
+  /** `sample: false` (polling) skips re-reading the file for its first rows. */
+  get: (id: string, sample = true) => get<InventoryImportRecord>(`/api/inventory/${id}`, sample ? undefined : { sample: false }),
+  /** Apply an inventory again with its stored mapping (after a failure or an interrupted job). */
+  resume: (id: string) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/resume`),
   /** With `opts.fields` ({template field: column}) the inventory is matched at once; without, it waits for apply-mapping. */
   upload: (lobId: string, file: File, opts: ImportOptions, onProgress?: (sent: number, total: number) => void) => {
     const form = new FormData();

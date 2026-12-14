@@ -111,7 +111,25 @@
 .imp-job.done { border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); }
 .imp-job .top { display: flex; align-items: center; gap: 10px; min-width: 0; }
 .imp-job .top .nm { font-weight: 600; font-size: 13.5px; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.imp-job .top .pct { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--ink-3); }
+.imp-job .top .pct { margin-left: auto; font-family: var(--mono); font-size: 12px; color: var(--ink-3); flex: none; }
+.imp-job.running .top .pct { font-size: 15px; font-weight: 600; color: var(--ink); font-variant-numeric: tabular-nums; }
+.imp-job-ico { flex: none; width: 28px; height: 28px; border-radius: var(--radius-sm); display: grid; place-items: center; background: var(--surface-2); color: var(--ink-3); }
+.imp-job-ico.uploading, .imp-job-ico.processing { background: var(--accent-soft); color: var(--accent); }
+.imp-job-ico.done { background: var(--accent-soft); color: var(--accent); }
+.imp-job-ico.failed { background: var(--crit-soft); color: var(--crit); }
+.imp-job-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 14px; font-size: 12.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; }
+.imp-job-meta .stage { color: var(--ink); font-weight: 600; }
+.imp-job-meta .el { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; font-family: var(--mono); font-size: 12px; }
+.imp-checklist { list-style: none; margin: 2px 0 0; padding: 0; display: grid; grid-template-columns: repeat(auto-fill, minmax(200px, 1fr)); gap: 6px 14px; }
+.imp-checklist li { display: flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-4); min-width: 0; }
+.imp-checklist li .lbl { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.imp-checklist .tick { flex: none; width: 16px; height: 16px; border-radius: 50%; border: 1.5px solid var(--line-2); display: grid; place-items: center; background: var(--surface); }
+.imp-checklist li.done { color: var(--ink-2); }
+.imp-checklist li.done .tick { border-color: var(--accent); background: var(--accent); color: var(--surface); }
+.imp-checklist li.on { color: var(--ink); font-weight: 600; }
+.imp-checklist li.on .tick { border-color: var(--accent); box-shadow: 0 0 0 3px var(--ring); background: radial-gradient(circle, var(--accent) 0 3px, transparent 3.5px); }
+.imp-checklist li .now { flex: none; font-size: 11px; font-weight: 500; color: var(--accent); background: var(--accent-soft); border-radius: 999px; padding: 1px 7px; font-variant-numeric: tabular-nums; }
+.imp-error .btn { flex: none; align-self: center; }
 .imp-stages { display: flex; gap: 6px; flex-wrap: wrap; }
 .imp-stage { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; padding: 3px 9px; border-radius: 999px; border: 1px solid var(--line); color: var(--ink-4); background: var(--surface); }
 .imp-stage.done { color: var(--accent); border-color: color-mix(in srgb, var(--accent) 30%, var(--line)); background: var(--accent-soft); }

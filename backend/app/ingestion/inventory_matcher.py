@@ -11,6 +11,7 @@ the Prioritization Test page while in POC mode.
 import logging
 import uuid
 from collections.abc import Callable
+from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
@@ -68,20 +69,37 @@ def _build_host_index(db: Session, host_attr: str, lob_name: str | None = None) 
     return index
 
 
-def _new_inventory_host(db: Session, host_attr: str, identifier: str, lob_name: str) -> HostAsset:
+class _HostKeys:
+    """The host_keys already taken under this LOB's prefix, read once per run: a new asset's
+    key is checked here instead of one query (and a flush) per inventory row - 2,000 new
+    assets used to cost ~7 s of round trips."""
+
+    def __init__(self, db: Session, lob_name: str):
+        prefix = f"{lob_name.lower()}|"
+        like = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        self.taken = {r[0] for r in db.query(HostAsset.host_key).filter(HostAsset.host_key.like(like, escape="\\"))}
+
+    def new(self, base: str) -> str:
+        key, n = base, 1
+        while key in self.taken:
+            n += 1
+            key = f"{base}#{n}"
+        self.taken.add(key)
+        return key
+
+
+def _new_inventory_host(db: Session, host_attr: str, identifier: str, lob_name: str,
+                        keys: "_HostKeys | None" = None) -> HostAsset:
     """An asset for an inventory row no scan has reported yet. It shows in Assets as never
     scanned, and a later scan of the same IP / FQDN / NetBIOS name in this LOB attaches to it
     (app/ingestion/asset_identity.AssetResolver), so the node type is already there when the
-    findings arrive - the inventory can be uploaded before or after the scan."""
-    base = f"{lob_name.lower()}|{identifier.strip().lower()}"
-    key, n = base, 1
-    while db.query(HostAsset.id).filter(HostAsset.host_key == key).first() is not None:
-        n += 1
-        key = f"{base}#{n}"
-    host = HostAsset(host_key=key, lob=lob_name, identifiers={}, scan_count=0)
+    findings arrive - the inventory can be uploaded before or after the scan. Inserted with the
+    run's next flush (its id is set here, so records can point at it before that)."""
+    keys = keys or _HostKeys(db, lob_name)
+    host = HostAsset(id=uuid.uuid4(), host_key=keys.new(f"{lob_name.lower()}|{identifier.strip().lower()}"),
+                     lob=lob_name, identifiers={}, scan_count=0)
     setattr(host, host_attr, identifier.strip())
     db.add(host)
-    db.flush()
     return host
 
 
@@ -265,19 +283,17 @@ def match_template_row(index: _TemplateIndex, node_name: str, domain: str, ip: s
     return [], False
 
 
-def _new_template_host(db: Session, node_name: str, domain: str, ip: str, lob_name: str) -> HostAsset:
+def _new_template_host(db: Session, node_name: str, domain: str, ip: str, lob_name: str,
+                       keys: "_HostKeys | None" = None) -> HostAsset:
     """An asset for a row no scan or earlier inventory has named. The node name is its NetBIOS-
-    style short name (an FQDN-looking one is its FQDN), the domain name its FQDN, the IP a hint."""
+    style short name (an FQDN-looking one is its FQDN), the domain name its FQDN, the IP a hint.
+    Inserted with the run's next flush; its id is set here."""
     primary = (node_name or domain or ip).strip()
-    base = f"{lob_name.lower()}|{primary.lower()}"
-    key, n = base, 1
-    while db.query(HostAsset.id).filter(HostAsset.host_key == key).first() is not None:
-        n += 1
-        key = f"{base}#{n}"
-    host = HostAsset(host_key=key, lob=lob_name, identifiers={}, custom_fields={}, scan_count=0)
+    keys = keys or _HostKeys(db, lob_name)
+    host = HostAsset(id=uuid.uuid4(), host_key=keys.new(f"{lob_name.lower()}|{primary.lower()}"), lob=lob_name,
+                     identifiers={}, custom_fields={}, scan_count=0)
     _fill_identity(host, node_name, domain, ip)
     db.add(host)
-    db.flush()
     return host
 
 
@@ -321,28 +337,47 @@ def apply_template_fields(host: HostAsset, values: dict[str, str], lob_name: str
     host.lob = lob_name
 
 
-def _match_template(db: Session, inv: InventoryImport, rows: list[dict], fields: dict[str, str], lob_name: str) -> tuple[int, int, int]:
-    """Matches every row with the field-first mapping. Only the mapped columns are read."""
+def _write_records(db: Session, records: list[dict]) -> None:
+    """The run's inventory_record rows in a few multi-row INSERTs (after the hosts they point at
+    are flushed), instead of an ORM object each."""
+    from sqlalchemy import insert
+
+    db.flush()
+    for start in range(0, len(records), 2000):
+        db.execute(insert(InventoryRecord), records[start:start + 2000])
+
+
+def _match_template(db: Session, inv: InventoryImport, rows: list[dict], fields: dict[str, str], lob_name: str,
+                    on_rows: Callable[[int], None] | None = None) -> tuple[int, int, int]:
+    """Matches every row with the field-first mapping. Only the mapped columns are read.
+    `on_rows(n)` is called every 500 rows (the job's progress)."""
     index = _TemplateIndex(db, lob_name)
+    keys = _HostKeys(db, lob_name)
     matched = unmatched = ambiguous = 0
-    for row in rows:
+    records: list[dict] = []
+
+    def record(identifier, host_id, values):
+        records.append({"id": uuid.uuid4(), "inventory_import_id": inv.id, "host_identifier": identifier,
+                        "matched_host_asset_id": host_id, "row": values, "mapped_fields": values})
+
+    for n, row in enumerate(rows, 1):
+        if on_rows is not None and n % 500 == 0:
+            on_rows(n)
         values = {key: str(row.get(column, "") or "").strip() for key, column in fields.items() if column}
         node_name, domain, ip = values.get("node_name", ""), values.get("domain_name", ""), values.get("ip", "")
         identifier = node_name or domain or ip
         if not identifier:
             unmatched += 1
-            db.add(InventoryRecord(inventory_import_id=inv.id, host_identifier=None, matched_host_asset_id=None,
-                                   row=values, mapped_fields=values))
+            record(None, None, values)
             continue
         hosts, unclear = match_template_row(index, node_name, domain, ip)
         if unclear:
             ambiguous += 1
             unmatched += 1
-            db.add(InventoryRecord(inventory_import_id=inv.id, host_identifier=identifier, matched_host_asset_id=None,
-                                   row=values, mapped_fields=values))
+            record(identifier, None, values)
             continue
         if not hosts:
-            host = _new_template_host(db, node_name, domain, ip, lob_name)
+            host = _new_template_host(db, node_name, domain, ip, lob_name, keys)
             hosts = [host]
         host = hosts[0]
         if (host.scan_count or 0) > 0 or host.last_scanned_at:
@@ -352,15 +387,148 @@ def _match_template(db: Session, inv: InventoryImport, rows: list[dict], fields:
         _fill_identity(host, node_name, domain, ip)
         apply_template_fields(host, values, lob_name)
         index.add(host)
-        db.add(InventoryRecord(inventory_import_id=inv.id, host_identifier=identifier, matched_host_asset_id=host.id,
-                               row=values, mapped_fields=values))
+        record(identifier, host.id, values)
+    _write_records(db, records)
     return matched, unmatched, ambiguous
+
+
+# What a host change must touch: its groups (node type, owner, LOB and the template fields
+# are part of a vulnerability's identity) and their scores (node criticality, exposure, EDR).
+def _host_facts(db: Session, lob_name: str) -> dict:
+    from sqlalchemy import or_
+
+    return {
+        r[0]: tuple(r[1:])
+        for r in db.query(HostAsset.id, HostAsset.node_type, HostAsset.owner, HostAsset.lob, HostAsset.criticality,
+                          HostAsset.internet_exposed, HostAsset.edr_installed, HostAsset.custom_fields)
+        .filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None)))
+    }
+
+
+def _changed_hosts(before: dict, after: dict) -> set:
+    """Hosts that existed before the run and whose grouping / scoring facts it changed (a host
+    the run created has no findings yet, so it touches no vulnerability)."""
+    return {hid for hid, facts in after.items() if hid in before and before[hid] != facts}
+
+
+def _dedup_keys_of_hosts(db: Session, host_ids: set) -> set[str]:
+    from sqlalchemy import any_, bindparam, select
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
+    from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance as VGI
+
+    if not host_ids:
+        return set()
+    ids = list(host_ids)
+    out: set[str] = set()
+    for start in range(0, len(ids), 20000):
+        part = bindparam("ids", ids[start:start + 20000], type_=ARRAY(PG_UUID(as_uuid=True)))
+        out |= {r[0] for r in db.execute(
+            select(VulnerabilityGroup.dedup_key).distinct()
+            .join(VGI, VGI.vulnerability_group_id == VulnerabilityGroup.id)
+            .where(VGI.host_asset_id == any_(part)))}
+    return out
+
+
+# Rows the upload request already read, handed to the job it starts in this process (keyed
+# by import id, sheet and header row) so a workbook is not parsed twice. A few entries at most.
+_PARSED: dict = {}
+_PARSED_MAX = 4
+
+
+def remember_parsed(inventory_import_id, sheet, header_row, rows: list[dict]) -> None:
+    while len(_PARSED) >= _PARSED_MAX:
+        _PARSED.pop(next(iter(_PARSED)))
+    _PARSED[(inventory_import_id, sheet or None, header_row or None)] = rows
+
+
+def _take_parsed(inventory_import_id, sheet, header_row) -> list[dict] | None:
+    return _PARSED.pop((inventory_import_id, sheet or None, header_row or None), None)
+
+
+class _Progress:
+    """The job's progress on its inventory_import row. Stage boundaries are saved with the job's
+    own commits; within a long stage (matching 5,000 rows, scoring) `publish` writes the row on
+    a short connection of its own, so the console sees rows move without committing half the
+    match. A session bound to a single connection (tests) only gets the stage boundaries."""
+
+    # Share of the bar per stage (reading the file, matching rows, regrouping, scoring).
+    SPANS = {"queued": (0, 0), "reading": (0, 10), "matching": (10, 55), "regrouping": (55, 75),
+             "scoring": (75, 99), "done": (100, 100)}
+
+    def __init__(self, db: Session, inv: InventoryImport):
+        from sqlalchemy.engine import Engine
+
+        self.db, self.inv = db, inv
+        bind = db.get_bind()
+        self.engine = bind if isinstance(bind, Engine) else None
+        self.stage_seconds: dict[str, float] = {}
+        self._t = None
+        self._stage = None
+
+    def update(self, stage: str, done: int | None = None, total: int | None = None, **extra) -> dict:
+        """Sets the progress on the job's row (saved with the job's next commit)."""
+        data = self._compute(stage, done, total, **extra)
+        self.inv.progress = data
+        self.inv.heartbeat_at = datetime.now(timezone.utc)
+        return data
+
+    def _compute(self, stage: str, done: int | None = None, total: int | None = None, **extra) -> dict:
+        import time
+
+        now = time.perf_counter()
+        if self._stage and self._stage != stage and self._t is not None:
+            self.stage_seconds[self._stage] = round(self.stage_seconds.get(self._stage, 0.0) + now - self._t, 2)
+        if self._stage != stage:
+            self._t = now
+        self._stage = stage
+        lo, hi = self.SPANS.get(stage, (0, 99))
+        frac = (done / total) if (done is not None and total) else 0.0
+        data = dict(getattr(self, "_published", None) or self.inv.progress or {})
+        data.update(extra)
+        data.update(stage=stage, percent=round(lo + (hi - lo) * min(1.0, frac), 1),
+                    stage_seconds=dict(self.stage_seconds), updated_at=datetime.now(timezone.utc).isoformat())
+        if stage == "matching" and done is not None:
+            data["rows"] = done
+        if stage == "scoring" and done is not None:
+            data["scored"], data["to_score"] = done, total
+        self._published = data
+        return data
+
+    def publish(self, stage: str, done: int | None = None, total: int | None = None, **extra) -> None:
+        """Mid-stage progress, written outside the job's transaction (best effort)."""
+        import json
+
+        from sqlalchemy import text
+
+        # Not set on the ORM row: a flush mid-match would hold the row's lock in the job's
+        # transaction, and this write (on another connection) would wait for it.
+        data = self._compute(stage, done, total, **extra)
+        if self.engine is None:
+            return
+        try:
+            with self.engine.begin() as conn:
+                conn.execute(text("SET LOCAL lock_timeout = '2s'"))
+                conn.execute(text("UPDATE inventory_import SET progress = CAST(:p AS jsonb), heartbeat_at = now() "
+                                  "WHERE id = :id"), {"p": json.dumps(data), "id": self.inv.id})
+        except Exception:  # noqa: BLE001 - progress is a hint; the job goes on
+            logger.debug("inventory progress write failed", exc_info=True)
 
 
 @unscoped_fn
 def run_inventory_match(
     inventory_import_id: uuid.UUID, session_factory: Callable[[], Session]
 ) -> None:
+    """The background job for one inventory: read the file, match its rows to this LOB's
+    assets and write the template fields, then regroup and rescore what that changed.
+
+    Runs under the LOB's heavy-job lock (app/ingestion/jobs.py), the one scan imports take:
+    an inventory and a scan uploaded together for one LOB run one after the other (the second
+    shows as queued). Interleaved, each resolved hosts against the assets as they were when it
+    started, so the scan's hosts and the inventory's rows became two sets of assets and the
+    scan's vulnerabilities never got their node types."""
+    from app.ingestion import jobs
+
     db: Session = session_factory()
     try:
         inv = db.get(InventoryImport, inventory_import_id)
@@ -368,37 +536,77 @@ def run_inventory_match(
             logger.error("inventory_import %s not found, aborting match", inventory_import_id)
             return
 
-        lob = db.get(LineOfBusiness, inv.lob_id)
-        lob_name = lob.name if lob is not None else "Unassigned"
+        def _queued() -> None:
+            inv.status = "queued"
+            inv.progress = {**(inv.progress or {}), "stage": "queued", "percent": 0.0,
+                            "waiting_for": "another import in this line of business"}
+            inv.heartbeat_at = datetime.now(timezone.utc)
+            db.commit()
 
-        mapping = inv.column_mapping or {}
-        template_fields = mapping.get("fields") if isinstance(mapping.get("fields"), dict) else None
-        host_id_column = mapping.get("host_id_column")
-        host_id_field = mapping.get("host_id_field")
-        field_map: dict[str, str] = mapping.get("field_map", {})
-        host_attr = _HOST_FIELD_ATTR.get(host_id_field)
-        if template_fields is None and (not host_id_column or host_attr is None):
-            raise ValueError("column_mapping requires fields, or host_id_column and a valid host_id_field")
+        with jobs.lob_job_lock(db, str(inv.lob_id or "unassigned"), on_wait=_queued):
+            db.refresh(inv)
+            _run_inventory_match(db, inv, session_factory)
+    except Exception as exc:
+        logger.exception("Inventory match failed for import=%s", inventory_import_id)
+        db.rollback()
+        inv = db.get(InventoryImport, inventory_import_id)
+        if inv is not None:
+            inv.status = "failed"
+            inv.error_message = str(exc)[:2000]
+            inv.finished_at = datetime.now(timezone.utc)
+            inv.progress = {**(inv.progress or {}), "stage": "failed"}
+            db.commit()
+    finally:
+        db.close()
 
-        inv.status = "matching"
-        db.commit()
 
+def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Callable[[], Session]) -> None:
+    inventory_import_id = inv.id
+    lob = db.get(LineOfBusiness, inv.lob_id)
+    lob_name = lob.name if lob is not None else "Unassigned"
+
+    mapping = inv.column_mapping or {}
+    template_fields = mapping.get("fields") if isinstance(mapping.get("fields"), dict) else None
+    host_id_column = mapping.get("host_id_column")
+    host_id_field = mapping.get("host_id_field")
+    field_map: dict[str, str] = mapping.get("field_map", {})
+    host_attr = _HOST_FIELD_ATTR.get(host_id_field)
+    if template_fields is None and (not host_id_column or host_attr is None):
+        raise ValueError("column_mapping requires fields, or host_id_column and a valid host_id_field")
+
+    progress = _Progress(db, inv)
+    inv.status = "matching"
+    inv.started_at = datetime.now(timezone.utc)
+    inv.finished_at = None
+    inv.error_message = None
+    inv.progress = {"stage": "reading", "percent": 0.0, "rows": 0, "rows_total": inv.row_count or None}
+    progress.update("reading")
+    db.commit()
+
+    rows = _take_parsed(inv.id, mapping.get("sheet"), mapping.get("header_row"))
+    if rows is None:
         with open(inv.storage_path, "rb") as fh:
             contents = fh.read()
         _columns, rows = parse_inventory(contents, inv.file_format, sheet=mapping.get("sheet") or None,
                                          header_row=mapping.get("header_row") or None)
+    total = len(rows)
+    # A re-run (apply-mapping again, resume) starts from a clean slate of its own records.
+    db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
+    progress.update("matching", 0, total, rows_total=total)
+    db.commit()
 
-        matched = 0
-        unmatched = 0
-        ambiguous = 0
-        if template_fields is not None:
-            matched, unmatched, ambiguous = _match_template(db, inv, rows, template_fields, lob_name)
-            rows_to_match: list[dict] = []
-        else:
-            rows_to_match = rows
-        host_index = _build_host_index(db, host_attr, lob_name) if rows_to_match else {}
-
-        for row in rows_to_match:
+    before = _host_facts(db, lob_name)
+    on_rows = lambda n: progress.publish("matching", n, total)  # noqa: E731
+    matched = unmatched = ambiguous = 0
+    if template_fields is not None:
+        matched, unmatched, ambiguous = _match_template(db, inv, rows, template_fields, lob_name, on_rows)
+    else:
+        host_index = _build_host_index(db, host_attr, lob_name) if rows else {}
+        keys = _HostKeys(db, lob_name)
+        records: list[dict] = []
+        for n, row in enumerate(rows, 1):
+            if n % 500 == 0:
+                on_rows(n)
             identifier = (row.get(host_id_column) or "").strip()
             mapped = {
                 field_key: row.get(column, "")
@@ -412,10 +620,9 @@ def run_inventory_match(
                 # none of them rather than stamp one machine's node type onto another.
                 ambiguous += 1
                 unmatched += 1
-                db.add(InventoryRecord(
-                    inventory_import_id=inv.id, host_identifier=identifier or None,
-                    matched_host_asset_id=None, row=row, mapped_fields=mapped,
-                ))
+                records.append({"id": uuid.uuid4(), "inventory_import_id": inv.id,
+                                "host_identifier": identifier or None, "matched_host_asset_id": None,
+                                "row": row, "mapped_fields": mapped})
                 continue
             # "Matched" = a scanned host has this identifier. The rest are not in any scan
             # yet: they still become assets, so the inventory is complete in Assets.
@@ -425,74 +632,82 @@ def run_inventory_match(
             else:
                 unmatched += 1
             if not hosts and identifier:
-                host = _new_inventory_host(db, host_attr, identifier, lob_name)
+                host = _new_inventory_host(db, host_attr, identifier, lob_name, keys)
                 host_index.setdefault(identifier.lower(), []).append(host)
                 hosts = [host]
 
-            db.add(InventoryRecord(
-                inventory_import_id=inv.id,
-                host_identifier=identifier or None,
-                matched_host_asset_id=hosts[0].id if hosts else None,
-                row=row,
-                mapped_fields=mapped,
-            ))
+            records.append({"id": uuid.uuid4(), "inventory_import_id": inv.id,
+                            "host_identifier": identifier or None,
+                            "matched_host_asset_id": hosts[0].id if hosts else None,
+                            "row": row, "mapped_fields": mapped})
             for host in hosts:
                 _apply_fields(host, mapped, lob_name)
+        _write_records(db, records)
 
-        inv.row_count = len(rows)
-        inv.matched_count = matched
-        inv.unmatched_count = unmatched
-        if not ambiguous:
-            inv.error_message = None
-        elif template_fields is not None:
-            inv.error_message = (
-                f"{ambiguous} row(s) could be more than one asset of this LOB (an IP several assets share, e.g. "
-                "a KVM host and its VMs, or a repeated node name) and nothing else on the row tells them apart - "
-                "they were not applied. Map the Node name or Domain name column too."
-            )
-        else:
-            inv.error_message = (
-                f"{ambiguous} row(s) name an IP that several assets in this LOB share (e.g. a KVM host "
-                "and its VMs) and carry no host name or MAC to tell them apart - they were not applied. "
-                "Map the host-name column as the identifier instead."
-            )
-        db.commit()
-
-        # Re-applying with a different mapping can leave assets an earlier run created and
-        # nothing names any more.
-        from app.ingestion.host_cleanup import prune_orphan_hosts
-
-        prune_orphan_hosts(db, lob_name)
-
-        # node_type/custom fields just changed on the hosts -> rebuild this LOB's groups so
-        # the dedup_key reflects the classification, then rescore them: node criticality
-        # comes from the node type, so scores carried over from before the inventory are
-        # stale. Scoring is arithmetic over cached intel, so this is quick.
-        touched = regroup_lob(db, inv.lob_id)
-        if touched:
-            try:
-                from app.prioritization.pipeline import prioritize_dedup_keys
-
-                prioritize_dedup_keys(db, touched, session_factory=session_factory)
-            except Exception:
-                logger.exception("Rescore after inventory match failed for import=%s", inventory_import_id)
-                db.rollback()
-
-        inv.status = "complete"
-        db.commit()
-        logger.info(
-            "Inventory match complete for import=%s: %d matched, %d unmatched",
-            inventory_import_id,
-            matched,
-            unmatched,
+    inv.row_count = total
+    inv.matched_count = matched
+    inv.unmatched_count = unmatched
+    if not ambiguous:
+        inv.error_message = None
+    elif template_fields is not None:
+        inv.error_message = (
+            f"{ambiguous} row(s) could be more than one asset of this LOB (an IP several assets share, e.g. "
+            "a KVM host and its VMs, or a repeated node name) and nothing else on the row tells them apart - "
+            "they were not applied. Map the Node name or Domain name column too."
         )
-    except Exception as exc:
-        logger.exception("Inventory match failed for import=%s", inventory_import_id)
-        db.rollback()
-        inv = db.get(InventoryImport, inventory_import_id)
-        if inv is not None:
-            inv.status = "failed"
-            inv.error_message = str(exc)[:2000]
-            db.commit()
-    finally:
-        db.close()
+    else:
+        inv.error_message = (
+            f"{ambiguous} row(s) name an IP that several assets in this LOB share (e.g. a KVM host "
+            "and its VMs) and carry no host name or MAC to tell them apart - they were not applied. "
+            "Map the host-name column as the identifier instead."
+        )
+    db.flush()
+    changed = _changed_hosts(before, _host_facts(db, lob_name))
+    progress.update("regrouping", rows=total)
+    db.commit()
+
+    # Re-applying with a different mapping can leave assets an earlier run created and
+    # nothing names any more.
+    from app.ingestion.host_cleanup import prune_orphan_hosts
+
+    prune_orphan_hosts(db, lob_name)
+
+    # node_type / template fields changed on scanned hosts -> rebuild this LOB's groups so the
+    # dedup_key reflects the classification, then rescore what that touched: node criticality
+    # comes from the node type. An inventory that changes no scanned host's facts (applied
+    # again, or naming only hosts no scan has reported) changes no vulnerability: both steps
+    # are skipped.
+    # Rescored: the vulnerabilities the changed hosts were in (they lose those hosts, or are
+    # gone and other LOBs' groups of the same key change) and the ones they are in now.
+    before_keys = _dedup_keys_of_hosts(db, changed)
+    touched: set[str] = set()
+    if before_keys:
+        regroup_lob(db, inv.lob_id)
+        touched = before_keys | _dedup_keys_of_hosts(db, changed)
+    progress.update("scoring", 0, len(touched))
+    db.commit()
+    if touched:
+        try:
+            from app.prioritization.pipeline import prioritize_dedup_keys
+
+            def _scored(done: int, total_keys: int) -> None:
+                progress.update("scoring", done, total_keys)
+                db.commit()
+
+            prioritize_dedup_keys(db, touched, session_factory=session_factory, progress_cb=_scored,
+                                  label=f"Scoring after inventory {inv.filename}")
+        except Exception:
+            logger.exception("Rescore after inventory match failed for import=%s", inventory_import_id)
+            db.rollback()
+
+    inv = db.get(InventoryImport, inventory_import_id)
+    progress.inv = inv
+    inv.status = "complete"
+    inv.finished_at = datetime.now(timezone.utc)
+    progress.update("done", regrouped=bool(before_keys), rescored=len(touched), hosts_changed=len(changed))
+    db.commit()
+    logger.info(
+        "Inventory match complete for import=%s: %d matched, %d unmatched, %d scanned host(s) changed, "
+        "%d vulnerability key(s) rescored; stage seconds %s",
+        inventory_import_id, matched, unmatched, len(changed), len(touched), progress.stage_seconds,
+    )

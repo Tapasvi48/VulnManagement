@@ -480,3 +480,35 @@ passes on the live tree, 495 tests. With another `TEST_DATABASE_URL` only the kn
 * Migration 0051 adds `host_asset.software_version` (OS / software version), exposed on host
   summary/detail and PATCH. msp -> `support_org`, oem -> `oem`. vuln_platform is at 0051.
 * Tests: `tests/test_import_flow.py` (6 template tests).
+
+## Reliable, visible and faster imports (migration 0052)
+
+* Migration 0052: `inventory_import.progress` (JSONB), `started_at`, `finished_at`,
+  `heartbeat_at`; index on `inventory_record.matched_host_asset_id`. vuln_platform is at 0052.
+* Inventory jobs now run under the same per-LOB job lock as scans (`ingest:<lob_id>`). Status
+  `queued` while another scan / inventory of the LOB runs, then `matching`, then `complete` /
+  `failed`. Before, a scan and an inventory uploaded together each created their own asset for the
+  same machine (duplicates) and the scan's vulnerabilities never got node types.
+* Inventory `progress`: `{stage: pending|queued|reading|matching|regrouping|scoring|done|failed,
+  percent, rows, rows_total, scored, to_score, stage_seconds, regrouped, rescored,
+  hosts_changed, interrupted}`. Only vulnerabilities of scanned hosts whose facts changed are
+  regrouped / rescored; re-applying an unchanged inventory rescored nothing.
+* `GET /api/inventory/{id}?sample=false` skips re-reading the file (use it to poll; the default
+  still returns `sample_rows`). `POST /api/inventory/{id}/resume` applies it again with its
+  stored mapping (409 while running or without a mapping, 410 when the file is gone).
+* `GET /api/imports/jobs?since_hours=24&limit=50` - scans and inventories of every visible LOB:
+  running ones whatever their age plus those ended in the window. Each item: `kind, id, lob_id,
+  lob_name, filename, status, stage, percent, active, rows, rows_total, findings, hosts, unique,
+  prioritized, scored, to_score, matched, unmatched, error_message, uploaded_at, started_at,
+  finished_at, progress`. The console reads it at start to pick imports up after a reload.
+* Restart (`mark_interrupted`): a job is dead when its LOB's advisory lock is free (or, without
+  that probe, its heartbeat is >30 s old). Scans -> `interrupted` ("...Resume it to continue");
+  a scan left in its scoring stage -> stage `done` with a note (vulnerabilities stay listed);
+  inventories -> `failed` with "Interrupted by a restart before it finished; nothing of it was
+  applied. Resume it to apply the file again."
+* Speed (5k-row inventory / 30k-finding scan, fresh DB): inventory after scan 66.7 s -> 12.9 s,
+  scan 10.0 s -> 9.4 s; inventory first 49.9 s -> 2.1 s. Bulk host / record inserts, ORM bulk
+  score updates, `= ANY(array)` instead of huge IN lists, NOT EXISTS orphan prune, the file parsed
+  once (upload hands its rows to the job), uploads parsed off the event loop.
+* Tests: `tests/test_import_jobs.py` (inventory then scan, scan then inventory + re-apply, both at
+  once, restart + resume).

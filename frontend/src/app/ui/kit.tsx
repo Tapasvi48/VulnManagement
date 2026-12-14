@@ -222,8 +222,15 @@ export function EmptyState({ icon = "search", title, body, action }: { icon?: st
   );
 }
 
-export function Progress({ value, color, style }: { value: number; color?: string; style?: CSSProperties }) {
-  return <div className="progress" style={style}><div style={{ width: `${Math.max(0, Math.min(100, value))}%`, background: color }} /></div>;
+/** A progress bar. `indeterminate` shows a moving shimmer when no percent is known; `label` names it for screen readers. */
+export function Progress({ value, color, style, indeterminate, label }: { value: number; color?: string; style?: CSSProperties; indeterminate?: boolean; label?: string }) {
+  const v = Math.max(0, Math.min(100, value));
+  return (
+    <div className={cx("progress", indeterminate && "indeterminate")} style={style} role={label ? "progressbar" : undefined} aria-label={label}
+      aria-valuemin={label && !indeterminate ? 0 : undefined} aria-valuemax={label && !indeterminate ? 100 : undefined} aria-valuenow={label && !indeterminate ? Math.round(v) : undefined}>
+      <div style={{ width: indeterminate ? undefined : `${v}%`, background: color }} />
+    </div>
+  );
 }
 
 export function Callout({ tone = "info", title, children, onClose, icon }: { tone?: "info" | "warn" | "ok"; title?: ReactNode; children?: ReactNode; onClose?: () => void; icon?: string }) {

@@ -6,7 +6,7 @@
  * inventory already uploaded.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { DataTable, EmptyState, Badge, type Column } from "../ui/kit";
+import { DataTable, EmptyState, Badge, Progress, type Column } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { ago, fmtDate } from "../data/core";
 import { FieldMapper, FilePreview, INVENTORY_TEMPLATE, guessInventory, inventoryRequirements, type FieldMapping } from "../components/FieldMapper";
@@ -19,7 +19,7 @@ import * as api from "./api";
 import type { ScanImport } from "../../api/client";
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
-const INV_LABEL: Record<string, string> = { awaiting_mapping: "Awaiting mapping", matching: "Applying", complete: "Applied", failed: "Failed" };
+const INV_LABEL: Record<string, string> = { awaiting_mapping: "Awaiting mapping", queued: "Waiting", matching: "Applying", complete: "Applied", failed: "Failed" };
 
 /** This LOB's inventory imports, re-read when an inventory job of the LOB ends. */
 function useInventories(lobId: string) {
@@ -54,7 +54,7 @@ export function LiveLobUploads({ lobId, lobName, onMap }: { lobId: string; lobNa
     { key: "file", header: "Inventory file", sort: (x) => x.filename, render: (x) => <div style={{ maxWidth: 320 }}><div className="strong small ellipsis" title={x.filename}>{x.filename}</div><div className="faint xs">{x.file_format} · {x.detected_columns.length} columns</div></div> },
     { key: "status", header: "Status", sort: (x) => x.status, render: (x) => (
       <div className="col" style={{ gap: 3, maxWidth: 360 }}>
-        <span><Badge tone={x.status === "complete" ? "low" : x.status === "failed" ? "crit" : x.status === "awaiting_mapping" ? "high" : "info"}>{INV_LABEL[x.status] ?? x.status}</Badge></span>
+        <span><Badge tone={x.status === "complete" ? "low" : x.status === "failed" ? "crit" : x.status === "awaiting_mapping" ? "high" : "info"}>{INV_LABEL[x.status] ?? x.status}{/^(queued|matching)$/.test(x.status) && x.progress?.percent != null ? ` · ${Math.round(x.progress.percent)}%` : ""}</Badge></span>
         {x.error_message && <span className="small" style={{ color: x.status === "failed" ? "var(--crit)" : "var(--ink-3)", whiteSpace: "normal" }}>{x.error_message}</span>}
       </div>) },
     { key: "rows", header: "Rows", align: "right", sort: (x) => x.row_count, render: (x) => <span className="mono small">{x.row_count.toLocaleString()}</span> },
@@ -139,7 +139,7 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
         </select>
       </div>
       {err && <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>The mapping could not be applied</b><span className="why">{err}</span></div></div>}
-      {!rec && !err && <div className="imp-busy"><span className="lv-spin" />Reading the file's columns…</div>}
+      {!rec && !err && <div className="imp-busy"><Progress value={0} indeterminate label="Reading the file's columns" style={{ width: 140, flex: "none" }} />Reading the file's columns…</div>}
       {rec && (
         <>
           {rec.status === "awaiting_mapping" && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="info" size={16} style={{ marginTop: 2 }} /><div className="small grow">This file has not been mapped yet, so its {rec.row_count} rows have not updated any asset.</div></div>}
@@ -148,7 +148,7 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
           <FilePreview columns={columns} rows={rows} fields={INVENTORY_TEMPLATE} value={mapping} headerRow={rec.column_mapping?.header_row ?? null} totalRows={rec.row_count} />
           <div className="row wrap" style={{ gap: 8 }}>
             <span className="muted small grow">{rec.status === "complete" ? `Last applied: ${rec.matched_count} matched scanned hosts, ${rec.unmatched_count} not scanned yet.` : ""}{msg && <> {msg}</>}</span>
-            {canWrite && <button className="btn sm primary" disabled={busy || !req.every((r) => r.met) || rec.status === "matching"} title={!req.every((r) => r.met) ? req[0]!.message : undefined} onClick={() => void apply()}><Icon name="check" size={14} /> {rec.status === "matching" ? "Applying…" : "Apply mapping"}</button>}
+            {canWrite && <button className="btn sm primary" disabled={busy || !req.every((r) => r.met) || /^(queued|matching)$/.test(rec.status)} title={!req.every((r) => r.met) ? req[0]!.message : undefined} onClick={() => void apply()}><Icon name="check" size={14} /> {/^(queued|matching)$/.test(rec.status) ? "Applying…" : "Apply mapping"}</button>}
           </div>
         </>
       )}

@@ -284,6 +284,8 @@ let again: Promise<void> | undefined;
 export function loadAll(): Promise<void> {
   if (loading) return (again ??= loading.then(() => { again = undefined; return loadAll(); }));
   loading = (async () => {
+    // Imports still running in any visible LOB (started before a reload, or elsewhere) are followed again.
+    if (typeof window !== "undefined") void import("./imports").then((m) => m.resumeImports()).catch(() => undefined);
     await Promise.all([loadLobs(), loadScoring()]);
     await Promise.all([loadVulns(), loadAssets(), loadCounts(), loadPolicy(), loadControls(), loadTelecom(), loadSop(), loadJira(), loadDashboard(), loadScans(), loadUsers(), loadRawFindings()]);
     await Promise.all([loadTickets(), loadExceptions(), loadCasesTracked()]);

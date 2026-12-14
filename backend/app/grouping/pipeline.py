@@ -28,6 +28,15 @@ from app.db.lob_scope import unscoped_fn
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
 
+def _in_ids(column, ids):
+    """`column = ANY(:ids)` with the ids as one array parameter. An IN list of thousands of
+    placeholders is a query text the driver re-parses on every call - seconds per regroup."""
+    from sqlalchemy import any_, bindparam
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
+    return column == any_(bindparam(None, list(ids), type_=ARRAY(PG_UUID(as_uuid=True))))
+
+
 def _norm(value: str | None, default: str) -> str:
     if value is None:
         return default
@@ -121,6 +130,18 @@ def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
     dates come from the scans themselves and deadlines do not restart. Returns touched
     dedup_keys.
     """
+    # The LOB's groups stay loaded across this function's commits: re-reading each one after
+    # every commit (to check whether it is still used, a query per group) was most of a
+    # regroup's time when the groups kept their identity.
+    keep = db.expire_on_commit
+    db.expire_on_commit = False
+    try:
+        return _regroup_lob(db, lob_id)
+    finally:
+        db.expire_on_commit = keep
+
+
+def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
     from app.models.remediation import RemediationTicket
     from app.models.vulnerability_group import VulnEvent
 
@@ -146,12 +167,12 @@ def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
         for finding_id, group_id in (
             db.query(VulnerabilityGroupInstance.normalized_finding_id,
                      VulnerabilityGroupInstance.vulnerability_group_id)
-            .filter(VulnerabilityGroupInstance.vulnerability_group_id.in_(old_ids))
+            .filter(_in_ids(VulnerabilityGroupInstance.vulnerability_group_id, old_ids))
             .all()
         ):
             finding_to_old[finding_id] = group_id
         db.query(VulnerabilityGroupInstance).filter(
-            VulnerabilityGroupInstance.vulnerability_group_id.in_(old_ids)
+            _in_ids(VulnerabilityGroupInstance.vulnerability_group_id, old_ids)
         ).delete(synchronize_session=False)
         # Aggregates are rebuilt from the findings that remain, so a deleted scan's worse
         # severity or extra CVEs do not linger.
@@ -182,7 +203,7 @@ def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
         still_used = {
             row[0]
             for row in db.query(VulnerabilityGroupInstance.vulnerability_group_id)
-            .filter(VulnerabilityGroupInstance.vulnerability_group_id.in_(old_ids))
+            .filter(_in_ids(VulnerabilityGroupInstance.vulnerability_group_id, old_ids))
             .distinct()
             .all()
         }
@@ -264,7 +285,8 @@ def group_scan_findings(
     """
     from types import SimpleNamespace
 
-    from sqlalchemy import func, select
+    from sqlalchemy import String, any_, bindparam, func, select
+    from sqlalchemy.dialects.postgresql import ARRAY
 
     scan_lob = _resolve_scan_lob(db, scan_import_id)
     dedup_fields = get_dedup_fields(db)
@@ -326,9 +348,12 @@ def group_scan_findings(
 
         # Existing groups for this batch's keys, one query.
         unknown = sorted({k[0][1] for k in keyed if not k[1][10]} - groups.keys() - missing)
-        for start in range(0, len(unknown), 1000):
-            part = unknown[start:start + 1000]
-            for g in db.query(VulnerabilityGroup).filter(VulnerabilityGroup.group_key.in_(part)):
+        for start in range(0, len(unknown), 5000):
+            part = unknown[start:start + 5000]
+            # One array parameter, not an IN list of 1,000 placeholders: the driver re-parses
+            # a query text that long on every call (seconds per regroup of a large LOB).
+            keys = bindparam("group_keys", part, type_=ARRAY(String))
+            for g in db.query(VulnerabilityGroup).filter(VulnerabilityGroup.group_key == any_(keys)):
                 groups[g.group_key] = g
             missing.update(k for k in part if k not in groups)
 
@@ -437,11 +462,11 @@ def group_scan_findings(
     # Host counts for every touched group, in one aggregate per 2,000 groups.
     ids = list(touched_group_ids)
     by_id = {g.id: g for g in groups.values()}
-    for start in range(0, len(ids), 2000):
-        chunk = ids[start:start + 2000]
+    for start in range(0, len(ids), 20000):
+        chunk = ids[start:start + 20000]
         for group_id, n in (
             db.query(VGI.vulnerability_group_id, func.count(func.distinct(VGI.host_asset_id)))
-            .filter(VGI.vulnerability_group_id.in_(chunk))
+            .filter(_in_ids(VGI.vulnerability_group_id, chunk))
             .group_by(VGI.vulnerability_group_id).all()
         ):
             by_id[group_id].host_count = n
