@@ -34,6 +34,10 @@ class ColumnMappingIn(BaseModel):
     host_id_field: str
     # field_key -> spreadsheet column header (node_type / owner / custom field keys)
     field_map: dict[str, str] = {}
+    # Where the table is (from the import preview): the sheet of a workbook and the 1-based
+    # row of the column names. None = as detected at upload.
+    sheet: str | None = None
+    header_row: int | None = None
 
     @field_validator("host_id_field")
     @classmethod

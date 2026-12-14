@@ -226,6 +226,36 @@ affected open vulnerabilities (newly KEV-listed -> Critical on a 9/10 node; unaf
 resolved ones untouched); EPSS jump / threshold crossing and new NVD CVSS trigger a rescore;
 Teams announces the new KEV match; offline does nothing; schedule, API and admin check.
 
+## Scan and inventory upload flow (preview, column mapping, progress, notifications)
+
+Tests: `backend/tests/test_import_flow.py`.
+
+- `POST /api/imports/preview` (multipart: `file`, `kind` auto|scan|inventory, optional `sheet`, `header_row`,
+  `mapping`): reads a CSV/TSV/XLSX without importing it. Returns `format`, `sheets`, `sheet`, the detected
+  1-based `header_row` (title rows above the header are skipped), `columns`, the first 5 data `rows`,
+  `total_rows`, `notes` (encoding, delimiter), `kind_guess`, `mappable` (false for .nessus/.json) and, for
+  both kinds, `{fields, mapping: {column: field}, guessed, problems}`. Unreadable files are 400 with a
+  readable `detail` (.xls, a workbook renamed .csv, a broken .xlsx, a missing sheet).
+- `POST /api/scans/upload` takes optional form fields `mapping` (JSON `{column: field}`, "" = ignore; it
+  replaces header guessing entirely), `sheet`, `header_row`. CSV/XLSX are checked before the job starts:
+  400 names the missing column or the unknown/duplicate mapping. Options are kept in
+  `scan_import.progress.import_options` (no migration).
+- Job progress (`GET /api/scans/{id}` -> `progress`): `stage` uploaded -> parsing -> inserting -> grouping ->
+  lifecycle -> scoring -> done, with `rows`, `rows_total`, `percent`, `skipped_rows`. A file whose rows
+  all fail ends `failed` with e.g. "None of the 3 data rows could be imported (3 skipped): row 4: no host ...".
+- `POST /api/lobs/{id}/inventory/upload` takes `mapping` (`{column: target}`, targets `host_id:fqdn|ip|netbios`
+  or a field key from `GET /api/inventory/target-fields`), `sheet`, `header_row`; with a mapping it is
+  validated and matched at once (status `matching` -> `complete`). Without one it waits for apply-mapping
+  as before.
+- Saved mappings: `GET /api/imports/profiles?kind=scan|inventory`, `PUT/DELETE /api/imports/profiles/{kind}/{name}`
+  (analyst/admin). `GET /api/inventory/mapping-profiles` is the inventory list.
+- `GET /api/hosts` rows carry `in_inventory` (true/false; a scan-only host is false).
+- `GET /api/system/notifications` adds `source: "imports"` items for the last 24 h: running imports with
+  progress, "Scan X imported" ("N findings, M unique vulnerabilities, K prioritized"), failures with the
+  reason, "Inventory X applied".
+- Scan-only uploads were already listed by the backend; the console now attributes a group to its LOB by
+  `lob` in live mode (not only through loaded assets) and uploads from the LOB workspace go to the backend.
+
 ## Gaps found by the console
 
 <!-- Console team: add items below; the backend replies under each. -->

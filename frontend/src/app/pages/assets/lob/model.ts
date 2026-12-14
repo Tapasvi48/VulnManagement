@@ -105,7 +105,9 @@ export function useLobStats(): LobStats[] {
     return lobs.map((lob) => {
       const mine = assets.filter((a) => a.lob === lob.name);
       const ids = new Set(mine.map((a) => a.id));
-      const vulns = scored.filter((v) => v.assetIds.some((id) => ids.has(id)) || (v.lob === lob.name && v.assetIds.length === 0));
+      // In live mode a vulnerability belongs to its group's LOB even when its hosts are not in the loaded asset list
+      // (a scan-only LOB, or hosts past the first page).
+      const vulns = scored.filter((v) => (isLive && v.lob === lob.name) || v.assetIds.some((id) => ids.has(id)) || (v.lob === lob.name && v.assetIds.length === 0));
       const open = vulns.filter((v) => v.status !== "resolved");
       const policy = lobSla(lob.name, sla, overrides, isLive);
       const bySev: Record<Severity, number> = { Critical: 0, High: 0, Medium: 0, Low: 0 };

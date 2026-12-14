@@ -194,7 +194,13 @@ export const loadPolicy = () => track("policy", async () => {
 export const loadTelecom = () => track("telecom", async () => { const t = await api.scoring.telecom(); setLiveData({ telecom: t }); return t.entries.length; }, (x) => x);
 export const loadSop = () => track("sop", async () => { const s = await api.sop.list(); setLiveData({ sop: s }); return s.length; }, (x) => x);
 export const loadJira = () => track("jira", async () => { const j = await api.jira.settings(); setLiveData({ jira: j }); return j; });
-export const loadScans = () => track("scans", async () => { const s = await api.scans.list(); setLiveData({ scans: s }); return s.length; }, (x) => x);
+export const loadScans = () => track("scans", async () => {
+  const s = await api.scans.list();
+  setLiveData({ scans: s });
+  // Imports still running (started before a reload, or in another tab) are followed to their end.
+  if (typeof window !== "undefined") void import("./imports").then((m) => m.resumeActive(s as api.LiveScanImport[])).catch(() => undefined);
+  return s.length;
+}, (x) => x);
 export const loadDashboard = () => track("dashboard", async () => {
   const [metrics, ciso] = await Promise.all([api.dashboard.metrics(), api.dashboard.ciso("lob")]);
   setLiveData({ metrics, ciso });

@@ -46,6 +46,11 @@ class HostSummaryOut(BaseModel):
     oem: str | None = None
     support_org: str | None = None
     responsible_party: str | None = None
+    # Whether any inventory row names this asset. False = seen only by scans ("not in
+    # inventory"): its vulnerabilities are listed and scored all the same, and an inventory
+    # uploaded later enriches this same asset (matched by name within the LOB, IP only as a
+    # hint). None when not worked out (detail of an older response).
+    in_inventory: bool | None = None
 
 
 class HostListResponse(BaseModel):

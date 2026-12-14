@@ -69,6 +69,60 @@ _PARSERS: dict[str, Callable[[str], Iterator[ParsedHostFinding]]] = {
     # Written by app/ingestion/crowdstrike_spotlight.py from the Falcon API (JSON lines).
     "crowdstrike_spotlight": _parse_crowdstrike_spotlight,
 }
+# Spreadsheet formats: read through a header row and a column mapping (app/ingestion/tabular.py).
+_TABULAR_FORMATS = ("tenable_csv", "tenable_xlsx")
+
+
+def _with_options(parse_file, options: dict, stats: dict):
+    """The CSV / Excel parser with the preview's choices (mapping, sheet, header row)."""
+    mapping = options.get("mapping") or None
+    sheet = options.get("sheet") or None
+    header_row = options.get("header_row") or None
+
+    def run(path: str):
+        return parse_file(path, mapping=mapping, sheet=sheet, header_row=header_row, stats=stats)
+
+    return run
+
+
+def _rows_total(file_format: str, path: str, options: dict) -> int | None:
+    """Data rows in a CSV / Excel file, for "rows N of M" progress (an estimate for CSV)."""
+    try:
+        if file_format == "tenable_csv":
+            from app.ingestion.tabular import count_csv_rows
+
+            lines = count_csv_rows(path)
+            return max(0, lines - 1) if lines else None
+        from app.ingestion.tabular import open_table
+        from app.ingestion.nessus_csv_parser import is_known_header
+
+        table = open_table(path, fmt="xlsx", sheet=options.get("sheet") or None,
+                           header_row=options.get("header_row") or None, known=is_known_header)
+        table.close()
+        return table.total_rows
+    except Exception:  # noqa: BLE001 - only a progress hint; the parse reports real errors
+        return None
+
+
+def _nothing_read_message(filename: str, stats: dict) -> str:
+    columns = stats.get("columns") or []
+    skipped = stats.get("skipped_rows") or 0
+    where = f" (header row {stats['header_row']})" if stats.get("header_row") else ""
+    if not columns:
+        return f"No table found in {filename}."
+    if not stats.get("rows"):
+        return f"{filename} has a header row{where} but no data rows below it."
+    mapped = stats.get("mapping") or {}
+    if not any(f in mapped.values() for f in ("plugin_name", "plugin_id")):
+        return ("Missing required column: the vulnerability name or plugin ID. "
+                f"Columns in the file{where}: {', '.join(columns[:25])}.")
+    if not any(f in mapped.values() for f in ("host", "fqdn", "netbios_name")):
+        return ("Missing required column: a host column (IP address, DNS name or NetBIOS name). "
+                f"Columns in the file{where}: {', '.join(columns[:25])}.")
+    return (f"None of the {stats.get('rows')} data rows could be imported ({skipped} skipped): "
+            + "; ".join(stats.get("skipped_examples") or []) + ".")
+
+
 # Formats that hold the source's full result for every host in them (so a finding missing
 # from a host is fixed there). A CSV export may be filtered, so it is not one of them.
 _COMPLETE_FORMATS = ("nessus_xml", "crowdstrike_spotlight")
@@ -293,6 +347,13 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
 
     scan_import_id = scan_import.id
     parse_file = _PARSERS[scan_import.file_format]
+    # Column mapping, sheet and header row chosen in the import preview (POST /api/scans/upload
+    # keeps them on the job's progress record, so a resumed run reads the file the same way).
+    options = dict((scan_import.progress or {}).get("import_options") or {})
+    parse_stats: dict = {}
+    tabular_format = scan_import.file_format in _TABULAR_FORMATS
+    if tabular_format:
+        parse_file = _with_options(parse_file, options, parse_stats)
     progress = jobs.Progress(scan_import, file_path)
     parsed_already = resume and bool((scan_import.progress or {}).get("parsed"))
     skip = (scan_import.rows_committed or 0) if resume and not parsed_already else 0
@@ -303,7 +364,8 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
     scan_import.finished_at = None
     scan_import.error_message = None
     scan_import.status = "parsing"
-    progress.update("parsing", rows=skip, resumed_from=skip or None)
+    rows_total = _rows_total(scan_import.file_format, file_path, options) if tabular_format else None
+    progress.update("parsing", rows=skip, resumed_from=skip or None, rows_total=rows_total)
     db.commit()
 
     stages = _Stages()
@@ -343,6 +405,7 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
         clock = time.perf_counter
         t_parse = t_match = t_write = 0.0
         consumed = 0
+        last_tick = clock()
         items = iter(parse_file(file_path))
         while True:
             t0 = clock()
@@ -361,6 +424,12 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
             recorder.observe(host, item)
             t2 = clock()
             t_match += t2 - t1
+            if consumed % 1000 == 0 and t2 - last_tick >= 1.0:
+                # Between batches too, so a small or slow file shows rows moving at once.
+                last_tick = t2
+                progress.update("inserting", rows=consumed, findings=finding_count,
+                                skipped_rows=parse_stats.get("skipped_rows") or None)
+                db.commit()
             if item.host_only:
                 continue
             finding_count += 1
@@ -387,6 +456,9 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
         stages.add("host_matching", t_match)
         stages.add("insert+normalize", t_write)
         stages.mark("_ingest_loop")
+        if tabular_format and not consumed and not skip:
+            # Nothing usable in the file: say why, instead of a "complete" scan with nothing in it.
+            raise ValueError(_nothing_read_message(scan_import.filename, parse_stats))
         scan_import.host_count = recorder.flush(db, hosts_seen)
         stages.mark("host_scan_records")
         db.expire_on_commit = True
@@ -397,8 +469,14 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
                 "Expected a column such as 'Vulnerability Name', 'Plugin Name' or 'Name'. "
                 f"Columns in the file: {', '.join(columns_seen[:25]) or 'none detected'}."
             )[:2000]
+        skipped = parse_stats.get("skipped_rows") or 0
+        if skipped:
+            note = (f"{skipped} row{'s' if skipped != 1 else ''} skipped: "
+                    + "; ".join(parse_stats.get("skipped_examples") or []) + ".")
+            scan_import.error_message = ((scan_import.error_message + " ") if scan_import.error_message else "") + note
         scan_import.finding_count = finding_count
-        progress.update("grouping", rows=consumed, findings=finding_count, parsed=True)
+        progress.update("grouping", rows=consumed, findings=finding_count, parsed=True,
+                        skipped_rows=skipped or None, rows_total=consumed + skipped if tabular_format else rows_total)
     else:
         finding_count = scan_import.finding_count or 0
         progress.update("grouping", resumed_at="grouping")

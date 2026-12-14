@@ -189,7 +189,8 @@ def run_inventory_match(
 
         with open(inv.storage_path, "rb") as fh:
             contents = fh.read()
-        _columns, rows = parse_inventory(contents, inv.file_format)
+        _columns, rows = parse_inventory(contents, inv.file_format, sheet=mapping.get("sheet") or None,
+                                         header_row=mapping.get("header_row") or None)
 
         host_index = _build_host_index(db, host_attr, lob_name)
 

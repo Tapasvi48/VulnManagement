@@ -35,20 +35,69 @@ _UPLOAD_CHUNK = 1024 * 1024
 _SUPPORTED_EXTENSIONS = {".nessus": "nessus_xml", ".csv": "tenable_csv", ".xlsx": "tenable_xlsx"}
 
 
+def _import_options(mapping: str | None, sheet: str | None, header_row: int | None) -> dict:
+    """The preview's choices for a CSV / Excel scan: {column: field} mapping, sheet, header row."""
+    import json
+
+    options: dict = {}
+    if mapping:
+        try:
+            value = json.loads(mapping)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.") from exc
+        if not isinstance(value, dict):
+            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.")
+        options["mapping"] = {str(k): str(v or "") for k, v in value.items()}
+    if sheet:
+        options["sheet"] = sheet
+    if header_row:
+        if header_row < 1:
+            raise HTTPException(status_code=400, detail="header_row is the 1-based row number of the column names.")
+        options["header_row"] = header_row
+    return options
+
+
+def _check_table(path: Path, file_format: str, options: dict) -> dict:
+    """Reads the header of an uploaded CSV / Excel scan and checks the column mapping (given,
+    or guessed from the headers) before the job starts, so a file that cannot be imported is
+    refused with the reason at once: the sheet, the header row, the column that is missing."""
+    from app.ingestion.nessus_csv_parser import check_mapping, is_known_header
+    from app.ingestion.tabular import TabularError, open_table
+
+    fmt = "xlsx" if file_format == "tenable_xlsx" else "csv"
+    try:
+        table = open_table(str(path), fmt=fmt, sheet=options.get("sheet"), header_row=options.get("header_row"),
+                           known=is_known_header)
+    except TabularError as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read the file: {exc}") from exc
+    table.close()
+    _field_for, problems = check_mapping(table.columns, options.get("mapping"))
+    if problems:
+        raise HTTPException(status_code=400, detail=" ".join(problems))
+    return {**options, "sheet": table.sheet, "header_row": table.header_row}
+
+
 @router.post("/upload", response_model=ScanImportOut)
 async def upload_scan(
     background_tasks: BackgroundTasks,
     file: UploadFile,
     lob_id: uuid.UUID = Form(...),
+    # CSV / Excel only (from POST /api/imports/preview): {column: field or ""} as JSON, the
+    # sheet and the 1-based header row. Without them the headers are matched by name.
+    mapping: str | None = Form(None),
+    sheet: str | None = Form(None),
+    header_row: int | None = Form(None),
     db: Session = Depends(get_db),
 ) -> ScanImportOut:
     suffix = Path(file.filename or "").suffix.lower()
     file_format = _SUPPORTED_EXTENSIONS.get(suffix)
     if file_format is None:
+        hint = " Save an old Excel .xls workbook as .xlsx or CSV." if suffix == ".xls" else ""
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type '{suffix}'. Supported: .nessus, .csv and .xlsx.",
+            detail=f"Unsupported file type '{suffix or 'none'}'. Supported: .nessus, .csv and .xlsx.{hint}",
         )
+    options = _import_options(mapping, sheet, header_row)
 
     if db.get(LineOfBusiness, lob_id) is None:
         raise HTTPException(status_code=404, detail="LOB not found")
@@ -75,6 +124,13 @@ async def upload_scan(
         storage_path.unlink(missing_ok=True)
         raise
 
+    if file_format in ("tenable_csv", "tenable_xlsx"):
+        try:
+            options = _check_table(storage_path, file_format, options)
+        except BaseException:
+            storage_path.unlink(missing_ok=True)
+            raise
+
     scan_import = ScanImport(
         id=scan_id,
         lob_id=lob_id,
@@ -82,6 +138,8 @@ async def upload_scan(
         file_format=file_format,
         storage_path=str(storage_path),
         status="pending",
+        progress={"stage": "uploaded", "percent": 0.0, "bytes_total": written,
+                  **({"import_options": options} if options else {})},
     )
     db.add(scan_import)
     db.commit()

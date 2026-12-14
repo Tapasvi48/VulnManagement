@@ -4,7 +4,7 @@
  * timeout, 401 → sign-out) and throws a LiveError carrying the server's own error text.
  * Shapes mirror src/api/client.ts (the classic app), which is the reference for every endpoint.
  */
-import { backendFetch } from "../data/platform";
+import { backendFetch, backendUpload } from "../data/platform";
 import type {
   AuthStatus, AuthUser, UniqueVulnerability, UniqueVulnerabilityDetail, UniqueVulnerabilityFilters, VulnerabilityCounts,
   AssetSummary, AssetDetail, LineOfBusiness, ScanImport, Finding as ApiFinding, FindingListResponse, TicketSummary, TicketDetail,
@@ -137,7 +137,121 @@ export const scans = {
     return call<ScanImport>("POST", "/api/scans/upload", { body: form, timeoutSec: 300 });
   },
   remove: (id: string) => call<void>("DELETE", `/api/scans/${id}`),
+  /** Upload with real upload progress; `opts` carry the preview's column mapping, sheet and header row (CSV / Excel). */
+  uploadWithProgress: (file: File, lobId: string, opts: ImportOptions, onProgress?: (sent: number, total: number) => void) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    form.append("lob_id", lobId);
+    appendOptions(form, opts);
+    return upload<LiveScanImport>("/api/scans/upload", form, onProgress);
+  },
+  job: (id: string) => get<LiveScanImport>(`/api/scans/${id}`),
 };
+
+/* ------------------------------------------------------------------ import preview, column mapping, inventory */
+/** A scan job as the backend reports it while it runs (stage, rows, percent…). */
+export interface ScanProgress {
+  stage?: string; percent?: number; rows?: number; rows_total?: number | null; findings?: number; skipped_rows?: number | null;
+  scored?: number; to_score?: number; bytes_read?: number; bytes_total?: number; waiting_for?: string;
+  import_options?: { mapping?: Record<string, string>; sheet?: string; header_row?: number };
+}
+export type LiveScanImport = ScanImport & { progress?: ScanProgress | null; host_count?: number | null; started_at?: string | null; finished_at?: string | null };
+export interface ImportField { key: string; label: string; group?: string; required?: "host" | "vuln" }
+export interface ImportPreview {
+  kind: "scan" | "inventory"; kind_guess: "scan" | "inventory"; format: string; mappable: boolean;
+  sheets: string[]; sheet: string | null; header_row: number | null; columns: string[]; rows: string[][]; total_rows: number | null;
+  notes: string[]; encoding?: string | null; delimiter?: string | null;
+  scan: { fields: ImportField[]; mapping: Record<string, string>; guessed?: Record<string, string>; problems: string[] };
+  inventory: { fields: ImportField[]; mapping: Record<string, string>; guessed?: Record<string, string>; problems: string[] } | null;
+}
+export interface ImportOptions { mapping?: Record<string, string>; sheet?: string | null; headerRow?: number | null }
+export interface ImportProfile { mapping: Record<string, string>; sheet?: string; header_row?: number }
+export interface InventoryImportRecord {
+  id: string; lob_id: string; filename: string; file_format: string; status: string; detected_columns: string[];
+  column_mapping: { host_id_column?: string; host_id_field?: string; field_map?: Record<string, string>; sheet?: string; header_row?: number };
+  row_count: number; matched_count: number; unmatched_count: number; error_message: string | null; uploaded_at: string; sample_rows?: Record<string, string>[];
+}
+function appendOptions(form: FormData, o: ImportOptions) {
+  if (o.mapping) form.append("mapping", JSON.stringify(o.mapping));
+  if (o.sheet) form.append("sheet", o.sheet);
+  if (o.headerRow) form.append("header_row", String(o.headerRow));
+}
+/** Multipart POST with upload progress; throws a LiveError with the server's own message (its `detail`). */
+async function upload<T>(path: string, form: FormData, onProgress?: (sent: number, total: number) => void): Promise<T> {
+  const r = await backendUpload<T>(path, form, onProgress);
+  if (r.demo) throw new LiveError("No backend connected", 0);
+  if (!r.ok) throw new LiveError(r.detail ?? r.error ?? `HTTP ${r.status} from ${path}`, r.status);
+  return r.data as T;
+}
+/** Like `call`, but the error message is the server's `detail` alone (shown as is in the upload panel). */
+async function callDetail<T>(method: string, path: string, body?: unknown, timeoutSec = 300): Promise<T> {
+  const r = await backendFetch<T>(path, { method, body, timeoutSec });
+  if (r.demo) throw new LiveError("No backend connected", 0);
+  if (!r.ok) {
+    const d = r.data as unknown;
+    const detail = d && typeof d === "object" && "detail" in (d as object) && typeof (d as { detail: unknown }).detail === "string" ? (d as { detail: string }).detail : undefined;
+    throw new LiveError(detail ?? r.error ?? `HTTP ${r.status} from ${path}`, r.status);
+  }
+  return r.data as T;
+}
+export const imports = {
+  preview: (file: File, o: ImportOptions & { kind?: "auto" | "scan" | "inventory" } = {}) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    form.append("kind", o.kind ?? "auto");
+    appendOptions(form, o);
+    return callDetail<ImportPreview>("POST", "/api/imports/preview", form);
+  },
+  profiles: (kind: "scan" | "inventory") => get<{ kind: string; profiles: Record<string, ImportProfile> }>("/api/imports/profiles", { kind }),
+  saveProfile: (kind: "scan" | "inventory", name: string, p: ImportProfile) => callDetail<ImportProfile>("PUT", `/api/imports/profiles/${kind}/${encodeURIComponent(name)}`, p),
+  deleteProfile: (kind: "scan" | "inventory", name: string) => call<void>("DELETE", `/api/imports/profiles/${kind}/${encodeURIComponent(name)}`),
+};
+export const inventory = {
+  list: (lobId: string) => get<InventoryImportRecord[]>(`/api/lobs/${lobId}/inventory`),
+  get: (id: string) => get<InventoryImportRecord>(`/api/inventory/${id}`),
+  /** With `opts.mapping` ({column: target}) the inventory is matched at once; without, it waits for apply-mapping. */
+  upload: (lobId: string, file: File, opts: ImportOptions, onProgress?: (sent: number, total: number) => void) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    appendOptions(form, opts);
+    return upload<InventoryImportRecord>(`/api/lobs/${lobId}/inventory/upload`, form, onProgress);
+  },
+  applyMapping: (id: string, m: { host_id_column: string; host_id_field: string; field_map: Record<string, string> }) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/apply-mapping`, m),
+  remove: (id: string) => call<void>("DELETE", `/api/inventory/${id}`),
+  /** Every target an inventory column can take: one host identifier, the asset columns, the template's inventory fields. */
+  fields: async (): Promise<ImportField[]> => {
+    const tf = await get<{ asset_fields: { key: string; label: string }[]; template_fields: { key: string; label: string }[] }>("/api/inventory/target-fields");
+    return [
+      ...INVENTORY_HOST_TARGETS,
+      ...tf.asset_fields.map((f) => ({ key: f.key, label: f.label, group: "Asset" })),
+      ...tf.template_fields.map((f) => ({ key: f.key, label: f.label, group: "Inventory field" })),
+    ];
+  },
+};
+export const INVENTORY_HOST_TARGETS: ImportField[] = [
+  { key: "host_id:fqdn", label: "Host identifier: hostname / FQDN", group: "Host identifier", required: "host" },
+  { key: "host_id:ip", label: "Host identifier: IP address (matched within this LOB)", group: "Host identifier", required: "host" },
+  { key: "host_id:netbios", label: "Host identifier: NetBIOS name", group: "Host identifier", required: "host" },
+];
+/** A stored inventory mapping as {column: target}, the shape the column mapper edits. */
+export function byColumn(m: InventoryImportRecord["column_mapping"] | undefined): Record<string, string> {
+  const out: Record<string, string> = {};
+  if (!m) return out;
+  for (const [field, col] of Object.entries(m.field_map ?? {})) if (col) out[col] = field;
+  if (m.host_id_column) out[m.host_id_column] = `host_id:${m.host_id_field ?? "fqdn"}`;
+  return out;
+}
+/** {column: target} back to the apply-mapping body; null when no host identifier is mapped. */
+export function toColumnMapping(byCol: Record<string, string>): { host_id_column: string; host_id_field: string; field_map: Record<string, string> } | null {
+  let host: [string, string] | null = null;
+  const field_map: Record<string, string> = {};
+  for (const [col, t] of Object.entries(byCol)) {
+    if (!t) continue;
+    if (t.startsWith("host_id:")) host = [col, t.slice(8)];
+    else field_map[t] = col;
+  }
+  return host ? { host_id_column: host[0], host_id_field: host[1], field_map } : null;
+}
 
 /* ------------------------------------------------------------------ tickets */
 export type ApiTicketStatus = "open" | "in_progress" | "waiting_vendor" | "resolved" | "verified";

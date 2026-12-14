@@ -38,6 +38,7 @@ const SOURCE_LABEL: Record<SystemNotification["source"], string> = {
   model: "AI model",
   feeds: "Exploit feeds",
   email: "Email",
+  imports: "Imports",
 };
 
 function when(at: string | null): string {

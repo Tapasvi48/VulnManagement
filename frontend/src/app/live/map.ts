@@ -173,7 +173,7 @@ export function critLevelOf(h: AssetSummary): Asset["criticality"] {
 
 export function mapAsset(h: AssetSummary): Asset {
   const cf = (h.custom_fields ?? {}) as Record<string, unknown>;
-  const x = h as AssetSummary & { internet_exposed?: boolean | null; edr_installed?: boolean | null; oem?: string | null; hypervisor?: string | null; host_type?: string | null; environment?: string | null };
+  const x = h as AssetSummary & { in_inventory?: boolean | null; internet_exposed?: boolean | null; edr_installed?: boolean | null; oem?: string | null; hypervisor?: string | null; host_type?: string | null; environment?: string | null };
   const oem = x.oem ?? pickField(cf, ["oem", "vendor", "oemvendor", "hardwarevendor", "hardwaremakeoem", "hardwaremake", "manufacturer", "make"]);
   const edrRaw = pickField(cf, ["edr", "edrinstalled", "edrstatus", "edragent", "agent", "crowdstrike", "falcon"]);
   const edrProduct = pickField(cf, ["edrproduct", "edrname", "edrvendor"]);
@@ -214,7 +214,8 @@ export function mapAsset(h: AssetSummary): Asset {
     hypervisorId: x.hypervisor ?? pickField(cf, ["hypervisor", "kvmhost", "parenthost", "host"]) ?? undefined,
     identityKey: identityKey(h),
     lastSeen: h.last_scanned_at ?? new Date().toISOString(),
-    tags: [],
+    // Seen in a scan, absent from the LOB's inventory (the backend says so when the LOB has one).
+    tags: x.in_inventory === false ? ["not-in-inventory"] : [],
   };
 }
 

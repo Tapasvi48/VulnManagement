@@ -943,7 +943,7 @@ export interface SystemNotification {
   level: "error" | "warning" | "success" | "info";
   title: string;
   detail: string | null;
-  source: "ranking" | "model" | "feeds" | "email";
+  source: "ranking" | "model" | "feeds" | "email" | "imports";
   at: string | null;
   action_path: string | null;
   action_label: string | null;

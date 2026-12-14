@@ -1,0 +1,139 @@
+"""Import preview and saved column mappings for scan and inventory files.
+
+POST   /api/imports/preview                 multipart: file, kind (auto | scan | inventory),
+                                            sheet, header_row. The detected sheet and header
+                                            row, the columns, the first 5 data rows, the row
+                                            count, the fields a column can be mapped to and the
+                                            guessed mapping for both kinds - or the reason the
+                                            file cannot be read (400).
+GET    /api/imports/profiles?kind=scan|inventory
+PUT    /api/imports/profiles/{kind}/{name}  {"mapping": {column: field}, "sheet", "header_row"}
+DELETE /api/imports/profiles/{kind}/{name}
+
+The import itself: POST /api/scans/upload (mapping, sheet, header_row form fields) and
+POST /api/lobs/{lob_id}/inventory/upload (the same fields; with a mapping it is applied at once).
+"""
+
+from __future__ import annotations
+
+import json
+
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
+from sqlalchemy.orm import Session
+
+from app.api.deps import get_db
+from app.ingestion import import_mapping
+from app.ingestion.inventory_parser import is_inventory_header
+from app.ingestion.nessus_csv_parser import SCAN_FIELDS, check_mapping, guess_mapping, is_known_header
+from app.ingestion.tabular import TabularError, file_kind, open_table, preview as table_preview
+
+router = APIRouter(prefix="/api/imports", tags=["imports"])
+
+# Read for the preview: the first 64 MB is plenty for the header, 5 rows and a row count.
+PREVIEW_MAX_BYTES = 64 * 1024 * 1024
+KINDS = ("scan", "inventory")
+
+
+def _writer() -> None:
+    from app import auth
+
+    user = auth.current_user.get()
+    if user is not None and user.role not in ("admin", "analyst"):
+        raise HTTPException(status_code=403, detail="Only an admin or analyst can save import mappings")
+
+
+def _kind(kind: str) -> str:
+    if kind not in KINDS:
+        raise HTTPException(status_code=404, detail=f"Unknown import kind: {kind} (scan or inventory)")
+    return kind
+
+
+@router.post("/preview")
+async def preview(
+    file: UploadFile = File(...),
+    kind: str = Form("auto"),
+    sheet: str | None = Form(None),
+    header_row: int | None = Form(None),
+    mapping: str | None = Form(None),
+    db: Session = Depends(get_db),
+) -> dict:
+    fmt = file_kind(file.filename)
+    if fmt is None:
+        raise HTTPException(status_code=400, detail=f"Unsupported file type for '{file.filename}'. Use .csv, .xlsx or .nessus.")
+    content = await file.read(PREVIEW_MAX_BYTES + 1)
+    truncated = len(content) > PREVIEW_MAX_BYTES
+    content = content[:PREVIEW_MAX_BYTES]
+    if not content.strip():
+        raise HTTPException(status_code=400, detail="The file is empty.")
+    if fmt in ("nessus", "json"):
+        if fmt == "nessus" and b"NessusClientData" not in content[:65536]:
+            raise HTTPException(status_code=400, detail="This is not a Nessus v2 export (.nessus): no NessusClientData_v2 element.")
+        return {"kind": "scan", "kind_guess": "scan", "format": fmt, "columns": [], "rows": [], "sheets": [], "sheet": None,
+                "header_row": None, "total_rows": None, "notes": [], "mappable": False,
+                "scan": {"fields": SCAN_FIELDS, "mapping": {}, "problems": []},
+                "inventory": None}
+    if fmt == "xlsx" and truncated:
+        raise HTTPException(status_code=413, detail="The workbook is too large to preview (over 64 MB). Save it as CSV.")
+    known = (lambda c: is_known_header(c) or is_inventory_header(c)) if kind == "auto" else (
+        is_known_header if kind == "scan" else is_inventory_header)
+    try:
+        table = open_table(content=content, fmt=fmt, sheet=sheet or None, header_row=header_row or None, known=known)
+    except TabularError as exc:
+        raise HTTPException(status_code=400, detail=f"Could not read the file: {exc}") from exc
+    try:
+        out = table_preview(table, limit=5, count_all=not truncated)
+    except Exception as exc:  # noqa: BLE001 - a broken row deep in the file
+        raise HTTPException(status_code=400, detail=f"Could not read the file past its header: {exc}") from exc
+    finally:
+        table.close()
+    if truncated:
+        out["notes"].append("Only the first 64 MB was read for this preview; the row count is not known yet.")
+    columns = out["columns"]
+
+    chosen: dict | None = None
+    if mapping:
+        try:
+            chosen = json.loads(mapping)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.") from exc
+        if not isinstance(chosen, dict):
+            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.")
+
+    scan_guess = guess_mapping(columns)
+    kind_guess = import_mapping.guess_kind(scan_guess)
+    final_kind = kind if kind in KINDS else kind_guess
+    scan_map = chosen if (chosen is not None and final_kind == "scan") else scan_guess
+    _, scan_problems = check_mapping(columns, scan_map)
+
+    inv_fields = import_mapping.inventory_fields(db)
+    inv_guess = import_mapping.guess_inventory_mapping(columns, inv_fields)
+    inv_map = chosen if (chosen is not None and final_kind == "inventory") else inv_guess
+    _, inv_problems = import_mapping.inventory_column_mapping(columns, inv_map, inv_fields)
+
+    return {
+        **out, "kind": final_kind, "kind_guess": kind_guess, "mappable": True,
+        "scan": {"fields": SCAN_FIELDS, "mapping": scan_map, "guessed": scan_guess, "problems": scan_problems},
+        "inventory": {"fields": inv_fields, "mapping": inv_map, "guessed": inv_guess, "problems": inv_problems},
+    }
+
+
+@router.get("/profiles")
+def profiles(kind: str = "scan", db: Session = Depends(get_db)) -> dict:
+    return {"kind": _kind(kind), "profiles": import_mapping.get_profiles(db, kind)}
+
+
+@router.put("/profiles/{kind}/{name}")
+def put_profile(kind: str, name: str, body: dict, db: Session = Depends(get_db)) -> dict:
+    _writer()
+    try:
+        saved = import_mapping.save_profile(db, _kind(kind), name, body)
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"name": name.strip(), **saved}
+
+
+@router.delete("/profiles/{kind}/{name}", status_code=204)
+def delete_profile(kind: str, name: str, db: Session = Depends(get_db)) -> None:
+    _writer()
+    import_mapping.delete_profile(db, _kind(kind), name)

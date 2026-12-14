@@ -836,6 +836,47 @@ export async function backendFetch<T = unknown>(path: string, init: { method?: s
       : `${msg} (${base}${path}). Check the URL, that the backend is running, and that it allows this origin in CORS_ORIGINS.` };
   } finally { clearTimeout(timer); }
 }
+/**
+ * POST a multipart form with real upload progress (XMLHttpRequest: fetch reports none), for file
+ * imports. `onProgress(sent, total)` fires from the first byte. Never throws; `error` holds the
+ * server's own message (the FastAPI `detail`) or the network failure.
+ */
+export function backendUpload<T = unknown>(path: string, form: FormData, onProgress?: (sent: number, total: number) => void, timeoutSec = 3600): Promise<BackendResult<T> & { detail?: string }> {
+  const base = backendBase();
+  if (!base) return Promise.resolve({ ok: false, status: 0, demo: true, error: DEMO_NOTE });
+  if (!isBackendUrl(base)) return Promise.resolve({ ok: false, status: 0, error: `"${base}" is not an http(s) URL` });
+  if (typeof XMLHttpRequest === "undefined") return backendFetch<T>(path, { method: "POST", body: form, timeoutSec });
+  const started = Date.now();
+  return new Promise((resolve) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", base + path);
+    xhr.timeout = Math.max(1, timeoutSec) * 1000;
+    xhr.setRequestHeader("Accept", "application/json");
+    if (backendToken) xhr.setRequestHeader("Authorization", `Bearer ${backendToken}`);
+    if (onProgress) {
+      xhr.upload.onprogress = (e) => onProgress(e.loaded, e.lengthComputable ? e.total : 0);
+      xhr.upload.onload = () => onProgress(1, 1);
+    }
+    xhr.onload = () => {
+      const ms = Date.now() - started;
+      if (xhr.status === 401 && backendToken && !path.startsWith("/api/auth/")) {
+        setBackendToken("");
+        try { window.dispatchEvent(new Event(SIGNED_OUT_EVENT)); } catch { /* no window */ }
+      }
+      let data: unknown = undefined;
+      try { data = xhr.responseText ? JSON.parse(xhr.responseText) : undefined; } catch { data = xhr.responseText; }
+      if (xhr.status < 200 || xhr.status >= 300) {
+        const detail = data && typeof data === "object" && "detail" in (data as object) ? fmtDetail((data as { detail: unknown }).detail) : typeof data === "string" && data ? data.slice(0, 300) : xhr.statusText || "request failed";
+        resolve({ ok: false, status: xhr.status, data: data as T, error: `HTTP ${xhr.status} from ${path}: ${detail}`, detail, ms });
+        return;
+      }
+      resolve({ ok: true, status: xhr.status, data: data as T, ms });
+    };
+    xhr.onerror = () => resolve({ ok: false, status: 0, ms: Date.now() - started, error: `Upload failed (${base}${path}). Check that the backend is running and allows this origin in CORS_ORIGINS.` });
+    xhr.ontimeout = () => resolve({ ok: false, status: 0, ms: Date.now() - started, error: `Timed out after ${timeoutSec}s uploading to ${base}${path}` });
+    xhr.send(form);
+  });
+}
 export async function checkBackend(): Promise<BackendResult<{ status: string }>> {
   const r = await backendFetch<{ status: string }>("/api/health");
   if (!r.demo) backendSlice.set((b) => ({ ...b, lastCheck: { at: new Date().toISOString(), ok: r.ok, detail: r.ok ? `Healthy (${r.ms} ms)` : r.error ?? "failed" } }));

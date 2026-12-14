@@ -1,7 +1,7 @@
 import uuid
 from pathlib import Path
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, UploadFile, Query
+from fastapi import APIRouter, BackgroundTasks, Depends, Form, HTTPException, UploadFile, Query
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -34,8 +34,20 @@ _SAMPLE_ROWS = 5
 async def upload_inventory(
     lob_id: uuid.UUID,
     file: UploadFile,
+    background_tasks: BackgroundTasks,
+    # From the import preview (POST /api/imports/preview): the sheet, the 1-based header row
+    # and {column: target} (target = an inventory field key or host_id:fqdn|ip|netbios). With
+    # a mapping the import is matched at once; without one it waits for apply-mapping.
+    sheet: str | None = Form(None),
+    header_row: int | None = Form(None),
+    mapping: str | None = Form(None),
     db: Session = Depends(get_db),
 ) -> InventoryUploadOut:
+    import json
+
+    from app.ingestion.import_mapping import inventory_column_mapping, inventory_fields
+    from app.ingestion.tabular import TabularError
+
     lob = get_scoped(db, LineOfBusiness, lob_id)
     if lob is None:
         raise HTTPException(status_code=404, detail="LOB not found")
@@ -43,44 +55,75 @@ async def upload_inventory(
     suffix = Path(file.filename or "").suffix.lower()
     file_format = _SUPPORTED_EXTENSIONS.get(suffix)
     if file_format is None:
+        hint = " Save an old Excel .xls workbook as .xlsx or CSV." if suffix == ".xls" else ""
         raise HTTPException(
             status_code=400,
-            detail=f"Unsupported file type '{suffix}'. Upload a .csv or .xlsx inventory.",
+            detail=f"Unsupported file type '{suffix or 'none'}'. Upload a .csv or .xlsx inventory.{hint}",
         )
+
+    contents = await file.read()
+    if not contents.strip():
+        raise HTTPException(status_code=400, detail="The file is empty.")
+    try:
+        columns, rows = parse_inventory(contents, file_format, sheet=sheet or None, header_row=header_row or None)
+    except TabularError as exc:
+        raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}")
+
+    if not columns:
+        raise HTTPException(status_code=400, detail="Inventory file has no header row")
+    if not rows:
+        raise HTTPException(status_code=400, detail="The inventory has a header row but no data rows below it.")
+
+    column_mapping: dict = {}
+    if mapping:
+        try:
+            by_column = json.loads(mapping)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.") from exc
+        if not isinstance(by_column, dict):
+            raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.")
+        column_mapping, problems = inventory_column_mapping(columns, by_column, inventory_fields(db))
+        if problems:
+            raise HTTPException(status_code=400, detail=" ".join(problems))
 
     upload_dir = Path(settings.upload_dir)
     upload_dir.mkdir(parents=True, exist_ok=True)
 
     inv_id = uuid.uuid4()
     storage_path = upload_dir / f"inventory_{inv_id}{suffix}"
-    contents = await file.read()
     storage_path.write_bytes(contents)
 
-    try:
-        columns, rows = parse_inventory(contents, file_format)
-    except Exception as exc:  # noqa: BLE001
-        raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}")
-
-    if not columns:
-        raise HTTPException(status_code=400, detail="Inventory file has no header row")
-
+    where = {k: v for k, v in (("sheet", sheet or None), ("header_row", header_row or None)) if v}
     inv = InventoryImport(
         id=inv_id,
         lob_id=lob_id,
         filename=file.filename or "unknown",
         file_format=file_format,
         storage_path=str(storage_path),
-        status="awaiting_mapping",
+        status="matching" if column_mapping else "awaiting_mapping",
         detected_columns=columns,
+        column_mapping={**column_mapping, **where},
         row_count=len(rows),
     )
     db.add(inv)
     db.commit()
     db.refresh(inv)
+    if column_mapping:
+        background_tasks.add_task(run_inventory_match, inv.id, SessionLocal)
 
     out = InventoryUploadOut.model_validate(inv)
     out.sample_rows = rows[:_SAMPLE_ROWS]
     return out
+
+
+@router.get("/inventory/mapping-profiles")
+def inventory_mapping_profiles(db: Session = Depends(get_db)) -> dict:
+    """Saved inventory column mappings ({column: target}); same as GET /api/imports/profiles?kind=inventory."""
+    from app.ingestion.import_mapping import get_profiles
+
+    return {"profiles": get_profiles(db, "inventory")}
 
 
 @router.get("/lobs/{lob_id}/inventory", response_model=list[InventoryImportOut])
@@ -176,7 +219,8 @@ def apply_mapping(
             status_code=400, detail="host_id_column is not one of the detected columns"
         )
 
-    inv.column_mapping = payload.model_dump()
+    where = {k: (inv.column_mapping or {}).get(k) for k in ("sheet", "header_row")}
+    inv.column_mapping = {**payload.model_dump(), **{k: v for k, v in where.items() if v and not getattr(payload, k)}}
     inv.status = "matching"
     # Clear any records from a prior mapping attempt so re-applying is idempotent.
     db.query(InventoryRecord).filter(
@@ -204,8 +248,10 @@ def get_inventory(inventory_id: uuid.UUID, db: Session = Depends(get_db)) -> Inv
 
     out = InventoryUploadOut.model_validate(inv)
     try:
+        cm = inv.column_mapping or {}
         with open(inv.storage_path, "rb") as fh:
-            _columns, rows = parse_inventory(fh.read(), inv.file_format)
+            _columns, rows = parse_inventory(fh.read(), inv.file_format, sheet=cm.get("sheet") or None,
+                                             header_row=cm.get("header_row") or None)
         out.sample_rows = rows[:_SAMPLE_ROWS]
     except Exception:  # noqa: BLE001
         # The file is gone or unreadable; the import's own metadata is still worth serving.

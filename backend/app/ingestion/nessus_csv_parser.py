@@ -84,6 +84,21 @@ _HEADER_ALIASES = {
     "vulnerabilitypriorityrating": "vpr_score",
     "vpr": "vpr_score",
     "hostid": "host_id_ext",
+    # Common spellings in other tools' and hand-made sheets.
+    "ip": "host",
+    "ipv4": "host",
+    "hostip": "host",
+    "assetip": "host",
+    "hostname": "fqdn",
+    "cves": "cve",
+    "cveid": "cve",
+    "cvssv3": "cvss_v3_score",
+    "cvssv2": "cvss_v2_score",
+    "vulnerabilitytitle": "plugin_name",
+    "finding": "plugin_name",
+    "findingname": "plugin_name",
+    "findingtitle": "plugin_name",
+    "sev": "risk",
     # Temporal scores and vectors are part of the scanner's default visible columns but were
     # previously unmapped, so they only survived inside raw_row under their original header.
     # Naming them here puts them on ParsedHostFinding like every other default scan field.
@@ -172,88 +187,171 @@ def _known_headers(cells: list[str]) -> int:
     return sum(1 for c in cells if c and _normalize_header(c) in _HEADER_ALIASES)
 
 
-def _xlsx_rows(file_path: str) -> tuple[list[str], Iterator[dict]]:
-    """Header row + data rows of the first sheet. Header = the first row with at least three
-    non-empty cells, so a title line above the table is skipped."""
-    from openpyxl import load_workbook
-
-    wb = load_workbook(file_path, read_only=True, data_only=True)
-    # The sheet with the most recognisable Tenable headers (a workbook may open on a summary).
-    best = None
-    for sheet in wb.worksheets:
-        for index, row in enumerate(sheet.iter_rows(values_only=True, max_row=30)):
-            cells = ["" if c is None else str(c).strip() for c in row]
-            score = _known_headers(cells)
-            if score >= 2 and (best is None or score > best[0]):
-                best = (score, sheet, index, cells)
-    if best is None:
-        return [], iter(())
-    _, sheet, header_index, headers = best
-    rows = sheet.iter_rows(values_only=True, min_row=header_index + 2)
-
-    def data() -> Iterator[dict]:
-        for row in rows:
-            values = ["" if c is None else (c.isoformat() if hasattr(c, "isoformat") else str(c)) for c in row]
-            if not any(v.strip() for v in values):
-                continue
-            yield {h: (values[i] if i < len(values) else "") for i, h in enumerate(headers) if h}
-
-    return [h for h in headers if h], data()
+def is_known_header(cell: str) -> bool:
+    return _normalize_header(cell) in _HEADER_ALIASES
 
 
-def parse_nessus_xlsx_file(file_path: str) -> Iterator[ParsedHostFinding]:
-    """An Excel export of the same columns as the CSV (Tenable SC / Nessus report sheets)."""
-    headers, rows = _xlsx_rows(file_path)
-    yield from _parse_rows(headers, rows)
+# The fields a scan column can be mapped to (the import preview's dropdowns). A row needs a
+# host (IP, DNS name or NetBIOS name) and a vulnerability (name or plugin ID).
+SCAN_FIELDS: list[dict] = [
+    {"key": "host", "label": "Host IP address", "group": "Host", "required": "host"},
+    {"key": "fqdn", "label": "DNS name / hostname", "group": "Host", "required": "host"},
+    {"key": "netbios_name", "label": "NetBIOS name", "group": "Host", "required": "host"},
+    {"key": "mac_address", "label": "MAC address", "group": "Host"},
+    {"key": "host_id_ext", "label": "Scanner host ID / agent UUID", "group": "Host"},
+    {"key": "plugin_id", "label": "Plugin / check ID", "group": "Vulnerability", "required": "vuln"},
+    {"key": "plugin_name", "label": "Vulnerability name", "group": "Vulnerability", "required": "vuln"},
+    {"key": "cve", "label": "CVE(s)", "group": "Vulnerability"},
+    {"key": "severity_num", "label": "Severity (0-4 or Critical/High/...)", "group": "Vulnerability"},
+    {"key": "risk", "label": "Risk factor", "group": "Vulnerability"},
+    {"key": "cvss_v3_score", "label": "CVSS v3 base score", "group": "Vulnerability"},
+    {"key": "cvss_v2_score", "label": "CVSS v2 base score", "group": "Vulnerability"},
+    {"key": "vpr_score", "label": "VPR score", "group": "Vulnerability"},
+    {"key": "port", "label": "Port", "group": "Service"},
+    {"key": "protocol", "label": "Protocol", "group": "Service"},
+    {"key": "plugin_family", "label": "Plugin family", "group": "Details"},
+    {"key": "synopsis", "label": "Synopsis", "group": "Details"},
+    {"key": "description", "label": "Description", "group": "Details"},
+    {"key": "solution", "label": "Solution", "group": "Details"},
+    {"key": "plugin_output", "label": "Plugin output / evidence", "group": "Details"},
+    {"key": "see_also", "label": "References (see also)", "group": "Details"},
+    {"key": "cpe", "label": "CPE", "group": "Details"},
+    {"key": "exploit_available", "label": "Exploit available", "group": "Details"},
+    {"key": "first_discovered", "label": "First seen", "group": "Dates"},
+    {"key": "last_observed", "label": "Last seen", "group": "Dates"},
+    {"key": "vuln_publication_date", "label": "Vulnerability published", "group": "Dates"},
+    {"key": "patch_publication_date", "label": "Patch published", "group": "Dates"},
+    {"key": "remarks", "label": "Remarks", "group": "Details"},
+]
+SCAN_FIELD_KEYS = {f["key"] for f in SCAN_FIELDS}
+_FIELD_LABEL = {f["key"]: f["label"] for f in SCAN_FIELDS}
 
 
-def parse_nessus_csv_file(file_path: str) -> Iterator[ParsedHostFinding]:
-    """Parse a Nessus/Tenable.sc CSV scan export, yielding one record per row."""
-    import itertools
-
-    # Streamed: only the first 30 lines are held (to find the header); the rest is read row
-    # by row, so a multi-GB export costs no more memory than a small one.
-    with open(file_path, newline="", encoding=_encoding(file_path)) as f:
-        # Skip report lines above the table: the header is the first line (of 30) that names
-        # at least two columns this parser knows.
-        head = list(itertools.islice(f, 30))
-        start = 0
-        for i, row in enumerate(csv.reader(head)):
-            if _known_headers(row) >= 2:
-                start = i
-                break
-        reader = csv.DictReader(itertools.chain(head[start:], f))
-        if reader.fieldnames is None:
-            return
-        yield from _parse_rows(list(reader.fieldnames), reader)
+def guess_mapping(columns: list[str]) -> dict[str, str]:
+    """{column: field} for the columns this parser recognises (first column wins a field)."""
+    out: dict[str, str] = {}
+    taken: set[str] = set()
+    for column in columns:
+        field = _HEADER_ALIASES.get(_normalize_header(column))
+        if field and field in SCAN_FIELD_KEYS and field not in taken:
+            out[column] = field
+            taken.add(field)
+    return out
 
 
-def _encoding(file_path: str) -> str:
-    """Excel's "Unicode text" CSVs are UTF-16; everything else is read as UTF-8 (BOM ok)."""
-    with open(file_path, "rb") as f:
-        head = f.read(4)
-    if head.startswith((b"\xff\xfe", b"\xfe\xff")):
-        return "utf-16"
-    return "utf-8-sig"
+def check_mapping(columns: list[str], mapping: dict[str, str] | None) -> tuple[dict[str, str], list[str]]:
+    """The effective {field: column} for `mapping` ({column: field or ""}; None = guessed),
+    and the problems that stop an import (unknown column or field, a field mapped twice, no
+    host column, no vulnerability column) - each naming the column or field."""
+    problems: list[str] = []
+    by_column = guess_mapping(columns) if mapping is None else mapping
+    field_for: dict[str, str] = {}
+    for column, field in by_column.items():
+        if not field or field == "ignore":
+            continue
+        if column not in columns:
+            problems.append(f"Column '{column}' is not in the file (columns: {', '.join(columns[:20])}).")
+            continue
+        if field not in SCAN_FIELD_KEYS:
+            problems.append(f"'{field}' is not a scan field (column '{column}').")
+            continue
+        if field in field_for:
+            problems.append(f"{_FIELD_LABEL[field]} is mapped to two columns: '{field_for[field]}' and '{column}'.")
+            continue
+        field_for[field] = column
+    if not any(k in field_for for k in ("host", "fqdn", "netbios_name")):
+        problems.append("Missing required column: a host column (Host IP address, DNS name or NetBIOS name). "
+                        f"Columns in the file: {', '.join(columns[:25])}.")
+    if not any(k in field_for for k in ("plugin_name", "plugin_id")):
+        problems.append("Missing required column: the vulnerability name or plugin ID. "
+                        f"Columns in the file: {', '.join(columns[:25])}.")
+    return field_for, problems
 
 
-def _parse_rows(fieldnames: list[str], reader) -> Iterator[ParsedHostFinding]:
-    """Rows (dicts keyed by the file's own headers) -> findings. Shared by CSV and Excel."""
+def _table(file_path: str, fmt: str, sheet: str | None, header_row: int | None):
+    from app.ingestion.tabular import open_table
+
+    return open_table(file_path, fmt=fmt, sheet=sheet, header_row=header_row, known=is_known_header)
+
+
+def parse_nessus_xlsx_file(file_path: str, *, mapping: dict | None = None, sheet: str | None = None,
+                           header_row: int | None = None, stats: dict | None = None) -> Iterator[ParsedHostFinding]:
+    """An Excel export of the same columns as the CSV (Tenable SC / Nessus report sheets, or
+    any sheet with a column mapping). The header is the row that names the most known
+    columns, on the sheet that has the best one (a workbook may open on a summary)."""
+    table = _table(file_path, "xlsx", sheet, header_row)
+    try:
+        yield from _parse_rows(table.columns, table.records(), mapping=mapping, stats=stats, header_row=table.header_row)
+    finally:
+        table.close()
+
+
+def parse_nessus_csv_file(file_path: str, *, mapping: dict | None = None, sheet: str | None = None,
+                          header_row: int | None = None, stats: dict | None = None) -> Iterator[ParsedHostFinding]:
+    """Parse a Nessus/Tenable.sc CSV scan export, yielding one record per row.
+
+    Streamed: only the first 30 rows are held (to find the header, skipping report lines
+    above the table); the rest is read row by row, so a multi-GB export costs no more memory
+    than a small one. UTF-8 (BOM or not), Excel's UTF-16 "Unicode text" and Windows-1252 are
+    read; the separator (, ; tab |) is detected."""
+    table = _table(file_path, "csv", None, header_row)
+    try:
+        yield from _parse_rows(table.columns, table.records(), mapping=mapping, stats=stats, header_row=table.header_row)
+    finally:
+        table.close()
+
+
+def _skip(stats: dict | None, number: int, reason: str) -> None:
+    if stats is None:
+        return
+    stats["skipped_rows"] = stats.get("skipped_rows", 0) + 1
+    examples = stats.setdefault("skipped_examples", [])
+    if len(examples) < 5:
+        examples.append(f"row {number}: {reason}")
+
+
+def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, stats: dict | None = None,
+                header_row: int | None = None) -> Iterator[ParsedHostFinding]:
+    """Rows ((row number, dict keyed by the file's own headers), or plain dicts) -> findings.
+    Shared by CSV and Excel. `mapping` ({column: field}, "" / "ignore" = not imported)
+    replaces the header guess entirely; without it the headers are matched by name."""
     if True:  # keeps the original indentation of the body below
         field_for: dict[str, str] = {}
-        for header in fieldnames:
-            canonical = _HEADER_ALIASES.get(_normalize_header(header))
-            if canonical and canonical not in field_for:
-                field_for[canonical] = header
+        if mapping:
+            for header, canonical in mapping.items():
+                if canonical and canonical != "ignore" and canonical in SCAN_FIELD_KEYS and canonical not in field_for:
+                    field_for[canonical] = header
+        else:
+            for header in fieldnames:
+                canonical = _HEADER_ALIASES.get(_normalize_header(header))
+                if canonical and canonical not in field_for:
+                    field_for[canonical] = header
+        if stats is not None:
+            stats["columns"] = list(fieldnames)
+            stats["mapping"] = {v: k for k, v in field_for.items()}
+            stats["header_row"] = header_row
+            stats.setdefault("rows", 0)
+        has_host = any(k in field_for for k in ("host", "fqdn", "netbios_name"))
 
         def get(row: dict, canonical: str) -> str | None:
             header = field_for.get(canonical)
             return _clean(row.get(header)) if header else None
 
-        for row in reader:
+        number = header_row or 1
+        for item in reader:
+            if isinstance(item, tuple):
+                number, row = item
+            else:
+                number, row = number + 1, item
+            if stats is not None:
+                stats["rows"] += 1
             plugin_id = get(row, "plugin_id") or ""
             plugin_name = get(row, "plugin_name") or ""
             if not plugin_id and not plugin_name:
+                _skip(stats, number, "no vulnerability name or plugin ID")
+                continue
+            if has_host and not (get(row, "host") or get(row, "fqdn") or get(row, "netbios_name")):
+                _skip(stats, number, "no host (IP address, DNS name or NetBIOS name)")
                 continue
             if plugin_id.endswith(".0") and plugin_id[:-2].isdigit():  # Excel stores 19506 as 19506.0
                 plugin_id = plugin_id[:-2]

@@ -11,6 +11,8 @@ import {
 import { Icon } from "../../ui/icons";
 import { Badge, Callout, Card, DataTable, EmptyState, Field, PageHeader, Seg, Select, copyText, cx, useToast, type Column } from "../../ui/kit";
 import { PlaneTag, TypeChip, VendorChip, shortName, useMe } from "./common";
+import { readXlsxRows } from "../../data/xlsxLite";
+import { ImportPanel } from "../../live/ImportPanel";
 
 /* ================================================================== parsing */
 function parseCsv(text: string): string[][] {
@@ -216,7 +218,22 @@ type Step = "upload" | "map" | "preview" | "done";
 interface Loaded { fileName: string; format: UploadRecord["format"]; headers: string[]; rows: string[][] }
 interface Result { created: NetworkNode[]; updated: { node: NetworkNode; changes: string[]; ifaces: number }[]; skipped: PRow[]; newTypes: string[]; ifaces: number }
 
+/** Live mode: the shared upload flow (columns and first rows, a field per column, real progress). */
+function LiveUploadsPage() {
+  return (
+    <div className="page iv-page">
+      <PageHeader title="Uploads" crumbs={[{ label: "Network inventory", to: "/inventory" }]} />
+      <ImportPanel defaultKind="inventory" title="Upload an asset inventory or a scan" sub="Inventories (CSV / Excel) enrich the hosts of a line of business by hostname, or by IP inside that line of business only. Scans add vulnerabilities. Check every column's mapping on the first rows before importing." />
+      <div className="muted small" style={{ marginTop: 12 }}>Every import of a line of business is listed in its workspace, under Imports &amp; mapping; scans are also under <Link className="link" to="/vulnerabilities/imports">Scan imports</Link>.</div>
+    </div>
+  );
+}
+
 export function UploadsPage() {
+  return isLiveMode() ? <LiveUploadsPage /> : <LocalUploadsPage />;
+}
+
+function LocalUploadsPage() {
   const nodes = inventoryNodesSlice.use();
   const uploads = uploadsSlice.use();
   const lobs = lobsSlice.use();
@@ -252,7 +269,17 @@ export function UploadsPage() {
   const onFile = (f: File | undefined) => {
     if (!f) return;
     const ext = f.name.toLowerCase().split(".").pop();
-    if (ext === "xlsx" || ext === "xls") {
+    if (ext === "xlsx") {
+      // Read the workbook's first sheet in the browser where it can; otherwise ask for a CSV.
+      void readXlsxRows(f, 5001).then((all) => {
+        if (all && all.length) { setRejected(null); load({ fileName: f.name, format: "xlsx", headers: all[0] ?? [], rows: all.slice(1) }); return; }
+        const rec: UploadRecord = { id: `up-${Date.now().toString(36)}`, fileName: f.name, format: "xlsx", rows: 0, created: 0, updated: 0, skipped: 0, newTypes: [], issues: 1, lob: defaultLob, at: new Date().toISOString(), by: me, status: "rejected", note: all ? "The workbook's first sheet is empty." : "This browser cannot read the workbook: save the sheet as CSV (UTF-8) and upload again." };
+        uploadsSlice.set((l) => [rec, ...l]);
+        setRejected(f.name);
+      });
+      return;
+    }
+    if (ext === "xls") {
       const rec: UploadRecord = { id: `up-${Date.now().toString(36)}`, fileName: f.name, format: "xlsx", rows: 0, created: 0, updated: 0, skipped: 0, newTypes: [], issues: 1, lob: defaultLob, at: new Date().toISOString(), by: me, status: "rejected", note: "Excel content is not read in the browser: save the sheet as CSV (UTF-8) and upload again." };
       uploadsSlice.set((l) => [rec, ...l]);
       setRejected(f.name); return;
@@ -359,15 +386,15 @@ export function UploadsPage() {
 
       {step === "upload" && (
         <div className="grid g2">
-          <Card title="Upload an OEM inventory" sub="CSV or JSON is read in your browser. Excel: save as CSV first.">
+          <Card title="Upload an OEM inventory" sub="CSV, JSON or Excel (.xlsx, first sheet) is read in your browser.">
             <div className="col" style={{ gap: 12 }}>
               <div className={cx("iv-drop", over && "over")} onClick={() => fileRef.current?.click()} onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)} onDrop={(e) => { e.preventDefault(); setOver(false); onFile(e.dataTransfer.files?.[0]); }}>
                 <Icon name="upload" size={26} />
                 <div className="strong" style={{ color: "var(--ink)" }}>Drop a file or click to choose</div>
-                <div className="small">.csv, .json, .xlsx (name only) · wide (IP column per plane) or one row per interface</div>
+                <div className="small">.csv, .json, .xlsx · wide (IP column per plane) or one row per interface</div>
                 <input ref={fileRef} type="file" accept=".csv,.json,.txt,.xlsx,.xls" style={{ display: "none" }} onChange={(e) => onFile(e.target.files?.[0])} />
               </div>
-              {rejected && <Callout tone="warn" icon="alert" title={`${rejected} was not read`}>Excel workbooks cannot be parsed in the browser. In Excel use File → Save As → CSV UTF-8 and upload the CSV. The attempt is in the upload history.</Callout>}
+              {rejected && <Callout tone="warn" icon="alert" title={`${rejected} was not read`}>This Excel file could not be read here (old .xls format, an empty first sheet, or a browser without unzip support). In Excel use File → Save As → CSV UTF-8 and upload the CSV. The attempt is in the upload history.</Callout>}
               <div className="grid g2">
                 <Field label="Default line of business" hint="Used when the file has no LOB column"><Select value={defaultLob} onChange={setDefaultLob} options={lobs.map((l) => l.name)} /></Field>
                 <Field label="State for new nodes"><Select value={newState} onChange={(v) => setNewState(v as LifecycleState)} options={STATES.slice(0, 4).map((s) => ({ value: s.value, label: s.label }))} /></Field>

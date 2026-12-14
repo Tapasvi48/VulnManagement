@@ -138,6 +138,11 @@ class Progress:
                 data["bytes_total"] = self.total_bytes
                 if pos is not None:
                     data["percent"] = round(min(99.0, 100.0 * pos / self.total_bytes * 0.7), 1)
+            zipped = self.path.lower().endswith((".xlsx", ".xlsm"))
+            if data.get("rows_total") and (pos is None or not self.total_bytes or zipped):
+                # An Excel workbook is read through its zip, so the byte position says
+                # nothing; rows read of the sheet's rows does.
+                data["percent"] = round(min(70.0, 70.0 * (data.get("rows") or 0) / data["rows_total"]), 1)
         elif stage == "grouping":
             data["percent"] = 72.0
         elif stage == "lifecycle":

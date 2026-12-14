@@ -122,6 +122,81 @@ def _ranking_item(progress: dict | None) -> SystemNotification | None:
     return None
 
 
+_STAGE_LABEL = {
+    "uploaded": "Uploaded, waiting to start", "queued": "Waiting for another import in this LOB",
+    "parsing": "Reading the file", "inserting": "Matching hosts and writing findings",
+    "grouping": "Deduplicating into unique vulnerabilities", "lifecycle": "Updating open / fixed state",
+    "scoring": "Scoring", "done": "Done",
+}
+
+
+def _iso(value) -> str | None:
+    return value.isoformat() if value is not None else None
+
+
+def _import_items(db: Session) -> list[SystemNotification]:
+    """Scan and inventory imports of the last 24 hours: running ones with their progress,
+    finished ones with what they brought in, failed ones with the reason."""
+    from datetime import timedelta
+
+    from app.ingestion.jobs import ACTIVE_STATUSES
+    from app.models.inventory_import import InventoryImport
+    from app.models.scan_import import ScanImport
+
+    since = datetime.now(timezone.utc) - timedelta(hours=24)
+    items: list[SystemNotification] = []
+    for scan in (db.query(ScanImport).filter(ScanImport.uploaded_at >= since)
+                 .order_by(ScanImport.uploaded_at.desc()).limit(10)):
+        prog = scan.progress or {}
+        stage = prog.get("stage") or scan.status
+        busy = scan.status in ACTIVE_STATUSES or (scan.status == "complete" and stage == "scoring")
+        path = f"/vulnerabilities/imports?scan={scan.id}"
+        if busy:
+            rows = prog.get("rows")
+            total = prog.get("rows_total")
+            label = _STAGE_LABEL.get(stage, stage)
+            if rows and total:
+                label += f" · row {rows:,} of {total:,}"
+            elif stage == "scoring" and prog.get("to_score"):
+                label += f" · {prog.get('scored') or 0} of {prog['to_score']}"
+            items.append(SystemNotification(
+                id=f"import:scan:{scan.id}", level="info", title=f"Importing scan {scan.filename}", detail=label,
+                source="imports", at=_iso(scan.started_at or scan.uploaded_at), action_path=path, action_label="Follow",
+                progress=min(1.0, float(prog.get("percent") or 0) / 100), progress_label=f"{round(float(prog.get('percent') or 0))}%"))
+        elif scan.status == "complete":
+            items.append(SystemNotification(
+                id=f"import:scan:{scan.id}", level="success", title=f"Scan {scan.filename} imported",
+                detail=(f"{scan.finding_count:,} findings, {scan.groups_total or 0:,} unique vulnerabilities, "
+                        f"{scan.groups_prioritized or 0:,} prioritized" + (f". {scan.error_message}" if scan.error_message else "")),
+                source="imports", at=_iso(scan.finished_at or scan.uploaded_at), action_path="/vulnerabilities",
+                action_label="View vulnerabilities"))
+        elif scan.status in ("failed", "cancelled", "interrupted"):
+            items.append(SystemNotification(
+                id=f"import:scan:{scan.id}", level="error" if scan.status == "failed" else "warning",
+                title=f"Scan {scan.filename} {scan.status}", detail=scan.error_message or "No reason was recorded.",
+                source="imports", at=_iso(scan.finished_at or scan.uploaded_at), action_path=path, action_label="Open imports"))
+    for inv in (db.query(InventoryImport).filter(InventoryImport.uploaded_at >= since)
+                .order_by(InventoryImport.uploaded_at.desc()).limit(5)):
+        path = f"/lobs/{inv.lob_id}?tab=imports"
+        if inv.status == "matching":
+            items.append(SystemNotification(
+                id=f"import:inventory:{inv.id}", level="info", title=f"Applying inventory {inv.filename}",
+                detail=f"Matching {inv.row_count:,} rows to assets", source="imports", at=_iso(inv.uploaded_at),
+                action_path=path, action_label="Follow", progress=0.5, progress_label="matching"))
+        elif inv.status == "complete":
+            items.append(SystemNotification(
+                id=f"import:inventory:{inv.id}", level="success", title=f"Inventory {inv.filename} applied",
+                detail=(f"{inv.row_count:,} rows: {inv.matched_count:,} matched scanned hosts, "
+                        f"{inv.unmatched_count:,} not scanned yet" + (f". {inv.error_message}" if inv.error_message else "")),
+                source="imports", at=_iso(inv.uploaded_at), action_path=path, action_label="Open"))
+        elif inv.status == "failed":
+            items.append(SystemNotification(
+                id=f"import:inventory:{inv.id}", level="error", title=f"Inventory {inv.filename} failed",
+                detail=inv.error_message or "No reason was recorded.", source="imports", at=_iso(inv.uploaded_at),
+                action_path=path, action_label="Open"))
+    return items
+
+
 def _feed_items(db: Session) -> list[SystemNotification]:
     items: list[SystemNotification] = []
     for key, label, what in _KEYED_FEEDS:
@@ -184,6 +259,7 @@ def list_notifications(db: Session = Depends(get_db)) -> SystemNotificationsOut:
     # AI test-run notice to raise.
     candidates = [
         _ranking_item(progress),
+        *_import_items(db),
         *_feed_items(db),
         _email_item(),
     ]

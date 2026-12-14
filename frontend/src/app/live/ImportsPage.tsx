@@ -1,33 +1,41 @@
 /**
- * /vulnerabilities/imports — upload a scanner export (Tenable / Nessus CSV or .nessus, CrowdStrike
- * Spotlight…) for a line of business and follow the import job. Live mode only: in the demo the
- * page explains that imports need the backend.
+ * /vulnerabilities/imports — upload a scanner export (Tenable / Nessus CSV, Excel or .nessus,
+ * CrowdStrike Spotlight…) or an asset inventory for a line of business, check its columns, and
+ * follow the import job (the shared ImportPanel). The history shows every import with its status;
+ * a failed one shows its reason in the row. Live mode only.
  */
-import { useMemo, useRef, useState } from "react";
+import { useMemo } from "react";
 import { Link } from "react-router-dom";
 import { PageHeader, Card, DataTable, EmptyState, Badge, type Column } from "../ui/kit";
 import { ago } from "../data/core";
 import { Icon } from "../ui/icons";
 import { liveDataSlice, isLive, loadScans } from "./sync";
-import { liveUploadScan, pollScan, reloadVulnData } from "./writes";
+import { reloadVulnData } from "./writes";
 import { useLiveSession } from "./ui";
+import { ImportPanel } from "./ImportPanel";
 import * as api from "./api";
 import type { ScanImport } from "../../api/client";
 
-const tone = (s: string) => (/fail|error/i.test(s) ? "crit" : /complete|done|processed|success/i.test(s) ? "low" : "info");
+const tone = (s: string) => (/fail|error|interrupt/i.test(s) ? "crit" : /cancel/i.test(s) ? "medium" : /complete|done|processed|success/i.test(s) ? "low" : "info");
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
+const FAILED = /fail|error|interrupt|cancel/i;
+
+/** The status cell: the status, and for a failed import its reason as text (not only a tooltip). */
+export function ScanStatusCell({ s }: { s: ScanImport }) {
+  const failed = FAILED.test(s.status);
+  return (
+    <div className="col" style={{ gap: 3, maxWidth: 360 }}>
+      <span><Badge tone={tone(s.status)}>{failed && /fail/i.test(s.status) ? "Failed" : s.status}</Badge></span>
+      {s.error_message && <span className={failed ? "small" : "xs muted"} style={{ color: failed ? "var(--crit)" : undefined, whiteSpace: "normal" }}>{s.error_message}</span>}
+    </div>
+  );
+}
 
 export function ImportsPage() {
   const scans = liveDataSlice.useSelect((d) => d.scans);
   const lobs = liveDataSlice.useSelect((d) => d.apiLobs) ?? [];
   const session = useLiveSession();
   const role = session?.user?.role;
-  const [lobId, setLobId] = useState("");
-  const [file, setFile] = useState<File | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState("");
-  const [job, setJob] = useState<ScanImport | null>(null);
-  const input = useRef<HTMLInputElement>(null);
   const lobName = useMemo(() => new Map(lobs.map((l) => [l.id, l.name])), [lobs]);
 
   if (!isLive()) {
@@ -39,26 +47,15 @@ export function ImportsPage() {
     );
   }
   const canWrite = role === "admin" || role === "analyst";
-  const upload = async () => {
-    if (!file || !lobId) return;
-    setBusy(true); setError(""); setJob(null);
-    try {
-      const s = await liveUploadScan(file, lobId);
-      setJob(s);
-      setFile(null); if (input.current) input.current.value = "";
-      const done = await pollScan(s.id, setJob);
-      if (done && /fail|error/i.test(done.status)) setError(done.error_message || `The import ended with status ${done.status}`);
-    } catch (e) { setError(msg(e)); } finally { setBusy(false); }
-  };
   const remove = async (s: ScanImport) => {
     if (!window.confirm(`Delete the import ${s.filename} and the findings it brought in?`)) return;
-    try { await api.scans.remove(s.id); await loadScans(); void reloadVulnData(); } catch (e) { setError(msg(e)); }
+    try { await api.scans.remove(s.id); await loadScans(); void reloadVulnData(); } catch (e) { window.alert(`Could not delete ${s.filename}: ${msg(e)}`); }
   };
   const cols: Column<ScanImport>[] = [
     { key: "file", header: "File", render: (s) => <span className="mono small">{s.filename}</span>, sort: (s) => s.filename },
     { key: "lob", header: "Line of business", render: (s) => (s.lob_id ? lobName.get(s.lob_id) ?? "—" : "—") },
     { key: "fmt", header: "Format", render: (s) => s.file_format },
-    { key: "status", header: "Status", render: (s) => <span title={s.error_message ?? undefined}><Badge tone={tone(s.status)}>{s.status}</Badge></span>, sort: (s) => s.status },
+    { key: "status", header: "Status", render: (s) => <ScanStatusCell s={s} />, sort: (s) => s.status },
     { key: "findings", header: "Findings", align: "right", render: (s) => s.finding_count.toLocaleString(), sort: (s) => s.finding_count },
     { key: "groups", header: "Unique / prioritized", align: "right", render: (s) => (s.groups_total === null ? "—" : `${s.groups_total} / ${s.groups_prioritized ?? 0}`) },
     { key: "at", header: "Uploaded", render: (s) => ago(s.uploaded_at), sort: (s) => s.uploaded_at },
@@ -67,26 +64,7 @@ export function ImportsPage() {
   return (
     <div className="page">
       <PageHeader title="Scan imports" back={{ label: "Vulnerabilities", to: "/vulnerabilities" }} />
-      {canWrite && (
-        <Card pad title="Upload a scan" sub="Tenable.sc / Nessus CSV or .nessus, CrowdStrike Spotlight export. Findings are deduplicated into unique vulnerabilities and re-scored.">
-          <div className="lv-drop">
-            <div className="field" style={{ minWidth: 220 }}>
-              <label htmlFor="imp-lob">Line of business</label>
-              <select id="imp-lob" className="select" value={lobId} onChange={(e) => setLobId(e.target.value)}>
-                <option value="">Select…</option>
-                {lobs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-              </select>
-            </div>
-            <div className="field grow">
-              <label htmlFor="imp-file">Scan file</label>
-              <input id="imp-file" ref={input} className="input" type="file" accept=".csv,.nessus,.xml,.json,.zip" onChange={(e) => setFile(e.target.files?.[0] ?? null)} />
-            </div>
-            <button className="btn primary" disabled={!file || !lobId || busy} onClick={() => void upload()}><Icon name="upload" size={14} /> {busy ? "Importing…" : "Upload"}</button>
-          </div>
-          {job && <div className="lv-status" style={{ marginTop: 10 }}>{busy && <span className="lv-spin" />}<span className="lv-status-msg"><b>{job.filename}</b>: {job.status}{job.finding_count ? ` · ${job.finding_count} findings` : ""}{job.groups_total !== null ? ` · ${job.groups_total} unique, ${job.groups_prioritized ?? 0} prioritized` : ""}</span></div>}
-          {error && <div className="lv-status error" role="alert" style={{ marginTop: 10 }}><span className="lv-status-msg"><b>Import failed.</b> {error}</span></div>}
-        </Card>
-      )}
+      <ImportPanel />
       <Card title="Import history" style={{ marginTop: 16 }}>
         <DataTable rows={scans ?? []} columns={cols} rowKey={(s) => s.id} initialSort={{ key: "at", dir: "desc" }}
           empty={<EmptyState icon="upload" title="No scans imported yet" body={canWrite ? "Upload a scanner export above." : "An analyst or admin uploads scans."} />} />

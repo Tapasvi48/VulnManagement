@@ -147,8 +147,25 @@ def list_hosts(
     counts_by_host = get_severity_counts_by_host(db, page_ids)
 
     rules = ownership_rules(db)
+    inventoried = _inventoried(db, page_ids)
     items = [_summary(loaded[i], counts_by_host.get(i, []), crit[i], rules) for i in page_ids if i in loaded]
+    for item in items:
+        item.in_inventory = item.id in inventoried
     return HostListResponse(total=total, items=items)
+
+
+def _inventoried(db: Session, host_ids: list) -> set:
+    """The hosts among `host_ids` that an inventory row names."""
+    from app.models.inventory_import import InventoryRecord
+
+    if not host_ids:
+        return set()
+    out: set = set()
+    for start in range(0, len(host_ids), 5000):
+        chunk = host_ids[start:start + 5000]
+        out |= {r[0] for r in db.query(InventoryRecord.matched_host_asset_id)
+                .filter(InventoryRecord.matched_host_asset_id.in_(chunk)).distinct()}
+    return out
 
 
 @memo(namespaces=("data", "settings"), ttl=600, scoped=True, copy_result=False)

@@ -430,6 +430,8 @@ app.include_router(_intel_routes.router)
 # Scanner importers (Qualys, Rapid7, Tenable.io, generic CSV / JSON) - app/ingestion/importers.
 from app.api.routes import scanner_imports as _scanner_import_routes  # noqa: E402
 app.include_router(_scanner_import_routes.router)
+from app.api.routes import imports as _import_routes  # noqa: E402 - preview + column mappings
+app.include_router(_import_routes.router)
 # Vendor advisories (CSAF, OSV, GHSA, MSRC, RSS) and manually created remediation cases.
 from app.api.routes import advisories as _advisory_routes, cases as _case_routes  # noqa: E402
 app.include_router(_advisory_routes.router)
