@@ -332,6 +332,9 @@ def apply_template_fields(host: HostAsset, values: dict[str, str], lob_name: str
             custom["msp"] = value
         elif key == "os_version":
             host.software_version = value[:255]
+            # Also kept in custom_fields so a dedup key on os_version resolves (grouping reads
+            # custom fields for anything that is not a built-in segment).
+            custom["os_version"] = value
         elif key == "node_name":
             custom["node_name"] = value
     host.custom_fields = custom

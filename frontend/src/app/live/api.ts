@@ -630,3 +630,47 @@ export const targetedScans = {
   list: (q: { lob?: string; status?: string; case_id?: string; vulnerability_group_id?: string; advisory_id?: string; cve?: string; limit?: number } = {}) =>
     get<{ items: ApiTargetedScan[] }>("/api/scans/targeted", q),
 };
+
+/* ------------------------------------------------------------------ unified rules (dedup fields) */
+/** Deduplication keys that decide which raw findings collapse into one vulnerability group. */
+export const dedup = {
+  get: () => get<{ dedup_fields: string[] }>("/api/settings/dedup-fields").then((r) => r.dedup_fields),
+  save: (fields: string[]) =>
+    call<{ dedup_fields: string[] }>("PUT", "/api/settings/dedup-fields", { body: { dedup_fields: fields } }).then((r) => r.dedup_fields),
+  /** Platform-wide regroup against the saved keys. Discards manual status edits on existing groups. */
+  rebuild: () => call<{ touched_dedup_keys: number }>("POST", "/api/settings/dedup-fields/rebuild", { timeoutSec: 180 }),
+};
+
+/* ------------------------------------------------------------------ template fields */
+/** One column definition (GET /api/templates/fields). `source`: scan | inventory | workflow | legacy. */
+export interface VulnFieldDefinition {
+  id: string;
+  field_key: string;
+  label: string;
+  field_type: string;
+  options: string[];
+  is_required: boolean;
+  is_system: boolean;
+  source: string;
+  sort_order: number;
+}
+export interface VulnFieldDefinitionCreate {
+  field_key: string;
+  label: string;
+  field_type: string;
+  options?: string[];
+  is_required?: boolean;
+  sort_order?: number;
+}
+export interface VulnFieldDefinitionUpdate {
+  label?: string;
+  options?: string[];
+  is_required?: boolean;
+  sort_order?: number;
+}
+export const templates = {
+  list: () => get<VulnFieldDefinition[]>("/api/templates/fields"),
+  create: (p: VulnFieldDefinitionCreate) => call<VulnFieldDefinition>("POST", "/api/templates/fields", { body: p }),
+  update: (id: string, p: VulnFieldDefinitionUpdate) => call<VulnFieldDefinition>("PATCH", `/api/templates/fields/${id}`, { body: p }),
+  remove: (id: string) => call<void>("DELETE", `/api/templates/fields/${id}`),
+};

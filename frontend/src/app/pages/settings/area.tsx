@@ -18,7 +18,7 @@ import { EmailLogPage } from "./EmailLogPage";
 import { NodeTypesPage } from "./NodeTypesPage";
 import { IntelFeedsPage } from "./IntelFeedsPage";
 import { isLive, liveDataSlice } from "../../live/sync";
-import { LiveJiraPage, LiveNodeTypesPage, LiveRiskPage, LiveSlaPage, LiveSopPage, LiveUsersPage } from "../../live/SettingsPages";
+import { LiveJiraPage, LiveNodeTypesPage, LiveRiskPage, LiveSlaPage, LiveSopPage, LiveTemplateFieldsPage, LiveUnifiedPage, LiveUsersPage } from "../../live/SettingsPages";
 import type { ReactElement } from "react";
 
 /** Live mode swaps in the screen that reads and writes the backend's settings. */
@@ -95,13 +95,13 @@ export const area: Area = {
       <Route path="/configure/sla" element={<Pick live={<LiveSlaPage />} demo={<SlaPage />} />} />
       <Route path="/configure/notifications" element={<NotificationsPage />} />
       <Route path="/configure/sop-rules" element={<Pick live={<LiveSopPage />} demo={<SopRulesPage />} />} />
-      <Route path="/configure/unified-rules" element={<UnifiedRulesPage />} />
+      <Route path="/configure/unified-rules" element={<Pick live={<LiveUnifiedPage />} demo={<UnifiedRulesPage />} />} />
       <Route path="/configure/node-criticality" element={<Navigate to="/configure/node-types" replace />} />
       <Route path="/configure/notification-center" element={<NotificationCenterPage />} />
       <Route path="/configure/email-log" element={<EmailLogPage />} />
       <Route path="/configure/node-types" element={<Pick live={<LiveNodeTypesPage />} demo={<NodeTypesPage />} />} />
       <Route path="/configure/intel-feeds" element={<IntelFeedsPage />} />
-      <Route path="/configure/template-fields" element={<TemplateFieldsPage />} />
+      <Route path="/configure/template-fields" element={<Pick live={<LiveTemplateFieldsPage />} demo={<TemplateFieldsPage />} />} />
       <Route path="/configure/contacts" element={<ContactsPage />} />
       <Route path="/configure/contact-types" element={<ContactTypesPage />} />
       <Route path="/configure/email-templates" element={<EmailTemplatesPage />} />

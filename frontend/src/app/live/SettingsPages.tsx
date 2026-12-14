@@ -5,7 +5,7 @@
  * console's in-browser settings pages; these replace them when a backend is connected.
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { PageHeader } from "../ui/kit";
+import { Badge, Field, Modal, PageHeader, Select, Toggle } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { useToast, cx } from "../ui/kit";
 import { liveDataSlice, loadControls, loadTelecom, loadUsers } from "./sync";
@@ -473,5 +473,189 @@ export function LiveUsersPage() {
         )}
       </Panel>
     </div>
+  );
+}
+
+/* =================================================================== Unified rules (dedup fields) */
+interface DedupOption { key: string; label: string; custom: boolean }
+const DEDUP_BUILTINS: DedupOption[] = [
+  { key: "node_type", label: "Node Type", custom: false },
+  { key: "oem_vendor", label: "OEM Vendor", custom: false },
+  { key: "software_product", label: "Software Product", custom: false },
+];
+export function LiveUnifiedPage() {
+  const role = useRole();
+  const admin = role === "admin";
+  const toast = useToast();
+  const { busy, run } = useSaver();
+  const [selected, setSelected] = useState<string[] | null>(null);
+  const [saved, setSaved] = useState<string[]>([]);
+  const [custom, setCustom] = useState<DedupOption[]>([]);
+  const [error, setError] = useState<string | null>(null);
+  const [confirmRebuild, setConfirmRebuild] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    Promise.all([api.dedup.get(), api.templates.list()])
+      .then(([cur, defs]) => {
+        if (!alive) return;
+        setSelected(cur); setSaved(cur); setError(null);
+        setCustom(defs.filter((f) => !f.is_system && !["lob", "owner", "solution_status"].includes(f.field_key))
+          .map((f) => ({ key: f.field_key, label: f.label, custom: true })));
+      })
+      .catch((e) => { if (alive) setError(msg(e)); });
+    return () => { alive = false; };
+  }, []);
+  if (error) return <div className="page"><PageHeader title="Unified rules" /><div className="muted">{error}</div></div>;
+  if (selected === null) return <div className="page"><PageHeader title="Unified rules" /><div className="muted">Loading…</div></div>;
+  const options = [...DEDUP_BUILTINS, ...custom];
+  const dirty = JSON.stringify([...selected].sort()) !== JSON.stringify([...saved].sort());
+  const toggle = (k: string) => setSelected((s) => (s!.includes(k) ? s!.filter((x) => x !== k) : [...s!, k]));
+  const preview = ["vulnerability_name", ...selected].join(" :: ");
+  const save = () => void run("save", async () => { const next = await api.dedup.save(selected); setSaved(next); setSelected(next); }, "Deduplication keys saved");
+  const rebuild = () => void run("rebuild", async () => {
+    const next = await api.dedup.save(selected); setSaved(next); setSelected(next);
+    const r = await api.dedup.rebuild();
+    toast(`Rebuilt ${r.touched_dedup_keys.toLocaleString()} vulnerability key(s)`, "checkCircle");
+    setConfirmRebuild(false);
+  }, "Groups rebuilt");
+  return (
+    <div className="page">
+      <PageHeader title="Unified rules" actions={admin && <>
+        <button className="btn" disabled={!!busy || (!dirty && saved.length === 0)} onClick={() => setConfirmRebuild(true)}><Icon name="refresh" size={15} /> Rebuild groups</button>
+        <button className="btn primary" disabled={!dirty || !!busy} onClick={save}>{busy === "save" ? "Saving…" : "Save keys"}</button>
+      </>} />
+      <ReadOnlyNote role={role} />
+      <Panel title="Deduplication keys" sub="Which fields collapse raw scanner findings into one unified vulnerability. Vulnerability name is always part of the identity; everything you tick is appended to it.">
+        <div className="card flat pad col" style={{ gap: 6 }}>
+          <div className="section-label">Group identity</div>
+          <code style={{ fontFamily: "var(--font-mono, ui-monospace, monospace)", fontSize: 12.5, overflowWrap: "anywhere" }}>{preview}</code>
+        </div>
+        <div style={{ height: 12 }} />
+        <table className="lv-table">
+          <thead><tr><th style={{ width: 44 }}>Use</th><th>Field</th><th>Key</th><th>Source</th></tr></thead>
+          <tbody>
+            {options.map((o) => (
+              <tr key={o.key}>
+                <td><input type="checkbox" aria-label={`Use ${o.label}`} checked={selected.includes(o.key)} disabled={!admin} onChange={() => toggle(o.key)} /></td>
+                <td><b>{o.label}</b></td>
+                <td className="mono small">{o.key}</td>
+                <td>{o.custom ? <Badge tone="violet">Template field</Badge> : <Badge>Built-in</Badge>}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        <div className="faint small" style={{ marginTop: 8 }}>Add more choices in Template fields: any custom inventory field you create there becomes available here. Changing keys only affects new scans until you rebuild.</div>
+      </Panel>
+      <Modal open={confirmRebuild} onClose={() => setConfirmRebuild(false)} title="Rebuild groups?"
+        footer={<><span className="spacer" /><button className="btn" onClick={() => setConfirmRebuild(false)}>Cancel</button><button className="btn primary" disabled={!!busy} onClick={rebuild}>{busy === "rebuild" ? "Rebuilding…" : "Save & rebuild"}</button></>}>
+        <p className="muted" style={{ margin: 0 }}>Rebuilds every line of business's vulnerability groups against the current keys. This discards manually-set solution status on every existing group and runs platform-wide, so only do it when the key set is final.</p>
+      </Modal>
+    </div>
+  );
+}
+
+/* =================================================================== Template fields */
+const FIELD_TYPES = ["text", "number", "date", "select", "multiselect"] as const;
+const SOURCE_LABEL: Record<string, string> = { scan: "Nessus scan template", inventory: "Inventory template", workflow: "Workflow", legacy: "Legacy" };
+const SOURCE_ORDER = ["scan", "inventory", "workflow", "legacy"];
+const slugify = (s: string) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
+export function LiveTemplateFieldsPage() {
+  const role = useRole();
+  const admin = role === "admin";
+  const { busy, run } = useSaver();
+  const [fields, setFields] = useState<api.VulnFieldDefinition[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [edit, setEdit] = useState<api.VulnFieldDefinition | "new" | null>(null);
+  const [del, setDel] = useState<api.VulnFieldDefinition | null>(null);
+  const load = () => api.templates.list().then((f) => { setFields(f); setError(null); }).catch((e) => setError(msg(e)));
+  useEffect(() => { void load(); }, []);
+  if (error) return <div className="page"><PageHeader title="Template fields" /><div className="muted">{error}</div></div>;
+  if (fields === null) return <div className="page"><PageHeader title="Template fields" /><div className="muted">Loading…</div></div>;
+  const groups = SOURCE_ORDER.map((src) => ({ src, rows: fields.filter((f) => f.source === src).sort((a, b) => a.sort_order - b.sort_order || a.label.localeCompare(b.label)) })).filter((g) => g.rows.length > 0);
+  const toggleRequired = (f: api.VulnFieldDefinition, v: boolean) => void run(`req-${f.id}`, async () => { await api.templates.update(f.id, { is_required: v }); await load(); }, `${f.label} ${v ? "required" : "optional"}`);
+  return (
+    <div className="page">
+      <PageHeader title="Template fields" actions={admin && <button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} /> New field</button>} />
+      <ReadOnlyNote role={role} />
+      <Panel title="Templates" sub="Nessus scan columns are fixed by the scanner export (names cannot be renamed) - reorder or hide them. Inventory fields are remapped on every upload and can be extended.">
+        {groups.map((g) => (
+          <div key={g.src} style={{ marginBottom: 18 }}>
+            <div className="section-label" style={{ display: "flex", gap: 8, alignItems: "center" }}>{SOURCE_LABEL[g.src] ?? g.src}<Badge>{g.rows.length}</Badge></div>
+            <table className="lv-table">
+              <thead><tr><th>Field</th><th>Type</th><th>Options</th><th style={{ width: 96 }}>Required</th><th style={{ width: 80 }} /></tr></thead>
+              <tbody>
+                {g.rows.map((f) => (
+                  <tr key={f.id}>
+                    <td><b>{f.label}</b>{f.is_system && <span style={{ marginLeft: 6 }}><Badge tone="violet">System</Badge></span>}<div className="mono faint xs">{f.field_key}</div></td>
+                    <td>{f.field_type}</td>
+                    <td className="small">{f.options.length ? f.options.join(", ") : <span className="faint">—</span>}</td>
+                    <td><Toggle label={`Required: ${f.label}`} on={f.is_required} onChange={(v) => toggleRequired(f, v)} /></td>
+                    <td className="row" style={{ gap: 4, justifyContent: "flex-end" }}>
+                      {admin && <button className="icon-btn sm" aria-label={`Edit ${f.label}`} onClick={() => setEdit(f)}><Icon name="pencil" size={14} /></button>}
+                      {admin && <button className="icon-btn sm" aria-label={`Delete ${f.label}`} onClick={() => setDel(f)}><Icon name="trash" size={14} /></button>}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        ))}
+      </Panel>
+      {edit && <FieldEditor f={edit === "new" ? undefined : edit} existing={fields} onClose={() => setEdit(null)}
+        onSave={async (payload, id) => {
+          const ok = await run("field", async () => {
+            if (id) await api.templates.update(id, payload);
+            else await api.templates.create(payload as api.VulnFieldDefinitionCreate);
+            await load();
+          }, id ? "Field saved" : "Field added");
+          if (ok) setEdit(null);
+        }} />}
+      <Modal open={!!del} onClose={() => setDel(null)} title={`Delete “${del?.label}”?`}
+        footer={<><span className="spacer" /><button className="btn" onClick={() => setDel(null)}>Cancel</button><button className="btn primary" disabled={!!busy} onClick={() => { if (!del) return; void run("del", async () => { await api.templates.remove(del.id); await load(); setDel(null); }, "Field deleted"); }}>Delete field</button></>}>
+        <p className="muted" style={{ margin: 0 }}>Values stored in this field on existing records are removed. Inventory imports that map a column to it will skip that column.</p>
+      </Modal>
+    </div>
+  );
+}
+
+function FieldEditor({ f, existing, onClose, onSave }: {
+  f?: api.VulnFieldDefinition; existing: api.VulnFieldDefinition[];
+  onClose: () => void;
+  onSave: (payload: api.VulnFieldDefinitionUpdate | api.VulnFieldDefinitionCreate, id?: string) => void;
+}) {
+  const [label, setLabel] = useState(f?.label ?? "");
+  const [key, setKey] = useState(f?.field_key ?? "");
+  const [type, setType] = useState<string>(f?.field_type ?? "text");
+  const [options, setOptions] = useState<string[]>(f?.options ?? []);
+  const [opt, setOpt] = useState("");
+  const [required, setRequired] = useState(f?.is_required ?? false);
+  const [touched, setTouched] = useState(!!f);
+  const dupKey = !f && existing.some((x) => x.field_key === key);
+  const keyValid = /^[a-z][a-z0-9_]*$/.test(key) && !dupKey;
+  const labelLocked = !!f && f.source === "scan";
+  const valid = label.trim() && keyValid && (type !== "select" || options.length > 0);
+  const addOpt = () => { const o = opt.trim(); if (o && !options.includes(o)) setOptions([...options, o]); setOpt(""); };
+  const submit = () => {
+    if (f) onSave({ label: labelLocked ? undefined : label.trim(), options, is_required: required }, f.id);
+    else onSave({ field_key: key, label: label.trim(), field_type: type, options, is_required: required }, undefined);
+  };
+  return (
+    <Modal open onClose={onClose} title={f ? "Edit field" : "New inventory field"}
+      footer={<><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!valid} onClick={submit}>{f ? "Save" : "Add field"}</button></>}>
+      <div className="grid g2">
+        <Field label="Label"><input className="input" autoFocus value={label} disabled={labelLocked} onChange={(e) => { setLabel(e.target.value); if (!touched) setKey(slugify(e.target.value)); }} placeholder="e.g. MSP" /></Field>
+        <Field label="Key" hint={dupKey ? "Another field already uses this key." : labelLocked ? "Scanner columns keep their fixed name." : "Lowercase, digits and _."}>
+          <input className="input mono" value={key} disabled={!!f} onChange={(e) => { setTouched(true); setKey(slugify(e.target.value)); }} placeholder="msp" />
+        </Field>
+      </div>
+      <Field label="Type"><Select<string> value={type} disabled={!!f} onChange={setType} options={FIELD_TYPES.map((t) => ({ value: t, label: t }))} /></Field>
+      {type === "select" && (
+        <Field label="Options" hint={options.length ? `${options.length} options` : "Add at least one option."}>
+          <div className="row"><input className="input" value={opt} onChange={(e) => setOpt(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); addOpt(); } }} placeholder="Type an option and press Enter" /><button className="btn" onClick={addOpt} disabled={!opt.trim()}>Add</button></div>
+          {options.length > 0 && <div className="st-chips">{options.map((o) => <span key={o} className="st-chip">{o}<button type="button" aria-label={`Remove ${o}`} onClick={() => setOptions(options.filter((x) => x !== o))}><Icon name="x" size={12} /></button></span>)}</div>}
+        </Field>
+      )}
+      <label className="row" style={{ gap: 8, fontWeight: 500 }}><Toggle label="Required" on={required} onChange={setRequired} /> Required</label>
+    </Modal>
   );
 }
