@@ -15,6 +15,7 @@ import { completeStep } from "../shell/onboarding";
 import {
   isLive, liveCreateTicket, liveDecideException, liveExtendException, liveMoveTicket, liveRequestException, liveTicketComment, liveTicketField, reportLiveError,
 } from "../live/writes";
+import { liveCaseFields, liveCaseStatus } from "../live/cases";
 
 export const ME = "tapasvi@telecomsec.io";
 export const TICKET_STATUSES: TicketStatus[] = ["To Do", "In Progress", "Waiting on vendor", "In Review", "Done"];
@@ -155,10 +156,12 @@ export function addTicketComment(id: string, body: string, author = ME) {
 export function setCaseStatus(caseId: string, status: CaseStatus, reason?: ClosureReason, note?: string) {
   const c = casesSlice.get().find((x) => x.id === caseId);
   if (!c) return;
+  if (isLive() && c.liveId) void liveCaseStatus(c, status, reason, note);
   if (status === "resolved") {
     const res = reason ? CLOSURE_TO_RESOLUTION[reason] : "patched";
     patchCase(caseId, { status, closureReason: reason });
-    patchVulns(c.vulnIds, (v) => ({ ...v, status: "resolved", resolution: res, solutionStatus: "resolved" }));
+    // Live: a rescan closes the vulnerabilities; closing the case does not.
+    if (!c.liveId) patchVulns(c.vulnIds, (v) => ({ ...v, status: "resolved", resolution: res, solutionStatus: "resolved" }));
     addCaseEvent(caseId, `closed the case as ${reason ? reason.replace(/_/g, " ") : "resolved"}${note ? ` — “${note}”` : ""}`);
     // keep the linked ticket in step: Done with the mapped Jira resolution
     const t = c.ticketId ? ticketsSlice.get().find((x) => x.id === c.ticketId) : undefined;
@@ -170,7 +173,7 @@ export function setCaseStatus(caseId: string, status: CaseStatus, reason?: Closu
     logActivity(`closed ${c.id} (${reason ?? "resolved"})`, ME, `/remediation/cases/${c.id}`);
   } else if (status === "open") {
     patchCase(caseId, { status, closureReason: undefined });
-    patchVulns(c.vulnIds, (v) => (v.status === "resolved" ? { ...v, status: c.ticketId ? "in_progress" : "open", resolution: undefined, solutionStatus: "solution_available" } : v));
+    if (!c.liveId) patchVulns(c.vulnIds, (v) => (v.status === "resolved" ? { ...v, status: c.ticketId ? "in_progress" : "open", resolution: undefined, solutionStatus: "solution_available" } : v));
     addCaseEvent(caseId, note ? `reopened the case — “${note}”` : "reopened the case");
     const t = c.ticketId ? ticketsSlice.get().find((x) => x.id === c.ticketId) : undefined;
     if (t && t.status === "Done") patchTicket(t.id, (x) => addTicketEvent({ ...x, status: "To Do", resolution: undefined }, `reopened because ${c.id} was reopened`));
@@ -182,6 +185,8 @@ export function setCaseStatus(caseId: string, status: CaseStatus, reason?: Closu
   }
 }
 export function updateCase(caseId: string, changes: Partial<RemediationCase>, text: string) {
+  const before = casesSlice.get().find((x) => x.id === caseId);
+  if (isLive() && before?.liveId) void liveCaseFields(before, changes);
   patchCase(caseId, changes);
   addCaseEvent(caseId, text);
   logActivity(`${text} on ${caseId}`, ME, `/remediation/cases/${caseId}`);

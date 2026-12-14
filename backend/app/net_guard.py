@@ -23,6 +23,9 @@ _PUBLIC_SUFFIXES = (
     "github.com", "githubusercontent.com", "gitlab.com", "cisa.gov", "first.org",
     "nist.gov", "circl.lu", "sploitus.com", "attackerkb.com", "greynoise.io",
     "vulncheck.com", "projectdiscovery.io", "trickest.com", "exploit-db.com",
+    # Vendor advisory sources (app/advisories): keyless, public documents only.
+    "osv.dev", "osv-vulnerabilities.storage.googleapis.com", "api.msrc.microsoft.com",
+    "www.cisco.com", "cert-portal.siemens.com", "security.access.redhat.com",
 )
 FAILURES_TO_TRIP = 3
 DOWN_SECONDS = 15 * 60

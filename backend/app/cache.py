@@ -71,7 +71,7 @@ _IGNORED_TABLES = frozenset({
 _INTEL_TABLES = frozenset({
     "epss_cache", "epss_history", "kev_entry", "exploit_ref", "greynoise_cache", "cve_enrichment",
     "poc_github_cache", "poc_ref_cache", "circl_cache", "crowdstrike_cve", "telecom_intel_entry",
-    "scanner_kb_entry", "rlsa_cve_cache", "intel_feed_status",
+    "scanner_kb_entry", "rlsa_cve_cache", "intel_feed_status", "advisory",
 })
 _SETTINGS_TABLES = frozenset({
     "app_setting", "sop_rule", "vuln_field_definition", "email_template", "contact_type",
@@ -502,6 +502,8 @@ _BODY_RULES: list[tuple[re.Pattern, float, tuple[str, ...]]] = [
     (re.compile(r"^/api/cves$"), 300, ("offset",)),
     (re.compile(r"^/api/lobs$"), 300, ()),
     (re.compile(r"^/api/lobs/[^/]+$"), 300, ()),
+    (re.compile(r"^/api/advisories$"), 300, ("after",)),  # first page
+    (re.compile(r"^/api/cases$"), 120, ("after",)),  # first page
 ]
 # Big read endpoints that get an ETag (and 304 on If-None-Match) without caching the body.
 _ETAG_RULES: list[tuple[re.Pattern, float]] = [
@@ -509,6 +511,8 @@ _ETAG_RULES: list[tuple[re.Pattern, float]] = [
     (re.compile(r"^/api/(findings|hosts|cves)$"), 120),
     (re.compile(r"^/api/hosts/[^/]+$"), 120),
     (re.compile(r"^/api/vulnerabilities/[0-9a-f-]{36}$"), 120),
+    (re.compile(r"^/api/(advisories|cases)$"), 120),
+    (re.compile(r"^/api/advisories/[0-9a-f-]{36}$"), 300),
 ]
 MAX_BODY_BYTES = int(float(os.environ.get("CACHE_MAX_BODY_MB", "4")) * 1024 * 1024)
 

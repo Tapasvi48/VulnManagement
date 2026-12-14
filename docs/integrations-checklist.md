@@ -44,6 +44,68 @@ Qualys, Rapid7, Spotlight, generic) `intake.after_ingestion` runs `enrich_new_cv
 per-CVE API, KEV/VulnCheck/exploit references from the stored bulk data, NVD per-CVE, then
 rescoring of only the affected groups. Also `POST /api/intel/new-cves` and a scheduler step.
 
+**Stragglers and status.** The intel loop (every 10 minutes) also runs the new-CVE pass for
+whatever is still without intel after a failed pass, an NVD budget cut or a pass the lock
+skipped (`intel_refresh.pick_up_stragglers`). `GET /api/intel/new-cves/status` gives the open
+CVEs still without intel (pending), the last pass (time, `ok` / `partial` / `failed`, error)
+and whether one runs now; the console shows it as "Sync new vulnerabilities" on Settings →
+Threat intel feeds, with a button for `POST /api/intel/new-cves`.
+
+## Vendor advisories (`app/advisories`, `/api/advisories`)
+
+Stored as `advisory` (unique on source + source id: vendor, title, summary, vendor severity,
+CVSS, published / updated, URL, CVEs, products with affected ranges and fixed versions,
+fix / workaround text, "vendor says exploited", raw hash), linked to vulnerabilities in
+`advisory_vulnerability` by **CVE** and by **normalised vendor:product** of the scanned
+software (CPE vendor / product, inventory product fields) when the version is affected or
+unknown. Never by IP. An unchanged record (same hash) is not rewritten.
+
+| Source | What | Incremental | Tested | Credentials |
+|---|---|---|---|---|
+| **CSAF 2.0 providers / aggregators** (`sources/csaf.py`) | OEM PSIRT advisories. Seeded: Cisco, Siemens ProductCERT, Red Hat; Nokia, Ericsson, Huawei, Juniper slots (add the provider-metadata.json URL to enable) | `provider-metadata.json`, `changes.csv` and ROLIE feeds by conditional GET; only documents changed after the distribution's watermark are downloaded; `max_documents` per run, the watermark moves to the last one read. Nothing outside the provider's configured https base URLs is fetched (links, ROLIE entries and redirects included). | `test_advisories.py` | None |
+| **OSV.dev** (`sources/osv.py`) | Open-source packages (Packagist / PHP, npm, PyPI, Maven, Debian ...) | `querybatch` for estate packages (product map, e.g. php → Debian php8.2, log4j → Maven log4j-core, + configured packages) returns ids + modified times; a record is downloaded only when new or modified. Per-ecosystem `modified_id.csv` by conditional GET from a watermark. | `test_advisories.py` | None |
+| **GitHub Security Advisories** (`sources/ghsa.py`) | Reviewed GHSA for every ecosystem | `updated>=` watermark, sorted ascending, `Link: next` followed only inside api.github.com | `test_advisories.py` | Optional **GitHub token** (no scopes needed; raises the rate limit). Write-only setting `github_token` on `/api/advisories/settings`, or env `GITHUB_ADVISORY_TOKEN`. |
+| **Microsoft MSRC CVRF v3** (`sources/msrc.py`) | One advisory per CVE: severity, `Exploited:Yes`, KB and fixed build per product | Month list by conditional GET; a month is downloaded only when its `CurrentReleaseDate` changed; the first run reads the last `initial_months` (3) | `test_advisories.py` | None |
+| **PSIRT RSS / Atom** (`sources/rss.py`) | Any vendor feed (title, link, date, CVE ids from the text) | Conditional GET per feed + per-feed date watermark; parsed with defusedxml | `test_advisories.py` | None. Feeds list in the settings. |
+
+Each source has enable / disable and `interval_hours` (`PUT /api/advisories/settings`), a
+status row (`adv_<source>` in `intel_feed_status`, `GET /api/advisories/sources`), runs in the
+intel loop when due, and on demand: `POST /api/advisories/sync` (all) or
+`/api/advisories/sync/{source}`. `GET /api/advisories` lists with filters (vendor, product,
+cve, severity, source, matched yes/no, exploited, since, search) and keyset paging;
+`GET /api/advisories/{id}` gives products, fixed versions, matched vulnerabilities and cases.
+`PUBLIC_INTEL_OFFLINE=1`: no source runs.
+
+**Effect on prioritisation** (the risk formula and its weights do not change):
+
+* Fix information: a vulnerability's detail carries `vendor_advisories` and
+  `score_breakdown.vendor_fix` (fixed versions, fix / workaround available) - shown next to
+  the score, not part of it.
+* "Vendor says exploited" goes into the existing **active exploitation** evidence tier, only
+  when the advisory explicitly states exploitation (CSAF `exploit_status` threat or a
+  statement such as "aware of active exploitation", MSRC `Exploited:Yes`); "not aware of any
+  exploitation" never counts. Confirmed source `vendor_advisory_exploited`. CVEs newly marked
+  this way are rescored.
+* New CVEs in advisories for products in the estate go through the new-CVE enrichment
+  (EPSS / NVD / KEV) at once, so they are scored the moment a scan finds them.
+
+## Remediation cases (`/api/cases`)
+
+How a case is created:
+
+* **Suggested** (console, demo data): grouped from the estate by product.
+* **Manual**, `POST /api/cases`, from (a) selected vulnerabilities (the vulnerability list's
+  bulk bar), (b) CVE ids + product / vendor / LOB for a CVE no scan has found yet (e.g. a new
+  PHP CVE): the CVEs go on the case's **watch list**, or (c) an advisory (its CVEs, product and
+  the vulnerabilities it is already linked to).
+* After every ingestion, open cases watching a CVE link the vulnerabilities that now carry it
+  on the case's product and LOB (by CVE and product, never IP), with a case event.
+
+A case (`CASE-0001`) has status open / in progress / awaiting verification / resolved /
+closed (closing needs a reason), priority, LOB, owner, due date (default from the SLA policy),
+vulnerabilities, tickets (`POST /api/cases/{id}/tickets` reuses the ticket workflow),
+advisories and an event history. LOB scope works like tickets.
+
 **Timing, 50,000 open CVEs, all feeds mocked** (`scripts/bench_intel_feeds.py`, own throwaway
 DB, rate-limit sleeps not counted):
 
@@ -109,6 +171,8 @@ runs one now.
 | VulnCheck | API token (free community) |
 | GreyNoise | API key |
 | AttackerKB | API key (optional) |
+| GitHub advisories | Token (optional, no scopes) |
+| CSAF providers | The provider-metadata.json URL of each OEM PSIRT (no credentials) |
 | CrowdStrike | API client id + secret; scopes Vulnerabilities: Read, Hosts: Read, optional Intel: Read; tenant cloud |
 | Tenable.sc | Access key + secret key, read on the repositories |
 | Tenable.io | Access key + secret key, Can View on scans |

@@ -1,12 +1,14 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import {
-  casesSlice, ousSlice, vulnsSlice, lobsSlice, CASE_STATUS_LABEL, personName, useScoredVulns,
-  type RemediationCase, type CaseStatus,
+  casesSlice, ousSlice, vulnsSlice, lobsSlice, CASE_ORIGIN_LABEL, CASE_STATUS_LABEL, personName, useScoredVulns,
+  type RemediationCase, type CaseStatus, type CaseOrigin,
 } from "../../data/core";
+import { caseOrigin, unseenWatch } from "../../data/cases";
+import { NewCaseModal } from "../../components/NewCaseModal";
 import { caseRiskReduction, daysLeft, updateCase } from "../../data/remediation";
 import {
-  Avatar, DataTable, FilterChip, Kpi, Modal, PageHeader, SearchInput, copyText, toCsv, useToast, type Column,
+  Avatar, DataTable, FilterChip, Kpi, Modal, PageHeader, SearchInput, Tag, copyText, toCsv, useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { CaseStatusBadge, Due, Priority, PRIO_RANK, RiskScore, ScoreBar, TicketLink } from "./shared";
@@ -15,7 +17,7 @@ export function useCaseLob() {
   const vulns = vulnsSlice.use();
   return useMemo(() => {
     const m = new Map(vulns.map((v) => [v.id, v.lob]));
-    return (c: RemediationCase) => m.get(c.vulnIds[0]) ?? "—";
+    return (c: RemediationCase) => m.get(c.vulnIds[0]) ?? c.lob ?? "—";
   }, [vulns]);
 }
 
@@ -28,6 +30,10 @@ export function CasesPage() {
   const lobs = lobsSlice.use();
   const lobOf = useCaseLob();
   const scored = useScoredVulns();
+  const vulnById = useMemo(() => new Map(scored.map((v) => [v.id, v])), [scored]);
+  const [newOpen, setNewOpen] = useState(params.get("new") === "1");
+  useEffect(() => { if (params.get("new") === "1") setNewOpen(true); }, [params]);
+  const [origin, setOrigin] = useState<string[]>([]);
   const riskOf = useMemo(() => {
     const m = new Map(scored.map((v) => [v.id, v]));
     const cache = new Map<string, number>();
@@ -63,13 +69,15 @@ export function CasesPage() {
     return cases.filter((c) =>
       (!status.length || status.includes(c.status)) && (!prio.length || prio.includes(c.priority)) && (!ou.length || ou.includes(c.ou)) &&
       (!lob.length || lob.includes(lobOf(c))) && (!overdueOnly || (c.status !== "resolved" && daysLeft(c.dueDate) < 0)) &&
-      (!s || c.id.toLowerCase().includes(s) || c.title.toLowerCase().includes(s) || c.product.toLowerCase().includes(s) || (c.ticketId ?? "").toLowerCase().includes(s)));
-  }, [cases, q, status, prio, ou, lob, overdueOnly, lobOf]);
+      (!origin.length || origin.includes(caseOrigin(c))) &&
+      (!s || c.id.toLowerCase().includes(s) || c.title.toLowerCase().includes(s) || c.product.toLowerCase().includes(s) || (c.ticketId ?? "").toLowerCase().includes(s) || (c.watchCves ?? []).some((x) => x.toLowerCase().includes(s))));
+  }, [cases, q, status, prio, ou, lob, overdueOnly, lobOf, origin]);
 
   const count = (pred: (c: RemediationCase) => boolean) => cases.filter(pred).length;
   const cols: Column<RemediationCase>[] = [
     { key: "id", header: "Case", width: 100, render: (c) => <span className="mono small">{c.id}</span>, sort: (c) => c.id },
-    { key: "title", header: "Title", render: (c) => <div className="col" style={{ gap: 0, maxWidth: 360 }}><span className="strong ellipsis" title={c.title}>{c.title}</span><span className="faint xs ellipsis">{c.product} · {lobOf(c)}</span></div>, sort: (c) => c.title },
+    { key: "title", header: "Title", render: (c) => { const unseen = unseenWatch(c, vulnById); return <div className="col" style={{ gap: 0, maxWidth: 360 }}><span className="strong ellipsis" title={c.title}>{c.title}</span><span className="faint xs ellipsis">{c.product} · {lobOf(c)}</span>{unseen.length > 0 && <span className="xs ellipsis" style={{ color: "var(--info)" }} title={unseen.join(", ")}><Icon name="eye" size={12} /> Watching {unseen.length} CVE{unseen.length === 1 ? "" : "s"} not yet seen</span>}</div>; }, sort: (c) => c.title },
+    { key: "origin", header: "Source", render: (c) => <Tag tone={caseOrigin(c) === "suggested" ? undefined : "info"}>{CASE_ORIGIN_LABEL[caseOrigin(c)]}</Tag>, sort: (c) => caseOrigin(c) },
     { key: "priority", header: "Priority", render: (c) => <Priority value={c.priority} />, sort: (c) => PRIO_RANK[c.priority] },
     { key: "vulns", header: "Vulns", align: "right", render: (c) => <span className="num">{c.vulnIds.length}</span>, sort: (c) => c.vulnIds.length },
     { key: "assets", header: "Assets", align: "right", render: (c) => <span className="num">{c.assetIds.length}</span>, sort: (c) => c.assetIds.length },
@@ -85,7 +93,7 @@ export function CasesPage() {
 
   return (
     <div className="page rm-page">
-      <PageHeader title="Cases" crumbs={[{ label: "Remediation" }]} actions={<button className="btn sm" onClick={csv}><Icon name="copy" size={14} /> Copy as CSV</button>} />
+      <PageHeader title="Cases" crumbs={[{ label: "Remediation" }]} actions={<><button className="btn sm" onClick={csv}><Icon name="copy" size={14} /> Copy as CSV</button><button className="btn sm primary" onClick={() => setNewOpen(true)}><Icon name="plus" size={14} /> New case</button></>} />
       <div className="grid g4">
         <Kpi value={kpis.open} label="Open cases" icon="folderOpen" tone="info" onClick={() => { setStatus(["open"]); setOverdueOnly(false); }} meta="Fix plans grouped by product" />
         <Kpi value={kpis.awaiting} label="Awaiting verification" icon="refresh" tone="violet" onClick={() => { setStatus(["awaiting_verification"]); setOverdueOnly(false); }} meta="Fix deployed, waiting for rescan" />
@@ -101,9 +109,10 @@ export function CasesPage() {
             <FilterChip label="Status" selected={status} onChange={setStatus} options={(Object.keys(CASE_STATUS_LABEL) as CaseStatus[]).map((s) => ({ value: s, label: CASE_STATUS_LABEL[s], count: count((c) => c.status === s) }))} />
             <FilterChip label="Priority" selected={prio} onChange={setPrio} options={["Critical", "High", "Medium", "Low"].map((p) => ({ value: p, label: p, count: count((c) => c.priority === p) }))} />
             <FilterChip label="Owner org unit" selected={ou} onChange={setOu} options={ous.filter((o) => cases.some((c) => c.ou === o.id)).map((o) => ({ value: o.id, label: o.name, count: count((c) => c.ou === o.id) }))} />
+            <FilterChip label="Source" selected={origin} onChange={setOrigin} options={(Object.keys(CASE_ORIGIN_LABEL) as CaseOrigin[]).map((o) => ({ value: o, label: CASE_ORIGIN_LABEL[o], count: count((c) => caseOrigin(c) === o) }))} />
             <FilterChip label="Line of business" selected={lob} onChange={setLob} options={lobs.map((l) => ({ value: l.name, label: l.name, count: count((c) => lobOf(c) === l.name) }))} />
             <button className={`fchip ${overdueOnly ? "active" : ""}`} onClick={() => setOverdueOnly(!overdueOnly)}><Icon name="clock" size={14} /> Overdue only</button>
-            {(status.length > 0 || prio.length > 0 || ou.length > 0 || lob.length > 0 || overdueOnly || q) && <button className="btn ghost sm" onClick={() => { setStatus([]); setPrio([]); setOu([]); setLob([]); setOverdueOnly(false); setQ(""); }}>Clear all</button>}
+            {(status.length > 0 || prio.length > 0 || ou.length > 0 || lob.length > 0 || origin.length > 0 || overdueOnly || q) && <button className="btn ghost sm" onClick={() => { setStatus([]); setPrio([]); setOu([]); setLob([]); setOrigin([]); setOverdueOnly(false); setQ(""); }}>Clear all</button>}
             <div className="spacer" />
             {sel.length > 0 && (
               <div className="row">
@@ -116,6 +125,7 @@ export function CasesPage() {
         }
         empty={<div className="empty"><div className="ico"><Icon name="checkCircle" size={22} /></div><div className="strong" style={{ color: "var(--ink)" }}>No cases match</div><div>Remove a filter or search for something else.</div></div>}
       />
+      <NewCaseModal open={newOpen} onClose={() => setNewOpen(false)} onCreated={(c) => nav(`/remediation/cases/${c.id}`)} />
       <Modal open={reassign} onClose={() => setReassign(false)} title={`Reassign ${sel.length} case${sel.length === 1 ? "" : "s"}`} size="small"
         footer={<><div className="spacer" /><button className="btn" onClick={() => setReassign(false)}>Cancel</button><button className="btn primary" disabled={!targetOu} onClick={() => {
           const o = ous.find((x) => x.id === targetOu)!;

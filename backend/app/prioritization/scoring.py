@@ -78,7 +78,7 @@ EVIDENCE_TIER_KEYS = (
 )
 
 EVIDENCE_TIER_LABELS = {
-    "active_exploitation": "Active exploitation observed (GreyNoise)",
+    "active_exploitation": "Active exploitation observed (GreyNoise, or stated in a vendor advisory)",
     "cs_actively_used": "Actively used in the wild (CrowdStrike)",
     "cisa_kev": "In CISA KEV catalog",
     "telecom_campaign": "Used in intrusions against telecom operators",

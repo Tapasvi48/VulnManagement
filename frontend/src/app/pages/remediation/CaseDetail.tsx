@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import {
-  casesSlice, ousSlice, ticketsSlice, usersSlice, useAssetMap, useScoredVulns, CLOSURE_LABEL, STATUS_LABEL, fmtDate, personName,
+  casesSlice, ousSlice, ticketsSlice, usersSlice, useAssetMap, useScoredVulns, CASE_ORIGIN_LABEL, CLOSURE_LABEL, STATUS_LABEL, fmtDate, personName,
   type ClosureReason, type ScoredVuln, type Asset, type CaseStatus,
 } from "../../data/core";
 import { caseEventsSlice, caseStepsDoneSlice, exceptionsSlice, exceptionStatus, setCaseStatus, updateCase, addCaseEvent, caseRiskReduction, partnerProgressSlice, useTicketFix, vendorUpdatesSlice, latestVendor, latestVendorForVuln, EXC_STATUS_LABEL, EXC_TONE } from "../../data/remediation";
@@ -18,6 +18,7 @@ import { AssetDrawer } from "../../components/AssetDrawer";
 import { CaseStatusBadge, Due, Priority, FixProgress, RiskScore, ScoreBar, Section, TicketStatusBadge, Timeline } from "./shared";
 import { VendorBadge, VendorUpdatesPanel } from "./vendor";
 import { useCaseLob } from "./CasesPage";
+import { caseOrigin, unseenWatch } from "../../data/cases";
 
 const STEPS: { status: CaseStatus; label: string }[] = [
   { status: "open", label: "Open" }, { status: "awaiting_verification", label: "Awaiting verification" }, { status: "resolved", label: "Resolved" },
@@ -95,7 +96,7 @@ export function CaseDetail() {
   const timeline = [
     ...(events[c.id] ?? []),
     ...(ticket ? ticket.events.map((e) => ({ ...e, id: `t-${e.id}`, text: `${e.text} (${ticket.id})`, icon: "ticket" })) : []),
-    { id: "created", at: c.createdAt, actor: "system", text: `opened the case for ${c.vulnIds.length} vulnerabilities on ${c.assetIds.length} assets`, icon: "plus" },
+    { id: "created", at: c.createdAt, actor: "system", text: c.vulnIds.length || !c.watchCves?.length ? `opened the case for ${c.vulnIds.length} vulnerabilities on ${c.assetIds.length} assets` : `opened the case watching ${c.watchCves.length} CVEs`, icon: "plus" },
   ].sort((a, b) => b.at.localeCompare(a.at));
 
   const toggleStep = (i: number) => {
@@ -165,7 +166,9 @@ export function CaseDetail() {
               <span className="row" style={{ gap: 6 }}><Icon name="package" size={14} /> {c.product}</span>
               <span className="row" style={{ gap: 6 }}><Icon name="layers" size={14} /> {lobOf(c)}</span>
               <span className="row" style={{ gap: 6 }}><Icon name="calendar" size={14} /> Opened {fmtDate(c.createdAt)}</span>
+              <Tag tone={caseOrigin(c) === "suggested" ? undefined : "info"}>{CASE_ORIGIN_LABEL[caseOrigin(c)]}</Tag>
             </div>
+            {(() => { const unseen = unseenWatch(c, new Map(scored.map((v) => [v.id, v]))); return unseen.length > 0 ? <div className="small row wrap" style={{ gap: 6, color: "var(--info)" }}><Icon name="eye" size={14} /> Watching {unseen.length} CVE{unseen.length === 1 ? "" : "s"} not yet seen: <span className="mono xs">{unseen.slice(0, 8).join(", ")}{unseen.length > 8 ? ` +${unseen.length - 8}` : ""}</span></div> : null; })()}
           </div>
           <div className="row" style={{ gap: 8 }}>
             {c.status === "open" && <button className="btn" onClick={() => { setCaseStatus(c.id, "awaiting_verification"); toast(`${c.id} is awaiting verification`); }}><Icon name="refresh" size={15} /> Mark fix deployed</button>}

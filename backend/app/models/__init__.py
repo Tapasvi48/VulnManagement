@@ -79,3 +79,11 @@ __all__ = [
 
 from app.models.ticket import Ticket, TicketEvent, TicketVulnerability  # noqa: E402,F401
 from app.models.user import User  # noqa: E402,F401
+from app.models.advisory import Advisory, AdvisoryVulnerability  # noqa: E402,F401
+from app.models.remediation_case import (  # noqa: E402,F401
+    RemediationCase,
+    RemediationCaseAdvisory,
+    RemediationCaseEvent,
+    RemediationCaseTicket,
+    RemediationCaseVulnerability,
+)

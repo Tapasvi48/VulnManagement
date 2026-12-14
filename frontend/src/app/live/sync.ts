@@ -6,7 +6,7 @@
  */
 import { createSlice, setLiveMode, isLiveMode } from "../data/store";
 import {
-  DEFAULT_RISK, assetsSlice, findingsSlice, lobsSlice, riskSlice, sessionSlice, ticketsSlice, usersSlice, vulnsSlice, workflowsSlice,
+  DEFAULT_RISK, assetsSlice, casesSlice, findingsSlice, lobsSlice, riskSlice, sessionSlice, ticketsSlice, usersSlice, vulnsSlice, workflowsSlice,
   type Finding, type Role, type Ticket, type TicketWorkflow, type Vulnerability,
 } from "../data/core";
 import { exceptionsSlice } from "../data/remediation";
@@ -48,7 +48,7 @@ export function initMode(): boolean {
 /* ------------------------------------------------------------------ load state */
 export type Resource =
   | "lobs" | "vulns" | "details" | "assets" | "findings" | "tickets" | "exceptions" | "controls" | "policy" | "scoring" | "telecom"
-  | "sop" | "jira" | "dashboard" | "scans" | "users" | "counts";
+  | "sop" | "jira" | "dashboard" | "scans" | "users" | "counts" | "cases";
 export interface LoadState { state: "idle" | "loading" | "ready" | "error"; error?: string; at?: string; total?: number; note?: string }
 export const liveStatusSlice = createSlice<Partial<Record<Resource, LoadState>>>("live.status", () => ({}), { persist: false });
 
@@ -261,6 +261,12 @@ export async function loadDetails(ids?: string[]) {
   }, (x) => x);
 }
 
+/** Remediation cases (GET /api/cases); an older backend without the route shows none. */
+export const loadCasesTracked = () => track("cases", async () => {
+  const { loadCases } = await import("./cases");
+  try { return await loadCases(); } catch (e) { if (e instanceof api.LiveError && e.status === 404) return 0; throw e; }
+}, (x) => x);
+
 async function pool<T>(items: T[], n: number, fn: (x: T) => Promise<void>) {
   let i = 0;
   await Promise.all(Array.from({ length: Math.min(n, items.length) }, async () => { while (i < items.length) await fn(items[i++]); }));
@@ -274,7 +280,7 @@ export function loadAll(): Promise<void> {
   loading = (async () => {
     await Promise.all([loadLobs(), loadScoring()]);
     await Promise.all([loadVulns(), loadAssets(), loadCounts(), loadPolicy(), loadControls(), loadTelecom(), loadSop(), loadJira(), loadDashboard(), loadScans(), loadUsers(), loadRawFindings()]);
-    await Promise.all([loadTickets(), loadExceptions()]);
+    await Promise.all([loadTickets(), loadExceptions(), loadCasesTracked()]);
     await loadDetails();
     await loadTicketDetails();
     await loadExceptions(); // re-map scopes now that group keys and hosts are known
@@ -296,7 +302,7 @@ export async function refreshVulns(ids: string[]) {
 
 /** Forget everything loaded (sign-out). */
 export function clearLive() {
-  for (const k of [vulnsSlice, assetsSlice, findingsSlice, ticketsSlice, lobsSlice, usersSlice, exceptionsSlice]) (k as { reset(): void }).reset();
+  for (const k of [vulnsSlice, assetsSlice, findingsSlice, ticketsSlice, lobsSlice, usersSlice, exceptionsSlice, casesSlice]) (k as { reset(): void }).reset();
   liveDataSlice.reset();
   liveStatusSlice.reset();
   sessionSlice.reset();

@@ -3,6 +3,7 @@ import type { Area } from "../../shell/area";
 import { VulnsPage } from "./VulnsPage";
 import { VulnDetailPage } from "./VulnDetail";
 import { ImportsPage } from "../../live/ImportsPage";
+import { AdvisoriesPage } from "./AdvisoriesPage";
 import "./vulns.css";
 
 export const area: Area = {
@@ -11,6 +12,7 @@ export const area: Area = {
     <>
       <Route path="/vulnerabilities" element={<VulnsPage />} />
       <Route path="/vulnerabilities/imports" element={<ImportsPage />} />
+      <Route path="/vulnerabilities/advisories" element={<AdvisoriesPage />} />
       <Route path="/vulnerabilities/:vulnId" element={<VulnDetailPage />} />
     </>
   ),

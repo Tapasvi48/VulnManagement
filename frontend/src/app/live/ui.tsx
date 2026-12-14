@@ -34,7 +34,7 @@ export function LiveToaster() {
 const LABEL: Record<Resource, string> = {
   lobs: "lines of business", vulns: "vulnerabilities", details: "affected hosts and findings", assets: "assets", findings: "raw findings", tickets: "tickets",
   exceptions: "exceptions", controls: "compensating controls", policy: "SLA policy", scoring: "scoring configuration", telecom: "node types",
-  sop: "SOP rules", jira: "Jira settings", dashboard: "dashboard numbers", scans: "scan imports", users: "users", counts: "queue counts",
+  sop: "SOP rules", jira: "Jira settings", dashboard: "dashboard numbers", scans: "scan imports", users: "users", counts: "queue counts", cases: "remediation cases",
 };
 
 /**

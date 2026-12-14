@@ -88,15 +88,34 @@ INTEL_TICK_SECONDS = 600
 
 def _intel_refresh(db) -> None:
     """Scheduled threat-intel refresh (CISA KEV, EPSS, NVD CVSS) and a rescore of the open
-    vulnerabilities whose intel moved - see app/prioritization/intel_refresh.py. Its own loop:
+    vulnerabilities whose intel moved - see app/prioritization/intel_refresh.py - then the
+    new-CVE stragglers and the vendor advisory sync (app/advisories/sync.py). Its own loop:
     a run can take several minutes (NVD's rate limit) and must not hold up the hourly or the
     integrations steps. Does nothing while PUBLIC_INTEL_OFFLINE is set."""
     from app import net_guard
-    from app.prioritization.intel_refresh import refresh_if_due
+    from app.advisories.sync import sync_if_due as advisories_sync_if_due
+    from app.prioritization.intel_refresh import pick_up_stragglers, refresh_if_due
 
     if net_guard.offline():
         return
-    refresh_if_due(db, session_factory=SessionLocal)
+
+    def stragglers(db) -> None:
+        # Open CVEs an earlier pass missed (it failed, ran out of NVD budget or was skipped).
+        pick_up_stragglers(db, session_factory=SessionLocal)
+
+    def advisories(db) -> None:
+        # Vendor advisory sources (CSAF, OSV, GHSA, MSRC, RSS), each on its own interval.
+        advisories_sync_if_due(db, session_factory=SessionLocal)
+
+    for step in (lambda db: refresh_if_due(db, session_factory=SessionLocal), stragglers, advisories):
+        try:
+            step(db)
+        except Exception:  # noqa: BLE001 - one failing step must not stop the others
+            logger.exception("Intel step %s failed", getattr(step, "__name__", step))
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001 - a dead session: the loop opens a new one next tick
+                pass
 
 
 def _when_email_channel(work):

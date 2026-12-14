@@ -19,6 +19,7 @@ import {
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
+import { NewCaseModal } from "../../components/NewCaseModal";
 import { Sankey, type SankeyData } from "./Sankey";
 import { BrandIcon, hasBrand } from "../../ui/brands";
 import { AssignPopover, Person, RiskMeter, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
@@ -96,6 +97,7 @@ export function VulnsPage() {
   const [statusOpen, setStatusOpen] = useState(false);
   const [ticket, setTicket] = useState<{ vulnIds?: string[]; assetIds?: string[]; caseId?: string; title?: string } | null>(null);
   const [excOpen, setExcOpen] = useState(false);
+  const [caseOpen, setCaseOpen] = useState(false);
 
   /* ---------- query params: tab, kev=1, severity, search, lob, status ---------- */
   const [appliedSearch, setAppliedSearch] = useState(loc.search);
@@ -352,6 +354,7 @@ export function VulnsPage() {
   return (
     <div className="page vx-page">
       <PageHeader title="Vulnerabilities" actions={<>
+        <button className="btn" onClick={() => nav("/vulnerabilities/advisories")}><Icon name="file" size={15} />Advisories</button>
         {live && <button className="btn" onClick={() => nav("/vulnerabilities/imports")}><Icon name="upload" size={15} />Scan imports</button>}
         {live && tab !== "trends" && <button className="btn" onClick={() => void exportLive()} title="Download the unified vulnerabilities of this tab from the backend (CSV)"><Icon name="download" size={15} />Export CSV</button>}
         {tab !== "trends" && <button className="btn" onClick={copyCsv}><Icon name="copy" size={15} />Copy as CSV</button>}
@@ -466,6 +469,7 @@ export function VulnsPage() {
             <button className="btn sm" onClick={() => setStatusOpen(true)}><Icon name="refresh" size={14} />Change status</button>
             <button className="btn sm" onClick={() => setTicket({ vulnIds: selection.vulnIds, assetIds: selection.assetIds })}><Icon name="ticket" size={14} />Create ticket</button>
             <button className="btn sm" onClick={() => setExcOpen(true)}><Icon name="shieldCheck" size={14} />Request exception</button>
+            <button className="btn sm" onClick={() => setCaseOpen(true)}><Icon name="folderOpen" size={14} />New case</button>
             <button className="btn sm" onClick={copyCsv}><Icon name="copy" size={14} />Copy as CSV</button>
             <button className="icon-btn sm" style={{ color: "inherit" }} onClick={() => setSelected([])} aria-label="Clear selection"><Icon name="x" size={14} /></button>
           </div>
@@ -491,6 +495,7 @@ export function VulnsPage() {
 
       <VulnDrawer vulnId={drawer} onClose={() => setDrawer(null)} />
       <StatusModal open={statusOpen} onClose={() => setStatusOpen(false)} ids={selection.vulnIds} onDone={() => setSelected([])} />
+      <NewCaseModal open={caseOpen} onClose={() => setCaseOpen(false)} vulnIds={selection.vulnIds} onCreated={(c) => { setSelected([]); nav(`/remediation/cases/${c.id}`); }} />
       <CreateExceptionModal open={excOpen} onClose={() => setExcOpen(false)} vulnIds={selection.vulnIds} onCreated={() => { toast("Exception requested", "shieldCheck"); setSelected([]); }} />
       <CreateTicketModal open={!!ticket} onClose={() => setTicket(null)} caseId={ticket?.caseId} vulnIds={ticket?.vulnIds} assetIds={ticket?.assetIds}
         defaultTitle={ticket?.title ?? (ticket?.vulnIds && ticket.vulnIds.length === 1 ? `Remediate ${vulnById.get(ticket.vulnIds[0])?.cve}` : ticket?.vulnIds ? `Remediate ${ticket.vulnIds.length} vulnerabilities` : undefined)}

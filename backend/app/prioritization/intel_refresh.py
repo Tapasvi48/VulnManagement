@@ -512,22 +512,54 @@ NEW_CVES_FEED = "new_cves"
 _new_cve_lock = threading.Lock()
 
 
+_WITHOUT_INTEL_SQL = (
+    "FROM (SELECT DISTINCT upper(btrim(c)) AS cve_id FROM vulnerability_group g, "
+    "unnest(g.cve_list) AS c WHERE g.solution_status IS DISTINCT FROM :resolved "
+    "AND c IS NOT NULL AND btrim(c) <> '') t "
+    "LEFT JOIN cve_enrichment e ON e.cve_id = t.cve_id "
+    "LEFT JOIN epss_cache p ON p.cve_id = t.cve_id "
+    "LEFT JOIN intel_miss m ON m.feed = 'epss' AND m.cve_id = t.cve_id "
+    "AND m.checked_at > now() - interval '12 hours' "
+    "WHERE t.cve_id LIKE 'CVE-%' AND (e.cve_id IS NULL OR (p.cve_id IS NULL AND m.cve_id IS NULL)) ")
+
+
 def cves_without_intel(db: Session, limit: int = 20000) -> list[str]:
     """CVEs on open vulnerabilities that have no NVD record, or no EPSS score and no recent
     "EPSS has nothing" note. One set-based query, so it is cheap to run on every tick."""
     from sqlalchemy import text
 
-    rows = db.execute(text(
-        "SELECT t.cve_id FROM (SELECT DISTINCT upper(btrim(c)) AS cve_id FROM vulnerability_group g, "
-        "unnest(g.cve_list) AS c WHERE g.solution_status IS DISTINCT FROM :resolved "
-        "AND c IS NOT NULL AND btrim(c) <> '') t "
-        "LEFT JOIN cve_enrichment e ON e.cve_id = t.cve_id "
-        "LEFT JOIN epss_cache p ON p.cve_id = t.cve_id "
-        "LEFT JOIN intel_miss m ON m.feed = 'epss' AND m.cve_id = t.cve_id "
-        "AND m.checked_at > now() - interval '12 hours' "
-        "WHERE t.cve_id LIKE 'CVE-%' AND (e.cve_id IS NULL OR (p.cve_id IS NULL AND m.cve_id IS NULL)) "
-        "ORDER BY t.cve_id DESC LIMIT :limit"), {"resolved": RESOLVED, "limit": limit}).all()
+    rows = db.execute(text("SELECT t.cve_id " + _WITHOUT_INTEL_SQL + "ORDER BY t.cve_id DESC LIMIT :limit"),
+                      {"resolved": RESOLVED, "limit": limit}).all()
     return [r[0] for r in rows]
+
+
+def count_cves_without_intel(db: Session) -> int:
+    from sqlalchemy import text
+
+    return int(db.execute(text("SELECT count(*) " + _WITHOUT_INTEL_SQL), {"resolved": RESOLVED}).scalar() or 0)
+
+
+def new_cve_status(db: Session) -> dict:
+    """GET /api/intel/new-cves/status: open CVEs still without intel, and the last pass."""
+    from app.models.threat_intel import IntelFeedStatus
+
+    row = db.get(IntelFeedStatus, NEW_CVES_FEED)
+    failed = bool(row and row.last_error and row.last_attempt_at
+                  and (row.last_success_at is None or row.last_attempt_at > row.last_success_at))
+    return {
+        "pending_cves": count_cves_without_intel(db),
+        "running": _new_cve_lock.locked(),
+        "refresh_running": _run_lock.locked(),
+        "offline": net_guard.offline(),
+        "last_run_at": row.last_attempt_at.isoformat() if row and row.last_attempt_at else None,
+        "last_success_at": row.last_success_at.isoformat() if row and row.last_success_at else None,
+        "last_result": None if row is None else ("failed" if failed else ("partial" if row.last_error else "ok")),
+        "last_error": row.last_error if failed else None,
+        "last_warning": row.last_error if row and not failed else None,
+        "last_cves": row.item_count if row else 0,
+        "last_cves_changed": row.cves_changed if row else 0,
+        "last_details": (row.details or {}) if row else {},
+    }
 
 
 def enrich_new_cves(
@@ -606,6 +638,14 @@ def enrich_new_cves_if_any(db: Session, session_factory: Callable[[], Session] |
         return None
     with _new_cve_lock:
         return enrich_new_cves(db, session_factory=session_factory)
+
+
+def pick_up_stragglers(db: Session, session_factory: Callable[[], Session] | None = None) -> dict | None:
+    """Intel-loop step: open CVEs a pass missed - the pass after an import failed (NVD / EPSS
+    down), ran out of its NVD budget, or never started because another pass held the lock -
+    get their intel here, after the scheduled refresh had its turn. Same guards as the
+    integrations step, so the two never run at once."""
+    return enrich_new_cves_if_any(db, session_factory=session_factory)
 
 
 def start_new_cve_enrichment(session_factory: Callable[[], Session]) -> bool:

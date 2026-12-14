@@ -149,7 +149,19 @@ export interface RemediationCase {
   createdAt: string;
   dueDate: string;
   steps: string[];
+  /** How the case came to be: suggested (grouped from the estate, the demo seed), manual, or from a vendor advisory. */
+  origin?: CaseOrigin;
+  /** CVE ids the case watches: a later scan that finds one on the case's product / LOB links it. */
+  watchCves?: string[];
+  lob?: string;
+  vendor?: string;
+  description?: string;
+  advisoryIds?: string[];
+  /** Backend id (live mode); `id` is the backend's CASE-0001 ref. */
+  liveId?: string;
 }
+export type CaseOrigin = "suggested" | "manual" | "advisory";
+export const CASE_ORIGIN_LABEL: Record<CaseOrigin, string> = { suggested: "Suggested", manual: "Manual", advisory: "Advisory" };
 
 export type TicketStatus = "To Do" | "In Progress" | "Waiting on vendor" | "In Review" | "Done";
 export interface TicketComment { id: string; author: string; at: string; body: string }
@@ -374,6 +386,11 @@ const OU_SEED: Omit<OrgUnit, "assetCount">[] = [
   { id: "ou-bu-network", name: "Network", type: "Business unit", ownerEmail: "priya.nair@telecomsec.io", additionalOwners: [], workflowId: "wf-uvm" },
   { id: "ou-bu-corporate", name: "Corporate", type: "Business unit", ownerEmail: "maria.lopez@telecomsec.io", additionalOwners: [], workflowId: "wf-snow" },
 ];
+/** The owner org unit of a LOB (demo LOBs; live LOBs have none). */
+export function ouForLob(name: string | undefined): string {
+  const lob = LOBS_SEED.find((l) => l.name === name);
+  return (lob && LOB_OU[lob.id]) ?? "";
+}
 const LOB_OU: Record<string, string> = { "lob-core": "ou-packet-core", "lob-ran": "ou-ran-eng", "lob-it": "ou-workplace", "lob-cloud": "ou-platform", "lob-bss": "ou-bss-apps", "lob-cm": "ou-trading" };
 
 /* ============================== generation ============================== */

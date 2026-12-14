@@ -81,6 +81,7 @@ def _add_scope_criteria(state) -> None:
     from app.models.host_scan import HostScan, VulnHostState
     from app.models.inventory_import import InventoryImport, InventoryRecord
     from app.models.line_of_business import LineOfBusiness
+    from app.models.remediation_case import RemediationCase
     from app.models.scan_import import ScanImport
     from app.models.ticket import Ticket
     from app.models.vulnerability_group import VulnerabilityGroup
@@ -98,6 +99,8 @@ def _add_scope_criteria(state) -> None:
         with_loader_criteria(VulnerabilityGroup, VulnerabilityGroup.lob.in_(names), include_aliases=True),
         with_loader_criteria(HostAsset, HostAsset.lob.in_(names), include_aliases=True),
         with_loader_criteria(Ticket, Ticket.lob.in_(names), include_aliases=True),
+        # A case without a LOB spans the estate: only an unscoped user sees it.
+        with_loader_criteria(RemediationCase, RemediationCase.lob.in_(names), include_aliases=True),
         with_loader_criteria(VulnHostState, VulnHostState.lob.in_(names), include_aliases=True),
         with_loader_criteria(LineOfBusiness, LineOfBusiness.name.in_(names), include_aliases=True),
         with_loader_criteria(ScanImport, ScanImport.lob_id.in_(lob_ids), include_aliases=True),

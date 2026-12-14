@@ -27,6 +27,8 @@ What it creates
     network. Run the API with PUBLIC_INTEL_OFFLINE=1 to keep it that way.
   * An SOP rule, compensating controls, exceptions (one per-vulnerability, one CVE-wide),
     contacts and tickets (one assigned to the Ericsson OEM portal).
+  * A few vendor advisories (Cisco, Red Hat, GitHub, OSV, MSRC, Fortinet) linked to the estate,
+    and one manual remediation case watching a PHP CVE no scan has found yet.
 
 Nothing here calls Jira, ServiceNow, CrowdStrike or Teams.
 """
@@ -465,6 +467,71 @@ def ensure_tickets(db) -> None:
         log(f"Ticket {ticket.ref}: {title} ({len(groups)} vulnerabilities, {assignee})")
 
 
+def ensure_advisories(db) -> None:
+    """A few vendor advisories as the advisory sync would store them (no network), linked to
+    the estate, and one manual case watching a PHP CVE no scan has found yet."""
+    from app.advisories import store
+    from app.models.advisory import Advisory
+    from app.models.remediation_case import RemediationCase
+    from app.remediation import cases
+
+    now = datetime.now(timezone.utc)
+    if db.query(Advisory).filter(Advisory.feed == "seed_demo").count() == 0:
+        R = store.AdvisoryRecord
+        records = [
+            R(source="csaf", source_id="cisco-sa-iosxe-webui-privesc-j22SaA4z", feed="seed_demo", vendor="Cisco",
+              title="Cisco IOS XE Software Web UI Privilege Escalation Vulnerability", raw={"seed": 1},
+              summary="Cisco is aware of active exploitation of a previously unknown vulnerability in the web UI feature.",
+              severity_text="Critical", cvss=10.0, published=now - timedelta(days=40), updated=now - timedelta(days=12),
+              url="https://sec.cloudapps.cisco.com/security/center/content/CiscoSecurityAdvisory/cisco-sa-iosxe-webui-privesc-j22SaA4z",
+              cves=["CVE-2023-20198", "CVE-2023-20273"],
+              products=[{"vendor": "Cisco", "product": "IOS XE Software", "affected": ["17.9.3"], "fixed": ["17.9.4a"]}],
+              fix="Upgrade to 17.9.4a, 17.6.6a, 17.3.8a or later.", workaround="Disable the HTTP Server feature (no ip http server).",
+              exploited=True),
+            R(source="csaf", source_id="RHSA-2024:4312", feed="seed_demo", vendor="Red Hat",
+              title="Important: openssh security update", raw={"seed": 2}, severity_text="Important", cvss=8.1,
+              published=now - timedelta(days=30), updated=now - timedelta(days=30),
+              url="https://access.redhat.com/errata/RHSA-2024:4312", cves=["CVE-2024-6387"],
+              products=[{"vendor": "Red Hat", "product": "Red Hat Enterprise Linux 9", "affected": ["<8.7p1-38.el9_4.1"],
+                         "fixed": ["openssh-8.7p1-38.el9_4.1"]}],
+              fix="Update openssh to 8.7p1-38.el9_4.1."),
+            R(source="ghsa", source_id="GHSA-jfh8-c2jp-5v3q", feed="seed_demo", vendor="Maven",
+              title="Remote code injection in Log4j", raw={"seed": 3}, severity_text="Critical", cvss=10.0,
+              published=now - timedelta(days=60), updated=now - timedelta(days=20),
+              url="https://github.com/advisories/GHSA-jfh8-c2jp-5v3q", cves=["CVE-2021-44228"],
+              products=[{"vendor": "Maven", "product": "org.apache.logging.log4j:log4j-core",
+                         "affected": [">=2.0-beta9 <2.15.0"], "fixed": ["2.15.0"]}],
+              fix="org.apache.logging.log4j:log4j-core 2.15.0", exploited=True),
+            R(source="osv", source_id="DEMO-PHP-2026-0001", feed="seed_demo", vendor="Packagist",
+              title="PHP CGI argument injection (demo record)", raw={"seed": 4}, severity_text="Critical", cvss=9.8,
+              published=now - timedelta(days=5), updated=now - timedelta(days=2),
+              url=None, cves=["CVE-2026-41207"],
+              products=[{"vendor": "Packagist", "product": "php/php-src", "affected": [">=8.3.0 <8.3.15"], "fixed": ["8.3.15"],
+                         "estate_key": "php:php"}],
+              extra_keys=["php:php"], fix="php/php-src 8.3.15"),
+            R(source="msrc", source_id="CVE-2017-0144", feed="seed_demo", vendor="Microsoft",
+              title="Windows SMB Remote Code Execution Vulnerability", raw={"seed": 5}, severity_text="Critical",
+              cvss=8.1, published=now - timedelta(days=90), updated=now - timedelta(days=90),
+              url="https://msrc.microsoft.com/update-guide/vulnerability/CVE-2017-0144", cves=["CVE-2017-0144"],
+              products=[{"vendor": "Microsoft", "product": "Windows Server 2016", "affected": [], "fixed": []}],
+              fix="Install KB4013429", exploited=True),
+            R(source="rss", source_id="FG-IR-24-015", feed="seed_demo", vendor="Fortinet",
+              title="FortiOS out-of-bound write in sslvpnd", raw={"seed": 6}, severity_text="Critical", cvss=9.6,
+              published=now - timedelta(days=9), updated=now - timedelta(days=9),
+              url="https://www.fortiguard.com/psirt/FG-IR-24-015", cves=["CVE-2024-21762"],
+              summary="This is potentially being exploited in the wild.", exploited=True),
+        ]
+        res = store.upsert(db, records)
+        links = store.link(db, res.changed)
+        db.commit()
+        log(f"Advisories: {len(res.created)} seeded, linked by CVE {links['cve']}, by product {links['product']}")
+    if db.query(RemediationCase).filter(RemediationCase.description.ilike("%seed_demo%")).count() == 0:
+        case = cases.create(db, title="PHP 8.3 CGI argument injection - watch the estate", description="Raised by seed_demo.py",
+                            cve_ids=["CVE-2026-41207"], vendor="The PHP Group", product="PHP", lob="Billing & BSS",
+                            priority="high", owner="BSS Platform", due_date=date.today() + timedelta(days=21))
+        log(f"Case {case.ref}: {case.title} (watching {len(case.watch_cves)} CVE)")
+
+
 def summary(db) -> None:
     from app.vulnerability_groups import listing
     from app.settings_store import get_scoring_config
@@ -496,6 +563,7 @@ def seed(db, factory=SessionLocal, upload_dir: Path | None = None, only: tuple[s
     ensure_context(db)
     rescore_all(db)
     ensure_tickets(db)
+    ensure_advisories(db)
     return summary(db)
 
 

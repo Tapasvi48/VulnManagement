@@ -272,3 +272,98 @@ export const intel = {
   /** Hours between scheduled refreshes (0 = off); stored with the exploit-intel feed settings. */
   setInterval: (hours: number) => call<{ intel_refresh_interval_hours: number }>("PUT", "/api/exploit-intel/settings", { body: { intel_refresh_interval_hours: hours } }),
 };
+
+/* ------------------------------------------------------------------ new CVEs without intel */
+export interface NewCveStatus {
+  pending_cves: number;
+  running: boolean;
+  refresh_running: boolean;
+  offline: boolean;
+  last_run_at: string | null;
+  last_success_at: string | null;
+  last_result: "ok" | "partial" | "failed" | null;
+  last_error: string | null;
+  last_warning: string | null;
+  last_cves: number;
+  last_cves_changed: number;
+}
+export const newCves = {
+  status: () => get<NewCveStatus>("/api/intel/new-cves/status"),
+  /** Admin only. 409 when public intel is offline. */
+  run: () => call<{ pending_cves: number; started: boolean }>("POST", "/api/intel/new-cves"),
+};
+
+/* ------------------------------------------------------------------ vendor advisories */
+export interface ApiAdvisory {
+  id: string; source: "csaf" | "osv" | "ghsa" | "msrc" | "rss" | string; source_label?: string; source_id: string;
+  vendor: string | null; title: string; severity: string | null; severity_text: string | null; cvss: number | null;
+  published: string | null; updated: string | null; url: string | null; cves: string[]; exploited: boolean;
+  products: string[]; fixed_versions: string[]; has_fix: boolean; has_workaround: boolean; matched: boolean;
+  matched_vulnerabilities: number; matched_open_vulnerabilities: number; matched_assets: number; matched_lobs: string[];
+}
+export interface ApiAdvisoryDetail extends ApiAdvisory {
+  summary: string | null; fix: string | null; workaround: string | null;
+  product_details: { vendor?: string; product?: string; affected?: string[]; fixed?: string[] }[];
+  vulnerability_items: { id: string; vulnerability_name: string; lob: string | null; node_type: string; software_product: string | null;
+    software_version: string | null; risk_score: number | null; priority_bucket: string | null; solution_status: string; open_hosts: number;
+    match_kind: "cve" | "product"; cves: string[] }[];
+  cases: { id: string; ref: string; title: string; status: string }[];
+}
+export interface AdvisoryList { total: number; counts: Record<string, number>; vendors: string[]; sources: string[]; items: ApiAdvisory[]; next_cursor: string | null }
+export interface AdvisorySourceStatus {
+  source: string; feed: string; label: string; enabled: boolean; interval_hours: number; last_attempt_at: string | null;
+  last_success_at: string | null; last_error: string | null; ok: boolean; item_count: number; next_run_at: string | null;
+}
+export const advisories = {
+  list: (q: { vendor?: string; product?: string; cve?: string; severity?: string; source?: string; matched?: "yes" | "no"; exploited?: "yes"; since?: string; search?: string; after?: string; limit?: number } = {}) =>
+    get<AdvisoryList>("/api/advisories", { limit: 200, ...q }),
+  detail: (id: string) => get<ApiAdvisoryDetail>(`/api/advisories/${id}`),
+  sources: () => get<{ offline: boolean; sources: AdvisorySourceStatus[] }>("/api/advisories/sources"),
+  /** Admin only. Runs every enabled source (or the given ones) in the background. */
+  sync: (sources?: string[]) => call<unknown>("POST", "/api/advisories/sync", { body: sources ? { sources } : {} }),
+};
+
+/* ------------------------------------------------------------------ remediation cases */
+export type ApiCaseStatus = "open" | "in_progress" | "awaiting_verification" | "resolved" | "closed";
+export interface ApiCase {
+  id: string; ref: string; title: string; description: string | null; status: ApiCaseStatus; status_label: string;
+  closure_reason: string | null; priority: "critical" | "high" | "medium" | "low" | null; lob: string | null; owner: string | null;
+  vendor: string | null; product: string | null; due_date: string | null; overdue: boolean; origin: "manual" | "advisory";
+  watch_cves: string[]; watch_unseen: string[]; vulnerabilities: number; vulnerabilities_open: number; hosts_open: number;
+  max_risk: number | null; tickets: number; created_by: string | null; created_at: string | null; updated_at: string | null;
+}
+export interface ApiCaseDetail extends ApiCase {
+  vulnerability_items: { id: string; vulnerability_name: string; lob: string | null; cves: string[]; risk_score: number | null;
+    priority_bucket: string | null; solution_status: string; open_hosts: number; added_by: string }[];
+  ticket_items: { id: string; ref: string; title: string; status: string }[];
+  advisory_items: { id: string; source: string; source_id: string; title: string; severity: string | null }[];
+  events: { kind: string; detail: string; actor: string | null; at: string | null }[];
+}
+export interface CaseCreateInput {
+  title?: string; description?: string | null; vulnerability_ids?: string[]; cve_ids?: string[]; advisory_id?: string;
+  vendor?: string | null; product?: string | null; lob?: string | null; priority?: string | null; owner?: string | null; due_date?: string | null;
+}
+export const cases = {
+  list: (q: { status?: string; lob?: string; priority?: string; search?: string; watching?: "yes"; after?: number; limit?: number } = {}) =>
+    get<{ total: number; counts: Record<string, number>; owners: string[]; items: ApiCase[]; next_cursor: number | null }>("/api/cases", { limit: 500, ...q }),
+  /** Every case (keyset pages of 500). */
+  all: async () => {
+    const out: ApiCase[] = [];
+    let after: number | undefined;
+    for (let i = 0; i < 40; i++) {
+      const page = await cases.list({ after, limit: 500 });
+      out.push(...page.items);
+      if (page.next_cursor == null) break;
+      after = page.next_cursor;
+    }
+    return out;
+  },
+  detail: (id: string) => get<ApiCaseDetail>(`/api/cases/${id}`),
+  create: (p: CaseCreateInput) => call<ApiCaseDetail>("POST", "/api/cases", { body: p }),
+  update: (id: string, p: { status?: ApiCaseStatus; closure_reason?: string | null; comment?: string; owner?: string | null; due_date?: string | null; priority?: string; title?: string; watch_cves?: string[] }) =>
+    call<ApiCaseDetail>("PATCH", `/api/cases/${id}`, { body: p }),
+  addVulnerabilities: (id: string, ids: string[]) => call<{ added: number }>("POST", `/api/cases/${id}/vulnerabilities`, { body: { ids } }),
+  removeVulnerability: (id: string, groupId: string) => call<{ removed: number }>("DELETE", `/api/cases/${id}/vulnerabilities/${groupId}`),
+  createTicket: (id: string, p: { title?: string; assignee?: string | null; due_date?: string | null; notes?: string | null } = {}) =>
+    call<ApiTicket & { case_ref: string }>("POST", `/api/cases/${id}/tickets`, { body: p }),
+};

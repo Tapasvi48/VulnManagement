@@ -14,7 +14,7 @@ import { Badge, Callout, Progress, useToast } from "../../ui/kit";
 import { isLive } from "../../live/sync";
 import { useLiveSession, LiveBadge } from "../../live/ui";
 import * as api from "../../live/api";
-import type { IntelFeedStatus, IntelRefreshJob, IntelStatus } from "../../live/api";
+import type { IntelFeedStatus, IntelRefreshJob, IntelStatus, NewCveStatus } from "../../live/api";
 import { SettingsFrame, Section } from "./common";
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -115,6 +115,113 @@ function summaryText(job: IntelRefreshJob): string {
     s.nvd_changed ? `${s.nvd_changed} new CVSS` : null,
   ].filter(Boolean);
   return `${parts.join(" · ")} — ${fmtNum(s.vulns_rescored ?? 0)} open vulnerabilit${s.vulns_rescored === 1 ? "y" : "ies"} rescored`;
+}
+
+/* ------------------------------------------------------------------ new vulnerabilities */
+export function demoNewCveStatus(now = Date.now()): NewCveStatus {
+  return {
+    pending_cves: 14, running: false, refresh_running: false, offline: false,
+    last_run_at: iso(3 * HOUR + 20 * 60_000, now), last_success_at: iso(3 * HOUR + 19 * 60_000, now), last_result: "ok",
+    last_error: null, last_warning: null, last_cves: 31, last_cves_changed: 27,
+  };
+}
+
+/**
+ * "Sync new vulnerabilities": CVEs on open vulnerabilities that have no EPSS / CVSS / KEV data yet
+ * (new scan imports, new advisories for estate products, CVEs a case watches). Ingestion enriches
+ * them right away and the intel scheduler picks up stragglers; this card shows what is pending and
+ * runs it now. Live: GET /api/intel/new-cves/status, POST /api/intel/new-cves. Demo: simulated.
+ */
+function NewCveSync({ admin, now }: { admin: boolean; now: number }) {
+  const live = isLive();
+  const toast = useToast();
+  const [st, setSt] = useState<NewCveStatus | null>(() => (live ? null : demoNewCveStatus()));
+  const [err, setErr] = useState<string | null>(null);
+  const [starting, setStarting] = useState(false);
+  const runningRef = useRef(false);
+  runningRef.current = !!st?.running;
+  const was = useRef(false);
+  const demoTimer = useRef<number | undefined>(undefined);
+
+  useEffect(() => {
+    if (!live) return () => window.clearTimeout(demoTimer.current);
+    let alive = true;
+    let timer: number | undefined;
+    const tick = async () => {
+      try { const s = await api.newCves.status(); if (alive) { setSt(s); setErr(null); } }
+      catch (e) { if (alive) setErr(msg(e)); }
+      finally { if (alive) timer = window.setTimeout(tick, runningRef.current ? 3000 : 30000); }
+    };
+    void tick();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [live]);
+
+  useEffect(() => {
+    if (!st) return;
+    if (was.current && !st.running && live) {
+      if (st.last_result === "failed") toast(`New-vulnerability sync failed: ${st.last_error ?? "unknown error"}`, "alert");
+      else toast(`New vulnerabilities synced: ${fmtNum(st.last_cves)} CVE${st.last_cves === 1 ? "" : "s"}, ${fmtNum(st.last_cves_changed)} with new intel`, "checkCircle");
+    }
+    was.current = st.running;
+  }, [st, live, toast]);
+
+  const run = async () => {
+    if (!st) return;
+    if (!live) {
+      const pending = st.pending_cves;
+      setSt({ ...st, running: true });
+      demoTimer.current = window.setTimeout(() => {
+        const at = new Date().toISOString();
+        setSt((s) => (s ? { ...s, running: false, pending_cves: 0, last_run_at: at, last_success_at: at, last_result: "ok", last_error: null, last_cves: pending, last_cves_changed: Math.max(0, pending - 3) } : s));
+        toast(`New vulnerabilities synced: ${pending} CVE${pending === 1 ? "" : "s"}, ${Math.max(0, pending - 3)} with new intel`, "checkCircle");
+      }, 2500);
+      return;
+    }
+    setStarting(true);
+    try {
+      const r = await api.newCves.run();
+      if (!r.started) toast(r.pending_cves ? "A sync is already running" : "No new CVEs are waiting for intel", "info");
+      setSt(await api.newCves.status());
+    } catch (e) { toast(msg(e), "alert"); } finally { setStarting(false); }
+  };
+
+  const tone = !st?.last_result ? "neutral" : st.last_result === "ok" ? "low" : st.last_result === "partial" ? "med" : "crit";
+  const label = !st?.last_result ? "Not run yet" : st.last_result === "ok" ? "Last run OK" : st.last_result === "partial" ? "Last run partial" : "Last run failed";
+  const busy = !!st?.running || starting;
+  return (
+    <Section title="Sync new vulnerabilities" icon="zap"
+      sub="CVEs on open vulnerabilities that have no EPSS, CVSS or KEV data yet: new scan findings, new advisories for products in the estate and CVEs a case watches. Ingestion enriches them at once; the scheduler picks up any left behind on every intel cycle.">
+      {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the status: {err}</div>}
+      {!st && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+      {st && (
+        <div className="row wrap" style={{ gap: 16, alignItems: "center" }}>
+          <div className="col" style={{ gap: 2, minWidth: 120 }}>
+            <span style={{ fontSize: 22, fontWeight: 600 }}>{fmtNum(st.pending_cves)}</span>
+            <span className="muted small">CVE{st.pending_cves === 1 ? "" : "s"} waiting for intel</span>
+          </div>
+          <div className="col grow" style={{ gap: 4, minWidth: 220 }}>
+            {busy ? (
+              <span className="row" style={{ gap: 8 }} aria-live="polite"><span className="lv-spin" /><b>Syncing new vulnerabilities…</b></span>
+            ) : (
+              <span className="row wrap" style={{ gap: 8 }}>
+                <Badge tone={tone}>{label}</Badge>
+                {st.last_run_at && <span className="small">{fmtTime(st.last_run_at)} ({relTime(st.last_run_at, now)}) — {fmtNum(st.last_cves)} CVE{st.last_cves === 1 ? "" : "s"}, {fmtNum(st.last_cves_changed)} with new intel</span>}
+              </span>
+            )}
+            {st.last_error && !busy && <span className="small" style={{ color: st.last_result === "failed" ? "var(--crit)" : undefined }}><Icon name="info" size={13} /> {st.last_error}</span>}
+            {st.last_warning && !busy && <span className="muted small"><Icon name="info" size={13} /> {st.last_warning}</span>}
+            {st.refresh_running && <span className="muted small">The full refresh is running; it covers these CVEs too.</span>}
+          </div>
+          {admin && (
+            <button className="btn" disabled={busy || st.offline || st.refresh_running} onClick={() => void run()}
+              title={st.offline ? "Public threat intel is offline on this installation" : undefined}>
+              <Icon name="refresh" size={15} /> {busy ? "Syncing…" : "Sync new vulnerabilities"}
+            </button>
+          )}
+        </div>
+      )}
+    </Section>
+  );
 }
 
 /* ------------------------------------------------------------------ page */
@@ -259,6 +366,8 @@ export function IntelFeedsPage() {
           )}
         </Section>
       )}
+
+      {(status || loadError) && <NewCveSync admin={admin} now={now} />}
 
       {status && (
         <Section title="Feeds" icon="database" sub="Each feed keeps its last good data when a pull fails; the error is shown here until the next successful pull.">

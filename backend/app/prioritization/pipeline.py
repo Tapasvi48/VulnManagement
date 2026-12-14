@@ -1196,7 +1196,10 @@ def score_dedup_key(
         set(exploit_sources)
         | ({"cisa_kev"} if is_kev else set())
         | ({"vulncheck_kev"} if signals.in_vulncheck_kev else set())
-        | ({"greynoise_active_exploitation"} if signals.active_exploitation else set())
+        | ({"greynoise_active_exploitation"}
+           if any(i.active_exploitation and not getattr(i, "vendor_exploited", False) for i in intel.values())
+           else set())
+        | ({"vendor_advisory_exploited"} if any(getattr(i, "vendor_exploited", False) for i in intel.values()) else set())
         | ({"crowdstrike_actively_used"} if signals.cs_actively_used else set())
         | (
             {"crowdstrike_exploit_available"}

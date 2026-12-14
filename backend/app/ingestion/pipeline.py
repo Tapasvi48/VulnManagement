@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from collections.abc import Callable, Iterator
 
-from sqlalchemy import String, text
+from sqlalchemy import String, func, text
 from sqlalchemy.orm import Session
 
 from app.grouping.pipeline import group_scan_findings
@@ -252,6 +252,42 @@ def run_ingestion(
         db.close()
 
 
+def _link_advisories_and_cases(db: Session, scan_import_id) -> None:
+    """After a scan: link its LOB's vulnerabilities to the vendor advisories held (by CVE) and
+    to open remediation cases that watch one of their CVEs (app/remediation/cases.py). By LOB
+    and CVE, never by IP. Each step on its own: a failure here never fails the scan."""
+    from app.models.line_of_business import LineOfBusiness
+    from app.models.vulnerability_group import VulnerabilityGroup
+
+    try:
+        si = db.get(ScanImport, scan_import_id)
+        lob = db.get(LineOfBusiness, si.lob_id).name if si is not None and si.lob_id else None
+    except Exception:
+        logger.exception("Advisory/case linking: LOB lookup failed")
+        db.rollback()
+        return
+    try:
+        from app.advisories import store as advisory_store
+
+        q = db.query(VulnerabilityGroup.id).filter(func.cardinality(VulnerabilityGroup.cve_list) > 0)
+        if lob:
+            q = q.filter(VulnerabilityGroup.lob == lob)
+        ids = [r[0] for r in q]
+        for start in range(0, len(ids), 20000):
+            advisory_store.link_groups(db, ids[start:start + 20000])
+        db.commit()
+    except Exception:
+        logger.exception("Advisory linking after scan failed")
+        db.rollback()
+    try:
+        from app.remediation import cases as remediation_cases
+
+        remediation_cases.link_watched(db, lob=lob)
+    except Exception:
+        logger.exception("Case watch-linking after scan failed")
+        db.rollback()
+
+
 def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume: bool) -> None:
     from app.ingestion import jobs
 
@@ -440,6 +476,8 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
         logger.exception("Ticket verification after scan failed")
         db.rollback()
     stages.mark("ticket_verification")
+    _link_advisories_and_cases(db, scan_import_id)
+    stages.mark("advisories_cases")
 
     # The findings and unique vulnerabilities are complete and visible now; scoring
     # follows. It used to run first, so on a network where the public intel sites are slow

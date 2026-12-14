@@ -5,6 +5,8 @@ GET  /api/intel/status          per-feed status (CISA KEV, EPSS, NVD CVSS), the 
 POST /api/intel/refresh         admin only: start a refresh in the background (409 while one
                                 runs or while public intel is offline); returns the job.
 GET  /api/intel/refresh/status  poll the job, like /api/vulnerability-groups/reprioritize/status.
+GET  /api/intel/new-cves/status open CVEs still without intel (pending), the last pass (time,
+                                result) and whether one runs now.
 POST /api/intel/new-cves        admin only: look up EPSS / NVD now for open CVEs still without
                                 intel (also runs after every import and on the integrations tick).
 GET  /api/intel/epss/{cve}/history  stored EPSS points of one CVE (trend).
@@ -118,6 +120,11 @@ def enrich_new_cves(background_tasks: BackgroundTasks, db: Session = Depends(get
     pending = len(intel_refresh.cves_without_intel(db))
     started = intel_refresh.start_new_cve_enrichment(SessionLocal) if pending else False
     return {"pending_cves": pending, "started": started}
+
+
+@router.get("/new-cves/status")
+def new_cves_status(db: Session = Depends(get_db)) -> dict:
+    return intel_refresh.new_cve_status(db)
 
 
 @router.get("/epss/{cve_id}/history")
