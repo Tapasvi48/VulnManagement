@@ -11,10 +11,11 @@ import {
 } from "../../data/core";
 import {
   partnerProgressSlice, partnerUpdate, useTicketFix, setVendorStatus, vendorUpdatesSlice, latestVendor, attachmentsSlice,
-  PARTNER_ORGS, FP_PENDING_TAG, VENDOR_STATUSES, VENDOR_STATUS_LABEL, daysLeft, type VendorStatus, type VendorUpdate,
+  FP_PENDING_TAG, VENDOR_STATUSES, VENDOR_STATUS_LABEL, daysLeft, type VendorStatus, type VendorUpdate,
 } from "../../data/remediation";
 import { Badge, Callout, Card, CvssPill, EmptyState, Modal, PageHeader, SearchInput, SeverityBadge, Tabs, Tag, cx, useLocalState, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
+import { usePartnerOrgs, NO_PARTNERS_NOTE } from "../../data/partners";
 import { Due, FixProgress, Priority, ProgressMini, RiskScore, TicketStatusBadge, Timeline, orgBrand, partnerEmails } from "./shared";
 import { BrandIcon } from "../../ui/brands";
 import { SendEmailModal } from "../../components/SendEmailModal";
@@ -32,8 +33,9 @@ export function PortalPage() {
   const updates = vendorUpdatesSlice.use();
   const scored = useScoredVulns();
   const isPartner = session.viewAs === "oem" || session.viewAs === "msp";
-  const [preview, setPreview] = useLocalState<string>("rm.portal.org", PARTNER_ORGS[0]);
-  const org = isPartner ? session.organization ?? PARTNER_ORGS[0] : PARTNER_ORGS.includes(preview) ? preview : PARTNER_ORGS[0];
+  const partners = usePartnerOrgs();
+  const [preview, setPreview] = useLocalState<string>("rm.portal.org", partners[0] ?? "");
+  const org = isPartner ? session.organization ?? partners[0] ?? "" : partners.includes(preview) ? preview : partners[0] ?? "";
   const [tab, setTab] = useState<"open" | "done">("open");
   const [q, setQ] = useState("");
   const [vstat, setVstat] = useState<string>("");
@@ -60,6 +62,16 @@ export function PortalPage() {
   const avg = fixAll.total ? Math.round((fixAll.fixed / fixAll.total) * 100) : 0;
   const kind = org.includes("MSP") ? "Managed service provider" : "OEM vendor";
 
+  if (!org) {
+    return (
+      <div className="page rm-page">
+        <PageHeader title="Partner portal" crumbs={isPartner ? [] : [{ label: "Remediation", to: "/remediation" }]} />
+        <Card pad><EmptyState icon="building" title="No partner organizations yet" body={NO_PARTNERS_NOTE}
+          action={!isPartner ? <button className="btn sm" onClick={() => nav("/configure/contacts")}>Add a contact</button> : undefined} /></Card>
+      </div>
+    );
+  }
+
   return (
     <div className="page rm-page">
       <PageHeader title="Partner portal" crumbs={isPartner ? [] : [{ label: "Remediation", to: "/remediation" }]} actions={isPartner ? (
@@ -85,7 +97,7 @@ export function PortalPage() {
             <div className="field orgsel">
               <label className="small">Partner organization</label>
               <select className="select sm" value={org} onChange={(e) => { setPreview(e.target.value); setSelId(null); }}>
-                {PARTNER_ORGS.map((o) => <option key={o} value={o}>{o} ({tickets.filter((t) => t.organization === o && t.status !== "Done").length} open)</option>)}
+                {partners.map((o) => <option key={o} value={o}>{o} ({tickets.filter((t) => t.organization === o && t.status !== "Done").length} open)</option>)}
               </select>
             </div>
           )}

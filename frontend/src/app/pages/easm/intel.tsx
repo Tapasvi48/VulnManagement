@@ -1,8 +1,9 @@
+import { currentUser } from "../../data/core";
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { DataTable, SearchInput, Modal, Field, Seg, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { LOBS_SEED } from "../../data/core";
+import { eaLobs, defaultEaLob } from "../../data/easm";
 import {
   dnsSlice, candidatesSlice, leakedSlice, asnPrefixes, logEa, targetsSlice, scopeOverlap,
   type EaDns, type AttributionCandidate, type EaIdentity, type LeakedCred, type ReconEvent,
@@ -65,8 +66,8 @@ export function AttributionTab() {
     const r = await decideCandidate(c.id, s);
     if (r.ok && s === "accepted" && !isRemote() && (c.kind === "domain" || c.kind === "netblock" || c.kind === "ip")) {
       const surface = "external";
-      if (!scopeOverlap(c.value, surface, c.lob ?? "lob-it", targetsSlice.get()).covering.length) {
-        const a = await addTarget({ label: `${c.value} (attribution)`, value: c.value, owner: "tapasvi@telecomsec.io", lob: c.lob ?? "lob-it", tags: ["attribution"], scheduleMinutes: 10080, maxIps: 1024, profile: "standard", surface, note: `Accepted from attribution review: ${c.reason}`, autoscan: false, confirmOverlap: true });
+      if (!scopeOverlap(c.value, surface, c.lob ?? defaultEaLob(), targetsSlice.get()).covering.length) {
+        const a = await addTarget({ label: `${c.value} (attribution)`, value: c.value, owner: currentUser(), lob: c.lob ?? defaultEaLob(), tags: ["attribution"], scheduleMinutes: 10080, maxIps: 1024, profile: "standard", surface, note: `Accepted from attribution review: ${c.reason}`, autoscan: false, confirmOverlap: true });
         if (a.ok) { toast(`${c.value} accepted and added as a seed`, "check"); return; }
       }
     }
@@ -215,7 +216,7 @@ export function AsnTab() {
   };
   const covered = (c: string) => scopeOverlap(c, "external", lob, targets).covering[0];
   const add = async () => {
-    const r = await addTarget({ label: "", value: res!.asn, owner: "tapasvi@telecomsec.io", lob, tags: ["asn"], scheduleMinutes: 10080, maxIps: 4096, profile: "standard", surface: "external", note: "", autoscan: false, cidrs: pick, scan: [] });
+    const r = await addTarget({ label: "", value: res!.asn, owner: currentUser(), lob, tags: ["asn"], scheduleMinutes: 10080, maxIps: 4096, profile: "standard", surface: "external", note: "", autoscan: false, cidrs: pick, scan: [] });
     toast(r.message, r.ok ? "check" : "alert"); if (r.ok) setPick([]);
   };
   return (
@@ -223,7 +224,7 @@ export function AsnTab() {
       <div className="card"><div className="card-head"><h3>Announced prefixes</h3></div><div className="card-body col" style={{ gap: 12 }}>
         <div className="row wrap">
           <input className="input" style={{ maxWidth: 220 }} value={asn} onChange={(e) => setAsn(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter") void look(); }} placeholder="AS64500" aria-label="AS number" />
-          <ESelect value={lob} onChange={setLob} options={LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))} />
+          <ESelect value={lob} onChange={setLob} options={eaLobs().map((l) => ({ value: l.id, label: l.name }))} />
           <button className="btn primary" disabled={busy} onClick={() => void look()}><Icon name="search" size={14} />{busy ? "Looking up…" : "Look up"}</button>
         </div>
         {err && <div className="small" style={{ color: "var(--crit)" }}>{err}</div>}

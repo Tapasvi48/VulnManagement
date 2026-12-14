@@ -2,7 +2,7 @@ import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { PageHeader, Card, Seg } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { LOBS_SEED } from "../../data/core";
+import { eaLobs } from "../../data/easm";
 import { isOpen, daysLeft, findingPriority, lobColor, type EaFinding } from "../../data/easm";
 import { SeriesChart, HBars } from "../insights/widgets";
 import { EaFrame } from "./frame";
@@ -38,7 +38,7 @@ export function OverviewPage() {
   const scoreSeries = ea.daily.map((d) => d.score);
   const delta = ea.daily.length > 30 ? ea.score.score - ea.daily[ea.daily.length - 31].score : 0;
   const riskyHosts = [...ea.hosts].filter((h) => h.surface === "external").sort((a, b) => b.risk - a.risk).slice(0, 8);
-  const byLob = LOBS_SEED.map((l) => ({ name: l.name, value: open.filter((f) => ea.lobOf(ea.hostById.get(f.hostId)) === l.id).length, color: lobColor(l.id), link: `/easm/exposures?lob=${l.id}` })).filter((x) => x.value).sort((a, b) => b.value - a.value);
+  const byLob = eaLobs().map((l) => ({ name: l.name, value: open.filter((f) => ea.lobOf(ea.hostById.get(f.hostId)) === l.id).length, color: lobColor(l.id), link: `/easm/exposures?lob=${l.id}` })).filter((x) => x.value).sort((a, b) => b.value - a.value);
   const running = ea.scans.filter((s) => s.status === "running" || s.status === "queued");
   const seeds = ea.targets.filter((t) => t.enabled);
   const noData = !ea.hosts.length && !ea.loading;

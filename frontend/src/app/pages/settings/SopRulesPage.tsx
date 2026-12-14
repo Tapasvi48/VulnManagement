@@ -1,7 +1,7 @@
 /** SOP rules (/configure/sop-rules): house policy that re-rates or re-times matching vulnerabilities. */
 import { useCallback, useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { assetsSlice, ago, lobsSlice, logActivity, personName, useAssetMap, vulnsSlice, type Severity, type Vulnerability } from "../../data/core";
+import { assetsSlice, ago, lobsSlice, logActivity, personName, useAssetMap, vulnsSlice, type Severity, type Vulnerability, currentUser } from "../../data/core";
 import { SOP_FIELDS, SOP_OPS, sopMatches, sopRulesSlice, type SopAction, type SopCondition, type SopRule } from "../../data/governance";
 import { patch, remove, uid, upsert } from "../../data/store";
 import { Icon } from "../../ui/icons";
@@ -117,7 +117,7 @@ function RuleModal({ rule, nextOrder, onClose, onSave }: { rule?: SopRule; nextO
   return (
     <Modal open size="wide" onClose={onClose} title={rule ? "Edit SOP rule" : "New SOP rule"}
       footer={<><span className="muted small">{complete ? <>Matches <b className="mono">{matched.length}</b> open vulnerabilities right now</> : "Fill in every condition to preview matches"}</span><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button>
-        <button className="btn primary" disabled={!valid} onClick={() => onSave({ ...d, name: d.name.trim() || autoName(), updatedAt: new Date().toISOString(), updatedBy: "tapasvi@telecomsec.io" }, !rule)}>{rule ? "Save rule" : "Create rule"}</button></>}>
+        <button className="btn primary" disabled={!valid} onClick={() => onSave({ ...d, name: d.name.trim() || autoName(), updatedAt: new Date().toISOString(), updatedBy: currentUser() }, !rule)}>{rule ? "Save rule" : "Create rule"}</button></>}>
       <Field label="Name"><input className="input" autoFocus value={d.name} onChange={(e) => setD({ ...d, name: e.target.value })} placeholder={complete ? autoName() : "e.g. HSS nodes on KEV are critical"} /></Field>
       <Field label={<span className="row" style={{ gap: 10 }}>Conditions <Seg size="sm" value={d.match} onChange={(v) => setD({ ...d, match: v })} options={[{ value: "all", label: "Match all" }, { value: "any", label: "Match any" }]} /></span>}>
         <div className="col" style={{ gap: 8 }}>

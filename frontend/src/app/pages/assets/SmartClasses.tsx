@@ -1,7 +1,7 @@
 /** Smart classes: saved, rule-defined asset groups with live membership. */
 import { useMemo, useState } from "react";
 import { useNavigate, useParams } from "react-router-dom";
-import { logActivity, personName, ago } from "../../data/core";
+import { logActivity, personName, ago, currentUser } from "../../data/core";
 import { openInSearch, smartClassesSlice, type Rule, type RuleOp, type SmartClass } from "../../data/assets";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
@@ -177,7 +177,7 @@ export function ClassEditor({ initial, onClose, onSaved }: { initial?: SmartClas
       onClose();
     } else {
       const id = uid("sc");
-      smartClassesSlice.set((l) => [...l, { id, name: name.trim(), description: desc.trim() || "Custom smart class.", target, match, rules: clean, color, icon, owner: "tapasvi@telecomsec.io", createdAt: now, updatedAt: now }]);
+      smartClassesSlice.set((l) => [...l, { id, name: name.trim(), description: desc.trim() || "Custom smart class.", target, match, rules: clean, color, icon, owner: currentUser(), createdAt: now, updatedAt: now }]);
       logActivity(`created smart class "${name.trim()}"`);
       toast(`Smart class "${name.trim()}" created`);
       onClose(); onSaved?.(id);

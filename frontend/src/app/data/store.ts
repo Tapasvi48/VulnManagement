@@ -8,12 +8,19 @@
 import { useSyncExternalStore } from "react";
 
 const PREFIX = "tsuvm.v2.";
+/** Live mode keeps its browser-only data apart from the demo's. */
+const LIVE_PREFIX = "tsuvm.v2.live.";
 const registry: Slice<unknown>[] = [];
 
 /**
- * Live mode (a backend is connected): slices whose data comes from the API start from an empty
- * "live seed" instead of the demo seed, and are never written to localStorage, so demo data and
- * backend data never mix. Local-only slices keep their demo seed and persistence.
+ * Live mode (a backend is connected). Every slice says what it holds in live mode (`opts.live`):
+ * - backend slices (listed in the `seeds` given to setLiveMode by live/sync.ts) start from an empty
+ *   "live seed", are filled from the API and are never written to localStorage;
+ * - "live local" slices (`live: () => seed`) are browser-only records and settings that must not
+ *   show demo records: they start from their live seed (empty, or neutral defaults with no people
+ *   or organizations) and persist under their own prefix, so demo and live data never mix and what
+ *   the user creates in live mode survives a reload;
+ * - "shared" slices (connection settings, UI preferences) are the same in both modes.
  */
 const liveSeeds = new Map<string, () => unknown>();
 let liveMode = false;
@@ -27,17 +34,17 @@ export function setLiveMode(on: boolean, seeds: Record<string, () => unknown> = 
 export function isLiveMode() { return liveMode; }
 export function isLiveKey(key: string) { return liveMode && liveSeeds.has(key); }
 
-function load<T>(key: string): T | undefined {
+function load<T>(key: string, prefix = PREFIX): T | undefined {
   try {
-    const raw = window.localStorage.getItem(PREFIX + key);
+    const raw = window.localStorage.getItem(prefix + key);
     return raw ? (JSON.parse(raw) as T) : undefined;
   } catch {
     return undefined;
   }
 }
-function save(key: string, value: unknown) {
+function save(key: string, value: unknown, prefix = PREFIX) {
   try {
-    window.localStorage.setItem(PREFIX + key, JSON.stringify(value));
+    window.localStorage.setItem(prefix + key, JSON.stringify(value));
   } catch {
     /* quota or private mode: keep in memory only */
   }
@@ -56,15 +63,31 @@ export interface Slice<T> {
 }
 
 /**
- * @param persist set false for large derived seed data that is cheap to regenerate.
+ * What a slice holds in live mode: "shared" = the same value as in demo mode (connection settings,
+ * UI preferences); "seed" = starts from the demo seed (generic configuration with no demo people,
+ * organizations or records) but is saved apart from the demo's; a function = its live seed (empty
+ * records, or neutral defaults), saved apart from the demo's. Backend slices also give a live seed;
+ * live/sync.ts then supplies theirs.
  */
-export function createSlice<T>(key: string, seed: () => T, opts: { persist?: boolean } = {}): Slice<T> {
+export type LiveSpec<T> = "shared" | "seed" | (() => T);
+export interface SliceOpts<T> {
+  /** Set false for large derived seed data that is cheap to regenerate. */
+  persist?: boolean;
+  live: LiveSpec<T>;
+}
+
+export function createSlice<T>(key: string, seed: () => T, opts: SliceOpts<T>): Slice<T> {
   const persist = opts.persist !== false;
+  const liveSeed = opts.live === "shared" || opts.live === "seed" ? seed : opts.live;
   let value: T | undefined;
   const listeners = new Set<() => void>();
-  const live = () => liveMode && liveSeeds.has(key);
+  /** Backend slice in live mode: never saved. */
+  const backed = () => liveMode && liveSeeds.has(key);
+  /** Storage prefix in the current mode (null = not saved). */
+  const prefix = () => (!persist || backed() ? null : liveMode && opts.live !== "shared" ? LIVE_PREFIX : PREFIX);
+  const fresh = (): T => (backed() ? (liveSeeds.get(key)!() as T) : liveMode ? liveSeed() : seed());
   const ensure = (): T => {
-    if (value === undefined) value = live() ? (liveSeeds.get(key)!() as T) : (persist ? load<T>(key) : undefined) ?? seed();
+    if (value === undefined) { const p = prefix(); value = (p ? load<T>(key, p) : undefined) ?? fresh(); }
     return value;
   };
   const slice: Slice<T> = {
@@ -73,13 +96,14 @@ export function createSlice<T>(key: string, seed: () => T, opts: { persist?: boo
     set(next) {
       const prev = ensure();
       value = typeof next === "function" ? (next as (p: T) => T)(prev) : next;
-      if (persist && !live()) save(key, value);
+      const p = prefix();
+      if (p) save(key, value, p);
       listeners.forEach((l) => l());
     },
     reset() {
-      if (live()) { value = liveSeeds.get(key)!() as T; listeners.forEach((l) => l()); return; }
-      value = seed();
-      try { window.localStorage.removeItem(PREFIX + key); } catch { /* ignore */ }
+      value = fresh();
+      const p = prefix();
+      if (p) try { window.localStorage.removeItem(p + key); } catch { /* ignore */ }
       listeners.forEach((l) => l());
     },
     subscribe(fn) {

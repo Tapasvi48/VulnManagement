@@ -40,7 +40,7 @@ export const defaultMapping = (): JiraMapping => ({
 /** Keyed by TicketWorkflow id. */
 export const jiraMappingSlice = createSlice<Record<string, JiraMapping>>("jiraMapping", () => ({
   "wf-uvm": defaultMapping(), "wf-bss": defaultMapping(), "wf-snow": defaultMapping(), "wf-internal": defaultMapping(),
-}));
+}), { live: () => ({}) }); // live workflows use the default mapping until edited
 export function mappingFor(workflowId: string): JiraMapping {
   return jiraMappingSlice.get()[workflowId] ?? defaultMapping();
 }
@@ -105,6 +105,17 @@ export const DEFAULT_RULES: Record<NotifyEventId, NotifyRule> = {
   weekly_digest: rule({ email: true }, { owner: true }, "Any", "digest", false),
 };
 // v2 key: per-event rules. Channel switches saved under the old key are carried over.
+/** Live mode: the same channel defaults with no named recipients, sender address or webhook. */
+function liveNotifySettings(): NotificationSettings {
+  const rules = Object.fromEntries(Object.entries(DEFAULT_RULES).map(([k, r]) => [k, { ...r, channels: { ...r.channels }, recipients: { ...r.recipients, users: [] as string[] } }])) as unknown as Record<NotifyEventId, NotifyRule>;
+  return {
+    digest: { frequency: "weekly", day: "Mon", time: "08:00", recipients: [], includeSections: ["risk", "kev", "overdue", "tickets"] },
+    email: { enabled: true, fromName: "Vulnerability management", replyTo: "" },
+    slack: { enabled: false, webhook: "", channel: "" },
+    quietHours: { enabled: false, from: "20:00", to: "07:00", criticalBypass: true },
+    rules,
+  };
+}
 export const notifySettingsSlice = createSlice<NotificationSettings>("notifySettings.v2", () => {
   type Old = { digest?: NotificationSettings["digest"]; email?: NotificationSettings["email"]; slack?: NotificationSettings["slack"]; quietHours?: { enabled: boolean; from: string; to: string }; events?: Partial<Record<NotifyEventId, ChannelPrefs>> };
   let old: Old | undefined;
@@ -120,7 +131,7 @@ export const notifySettingsSlice = createSlice<NotificationSettings>("notifySett
     quietHours: { enabled: false, from: "20:00", to: "07:00", criticalBypass: true, ...(old?.quietHours ?? {}) },
     rules,
   };
-});
+}, { live: liveNotifySettings });
 
 export interface AuthSettings {
   localLogin: boolean; mfaRequired: boolean; sessionHours: number;
@@ -132,4 +143,11 @@ export const authSettingsSlice = createSlice<AuthSettings>("authSettings", () =>
   ldap: { enabled: true, url: "ldaps://ad.telecomsec.local:636", bindDn: "CN=svc-uvm,OU=Service Accounts,DC=telecomsec,DC=local", baseDn: "DC=telecomsec,DC=local", userFilter: "(&(objectClass=user)(sAMAccountName={username}))", groupAttr: "memberOf", startTls: false,
     groupRoleMap: [{ group: "UVM-Admins", role: "admin" }, { group: "SecOps-Analysts", role: "analyst" }, { group: "Network-Engineering", role: "viewer" }] },
   sso: { enabled: true, protocol: "SAML", issuer: "https://sts.telecomsec.io/adfs/services/trust", ssoUrl: "https://sts.telecomsec.io/adfs/ls/", clientId: "uvm-console", certFingerprint: "3F:9A:1C:7D:E2:44:0B:91:6A:55:C8:20:73:BE:19:0D:AA:4F:62:E8", defaultRole: "viewer", jit: true },
-}));
+}), {
+  // Live mode: nothing configured (the backend's own sign-in settings apply).
+  live: () => ({
+    localLogin: true, mfaRequired: false, sessionHours: 12,
+    ldap: { enabled: false, url: "", bindDn: "", baseDn: "", userFilter: "(&(objectClass=user)(sAMAccountName={username}))", groupAttr: "memberOf", startTls: false, groupRoleMap: [] },
+    sso: { enabled: false, protocol: "SAML", issuer: "", ssoUrl: "", clientId: "", certFingerprint: "", defaultRole: "viewer", jit: false },
+  }),
+});

@@ -294,6 +294,11 @@ export const newCves = {
   run: () => call<{ pending_cves: number; started: boolean }>("POST", "/api/intel/new-cves"),
 };
 
+/* ------------------------------------------------------------------ certificate trust (TLS-inspecting proxies) */
+export interface TlsTrust { os_trust_store: boolean; extra_certificates: string[]; skipped_files: string[]; strict_x509: boolean }
+export interface PublicSsl { verify: boolean; trust?: TlsTrust }
+export const publicSsl = { get: () => get<PublicSsl>("/api/system/public-ssl") };
+
 /* ------------------------------------------------------------------ vendor advisories */
 export interface ApiAdvisory {
   id: string; source: "csaf" | "osv" | "ghsa" | "msrc" | "rss" | string; source_label?: string; source_id: string;

@@ -4,7 +4,7 @@ import { useNavigate, useSearchParams } from "react-router-dom";
 import { lobsSlice, logActivity } from "../../data/core";
 import { CRIT_LEVELS, critLabel } from "../../data/governance";
 import {
-  NF_CATALOG, SITES, STATES, TEAM_OF, duplicates, inventoryNodesSlice, ipDecisionsSlice, isIpv4, modelFor, needsAction, nfOf, nodeEvent, nodeScanned, recentlyScanned,
+  NF_CATALOG, SITES, STATES, teamOf, duplicates, inventoryNodesSlice, ipDecisionsSlice, isIpv4, modelFor, needsAction, nfOf, nodeEvent, nodeScanned, recentlyScanned,
   releasesFor, scanTargetRows, scanTargets, vrfFor, type LifecycleState, type NetworkNode,
 } from "../../data/inventory";
 import { ago } from "../../data/core";
@@ -118,7 +118,7 @@ function AddNodeModal({ open, onClose }: { open: boolean; onClose: () => void })
   const me = useMe();
   const toast = useToast();
   const nav = useNavigate();
-  const blank = { name: "", hostname: "", type: "AMF", custom: "", vendor: "Ericsson", model: "", release: "", lob: "Core Network", site: SITES[0].site, virt: "CNF" as NetworkNode["virtualization"], oam: "", state: "planned" as LifecycleState };
+  const blank = { name: "", hostname: "", type: "AMF", custom: "", vendor: "Ericsson", model: "", release: "", lob: lobs.some((l) => l.name === "Core Network") ? "Core Network" : lobs[0]?.name ?? "", site: SITES[0].site, virt: "CNF" as NetworkNode["virtualization"], oam: "", state: "planned" as LifecycleState };
   const [f, setF] = useState(blank);
   const type = f.type === "__other" ? f.custom.trim() : f.type;
   const ipOk = !f.oam || isIpv4(f.oam);
@@ -127,7 +127,7 @@ function AddNodeModal({ open, onClose }: { open: boolean; onClose: () => void })
     const site = SITES.find((s) => s.site === f.site)!;
     const nodes = inventoryNodesSlice.get();
     const id = `ne-${String(Math.max(0, ...nodes.map((n) => Number(n.id.slice(3)) || 0)) + 1).padStart(4, "0")}`;
-    const team = TEAM_OF[f.lob] ?? TEAM_OF["Core Network"];
+    const team = teamOf(f.lob);
     const rels = releasesFor(f.vendor);
     const now = new Date().toISOString();
     const node: NetworkNode = {

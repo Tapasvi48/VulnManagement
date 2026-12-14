@@ -3,7 +3,7 @@
  * unified (dedup) rules, template fields, node criticality rules, SLA policy, notification channels.
  * The settings area extends the seeds; the types and slice names below are the contract.
  */
-import { createSlice } from "./store";
+import { createSlice, isLiveMode } from "./store";
 import type { Asset, Severity, Vulnerability } from "./core";
 
 export interface ContactType { id: string; name: string; description: string; color: string }
@@ -21,7 +21,7 @@ export const contactTypesSlice = createSlice<ContactType[]>("contactTypes", () =
   { id: "ct-msp", name: "Managed service provider", description: "Outsourced operations partner", color: "#ea580c" },
   { id: "ct-owner", name: "Asset owner", description: "Internal owner accountable for the asset", color: "#0f766e" },
   { id: "ct-esc", name: "Escalation", description: "Contacted when an SLA is breached", color: "#dc2626" },
-]);
+], { live: "seed" });
 export const contactsSlice = createSlice<Contact[]>("contacts", () => [
   { id: "co-1", name: "Ericsson PSIRT", email: "psirt@ericsson.example", organization: "Ericsson", typeId: "ct-oem", lobs: ["Core Network", "Radio Access"], role: "Vendor security response", isPrimary: true },
   { id: "co-2", name: "Nokia Care", email: "care@nokia.example", organization: "Nokia", typeId: "ct-oem", lobs: ["Radio Access"], role: "Support desk", isPrimary: true },
@@ -29,8 +29,8 @@ export const contactsSlice = createSlice<Contact[]>("contacts", () => [
   { id: "co-4", name: "Priya Nair", email: "priya.nair@telecomsec.io", organization: "TelecomSec", typeId: "ct-owner", lobs: ["Core Network"], role: "Head of packet core", isPrimary: true },
   { id: "co-5", name: "Raj Torres", email: "raj.torres@telecomsec.io", organization: "TelecomSec", typeId: "ct-owner", lobs: ["Capital Markets"], role: "Trading technology lead", isPrimary: true },
   { id: "co-6", name: "Lena Hoffmann", email: "lena.hoffmann@telecomsec.io", organization: "TelecomSec", typeId: "ct-esc", lobs: ["Billing & BSS"], role: "Escalation manager", isPrimary: false },
-]);
-export const slaSlice = createSlice<SlaPolicy>("sla", () => ({ critical: 15, high: 30, medium: 60, low: 120, reminderDays: 3, escalateAfterDays: 7 }));
+], { live: () => [] });
+export const slaSlice = createSlice<SlaPolicy>("sla", () => ({ critical: 15, high: 30, medium: 60, low: 120, reminderDays: 3, escalateAfterDays: 7 }), { live: "seed" });
 
 /* ======================================================================================
  * Extended governance model (settings area). Everything below is additive: the contract
@@ -81,7 +81,7 @@ export const sopRulesSlice = createSlice<SopRule[]>("sopRules", () => [
   { id: "sop-5", name: "Low EPSS on lab assets", order: 5, enabled: false, match: "all",
     conditions: [{ field: "epss", op: "lte", value: "0.01" }, { field: "exposed", op: "is", value: "false" }],
     action: { type: "set_priority", priority: "Low" }, rationale: "Draft: demote unlikely-to-be-exploited internal issues.", updatedAt: iso(3), updatedBy: "sam.chen@telecomsec.io" },
-]);
+], { live: () => [] }); // live mode: the backend's SOP rules (Settings → SOP rules)
 
 /** Does a SOP rule match this vulnerability (looking at its affected assets)? */
 export function sopMatches(rule: SopRule, v: Vulnerability, assetsById: Map<string, Asset>): boolean {
@@ -131,7 +131,7 @@ export const unifiedRulesSlice = createSlice<UnifiedRule[]>("unifiedRules", () =
   { id: "ur-1", name: "Network elements by plugin, node type and OEM", description: "Same plugin on the same node type from the same OEM becomes one vulnerability per LOB — the way OEM advisories are patched.", scope: "network", keys: ["plugin", "nodeType", "oem", "lob"], enabled: true, order: 1, updatedAt: iso(14) },
   { id: "ur-2", name: "IT estate by plugin and LOB", description: "Endpoint and server findings collapse per plugin within a line of business.", scope: "it", keys: ["plugin", "lob"], enabled: true, order: 2, updatedAt: iso(40) },
   { id: "ur-3", name: "Per host (no collapse)", description: "Keep one row per plugin per asset. Useful for audits.", scope: "all", keys: ["plugin", "asset"], enabled: false, order: 3, updatedAt: iso(90) },
-]);
+], { live: "seed" });
 
 /* ---------------------------------------------------------------- vendor & site adjustments
  * Part of the node type business-impact model: a few cross-cutting adjustments that multiply the node
@@ -162,7 +162,7 @@ export const critAdjustmentsSlice = createSlice<CritAdjustment[]>("critAdjustmen
     { id: "adj-3", kind: "site", match: "dc-frankfurt", weight: 1.05, reason: "EU subscriber data residency (GDPR)", enabled: true, updatedAt: iso(32) },
     { id: "adj-4", kind: "platform", match: "container-host", weight: 0.9, reason: "Immutable nodes, replaced on every deploy", enabled: true, updatedAt: iso(18) },
   ];
-});
+}, { live: () => [] });
 /** Combined vendor & site adjustment for an asset (product of the enabled matching adjustments). */
 export function adjustmentWeight(a: Asset, list: CritAdjustment[]): number {
   let w = 1;
@@ -184,7 +184,7 @@ export interface TemplateField {
   id: string; entity: "vulnerability" | "asset"; key: string; label: string; type: TemplateFieldType;
   options: string[]; required: boolean; description: string; system: boolean; showInTable: boolean; createdAt: string;
 }
-export const templateFieldsSlice = createSlice<TemplateField[]>("templateFields", () => [
+const seedTemplateFields = (): TemplateField[] => [
   { id: "tf-1", entity: "asset", key: "node_type", label: "Node type", type: "select", options: ["MME", "SGW", "PGW", "HSS", "PCRF", "IMS", "AMF", "SMF", "UPF", "DRA", "eNodeB", "gNodeB CU", "OSS", "SON", "BBU"], required: false, description: "Telecom network function of the element. Read by node criticality and SOP rules.", system: true, showInTable: true, createdAt: iso(300) },
   { id: "tf-2", entity: "asset", key: "oem", label: "OEM", type: "select", options: ["Ericsson", "Nokia", "Huawei", "Cisco", "Samsung"], required: false, description: "Equipment manufacturer.", system: true, showInTable: true, createdAt: iso(300) },
   { id: "tf-3", entity: "asset", key: "msp", label: "Managed service provider", type: "select", options: ["Accenture", "TCS", "In-house"], required: false, description: "Who operates the asset day to day.", system: false, showInTable: false, createdAt: iso(120) },
@@ -193,7 +193,10 @@ export const templateFieldsSlice = createSlice<TemplateField[]>("templateFields"
   { id: "tf-6", entity: "vulnerability", key: "maintenance_window", label: "Maintenance window", type: "date", options: [], required: false, description: "Next agreed patch window.", system: false, showInTable: false, createdAt: iso(44) },
   { id: "tf-7", entity: "vulnerability", key: "business_impact", label: "Business impact", type: "select", options: ["Subscriber-facing", "Internal", "Regulatory"], required: true, description: "Used in executive reporting.", system: false, showInTable: true, createdAt: iso(30) },
   { id: "tf-8", entity: "vulnerability", key: "solution_status", label: "Solution status", type: "select", options: ["Solution available", "No solution", "Resolved"], required: false, description: "Whether the vendor ships a fix.", system: true, showInTable: true, createdAt: iso(300) },
-]);
+];
+/** Live mode: only the built-in fields (no demo custom fields or organization names among the choices). */
+const liveTemplateFields = (): TemplateField[] => seedTemplateFields().filter((f) => f.system);
+export const templateFieldsSlice = createSlice<TemplateField[]>("templateFields", seedTemplateFields, { live: liveTemplateFields });
 
 /* ---------------------------------------------------------------- email templates */
 /** Kinds of record an email can be about (the SendEmailModal context kinds). */
@@ -291,6 +294,14 @@ export const MERGE_FIELDS: MergeField[] = [
   { key: "alert_matches", group: "alert", label: "Matches", sample: "6", desc: "Assets and vulnerabilities matched" },
 ];
 export const MERGE_KEYS = new Set(MERGE_FIELDS.map((f) => f.key));
+/** Live mode: neutral example values (the demo's samples name demo people and partners). */
+const LIVE_SAMPLES: Record<string, string> = {
+  recipient_name: "Alex", sender_name: "Your name", owner: "Alex Morgan", owner_email: "owner@example.com", lob: "Your line of business",
+  link: "https://console.example.com/vulnerabilities/uv-0017", assignee: "Alex Morgan", partner: "Vendor (OEM)", requester: "Alex Morgan",
+  approver: "Sam Taylor", lob_owner: "Alex Morgan", node_name: "NODE-01", site: "Site A",
+};
+/** Example value of a merge field, as shown in the template editor. */
+export const mergeSample = (f: MergeField) => (isLiveMode() ? LIVE_SAMPLES[f.key] ?? f.sample : f.sample);
 export const mergeTokens = (t: string) => [...t.matchAll(/\{\{\s*([a-z_]+)\s*\}\}/g)].map((m) => m[1]);
 
 export type EmailEvent =
@@ -333,7 +344,7 @@ function keepOldTemplates(seed: EmailTemplate[]): EmailTemplate[] {
     return [...seed, ...old.filter((t) => !ids.has(t.id))];
   } catch { return seed; }
 }
-export const emailTemplatesSlice = createSlice<EmailTemplate[]>("emailTemplates.v2", () => keepOldTemplates([
+const seedEmailTemplates = (): EmailTemplate[] => [
   { id: "et-kev", name: "New KEV match", event: "kev_match", kind: "vuln", enabled: true, toOwner: true, contactTypeIds: ["ct-owner"], lobs: [], updatedAt: iso(6), lastSentAt: iso(0.05),
     subject: "[KEV] {{cve}} is actively exploited and affects {{asset_count}} of your assets",
     body: "Hi {{recipient_name}},\n\nCISA added {{cve}} ({{title}}) to the Known Exploited Vulnerabilities catalog. It affects {{asset_count}} assets in {{lob}}:\n\n{{affected_assets}}\n\nRisk score: {{risk_score}}/100 · CVSS {{cvss}} · EPSS {{epss}}\nRecommended fix: {{fix}}\n\nOpen it in the console: {{link}}" + SIGN },
@@ -373,9 +384,12 @@ export const emailTemplatesSlice = createSlice<EmailTemplate[]>("emailTemplates.
   { id: "et-alert", name: "Alert forwarded", event: "manual", kind: "alert", enabled: true, toOwner: false, contactTypeIds: [], lobs: [], updatedAt: iso(11),
     subject: "[{{alert_severity}}] {{alert_title}} — {{alert_matches}} matches",
     body: "Hi {{recipient_name}},\n\nThe alert \"{{alert_title}}\" has {{alert_matches}} matches. Affected assets:\n{{affected_assets}}\n\n{{link}}" + SIGN },
-]));
+];
+/** Live mode: the same templates, never sent, not limited to demo lines of business. */
+const liveEmailTemplates = (): EmailTemplate[] => seedEmailTemplates().map(({ lastSentAt: _sent, ...t }) => ({ ...t, lobs: [] }));
+export const emailTemplatesSlice = createSlice<EmailTemplate[]>("emailTemplates.v2", () => keepOldTemplates(seedEmailTemplates()), { live: liveEmailTemplates });
 /** Replace merge fields; unknown fields stay as written. */
-export function renderMerge(text: string, values: Record<string, string> = Object.fromEntries(MERGE_FIELDS.map((f) => [f.key, f.sample]))) {
+export function renderMerge(text: string, values: Record<string, string> = Object.fromEntries(MERGE_FIELDS.map((f) => [f.key, mergeSample(f)]))) {
   return text.replace(/\{\{\s*([a-z_]+)\s*\}\}/g, (m, k: string) => values[k] ?? m);
 }
 
@@ -385,7 +399,7 @@ export const DEFAULT_SLA: SlaPolicy = { critical: 15, high: 30, medium: 60, low:
 export const slaOverridesSlice = createSlice<SlaOverride[]>("slaOverrides", () => [
   { id: "so-1", lob: "Capital Markets", critical: 7, high: 15, medium: 45, low: 90, note: "Regulator-facing trading systems" },
   { id: "so-2", lob: "Radio Access", critical: 30, high: 60, medium: 90, low: 180, note: "Vendor release cadence; field rollout needed" },
-]);
+], { live: () => [] });
 
 /* ======================================================================================
  * Node type registry (settings area): how critical each kind of network element or host is.
@@ -574,16 +588,18 @@ export const nodeTypesSlice = createSlice<NodeTypeDef[]>("nodeTypes.v2", () => {
     const override = t.override ?? (computed !== t.criticality ? { level: t.criticality, reason: "Level kept from the previous registry" } : undefined);
     return withAssessment({ ...t, factors, override });
   });
-});
+}, { live: () => seedNodeTypes().map((t) => ({ ...t, updatedBy: "" })) }); // live: the generic catalog, edited by nobody yet
 export const DEFAULT_NODE_POLICY: NodeTypePolicy = {
   lobDefaults: { "Core Network": 4, "Radio Access": 3, "Enterprise IT": 2, "Cloud Platform": 3, "Billing & BSS": 3, "Capital Markets": 4 },
   fallback: 3,
 };
-export const nodeTypePolicySlice = createSlice<NodeTypePolicy>("nodeTypePolicy", () => ({ ...DEFAULT_NODE_POLICY, lobDefaults: { ...DEFAULT_NODE_POLICY.lobDefaults } }));
+export const nodeTypePolicySlice = createSlice<NodeTypePolicy>("nodeTypePolicy", () => ({ ...DEFAULT_NODE_POLICY, lobDefaults: { ...DEFAULT_NODE_POLICY.lobDefaults } }),
+  { live: () => ({ lobDefaults: {}, fallback: DEFAULT_NODE_POLICY.fallback }) }); // live LOBs are the backend's: no demo LOB defaults
+
 
 /** Criticality pinned on a single asset from the Node types page (wins over the node type). */
 export interface AssetCritPin { assetId: string; criticality: CritLevel; note: string; at: string; by: string }
-export const assetCritPinsSlice = createSlice<AssetCritPin[]>("assetCritPins", () => []);
+export const assetCritPinsSlice = createSlice<AssetCritPin[]>("assetCritPins", () => [], { live: () => [] });
 
 /** First-seen criticality of every asset (the imported value). An asset whose criticality later
  *  differs from it was set explicitly by someone in the console. Assets are not persisted, so the

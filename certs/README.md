@@ -1,18 +1,47 @@
-# Extra root certificates
+# Extra root certificates (Zscaler and other TLS-inspecting proxies)
 
-Behind a TLS-inspecting proxy such as Zscaler, the public intel sites (CISA, FIRST, GitHub,
-NVD) and CrowdStrike are re-signed with the proxy's own root certificate. Connections then
-fail with `CERTIFICATE_VERIFY_FAILED`.
+Behind Zscaler, every HTTPS site (CISA KEV, FIRST EPSS, NVD, GitHub, CrowdStrike…) is re-signed
+with the proxy's own root certificate. Python does not read your laptop's certificate store by
+itself, so the feed syncs fail with `CERTIFICATE_VERIFY_FAILED`. The backend fixes this for every
+outbound call. Certificates are always verified; nothing switches checking off.
 
-To fix this, put that root certificate here in PEM format (`.pem`, `.crt` or `.cer`, for
-example `zscaler-root.pem`) and restart:
+## Option 1: use the laptop's own certificate store (simplest)
 
-    docker compose up -d
+Your IT team has already installed the Zscaler root in Windows or macOS. Install `truststore`
+(it is in `backend/requirements.txt`) and restart the backend:
 
-The backend adds every certificate in this folder to the CAs it trusts, at startup. Files
-here are not committed, apart from this README.
+    pip install -r backend/requirements.txt
 
-To export the certificate:
-- **Mac:** Keychain Access → System → find "Zscaler Root CA" → File → Export → PEM.
-- **Windows:** certmgr.msc → Trusted Root Certification Authorities → Zscaler Root CA →
-  Export → Base-64 encoded X.509 (.cer).
+The backend then trusts everything your browser trusts.
+
+## Option 2: put the Zscaler root certificate in this folder
+
+Use this for Docker, or if Option 1 is not enough. Export the root certificate:
+
+- **Windows:** run `certmgr.msc` → Trusted Root Certification Authorities → Certificates →
+  "Zscaler Root CA" → right-click → All Tasks → Export → "Base-64 encoded X.509 (.CER)".
+  A DER (binary) .cer also works.
+- **Mac:** Keychain Access → System Roots or System → "Zscaler Root CA" → File → Export Items →
+  format "Privacy Enhanced Mail (.pem)".
+
+Save it here as, for example, `certs/zscaler-root.pem` (`.pem`, `.crt` or `.cer`) and restart:
+
+- **Docker:** `docker compose up -d` (this folder is mounted at `/certs`).
+- **Running the backend directly:** it reads this folder and `backend/certs/` on its own.
+
+## Other settings
+
+| Setting | What it does |
+|---|---|
+| `EXTRA_CA_DIR` | Another folder of root certificates to trust. |
+| `EXTRA_CA_BUNDLE` (or `SSL_CERT_FILE`) | One PEM file of root certificates to trust. |
+| `SSL_USE_OS_TRUST_STORE=0` | Don't use the laptop's certificate store. |
+| `SSL_STRICT_X509=1` | Keep Python 3.13's strict X.509 checks. They are off by default because they reject Zscaler's root ("Basic Constraints of CA cert not marked critical"). |
+
+## Check it
+
+In the console: **Settings → Threat intel feeds → Certificate trust** shows whether the
+operating system store is used and which extra certificates were loaded. The backend log says
+the same at startup (`TLS trust: …`). Then press **Refresh now** on the feeds.
+
+Files here are not committed, apart from this README.

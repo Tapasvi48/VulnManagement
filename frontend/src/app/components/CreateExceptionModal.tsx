@@ -1,6 +1,6 @@
 /** OWNER: remediation area. Request a risk exception (SOD) for vulnerabilities. */
 import { useEffect, useMemo, useState } from "react";
-import { sessionSlice, usersSlice, vulnsSlice } from "../data/core";
+import { sessionSlice, usersSlice, vulnsSlice, currentUser } from "../data/core";
 import { isLive, liveRequestException } from "../live/writes";
 import { requestException } from "../data/remediation";
 import { CvssPill, Modal, SearchInput, SeverityBadge, useToast } from "../ui/kit";
@@ -31,7 +31,7 @@ export function CreateExceptionModal({ open, onClose, vulnIds, onCreated }: Crea
     if (!open) return;
     setPicked(vulnIds); setQ(""); setJustification(""); setControl(""); setTouched(false); setError(""); setBusy(false);
     setExpiry(isoDay(new Date(Date.now() + 90 * 86_400_000)));
-    setApprover(approvers.find((u) => u.email !== "tapasvi@telecomsec.io")?.email ?? "");
+    setApprover(approvers.find((u) => u.email !== currentUser())?.email ?? "");
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [open, vulnIds.join(",")]);
 

@@ -3,7 +3,7 @@ import { useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { PageHeader, Popover, Seg, cx } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { PEOPLE } from "../../data/core";
+import { people as peopleList } from "../../data/core";
 
 export const SETTINGS_PAGES: Record<string, string> = {
   risk: "Risk configuration", jira: "Jira status mapping", sla: "SLA policy", "sop-rules": "SOP rules", "unified-rules": "Unified rules",
@@ -62,12 +62,12 @@ export function Tip({ text, children }: { text: string; children: ReactNode }) {
 }
 
 const isEmail = (s: string) => /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(s.trim());
-const peopleOptions = () => PEOPLE.map(([name, email]) => ({ value: email as string, label: `${name} · ${email}` }));
+const peopleOptions = () => peopleList().map(([name, email]) => ({ value: email as string, label: `${name} · ${email}` }));
 
 /** Single email picker: pick from the directory or type a new address. */
 export function EmailPicker({ value, onChange, placeholder = "Select or add an owner", extra = [] }: { value?: string; onChange: (v: string | undefined) => void; placeholder?: string; extra?: string[] }) {
   const [q, setQ] = useState("");
-  const opts = [...peopleOptions(), ...extra.filter((e) => !PEOPLE.some((p) => p[1] === e)).map((e) => ({ value: e, label: e }))];
+  const opts = [...peopleOptions(), ...extra.filter((e) => !peopleList().some((p) => p[1] === e)).map((e) => ({ value: e, label: e }))];
   const shown = q ? opts.filter((o) => o.label.toLowerCase().includes(q.toLowerCase())) : opts;
   const label = opts.find((o) => o.value === value)?.label ?? value;
   return (

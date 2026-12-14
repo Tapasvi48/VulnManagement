@@ -4,8 +4,8 @@
  */
 import { createSlice, uid } from "./store";
 import {
-  vulnsSlice, sessionSlice, logActivity, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL,
-  type Source, type Vulnerability, type VulnResolution, type VulnStatus,
+  vulnsSlice, logActivity, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL,
+  type Source, type Vulnerability, type VulnResolution, type VulnStatus, currentUser,
 } from "./core";
 import { isLive, liveAddNote, liveAssign, liveSetStatus, liveSetTags, reportLiveError } from "../live/writes";
 
@@ -14,9 +14,8 @@ export interface VulnNote { id: string; vulnId: string; author: string; at: stri
 export const vulnNotesSlice = createSlice<VulnNote[]>("vuln-notes", () => [
   { id: "vn-1", vulnId: "uv-0001", author: "priya.nair@telecomsec.io", at: new Date(Date.now() - 2 * 86_400_000).toISOString(), body: "Confirmed the vulnerable data-binding path on the internet-facing market data feed. The vendor patch is staged in UAT for the next change window." },
   { id: "vn-2", vulnId: "uv-0006", author: "sam.chen@telecomsec.io", at: new Date(Date.now() - 5 * 86_400_000).toISOString(), body: "Log4j is only present in the archived build agents; the running services were rebuilt last quarter." },
-]);
+], { live: () => [] });
 
-export const ME = "tapasvi@telecomsec.io";
 
 export const SOURCE_COLOR: Record<Source, string> = {
   CrowdStrike: "#e11d48",
@@ -38,7 +37,7 @@ export function assignVulns(ids: string[], email: string | undefined) {
   const set = new Set(ids);
   vulnsSlice.set((l) => l.map((v) => (set.has(v.id) ? { ...v, assignee: email } : v)));
   if (isLive()) void liveAssign(ids, email);
-  logActivity(email ? `assigned ${label(ids)} to ${personName(email)}` : `unassigned ${label(ids)}`, ME, ids.length === 1 ? `/vulnerabilities/${ids[0]}` : "/vulnerabilities");
+  logActivity(email ? `assigned ${label(ids)} to ${personName(email)}` : `unassigned ${label(ids)}`, currentUser(), ids.length === 1 ? `/vulnerabilities/${ids[0]}` : "/vulnerabilities");
 }
 
 /** Change status. A resolution is required when the status is resolved. */
@@ -51,11 +50,11 @@ export function setVulnStatus(ids: string[], status: VulnStatus, resolution?: Vu
   }));
   if (isLive()) void liveSetStatus(ids, status);
   const what = status === "resolved" && resolution ? `${STATUS_LABEL[status]} (${RESOLUTION_LABEL[resolution]})` : STATUS_LABEL[status];
-  logActivity(`set ${label(ids)} to ${what}`, ME, ids.length === 1 ? `/vulnerabilities/${ids[0]}` : "/vulnerabilities");
+  logActivity(`set ${label(ids)} to ${what}`, currentUser(), ids.length === 1 ? `/vulnerabilities/${ids[0]}` : "/vulnerabilities");
 }
 
 export function addVulnNote(vulnId: string, body: string) {
-  vulnNotesSlice.set((l) => [{ id: uid("vn"), vulnId, author: sessionSlice.get().userEmail || ME, at: new Date().toISOString(), body }, ...l]);
+  vulnNotesSlice.set((l) => [{ id: uid("vn"), vulnId, author: currentUser(), at: new Date().toISOString(), body }, ...l]);
   // Live mode: saved as a tracking note on the backend; the notes are then re-read from it.
   if (isLive()) void liveAddNote(vulnId, body);
 }

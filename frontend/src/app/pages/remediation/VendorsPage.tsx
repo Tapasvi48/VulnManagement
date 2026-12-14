@@ -8,10 +8,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { Link, useSearchParams } from "react-router-dom";
 import {
-  casesSlice, findingsSlice, ticketsSlice, vulnsSlice, partyLabel, INTERNAL_PARTY, CASE_STATUS_LABEL, PARTNER_ORGS,
+  casesSlice, findingsSlice, ticketsSlice, vulnsSlice, partyLabel, INTERNAL_PARTY, CASE_STATUS_LABEL,
   type CaseStatus, type TicketStatus,
 } from "../../data/core";
 import { daysLeft, ticketProgress } from "../../data/remediation";
+import { usePartnerOrgs } from "../../data/partners";
 import { Callout, Card, DataTable, EmptyState, Kpi, PageHeader, SearchInput, Seg, Tag, cx, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { isLive } from "../../live/writes";
@@ -41,6 +42,7 @@ function fromApi(b: api.ApiVendorBucket): Bucket {
 }
 
 export function VendorsPage() {
+  const partners = usePartnerOrgs();
   const live = isLive();
   const [params, setParams] = useSearchParams();
   const cases = casesSlice.use();
@@ -90,9 +92,9 @@ export function VendorsPage() {
     }
     for (const b of m.values()) b.cases = new Set(b.items.map((x) => x.caseId)).size;
     // partners with no ticket yet still get an (empty) bucket
-    for (const org of PARTNER_ORGS) if (!m.has(org)) m.set(org, { org, kind: "vendor", cases: 0, openTickets: 0, overdue: 0, vulnsOpen: 0, hosts: 0, items: [] });
+    for (const org of partners) if (!m.has(org)) m.set(org, { org, kind: "vendor", cases: 0, openTickets: 0, overdue: 0, vulnsOpen: 0, hosts: 0, items: [] });
     return [...m.values()];
-  }, [live, cases, tickets, findings, vulns, scope, closed]);
+  }, [live, cases, tickets, findings, vulns, scope, closed, partners]);
 
   const rows = (live ? liveRows ?? [] : demoRows)
     .filter((b) => !q.trim() || partyLabel(b.org).toLowerCase().includes(q.trim().toLowerCase()) || b.items.some((x) => `${x.caseId} ${x.caseTitle} ${x.product ?? ""}`.toLowerCase().includes(q.trim().toLowerCase())))

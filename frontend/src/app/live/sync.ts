@@ -50,7 +50,7 @@ export type Resource =
   | "lobs" | "vulns" | "details" | "assets" | "findings" | "tickets" | "exceptions" | "controls" | "policy" | "scoring" | "telecom"
   | "sop" | "jira" | "dashboard" | "scans" | "users" | "counts" | "cases";
 export interface LoadState { state: "idle" | "loading" | "ready" | "error"; error?: string; at?: string; total?: number; note?: string }
-export const liveStatusSlice = createSlice<Partial<Record<Resource, LoadState>>>("live.status", () => ({}), { persist: false });
+export const liveStatusSlice = createSlice<Partial<Record<Resource, LoadState>>>("live.status", () => ({}), { persist: false, live: "shared" });
 
 export interface LiveData {
   user?: api.AuthUser;
@@ -71,7 +71,7 @@ export interface LiveData {
   /** Backend SLA deadline per unified vulnerability id. */
   deadlines?: Record<string, { due: string | null; state: string; slaDays: number | null }>;
 }
-export const liveDataSlice = createSlice<LiveData>("live.data", () => ({}), { persist: false });
+export const liveDataSlice = createSlice<LiveData>("live.data", () => ({}), { persist: false, live: "shared" });
 export const setLiveData = (p: Partial<LiveData>) => liveDataSlice.set((d) => ({ ...d, ...p }));
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));

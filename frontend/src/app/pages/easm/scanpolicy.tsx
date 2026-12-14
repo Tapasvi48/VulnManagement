@@ -1,7 +1,7 @@
 import { useState } from "react";
 import { Toggle, useToast, Seg } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { personName } from "../../data/core";
+import { personName, currentUser } from "../../data/core";
 import { policiesSlice, POLICY_STEPS, POLICY_DEFAULTS, logEa, type Policy, type PolicyValue } from "../../data/easm";
 import { isRemote, easmFetch } from "../../live/easm";
 import { agoShort } from "./common";
@@ -15,7 +15,7 @@ export function PolicyEditor({ which }: { which: "ondemand" | "weekly" }) {
   const set = (k: string, v: PolicyValue) => setDraft((d) => ({ ...d, [k]: v }));
   const save = async () => {
     if (isRemote()) { const r = await easmFetch("/policies", { method: "PUT", body: { [which]: draft } }); if (!r.ok) return toast(r.error ?? "Save failed", "alert"); }
-    policiesSlice.set((p) => ({ ...p, [which]: draft, updatedAt: new Date().toISOString(), updatedBy: "tapasvi@telecomsec.io" }));
+    policiesSlice.set((p) => ({ ...p, [which]: draft, updatedAt: new Date().toISOString(), updatedBy: currentUser() }));
     logEa("policy.save", which); toast("Scan policy saved — the next run uses it", "check");
   };
   return (

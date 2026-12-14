@@ -3,10 +3,10 @@
  * the sent-mail log, the notification log, and sending (demo mode unless a backend can take it).
  * Other areas use it through components/SendEmailModal.
  */
-import { createSlice, uid } from "./store";
+import { createSlice, isLiveMode, uid } from "./store";
 import {
   activitySlice, assetCriticality, assetsSlice, casesSlice, fmtDate, lobsSlice, logActivity, notificationsSlice, ousSlice, personName, riskPct,
-  riskSlice, scoreAll, sessionSlice, ticketsSlice, usersSlice, vulnsSlice, workflowsSlice, PEOPLE,
+  riskSlice, scoreAll, sessionSlice, ticketsSlice, usersSlice, vulnsSlice, workflowsSlice, people,
   type AppNotification, type Asset, type ScoredVuln, type Severity,
 } from "./core";
 import {
@@ -19,6 +19,11 @@ import { inventoryNodesSlice } from "./inventory";
 import { NOTIFY_EVENTS, notifySettingsSlice, type ChannelPrefs, type NotifyEventId } from "./settings";
 
 export const CONSOLE_URL = "https://console.telecomsec.io";
+/** Base of console links in emails: the demo's address, or (live mode) where this console runs. */
+export function consoleUrl(): string {
+  if (!isLiveMode()) return CONSOLE_URL;
+  try { return window.location.origin && window.location.origin !== "null" ? window.location.origin : ""; } catch { return ""; }
+}
 const DAY = 86_400_000;
 const ago = (d: number) => new Date(Date.now() - d * DAY).toISOString();
 
@@ -75,7 +80,7 @@ export function mergeValues(kind: RecordKind, id: string, opts: { to?: string[] 
   const out: Record<string, string> = {
     sender_name: personName(me), today: fmtDate(new Date().toISOString()),
     recipient_name: opts.to?.[0] ? firstName(opts.to[0]) || opts.to[0].split("@")[0] : "there",
-    link: `${CONSOLE_URL}${recordPath(kind, id)}`,
+    link: `${consoleUrl()}${recordPath(kind, id)}`,
   };
   const sv = scored();
   const vById = new Map(sv.map((v) => [v.id, v]));
@@ -229,7 +234,7 @@ export function recipientOptions(): RecipientOption[] {
   for (const c of contactsSlice.get()) add(c.email, `${c.name} · ${c.organization}`, `Contact · ${types.find((t) => t.id === c.typeId)?.name ?? "Contact"}`);
   for (const o of ousSlice.get()) { if (o.ownerEmail) add(o.ownerEmail, `${personName(o.ownerEmail)} · owner of ${o.name}`, "Owner"); }
   for (const u of usersSlice.get()) if (u.active) add(u.email, `${u.name}${u.organization ? ` · ${u.organization}` : ""}`, "User");
-  for (const [n, e] of PEOPLE) add(e, n, "User");
+  for (const [n, e] of people()) add(e, n, "User");
   return out;
 }
 /** Owner (To) and CC suggestions for a record: owner, org unit's additional owners, LOB contacts. */
@@ -288,7 +293,8 @@ function seedMail(): SentMail[] {
     mk(6, "et-5", "Weekly digest", ["tapasvi@telecomsec.io"], [], "Weekly vulnerability digest — Core Network", { kind: "lob", id: "lob-core", label: "Core Network" }, true),
   ];
 }
-export const sentMailSlice = createSlice<SentMail[]>("settings.sentMail", seedMail);
+/** Live mode: only what is sent from this console (no demo mail or delivery log). */
+export const sentMailSlice = createSlice<SentMail[]>("settings.sentMail", seedMail, { live: () => [] });
 
 export type NotifyChannel = keyof ChannelPrefs;
 export const CHANNEL_LABEL: Record<NotifyChannel, string> = { inapp: "In-app", email: "Email", teams: "Microsoft Teams", slack: "Slack" };
@@ -320,7 +326,7 @@ function seedLog(): NotifyLogEntry[] {
     L(5, "exception_expiring", "email", "EXC-2007 expires in 9 days", ["sam.chen@telecomsec.io"], "digest", "/remediation/exceptions", undefined, "Added to Monday's digest"),
   ];
 }
-export const notifyLogSlice = createSlice<NotifyLogEntry[]>("settings.notifyLog", seedLog);
+export const notifyLogSlice = createSlice<NotifyLogEntry[]>("settings.notifyLog", seedLog, { live: () => [] });
 const pushLog = (e: Omit<NotifyLogEntry, "id" | "at">) => notifyLogSlice.set((l) => [{ ...e, id: uid("nl"), at: new Date().toISOString() }, ...l].slice(0, 400));
 
 /* ================================================================== sending */

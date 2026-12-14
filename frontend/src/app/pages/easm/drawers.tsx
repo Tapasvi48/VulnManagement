@@ -1,7 +1,8 @@
 import { useState } from "react";
 import { Modal, Field, useToast, Badge } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { PEOPLE, LOBS_SEED } from "../../data/core";
+import { people as peopleList } from "../../data/core";
+import { eaLobs } from "../../data/easm";
 import { BrandIcon } from "../../ui/brands";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { tagLibrarySlice, lobName, isOpen, type EaHost, type EaFinding, type EaTarget, type AssetLink } from "../../data/easm";
@@ -47,8 +48,8 @@ export function OwnerModal({ host, target, onClose }: { host: EaHost; target?: E
       footer={<><button className="btn ghost" onClick={async () => { const r = await setHostOwner(host.id, host.ip, "", ""); toast(r.message, r.ok ? "check" : "alert"); onClose(); }}>Clear override</button><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button>
         <button className="btn primary" onClick={async () => { const r = await setHostOwner(host.id, host.ip, owner, lob); toast(r.message, r.ok ? "check" : "alert"); if (r.ok) onClose(); }}>Save</button></>}>
       <div className="muted small">Empty values fall back to the seed's owner ({target?.owner || "none"}) and LOB ({lobName(target?.lob)}).{host.surface === "internal" && " Internal hosts keep their seed's LOB, because the same private IP exists in other LOBs."}</div>
-      <Field label="Owner"><ESelect value={owner} onChange={setOwner} placeholder="Seed default" options={PEOPLE.map(([n, e]) => ({ value: e, label: n }))} /></Field>
-      <Field label="Line of business"><ESelect value={lob} onChange={setLob} placeholder="Seed default" disabled={host.surface === "internal"} options={LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))} /></Field>
+      <Field label="Owner"><ESelect value={owner} onChange={setOwner} placeholder="Seed default" options={peopleList().map(([n, e]) => ({ value: e, label: n }))} /></Field>
+      <Field label="Line of business"><ESelect value={lob} onChange={setLob} placeholder="Seed default" disabled={host.surface === "internal"} options={eaLobs().map((l) => ({ value: l.id, label: l.name }))} /></Field>
     </Modal>
   );
 }

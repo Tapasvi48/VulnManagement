@@ -3,7 +3,7 @@ import { isLive, liveDeleteLob, liveSaveLob } from "../../live/writes";
 import { liveStatusSlice, loadAll } from "../../live/sync";
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { assetsSlice, lobsSlice, sessionSlice, logActivity, PEOPLE, personName, riskPct, ticketsSlice, vulnsSlice, type Lob } from "../../data/core";
+import { assetsSlice, lobsSlice, sessionSlice, logActivity, people as peopleList, personName, riskPct, ticketsSlice, vulnsSlice, type Lob } from "../../data/core";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
 import { ConfirmDialog, DataTable, EmptyState, Field, Kpi, Menu, Modal, PageHeader, Progress, SearchInput, Seg, Select, useLocalState, useToast, type Column } from "../../ui/kit";
@@ -265,7 +265,7 @@ export function LobModal({ initial, onClose, onCreated }: { initial?: Lob; onClo
   const [description, setDescription] = useState(initial?.description ?? "");
   const live = isLive();
   const me = sessionSlice.use();
-  const [owner, setOwner] = useState<string>(initial?.owner ?? (live ? me.userEmail : PEOPLE[0][1]));
+  const [owner, setOwner] = useState<string>(initial?.owner ?? (live ? me.userEmail : (peopleList()[0]?.[1] ?? "")));
   const ownerOptions = useOwnerOptions(owner);
   const [color, setColor] = useState(initial?.color ?? PALETTE[lobs.length % PALETTE.length]);
   const [repo, setRepo] = useState(initial?.tenableRepository ?? "");

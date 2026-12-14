@@ -3,7 +3,7 @@
  */
 import { Fragment, useMemo, useState, type ReactNode } from "react";
 import {
-  PEOPLE, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL, riskSlice, ago,
+  people as peopleList, personName, riskPct, RESOLUTION_LABEL, STATUS_LABEL, riskSlice, ago,
   type RiskConfig, type ScoredVuln, type Source, type Vulnerability, type VulnResolution, type VulnStatus,
 } from "../../data/core";
 import { slaSlice } from "../../data/governance";
@@ -214,7 +214,7 @@ export function AssignPopover({ ids, current, children, onDone }: { ids: string[
 export function AssignModal({ open, onClose, ids, current, onDone }: { open: boolean; onClose: () => void; ids: string[]; current?: string; onDone?: () => void }) {
   const toast = useToast();
   const [q, setQ] = useState("");
-  const people = PEOPLE.filter(([n, e]) => !q || n.toLowerCase().includes(q.toLowerCase()) || e.includes(q.toLowerCase()));
+  const people = peopleList().filter(([n, e]) => !q || n.toLowerCase().includes(q.toLowerCase()) || e.includes(q.toLowerCase()));
   const close = () => { setQ(""); onClose(); };
   const pick = (email: string | undefined, name?: string) => {
     assignVulns(ids, email);

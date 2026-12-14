@@ -6,8 +6,8 @@ import {
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { BrandIcon } from "../../ui/brands";
-import { ago, fmtDate, personName, workflowsSlice } from "../../data/core";
-import { uid } from "../../data/store";
+import { ago, fmtDate, personName, workflowsSlice, currentUser } from "../../data/core";
+import { isLiveMode, uid } from "../../data/store";
 import {
   alertRulesSlice, alertsSlice, evaluateRule, focusConfigSlice, integrationsSlice, runQuery, currentCtx, useQueryCtx, cachedQuery, RULE_TEMPLATES, ALERT_SEVERITIES,
   type AlertRule, type AlertSeverity, type Schedule, type RuleTemplate,
@@ -15,7 +15,6 @@ import {
 import { completeStep } from "../../shell/onboarding";
 import { QueryText, RowMenu, Spark } from "./common";
 
-const ME = "tapasvi@telecomsec.io";
 const TONE: Record<string, string> = { Exposure: "crit", Endpoint: "high", Identity: "violet", Vulnerability: "info", Remediation: "accent", "AI ASM": "pink" };
 
 export function AlertRulesPage() {
@@ -85,7 +84,7 @@ export function AlertRulesPage() {
         </button>
         <RowMenu items={[
           { label: "Edit", icon: "pencil", onClick: () => setModal({ rule: r }) },
-          { label: "Duplicate", icon: "copy", onClick: () => { const c = { ...r, id: uid("rule"), name: `${r.name} (copy)`, createdAt: new Date().toISOString(), createdBy: ME, enabled: false, history: [] }; alertRulesSlice.set((l) => [c, ...l]); toast("Rule duplicated (paused)"); } },
+          { label: "Duplicate", icon: "copy", onClick: () => { const c = { ...r, id: uid("rule"), name: `${r.name} (copy)`, createdAt: new Date().toISOString(), createdBy: currentUser(), enabled: false, history: [] }; alertRulesSlice.set((l) => [c, ...l]); toast("Rule duplicated (paused)"); } },
           { label: `View alerts (${alerts.filter((a) => a.ruleId === r.id).length})`, icon: "bell", onClick: () => { const a = alerts.find((x) => x.ruleId === r.id); nav(a ? `/alerts?id=${a.id}` : "/alerts"); } },
           { sep: true, label: "" },
           { label: "Delete", icon: "trash", danger: true, onClick: () => setDel(r) },
@@ -150,7 +149,7 @@ function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: R
   const [query, setQuery] = useState(rule?.query ?? template?.query ?? "FIND UnifiedDevice WITH ");
   const [severity, setSeverity] = useState<AlertSeverity>(rule?.severity ?? template?.severity ?? "High");
   const [schedule, setSchedule] = useState<Schedule>(rule?.schedule ?? template?.schedule ?? "daily");
-  const [emails, setEmails] = useState<string[]>(rule?.actions.emails ?? [ME]);
+  const [emails, setEmails] = useState<string[]>(rule?.actions.emails ?? [currentUser()]);
   const [emailDraft, setEmailDraft] = useState("");
   const [slack, setSlack] = useState(rule?.actions.slackChannel ?? "");
   const [wf, setWf] = useState(rule?.actions.ticketWorkflowId ?? "");
@@ -185,7 +184,7 @@ function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: R
       toast("Rule saved");
     } else {
       const id = uid("rule");
-      const r: AlertRule = { id, name: name.trim(), description: desc.trim(), query, severity, schedule, enabled: true, templateId, matchCount: 0, actions, createdAt: new Date().toISOString(), createdBy: ME, history: [] };
+      const r: AlertRule = { id, name: name.trim(), description: desc.trim(), query, severity, schedule, enabled: true, templateId, matchCount: 0, actions, createdAt: new Date().toISOString(), createdBy: currentUser(), history: [] };
       alertRulesSlice.set((l) => [r, ...l]);
       const res = evaluateRule(id);
       completeStep("alert");
@@ -229,7 +228,7 @@ function RuleModal({ rule, template, onClose }: { rule?: AlertRule; template?: R
       <Field label="Email recipients" hint="Press Enter or comma to add.">
         <div className="row wrap" style={{ gap: 6 }}>
           {emails.map((e) => <Tag key={e}>{e}<button className="icon-btn sm" style={{ width: 16, height: 16 }} onClick={() => setEmails(emails.filter((x) => x !== e))} aria-label={`Remove ${e}`}><Icon name="x" size={11} /></button></Tag>)}
-          <input className="input sm" style={{ width: 260 }} value={emailDraft} placeholder="name@telecomsec.io" onChange={(e) => setEmailDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); addEmail(); } }} onBlur={() => emailDraft.trim() && addEmail()} />
+          <input className="input sm" style={{ width: 260 }} value={emailDraft} placeholder={isLiveMode() ? "name@company.com" : "name@telecomsec.io"} onChange={(e) => setEmailDraft(e.target.value)} onKeyDown={(e) => { if (e.key === "Enter" || e.key === ",") { e.preventDefault(); addEmail(); } }} onBlur={() => emailDraft.trim() && addEmail()} />
         </div>
       </Field>
       <div className="grid g2">

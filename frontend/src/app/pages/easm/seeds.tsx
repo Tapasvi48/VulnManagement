@@ -2,7 +2,8 @@ import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { DataTable, Modal, Field, Toggle, SearchInput, ConfirmDialog, useToast, Seg, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { PEOPLE, LOBS_SEED, personName } from "../../data/core";
+import { people as peopleList, personName, currentUser } from "../../data/core";
+import { eaLobs, defaultEaLob } from "../../data/easm";
 import { parseScope, scopeOverlap, SCHEDULES, scheduleLabel, lobName, settingsSlice, type EaTarget, type ScanMode, type ScanProfile } from "../../data/easm";
 import { useColl, emptyNote } from "./store";
 import { Cell, LobTag, EaMenu, CopyMenu, ESelect, agoShort, fmtN, ChipX, cap } from "./common";
@@ -10,7 +11,7 @@ import { RemarkModal } from "./drawers";
 import { addTarget, editTarget, deleteTarget, startScan, type TargetInput } from "./actions";
 
 const KIND_LABEL: Record<string, string> = { cidr: "CIDR", range: "Range", ip: "IP", host: "Host", domain: "Domain", asn: "ASN" };
-const blank = (): TargetInput => ({ label: "", value: "", owner: "tapasvi@telecomsec.io", lob: "lob-it", tags: [], scheduleMinutes: 10080, maxIps: 1024, profile: "standard", surface: "external", scannerId: "", note: "", autoscan: true });
+const blank = (): TargetInput => ({ label: "", value: "", owner: currentUser(), lob: defaultEaLob(), tags: [], scheduleMinutes: 10080, maxIps: 1024, profile: "standard", surface: "external", scannerId: "", note: "", autoscan: true });
 
 export function SeedsTab() {
   const toast = useToast();
@@ -71,7 +72,7 @@ export function SeedsTab() {
       </div></div>
       <div className="ea-filters">
         <SearchInput value={q} onChange={setQ} placeholder="Search seeds, owners, tags" />
-        <ESelect value={lob} onChange={setLob} placeholder="All LOBs" options={LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))} />
+        <ESelect value={lob} onChange={setLob} placeholder="All LOBs" options={eaLobs().map((l) => ({ value: l.id, label: l.name }))} />
         <ESelect value={surface} onChange={setSurface} placeholder="Any surface" options={[{ value: "external", label: "External" }, { value: "internal", label: "Internal" }]} />
         {(q || lob || surface) && <ChipX label="Clear filters" onClear={() => { setQ(""); setLob(""); setSurface(""); }} />}
         {targets.loading && <span className="small muted">Loading…</span>}
@@ -175,8 +176,8 @@ export function SeedModal({ target, onClose }: { target: EaTarget | null; onClos
         <div className="grid g2">
           <Field label="Label"><input className="input" value={f.label} placeholder={f.value || "e.g. Corporate edge"} onChange={(e) => set("label", e.target.value)} /></Field>
           <Field label="Surface" info="Internal seeds are swept from a scanner inside the network; their hosts are keyed by LOB + IP."><ESelect value={f.surface} disabled={!!target} onChange={(v) => set("surface", v as "external" | "internal")} options={[{ value: "external", label: "External (internet-facing)" }, { value: "internal", label: "Internal (remote scanner)" }]} /></Field>
-          <Field label="Line of business"><ESelect value={f.lob} onChange={(v) => set("lob", v)} options={LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))} /></Field>
-          <Field label="Owner"><ESelect value={f.owner} onChange={(v) => set("owner", v)} options={PEOPLE.map(([n, e]) => ({ value: e, label: n }))} /></Field>
+          <Field label="Line of business"><ESelect value={f.lob} onChange={(v) => set("lob", v)} options={eaLobs().map((l) => ({ value: l.id, label: l.name }))} /></Field>
+          <Field label="Owner"><ESelect value={f.owner} onChange={(v) => set("owner", v)} options={peopleList().map(([n, e]) => ({ value: e, label: n }))} /></Field>
           <Field label="Repeat"><ESelect value={String(f.scheduleMinutes)} onChange={(v) => set("scheduleMinutes", Number(v))} options={SCHEDULES.map((s) => ({ value: String(s.value), label: s.label }))} /></Field>
           <Field label="Scan profile"><ESelect value={f.profile} onChange={(v) => set("profile", v as ScanProfile)} options={[{ value: "fast", label: "Fast — top 100 ports" }, { value: "standard", label: "Standard — top 1000 + safe scripts" }, { value: "thorough", label: "Thorough — all 65,535 ports + TLS/HTTP" }]} /></Field>
           <Field label="Most addresses per run" hint="A per-run cap; larger ranges are swept in shards."><input className="input mono" type="number" min={1} max={65536} value={f.maxIps} onChange={(e) => set("maxIps", Math.max(1, Math.min(65536, Number(e.target.value) || 1)))} /></Field>

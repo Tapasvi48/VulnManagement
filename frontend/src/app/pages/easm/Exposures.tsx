@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { PageHeader, DataTable, Tabs, FilterChip, SearchInput, Card, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { PEOPLE, personName } from "../../data/core";
+import { people as peopleList, personName } from "../../data/core";
 import {
   isOpen, findingPriority, daysLeft, lobName, remediationSlice, remediationSig, TELCO, CATEGORIES, SEV_RANK, telcoClassify, dateOnly,
   type EaFinding, type EaSev, type Triage, type Validation, type EaTakeover, type RemediationItem,
@@ -157,7 +157,7 @@ function Plan() {
     { key: "s", header: "Severity", render: (g) => <span className="row" style={{ gap: 6 }}><Sev s={g.top.severity} />{g.kev && <Kev />}</span>, sort: (g) => SEV_RANK[g.top.severity] },
     { key: "mix", header: "Affected", render: (g) => <span style={{ width: 80, display: "inline-block" }}><SevStack counts={sevCounts(g.fs)} /></span>, sort: (g) => g.fs.length },
     { key: "lob", header: "LOBs", render: (g) => <span className="row" style={{ gap: 4 }}>{g.lobs.slice(0, 2).map((l) => <LobTag key={l} id={l} />)}{g.lobs.length > 2 && <span className="xs muted">+{g.lobs.length - 2}</span>}</span> },
-    { key: "o", header: "Owner", render: (g) => <span onClick={(e) => e.stopPropagation()}><ESelect size="sm" value={g.item?.owner ?? ""} placeholder="Unassigned" onChange={(v) => upd(g.sig, { owner: v })} options={PEOPLE.map(([n, e]) => ({ value: e, label: n }))} /></span>, sort: (g) => g.item?.owner ?? "" },
+    { key: "o", header: "Owner", render: (g) => <span onClick={(e) => e.stopPropagation()}><ESelect size="sm" value={g.item?.owner ?? ""} placeholder="Unassigned" onChange={(v) => upd(g.sig, { owner: v })} options={peopleList().map(([n, e]) => ({ value: e, label: n }))} /></span>, sort: (g) => g.item?.owner ?? "" },
     { key: "st", header: "Plan status", render: (g) => <span onClick={(e) => e.stopPropagation()}><ESelect size="sm" value={g.item?.status ?? "open"} onChange={(v) => upd(g.sig, { status: v as RemediationItem["status"] })} options={[{ value: "open", label: "To do" }, { value: "in-progress", label: "In progress" }, { value: "done", label: "Done (awaiting re-scan)" }]} /></span>, sort: (g) => g.item?.status ?? "open" },
     { key: "d", header: "Target date", render: (g) => <span onClick={(e) => e.stopPropagation()}><input type="date" className="input sm" style={{ width: 140 }} value={g.item?.dueAt ? dateOnly(g.item.dueAt) : ""} onChange={(e) => upd(g.sig, { dueAt: e.target.value ? new Date(e.target.value).toISOString() : undefined })} /></span>, sort: (g) => g.item?.dueAt ?? "9" },
   ];

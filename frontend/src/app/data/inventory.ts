@@ -7,9 +7,9 @@
  * share its KVM host's management IP and a cluster shares a VIP). Seeded deterministically from the
  * device inventory in core.ts.
  */
-import { createSlice, uid } from "./store";
+import { createSlice, isLiveMode, uid } from "./store";
 import { mulberry32, pick, int, chance, daysAgo, DAY, NOW } from "./rng";
-import { assetsSlice, LOBS_SEED, type Asset, type Vulnerability } from "./core";
+import { assetsSlice, lobsSlice, LOBS_SEED, type Asset, type Vulnerability } from "./core";
 import { nodeTypeKey, type CritLevel, type NodeTypeDef, type NodeTypePolicy } from "./governance";
 import { backendBase, backendFetch } from "./platform";
 
@@ -337,6 +337,15 @@ export const TEAM_OF: Record<string, { team: string; email: string }> = {
   "Cloud Platform": { team: "Platform SRE", email: "sam.chen@telecomsec.io" },
   "Capital Markets": { team: "Trading Technology", email: "raj.torres@telecomsec.io" },
 };
+/**
+ * The team and contact that own new nodes of a LOB. Demo mode: the demo teams. Live mode: the LOB's
+ * own owner from the backend (no demo team or person).
+ */
+export function teamOf(lob: string): { team: string; email: string } {
+  if (!isLiveMode()) return TEAM_OF[lob] ?? TEAM_OF["Core Network"];
+  const l = lobsSlice.get().find((x) => x.name === lob);
+  return { team: l?.name ?? lob, email: l?.owner ?? "" };
+}
 const MODELS: Record<string, Record<string, string>> = {
   Ericsson: { MME: "SGSN-MME (vSGSN-MME)", SGW: "PCC vEPG", PGW: "PCC vEPG", HSS: "HSS-FE", PCRF: "SAPC", AMF: "PCC (AMF)", SMF: "PCC (SMF)", UPF: "PCG (UPF)", DRA: "DSC", "gNodeB CU": "RAN Compute vCU", eNodeB: "Baseband 5216", OSS: "ENM", "NMS/EMS": "ENM", "P-CSCF": "vIMS CSCF", "S-CSCF": "vIMS CSCF", "I-CSCF": "vIMS CSCF", TAS: "MTAS", "MSC/MSS": "MSC-S Blade Cluster", MGW: "M-MGw", HLR: "HLR-FE", RNC: "RNC 8200", BSC: "BSC 8200", NRF: "CCRC (NRF)", AUSF: "CCDM (AUSF)", UDM: "CCDM (UDM)", PCF: "CCPC (PCF)", NSSF: "CCRC (NSSF)", SEPP: "SC (SEPP)", STP: "vSTP", OCS: "Charging System", "BSS Billing": "Billing", BBU: "Baseband 6630", SON: "Expert Analytics SON" },
   Nokia: { MME: "CMM", SGW: "CMG", PGW: "CMG", HSS: "Registers (HSS)", PCRF: "PCRF", AMF: "CMM (AMF)", SMF: "CMG (SMF)", UPF: "CMG (UPF)", DRA: "Signaling Director", eNodeB: "AirScale eNB", "gNodeB CU": "AirScale CU", OSS: "NetAct", "NMS/EMS": "NSP", "P-CSCF": "IMS CFX", "S-CSCF": "IMS CFX", "I-CSCF": "IMS CFX", TAS: "TAS", "MSC/MSS": "Open MSS", HLR: "Registers (HLR)", RNC: "mcRNC", BSC: "mcBSC", NRF: "NRF", UDM: "Registers (UDM)", AUSF: "Registers (AUSF)", PCF: "PCF", Router: "7750 SR", SEPP: "SEPP", BBU: "AirScale System Module", SON: "Eden-NET" },
@@ -633,16 +642,17 @@ let seedCache: Seed | undefined;
 const S = () => (seedCache ??= genSeed());
 
 /* ================================================================== slices */
-export const inventoryNodesSlice = createSlice<NetworkNode[]>("inventory.nodes", () => S().nodes);
-export const scanObsSlice = createSlice<ScanObservation[]>("inventory.scanObs", () => S().obs);
-export const cmdbSlice = createSlice<CmdbCi[]>("inventory.cmdb", () => S().cmdb);
-export const ipDecisionsSlice = createSlice<IpDecision[]>("inventory.ipDecisions", () => []);
-export const oemRequestsSlice = createSlice<OemRequest[]>("inventory.oemRequests", () => []);
+// Live mode: the inventory starts empty; nodes come from the user's own uploads.
+export const inventoryNodesSlice = createSlice<NetworkNode[]>("inventory.nodes", () => S().nodes, { live: () => [] });
+export const scanObsSlice = createSlice<ScanObservation[]>("inventory.scanObs", () => S().obs, { live: () => [] });
+export const cmdbSlice = createSlice<CmdbCi[]>("inventory.cmdb", () => S().cmdb, { live: () => [] });
+export const ipDecisionsSlice = createSlice<IpDecision[]>("inventory.ipDecisions", () => [], { live: () => [] });
+export const oemRequestsSlice = createSlice<OemRequest[]>("inventory.oemRequests", () => [], { live: () => [] });
 export const uploadsSlice = createSlice<UploadRecord[]>("inventory.uploads", () => [
   { id: "up-1", fileName: "Ericsson_PCC_delivery_W38.csv", format: "csv", rows: 18, created: 4, updated: 14, skipped: 0, newTypes: [], issues: 2, lob: "Core Network", at: daysAgo(41), by: "priya.nair@telecomsec.io", status: "imported" },
   { id: "up-2", fileName: "Nokia_NetAct_NE_export.xlsx", format: "xlsx", rows: 0, created: 0, updated: 0, skipped: 0, newTypes: [], issues: 1, lob: "Radio Access", at: daysAgo(27), by: "dan.okafor@telecomsec.io", status: "rejected", note: "Excel content is not read in the browser: save the sheet as CSV and upload again." },
   { id: "up-3", fileName: "5GSA_wave1_NF_list.json", format: "json", rows: 9, created: 9, updated: 0, skipped: 0, newTypes: ["NRF", "SEPP"], issues: 0, lob: "Core Network", at: daysAgo(12), by: "tapasvi@telecomsec.io", status: "imported" },
-]);
+], { live: () => [] });
 
 /* ================================================================== mutations */
 export function patchNode(id: string, fn: (n: NetworkNode) => NetworkNode) {

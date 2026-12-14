@@ -2,7 +2,7 @@
  * Core domain: vulnerabilities, raw findings, assets, remediation cases, tickets, ownership,
  * risk configuration and users. Seeded deterministically; edits persist in the browser.
  */
-import { createSlice, uid } from "./store";
+import { createSlice, isLiveMode, uid } from "./store";
 import { mulberry32, pick, int, chance, sample, daysAgo, daysFromNow, DAY, NOW } from "./rng";
 import { useSyncExternalStore } from "react";
 import {
@@ -374,7 +374,34 @@ export const PEOPLE = [
   ["Raj Torres", "raj.torres@telecomsec.io"], ["Ava Brooks", "ava.brooks@telecomsec.io"], ["Kenji Watanabe", "kenji.watanabe@telecomsec.io"],
   ["Noah Fischer", "noah.fischer@telecomsec.io"], ["Zara Ahmed", "zara.ahmed@telecomsec.io"], ["Leo Martins", "leo.martins@telecomsec.io"],
 ] as const;
-export const personName = (email?: string) => PEOPLE.find((p) => p[1] === email)?.[0] ?? email ?? "Unassigned";
+/**
+ * Display name for an email. Demo mode: the seeded people. Live mode: the backend's users (never a
+ * demo person); falls back to the email itself.
+ */
+export const personName = (email?: string) => {
+  if (!email) return "Unassigned";
+  if (isLiveMode()) return usersSlice.get().find((u) => u.email.toLowerCase() === email.toLowerCase())?.name || email;
+  return PEOPLE.find((p) => p[1] === email)?.[0] ?? usersSlice.get().find((u) => u.email === email)?.name ?? email;
+};
+/** People for pickers as [name, email]: demo mode the seeded people; live mode the backend's active internal users. */
+export function people(): readonly (readonly [string, string])[] {
+  if (!isLiveMode()) return PEOPLE;
+  return peopleOf(usersSlice.get());
+}
+let peopleMemo: { users: User[]; out: (readonly [string, string])[] } | undefined;
+function peopleOf(users: User[]) {
+  if (peopleMemo?.users === users) return peopleMemo.out;
+  const out = users.filter((u) => u.active !== false && u.role !== "oem" && u.role !== "msp").map((u) => [u.name || u.email, u.email] as const);
+  peopleMemo = { users, out };
+  return out;
+}
+/** Hook form of people(): re-renders when the live user list loads. */
+export function usePeople(): readonly (readonly [string, string])[] {
+  const users = usersSlice.use();
+  return isLiveMode() ? peopleOf(users) : PEOPLE;
+}
+/** The signed-in user's email (the actor of local changes); demo: the demo admin. */
+export const currentUser = () => sessionSlice.get().userEmail || "system";
 export const initials = (name: string) => name.split(/[\s.@]+/).filter(Boolean).slice(0, 2).map((s) => s[0]!.toUpperCase()).join("");
 
 const OU_SEED: Omit<OrgUnit, "assetCount">[] = [
@@ -395,6 +422,7 @@ const OU_SEED: Omit<OrgUnit, "assetCount">[] = [
 ];
 /** The owner org unit of a LOB (demo LOBs; live LOBs have none). */
 export function ouForLob(name: string | undefined): string {
+  if (isLiveMode()) return "";
   const lob = LOBS_SEED.find((l) => l.name === name);
   return (lob && LOB_OU[lob.id]) ?? "";
 }
@@ -406,6 +434,8 @@ export const INTERNAL_PARTY = "internal";
 /** Who fixes this node: its support organization, else the OEM's partner organization, else internal (the LOB owner). */
 export function assetParty(a: Pick<Asset, "supportOrg" | "oem">): string {
   if (a.supportOrg) return a.supportOrg;
+  // Live mode: only the backend's ownership rules (support organization) name a partner.
+  if (isLiveMode()) return INTERNAL_PARTY;
   const oem = Object.keys(PARTNER_OEM).find((k) => (a.oem ?? "").toLowerCase().includes(k.toLowerCase()));
   return oem ? PARTNER_OEM[oem] : INTERNAL_PARTY;
 }
@@ -452,7 +482,7 @@ function enrichDevices(r: () => number, out: Asset[]) {
     }
   }
   // the same private IP reused in different lines of business
-  for (let i = 0; i < 30; i++) {
+  for (let i = 0; i < 30 && devices.length; i++) {
     const a = pick(r, devices), b = pick(r, devices);
     if (a.lob !== b.lob && !b.deviceId?.startsWith("arn:")) b.ip = a.ip;
   }
@@ -784,20 +814,22 @@ try {
     window.localStorage.setItem(KEY, "3");
   }
 } catch { /* no storage (SSR, private mode) */ }
-export const assetsSlice = createSlice<Asset[]>("assets", () => W().assets, { persist: false });
-export const findingsSlice = createSlice<Finding[]>("findings", () => W().findings, { persist: false });
-export const vulnsSlice = createSlice<Vulnerability[]>("vulns", () => W().vulns);
-export const casesSlice = createSlice<RemediationCase[]>("cases", () => W().cases);
-export const ticketsSlice = createSlice<Ticket[]>("tickets", () => W().tickets);
-export const ousSlice = createSlice<OrgUnit[]>("ous", () => W().ous);
-export const lobsSlice = createSlice<Lob[]>("lobs", () => LOBS_SEED);
+// Backend slices (live/sync.ts LIVE_SEEDS) say `live: () => []` too; sync supplies their live seed.
+export const assetsSlice = createSlice<Asset[]>("assets", () => W().assets, { persist: false, live: () => [] });
+export const findingsSlice = createSlice<Finding[]>("findings", () => W().findings, { persist: false, live: () => [] });
+export const vulnsSlice = createSlice<Vulnerability[]>("vulns", () => W().vulns, { live: () => [] });
+export const casesSlice = createSlice<RemediationCase[]>("cases", () => W().cases, { live: () => [] });
+export const ticketsSlice = createSlice<Ticket[]>("tickets", () => W().tickets, { live: () => [] });
+/** Org units (ownership routing): live mode starts with none; the user adds their own. */
+export const ousSlice = createSlice<OrgUnit[]>("ous", () => W().ous, { live: () => [] });
+export const lobsSlice = createSlice<Lob[]>("lobs", () => LOBS_SEED, { live: () => [] });
 
 export const workflowsSlice = createSlice<TicketWorkflow[]>("workflows", () => [
   { id: "wf-uvm", name: "UVM Test", system: "Jira", project: "VMT", issueType: "Task", createdAt: daysAgo(120) },
   { id: "wf-snow", name: "Workplace IT incidents", system: "ServiceNow", project: "VULN", issueType: "Incident", createdAt: daysAgo(90) },
   { id: "wf-bss", name: "BSS change requests", system: "Jira", project: "BSSCR", issueType: "Change", createdAt: daysAgo(40) },
   { id: "wf-internal", name: "Internal tracker", system: "Internal", project: "INT", issueType: "Ticket", createdAt: daysAgo(300) },
-]);
+], { live: () => [] });
 
 export const DEFAULT_RISK: RiskConfig = {
   impactWeight: 0.4, kevEnabled: true, kevFloor: 0.75, exposedMultiplier: 1.2,
@@ -831,14 +863,14 @@ export const riskSlice = createSlice<RiskConfig>("risk.v3", () => {
   let old: Partial<RiskConfig> | undefined;
   try { const raw = window.localStorage.getItem("tsuvm.v2.risk"); old = raw ? JSON.parse(raw) : undefined; } catch { /* no storage */ }
   return withRiskDefaults(old);
-});
+}, { live: () => ({ ...DEFAULT_RISK }) });
 
 export const usersSlice = createSlice<User[]>("users", () => [
   ...PEOPLE.map(([name, email], i) => ({ id: `u-${i + 1}`, name, email, role: (i === 0 ? "admin" : i < 4 ? "analyst" : i < 9 ? "analyst" : "viewer") as Role, lobScope: i > 3 && i < 9 ? [LOBS_SEED[(i - 3) % 6].name] : [], authSource: (i % 3 === 0 ? "sso" : i % 3 === 1 ? "ldap" : "local") as User["authSource"], active: i !== 11, lastLogin: daysAgo(i * 0.7) })),
   { id: "u-oem-1", name: "Ericsson PSIRT", email: "psirt@ericsson.example", role: "oem", organization: "Ericsson (OEM)", lobScope: [], authSource: "local", active: true, lastLogin: daysAgo(2) },
   { id: "u-oem-2", name: "Nokia Support", email: "support@nokia.example", role: "oem", organization: "Nokia (OEM)", lobScope: [], authSource: "local", active: true, lastLogin: daysAgo(6) },
   { id: "u-msp-1", name: "Accenture SOC", email: "soc@accenture.example", role: "msp", organization: "Accenture (MSP)", lobScope: [], authSource: "local", active: true, lastLogin: daysAgo(1) },
-]);
+], { live: () => [] });
 
 export const notificationsSlice = createSlice<AppNotification[]>("notifications", () => [
   { id: "n1", title: "New KEV entry matches 14 assets", body: "CVE-2025-24813 (Apache Tomcat) was added to the CISA KEV catalog.", at: daysAgo(0.05), read: false, link: "/vulnerabilities", tone: "crit" },
@@ -846,20 +878,20 @@ export const notificationsSlice = createSlice<AppNotification[]>("notifications"
   { id: "n3", title: "Wiz sync finished", body: "1,412 findings ingested, 38 new unique vulnerabilities.", at: daysAgo(0.8), read: false, link: "/integrations", tone: "low" },
   { id: "n4", title: "3 cases are past their due date", body: "Packet Core Ops owns 2 of them.", at: daysAgo(1.2), read: true, link: "/remediation", tone: "high" },
   { id: "n5", title: "Alert rule fired: Internet-exposed critical", body: "6 new matches since yesterday.", at: daysAgo(1.9), read: true, link: "/alerts", tone: "crit" },
-]);
+], { live: () => [] });
 export const activitySlice = createSlice<ActivityItem[]>("activity", () => [
   { id: "a1", at: daysAgo(0.02), actor: "system", text: "Rescored 132 vulnerabilities after the EPSS daily update" },
   { id: "a2", at: daysAgo(0.2), actor: "priya.nair@telecomsec.io", text: "moved VMT-124 to In Review" },
   { id: "a3", at: daysAgo(0.6), actor: "system", text: "Wiz sync finished: 1,412 findings" },
   { id: "a4", at: daysAgo(1.1), actor: "tapasvi@telecomsec.io", text: "raised the KEV floor to 0.90" },
   { id: "a5", at: daysAgo(1.6), actor: "sam.chen@telecomsec.io", text: "accepted risk on SSH weak MAC algorithms (12 assets)" },
-]);
-export function logActivity(text: string, actor = "tapasvi@telecomsec.io", link?: string) {
+], { live: () => [] });
+export function logActivity(text: string, actor = currentUser(), link?: string) {
   activitySlice.set((l) => [{ id: uid("a"), at: new Date().toISOString(), actor, text, link }, ...l].slice(0, 200));
 }
 
 /** The signed-in demo user and the role they are viewing as (admin by default). */
-export const sessionSlice = createSlice<{ userEmail: string; viewAs: Role; organization?: string; /** Live mode: the signed-in user's display name and LOB scope. */ userName?: string; lobScope?: string[]; live?: boolean }>("session", () => ({ userEmail: "tapasvi@telecomsec.io", viewAs: "admin" }));
+export const sessionSlice = createSlice<{ userEmail: string; viewAs: Role; organization?: string; /** Live mode: the signed-in user's display name and LOB scope. */ userName?: string; lobScope?: string[]; live?: boolean }>("session", () => ({ userEmail: "tapasvi@telecomsec.io", viewAs: "admin" }), { live: () => ({ userEmail: "", viewAs: "viewer" as Role, live: true }) });
 
 /* ============================== risk ============================== */
 /**

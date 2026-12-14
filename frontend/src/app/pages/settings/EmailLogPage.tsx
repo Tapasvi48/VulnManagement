@@ -2,6 +2,7 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
 import { ago, fmtDate } from "../../data/core";
+import { isLiveMode } from "../../data/store";
 import { kindLabel } from "../../data/governance";
 import { MAIL_STATUS_LABEL, recordPath, sentMailSlice, type MailStatus, type SentMail } from "../../data/notifications";
 import { Icon } from "../../ui/icons";
@@ -44,7 +45,7 @@ export function EmailLogPage() {
 
   return (
     <SettingsFrame id="email-log" wide title="Sent mail log"
-      sub="Every email sent from a template, a test or “Send email” on a record. In demo mode messages are recorded here and no mail server is contacted."
+      sub={isLiveMode() ? "Every email composed from a template, a test or “Send email” on a record in this browser. Messages are recorded here; this console does not contact a mail server." : "Every email sent from a template, a test or “Send email” on a record. In demo mode messages are recorded here and no mail server is contacted."}
       actions={<>
         <button className="btn" onClick={csv}><Icon name="copy" size={15} /> Copy as CSV</button>
         <Link className="btn" to="/configure/email-templates"><Icon name="file" size={15} /> Templates</Link>

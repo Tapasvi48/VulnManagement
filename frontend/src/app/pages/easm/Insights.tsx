@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { PageHeader, Card, Seg, EmptyState } from "../../ui/kit";
 import { SeriesChart, HBars, Donut } from "../insights/widgets";
-import { LOBS_SEED } from "../../data/core";
+import { eaLobs } from "../../data/easm";
 import { isOpen, daysLeft, scoreBreakdown, lobColor, SEVS, type EaSev } from "../../data/easm";
 import { EaFrame } from "./frame";
 import { useEa } from "./store";
@@ -19,7 +19,7 @@ export function InsightsPage() {
   const open = ea.findings.filter(isOpen);
   const ext = new Set(ea.hosts.filter((h) => h.surface === "external").map((h) => h.id));
 
-  const byLob = useMemo(() => LOBS_SEED.map((l) => {
+  const byLob = useMemo(() => eaLobs().map((l) => {
     const hs = ea.hosts.filter((h) => ea.lobOf(h) === l.id);
     const ids = new Set(hs.map((h) => h.id));
     const sc = scoreBreakdown(ea.findings.filter((f) => ids.has(f.hostId)), ea.certs.filter((c) => ids.has(c.hostId)), [], ea.ports.filter((p) => ids.has(p.hostId)), hs, []);
@@ -154,7 +154,7 @@ export function InsightsPage() {
           ); })}</div> : <div className="ea-empty-sm">No external hosts yet.</div>}
         </Card>
       </div>
-      {LOBS_SEED.length > byLob.length && <div className="xs faint">{LOBS_SEED.length - byLob.length} line(s) of business have no host in the inventory and are not shown.</div>}
+      {eaLobs().length > byLob.length && <div className="xs faint">{eaLobs().length - byLob.length} line(s) of business have no host in the inventory and are not shown.</div>}
     </EaFrame>
   );
 }

@@ -2,11 +2,11 @@ import { useMemo, useState } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   casesSlice, ticketsSlice, usersSlice, workflowsSlice, useAssetMap, useScoredVulns, personName, fmtDate, ago, STATUS_LABEL,
-  type Ticket, type TicketStatus,
-} from "../../data/core";
-import { addTicketComment, externalKey, moveTicket, partnerProgressSlice, useTicketFix, vendorUpdatesSlice, latestVendor, attachmentsSlice, caseRiskReduction, PARTNER_ORGS, TICKET_STATUSES, updateTicketField, patchTicket } from "../../data/remediation";
+  type Ticket, type TicketStatus, currentUser } from "../../data/core";
+import { addTicketComment, externalKey, moveTicket, partnerProgressSlice, useTicketFix, vendorUpdatesSlice, latestVendor, attachmentsSlice, caseRiskReduction, TICKET_STATUSES, updateTicketField, patchTicket } from "../../data/remediation";
 import { Avatar, Badge, Card, CvssPill, EmptyState, Menu, PageHeader, SeverityBadge, Tag, copyText, cx, toHref, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
+import { usePartnerOrgs } from "../../data/partners";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { CaseStatusBadge, OrgName, Priority, FixProgress, ResolveDialog, RiskScore, Section, SystemName, TICKET_DOT, TicketStatusBadge, Timeline, partnerEmails } from "./shared";
@@ -18,6 +18,7 @@ import { isLive, liveStatusSlice } from "../../live/sync";
 import { TicketTracker } from "../../live/TicketTracker";
 
 export function TicketDetail() {
+  const partners = usePartnerOrgs();
   const { ticketId = "" } = useParams();
   const toast = useToast();
   const tickets = ticketsSlice.use();
@@ -125,7 +126,7 @@ export function TicketDetail() {
             {editing ? (
               <div className="col" style={{ gap: 10 }}>
                 <RichTextEditor value={draft} onChange={setDraft} autoFocus />
-                <div className="row"><span className="spacer" /><button className="btn" onClick={() => setEditing(false)}>Cancel</button><button className="btn primary" onClick={() => { patchTicket(t.id, (x) => ({ ...x, descriptionHtml: draft, updatedAt: new Date().toISOString(), events: [...x.events, { id: `e${Date.now()}`, at: new Date().toISOString(), actor: "tapasvi@telecomsec.io", text: "edited the description" }] })); setEditing(false); toast("Description saved"); }}>Save</button></div>
+                <div className="row"><span className="spacer" /><button className="btn" onClick={() => setEditing(false)}>Cancel</button><button className="btn primary" onClick={() => { patchTicket(t.id, (x) => ({ ...x, descriptionHtml: draft, updatedAt: new Date().toISOString(), events: [...x.events, { id: `e${Date.now()}`, at: new Date().toISOString(), actor: currentUser(), text: "edited the description" }] })); setEditing(false); toast("Description saved"); }}>Save</button></div>
               </div>
             ) : <div style={{ maxHeight: 420, overflow: "auto" }}><RichTextView html={t.descriptionHtml} /></div>}
           </Section>
@@ -182,7 +183,7 @@ export function TicketDetail() {
           </Section>
 
           <Section title={<>Attachments <span className="chip-count">{nFiles}</span></>}>
-            <Attachments ticketId={t.id} by="tapasvi@telecomsec.io" />
+            <Attachments ticketId={t.id} by={currentUser()} />
           </Section>
 
           <Section title="Activity">
@@ -206,7 +207,7 @@ export function TicketDetail() {
               <dd><input type="date" className="input sm" value={t.dueDate?.slice(0, 10) ?? ""} onChange={(e) => set("dueDate", e.target.value ? new Date(e.target.value + "T17:00:00").toISOString() : undefined, e.target.value ? `set the due date to ${e.target.value}` : "cleared the due date")} /></dd>
               <dt>Partner org</dt>
               <dd><select className="select sm" value={t.organization ?? ""} onChange={(e) => set("organization", e.target.value || undefined, e.target.value ? `shared with ${e.target.value} in the partner portal` : "removed the partner organization", e.target.value ? `Shared with ${e.target.value}` : "Partner removed")}>
-                <option value="">None (internal)</option>{[...PARTNER_ORGS, ...(t.organization && !PARTNER_ORGS.includes(t.organization) ? [t.organization] : [])].map((o) => <option key={o}>{o}</option>)}
+                <option value="">None (internal)</option>{[...partners, ...(t.organization && !partners.includes(t.organization) ? [t.organization] : [])].map((o) => <option key={o}>{o}</option>)}
               </select></dd>
               <dt>Workflow</dt><dd className="small row" style={{ gap: 6, flexWrap: "wrap" }}><span>{wf?.name}</span><span className="faint"><SystemName system={wf?.system} size={13} /></span></dd>
               <dt>{wf?.system ?? "Jira"} key</dt><dd className="mono small">{externalKey(t)}</dd>

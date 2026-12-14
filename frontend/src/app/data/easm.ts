@@ -12,9 +12,9 @@
  * Host identity is (surface, LOB, IP) for internal seeds and the IP for external ones. Console assets are linked by
  * IP *within the host's LOB*; assets are never merged by IP, and an IP that maps to several assets is shown as ambiguous.
  */
-import { createSlice, uid } from "./store";
+import { createSlice, isLiveMode, uid } from "./store";
 import { mulberry32, pick, int, chance, sample, NOW, DAY, daysAgo, daysFromNow, type Rng } from "./rng";
-import { assetsSlice, LOBS_SEED, type Asset } from "./core";
+import { assetsSlice, lobsSlice, LOBS_SEED, type Asset, type Lob } from "./core";
 
 /* =========================================================================================== types */
 export type EaSev = "critical" | "high" | "medium" | "low" | "info";
@@ -254,8 +254,12 @@ export const SCHEDULES: { value: number; label: string }[] = [
   { value: 1440, label: "Daily" }, { value: 4320, label: "Every 3 days" }, { value: 10080, label: "Weekly" }, { value: 20160, label: "Every 2 weeks" }, { value: 43200, label: "Monthly" },
 ];
 export const scheduleLabel = (m: number) => SCHEDULES.find((s) => s.value === m)?.label ?? (m ? `Every ${m} min` : "Manual only");
-export const lobName = (id?: string) => LOBS_SEED.find((l) => l.id === id)?.name ?? (id || "Unassigned");
-export const lobColor = (id?: string) => LOBS_SEED.find((l) => l.id === id)?.color ?? "var(--ink-4)";
+/** LOBs EASM hosts and seeds belong to: the demo LOBs, or (live mode) the backend's. */
+export const eaLobs = (): Lob[] => (isLiveMode() ? lobsSlice.get() : LOBS_SEED);
+/** Default LOB for a new seed or target: demo the IT LOB; live the first live LOB (or none). */
+export const defaultEaLob = (): string => (isLiveMode() ? eaLobs()[0]?.id ?? "" : "lob-it");
+export const lobName = (id?: string) => eaLobs().find((l) => l.id === id)?.name ?? (id || "Unassigned");
+export const lobColor = (id?: string) => eaLobs().find((l) => l.id === id)?.color ?? "var(--ink-4)";
 
 /* =========================================================================================== seed */
 const minsAgo = (m: number) => new Date(NOW - m * 60_000).toISOString();
@@ -489,7 +493,7 @@ function genWorld(): World {
 
   // ---------------------------------------------------------------- internal hosts from console assets (by LOB)
   const assets: Asset[] = assetsSlice.get().filter((a) => a.class === "UnifiedDevice" && a.ip);
-  const lobNameToId = (n: string) => LOBS_SEED.find((l) => l.name === n)?.id ?? "";
+  const lobNameToId = (n: string) => eaLobs().find((l) => l.name === n)?.id ?? "";
   const internalFor = (tid: string, lobId: string, n: number) => {
     const inLob = assets.filter((a) => lobNameToId(a.lob) === lobId);
     const picks: Asset[] = [];
@@ -642,8 +646,9 @@ function genWorld(): World {
     const t = telcoClassify(p.port, p.proto, p.service, p.product, p.title);
     ch(r() * 20, h, "new_port", t ? "critical" : p.risk >= 70 ? "high" : "medium", `New open port ${p.port}/${p.proto} (${p.service}${p.product ? ", " + p.product : ""})`, p.port, "closed", `open · ${p.product} ${p.version}`.trim());
   }
-  for (let i = 0; i < 6; i++) { const h = pick(r, ext); ch(r() * 25, h, "closed_port", "info", `Port ${pick(r, [8080, 8443, 21, 3000, 9090])}/tcp closed`, undefined, "open", "closed"); }
-  for (let i = 0; i < 5; i++) { const p = pick(r, ports.filter((x) => x.version)); const h = hosts.find((x) => x.id === p.hostId); ch(r() * 25, h, "service_change", "low", `${p.product} changed version on ${p.port}/${p.proto}`, p.port, `${p.product} ${p.version.replace(/\d+$/, (m) => String(Math.max(0, Number(m) - 1)))}`, `${p.product} ${p.version}`); }
+  for (let i = 0; i < 6 && ext.length; i++) { const h = pick(r, ext); ch(r() * 25, h, "closed_port", "info", `Port ${pick(r, [8080, 8443, 21, 3000, 9090])}/tcp closed`, undefined, "open", "closed"); }
+  const versioned = ports.filter((x) => x.version);
+  for (let i = 0; i < 5 && versioned.length; i++) { const p = pick(r, versioned); const h = hosts.find((x) => x.id === p.hostId); ch(r() * 25, h, "service_change", "low", `${p.product} changed version on ${p.port}/${p.proto}`, p.port, `${p.product} ${p.version.replace(/\d+$/, (m) => String(Math.max(0, Number(m) - 1)))}`, `${p.product} ${p.version}`); }
   for (const h of ext.filter((x) => new Date(x.firstSeen).getTime() > NOW - 30 * DAY).slice(0, 5)) ch((NOW - new Date(h.firstSeen).getTime()) / DAY, h, "new_host", "medium", `New live host ${h.ip} (${h.hostname})`);
   for (const h of ext.filter((x) => !x.up).slice(0, 3)) ch(r() * 4, h, "host_down", "low", `${h.ip} stopped answering`, undefined, "up", "down");
   for (const f of findings.filter((x) => !x.baselined && x.severity !== "info").slice(0, 18)) ch((NOW - new Date(f.firstSeen).getTime()) / DAY % 28, hosts.find((h) => h.id === f.hostId), "new_vuln", f.severity, `New finding: ${f.name}`, f.port);
@@ -828,32 +833,33 @@ export function tickDemoScans() {
 /* =========================================================================================== slices */
 let WORLD: World2 | null = null;
 const W = (): World2 => (WORLD ??= extendWorld(genWorld()));
-export const targetsSlice = createSlice<EaTarget[]>("easm3.targets", () => W().targets);
-export const scansSlice = createSlice<EaScan[]>("easm3.scans", () => W().scans);
-export const failuresSlice = createSlice<EngineFailure[]>("easm3.failures", () => W().failures);
-export const nodesSlice = createSlice<ScannerNode[]>("easm3.nodes", () => W().nodes);
-export const hostsSlice = createSlice<EaHost[]>("easm3.hosts", () => W().hosts);
-export const portsSlice = createSlice<EaPort[]>("easm3.ports", () => W().ports);
-export const webSlice = createSlice<EaWeb[]>("easm3.web", () => W().web);
-export const certsSlice = createSlice<EaCert[]>("easm3.certs", () => W().certs);
-export const findingsSlice = createSlice<EaFinding[]>("easm3.findings", () => W().findings);
-export const changesSlice = createSlice<EaChange[]>("easm3.changes", () => W().changes);
-export const alertsSlice = createSlice<EaAlert[]>("easm3.alerts", () => W().alerts);
-export const channelsSlice = createSlice<EaChannel[]>("easm3.channels", () => W().channels);
-export const domainsSlice = createSlice<EaDomain[]>("easm3.domains", () => W().domains);
-export const subdomainsSlice = createSlice<EaSubdomain[]>("easm3.subdomains", () => W().subdomains);
-export const dnsSlice = createSlice<EaDns[]>("easm3.dns", () => W().dns);
-export const takeoversSlice = createSlice<EaTakeover[]>("easm3.takeovers", () => W().takeovers);
-export const candidatesSlice = createSlice<AttributionCandidate[]>("easm3.candidates", () => W().candidates);
-export const identitiesSlice = createSlice<EaIdentity[]>("easm3.identities", () => W().identities);
-export const leakedSlice = createSlice<LeakedCred[]>("easm3.leaked", () => W().leaked);
-export const reconSlice = createSlice<ReconEvent[]>("easm3.recon", () => W().recon);
-export const campaignsSlice = createSlice<Campaign[]>("easm3.campaigns", () => W().campaigns);
-export const historySlice = createSlice<Snapshot[]>("easm3.history", () => W().history);
-export const auditSlice = createSlice<AuditEntry[]>("easm3.audit", () => W().audit);
-export const remediationSlice = createSlice<Record<string, RemediationItem>>("easm3.remediation", () => ({}));
-export const baselineSlice = createSlice<{ at: string; by: string }>("easm3.baseline", () => ({ at: daysAgo(21), by: "tapasvi@telecomsec.io" }));
-export const tagLibrarySlice = createSlice<string[]>("easm3.tags", () => ["priority", "telecom", "cloud", "pci", "decommission", "shadow-it", "partner"]);
+export const targetsSlice = createSlice<EaTarget[]>("easm3.targets", () => W().targets, { live: () => [] });
+export const scansSlice = createSlice<EaScan[]>("easm3.scans", () => W().scans, { live: () => [] });
+export const failuresSlice = createSlice<EngineFailure[]>("easm3.failures", () => W().failures, { live: () => [] });
+export const nodesSlice = createSlice<ScannerNode[]>("easm3.nodes", () => W().nodes, { live: () => [] });
+export const hostsSlice = createSlice<EaHost[]>("easm3.hosts", () => W().hosts, { live: () => [] });
+export const portsSlice = createSlice<EaPort[]>("easm3.ports", () => W().ports, { live: () => [] });
+export const webSlice = createSlice<EaWeb[]>("easm3.web", () => W().web, { live: () => [] });
+export const certsSlice = createSlice<EaCert[]>("easm3.certs", () => W().certs, { live: () => [] });
+export const findingsSlice = createSlice<EaFinding[]>("easm3.findings", () => W().findings, { live: () => [] });
+export const changesSlice = createSlice<EaChange[]>("easm3.changes", () => W().changes, { live: () => [] });
+export const alertsSlice = createSlice<EaAlert[]>("easm3.alerts", () => W().alerts, { live: () => [] });
+export const channelsSlice = createSlice<EaChannel[]>("easm3.channels", () => W().channels, { live: () => [] });
+export const domainsSlice = createSlice<EaDomain[]>("easm3.domains", () => W().domains, { live: () => [] });
+export const subdomainsSlice = createSlice<EaSubdomain[]>("easm3.subdomains", () => W().subdomains, { live: () => [] });
+export const dnsSlice = createSlice<EaDns[]>("easm3.dns", () => W().dns, { live: () => [] });
+export const takeoversSlice = createSlice<EaTakeover[]>("easm3.takeovers", () => W().takeovers, { live: () => [] });
+export const candidatesSlice = createSlice<AttributionCandidate[]>("easm3.candidates", () => W().candidates, { live: () => [] });
+export const identitiesSlice = createSlice<EaIdentity[]>("easm3.identities", () => W().identities, { live: () => [] });
+export const leakedSlice = createSlice<LeakedCred[]>("easm3.leaked", () => W().leaked, { live: () => [] });
+export const reconSlice = createSlice<ReconEvent[]>("easm3.recon", () => W().recon, { live: () => [] });
+export const campaignsSlice = createSlice<Campaign[]>("easm3.campaigns", () => W().campaigns, { live: () => [] });
+export const historySlice = createSlice<Snapshot[]>("easm3.history", () => W().history, { live: () => [] });
+export const auditSlice = createSlice<AuditEntry[]>("easm3.audit", () => W().audit, { live: () => [] });
+export const remediationSlice = createSlice<Record<string, RemediationItem>>("easm3.remediation", () => ({}), { live: () => ({}) });
+/** Live mode: no baseline until someone accepts the current state. */
+export const baselineSlice = createSlice<{ at: string; by: string }>("easm3.baseline", () => ({ at: daysAgo(21), by: "tapasvi@telecomsec.io" }), { live: () => ({ at: "", by: "" }) });
+export const tagLibrarySlice = createSlice<string[]>("easm3.tags", () => ["priority", "telecom", "cloud", "pci", "decommission", "shadow-it", "partner"], { live: "seed" });
 
 export function logEa(action: string, target: string, actor = "tapasvi@telecomsec.io", ok = true) {
   auditSlice.set((l) => [{ id: uid("au"), at: new Date().toISOString(), actor, action, target, ok }, ...l].slice(0, 500));
@@ -933,7 +939,7 @@ export const SETTINGS: SettingDef[] = [
   { key: "artifact_retention_days", group: "Artifacts", label: "Keep artifacts (days)", help: "", type: "number", min: 1, max: 365, def: 30 },
 ];
 export type SettingsMap = Record<string, string | number | boolean>;
-export const settingsSlice = createSlice<SettingsMap>("easm3.settings", () => Object.fromEntries(SETTINGS.map((s) => [s.key, s.def])));
+export const settingsSlice = createSlice<SettingsMap>("easm3.settings", () => Object.fromEntries(SETTINGS.map((s) => [s.key, s.def])), { live: "seed" });
 
 /* ---------------------------------------------------------------- scan policies */
 export interface PolicyStep { key: string; label: string; type: "bool" | "tools" | "ports" | "deep"; tools?: string[]; what: string }
@@ -954,30 +960,36 @@ export const POLICY_STEPS: PolicyStep[] = [
 export type PolicyValue = boolean | string | string[];
 export type Policy = Record<string, PolicyValue>;
 const POLICY_DEFAULT: Policy = { passive: ["internetdb", "crtsh", "reputation", "subfinder", "dnsx", "takeover", "osint"], ports: "full", engines: ["masscan"], verify: true, udp: true, katana: true, nuclei: true, web: ["httpx", "tlsx", "sslscan", "testssl", "nikto", "wafw00f"], mirror: true, identity: true, bbot: false, deep: "due" };
-export const policiesSlice = createSlice<{ ondemand: Policy; weekly: Policy; updatedAt: string; updatedBy: string }>("easm3.policies", () => ({ ondemand: { ...POLICY_DEFAULT }, weekly: { ...POLICY_DEFAULT, ports: "auto" }, updatedAt: daysAgo(12), updatedBy: "tapasvi@telecomsec.io" }));
+export const policiesSlice = createSlice<{ ondemand: Policy; weekly: Policy; updatedAt: string; updatedBy: string }>("easm3.policies", () => ({ ondemand: { ...POLICY_DEFAULT }, weekly: { ...POLICY_DEFAULT, ports: "auto" }, updatedAt: daysAgo(12), updatedBy: "tapasvi@telecomsec.io" }), { live: () => ({ ondemand: { ...POLICY_DEFAULT }, weekly: { ...POLICY_DEFAULT, ports: "auto" }, updatedAt: "", updatedBy: "" }) });
 export const POLICY_DEFAULTS = POLICY_DEFAULT;
 
 /* ---------------------------------------------------------------- queries, lists, workflows */
-export const savedQueriesSlice = createSlice<SavedQuery[]>("easm3.queries", () => [
+const seedEaQueries = (): SavedQuery[] => [
   { id: "q-1", name: "Telecom signalling on the internet", type: "Services", conditions: [{ field: "telecom", op: "is", value: "yes" }, { field: "surface", op: "is", value: "external" }], by: "system", shipped: true },
   { id: "q-2", name: "Remote admin exposed (RDP / Telnet / SSH)", type: "Services", conditions: [{ field: "port", op: "in list", value: "Remote admin ports" }], by: "system", shipped: true },
   { id: "q-3", name: "KEV findings still open", type: "Findings", conditions: [{ field: "kev", op: "is", value: "yes" }, { field: "status", op: "is", value: "open" }], by: "system", shipped: true },
   { id: "q-4", name: "Certificates expiring in 30 days", type: "Certificates", conditions: [{ field: "days_left", op: "<=", value: "30" }], by: "system", shipped: true },
   { id: "q-5", name: "Web apps missing HSTS", type: "Web apps", conditions: [{ field: "missing_header", op: "contains", value: "Strict-Transport-Security" }], by: "system", shipped: true },
   { id: "q-6", name: "Core LOB hosts with risk ≥ 70", type: "Hosts", conditions: [{ field: "lob", op: "is", value: "lob-core" }, { field: "risk", op: ">=", value: "70" }], by: "priya.nair@telecomsec.io" },
-]);
-export const refListsSlice = createSlice<RefList[]>("easm3.reflists", () => [
+];
+/** Live mode: the built-in queries only. */
+export const savedQueriesSlice = createSlice<SavedQuery[]>("easm3.queries", seedEaQueries, { live: () => seedEaQueries().filter((q) => q.shipped) });
+const seedRefLists = (): RefList[] => [
   { id: "rl-1", name: "Remote admin ports", type: "Port", values: ["22", "23", "3389", "5900", "5985"], description: "Ports that should only be reachable through the bastion.", updatedAt: daysAgo(30) },
   { id: "rl-2", name: "Approved CDN edges", type: "IP", values: ["192.0.2.3", "192.0.2.4", "192.0.2.9"], description: "Third-party edges we accept as fronting our apps.", updatedAt: daysAgo(12) },
   { id: "rl-3", name: "Roaming partner signalling peers", type: "IP", values: ["198.51.100.200", "198.51.100.201"], description: "The only sources allowed to reach SIGTRAN / Diameter.", updatedAt: daysAgo(60) },
   { id: "rl-4", name: "Brand domains", type: "Domain", values: ["telecomsec.example", "mytelco.example"], description: "Registered brand domains.", updatedAt: daysAgo(90) },
-]);
-export const workflowsSlice = createSlice<Workflow[]>("easm3.workflows", () => [
+];
+/** Live mode: only the generic port list (the demo IPs and domains are an example operator's). */
+export const refListsSlice = createSlice<RefList[]>("easm3.reflists", seedRefLists, { live: () => seedRefLists().filter((l) => l.type === "Port").map((l) => ({ ...l, updatedAt: new Date().toISOString() })) });
+const seedEaWorkflows = (): Workflow[] => [
   { id: "wf-1", name: "Ticket new KEV findings", description: "Creates a remediation ticket for every open KEV finding without one.", types: ["Findings"], action: "ticket", param: "High", enabled: true, shipped: true, runs: [{ at: daysAgo(2), items: 3, detail: "3 tickets created" }] },
   { id: "wf-2", name: "Notify SOC on telecom exposure", description: "Sends telecom-plane exposures to the SecOps webhook.", types: ["Services"], action: "notify", param: "chn-webhook", enabled: true, shipped: true, runs: [] },
   { id: "wf-3", name: "Tag shadow IT", description: "Tags hosts that are not linked to a console asset as shadow-it.", types: ["Hosts"], action: "tag", param: "shadow-it", enabled: false, runs: [] },
   { id: "wf-4", name: "Re-scan hosts with changed services", description: "Starts a scan of hosts whose service versions changed.", types: ["Hosts"], action: "rescan", param: "full", enabled: true, runs: [{ at: daysAgo(5), items: 2, detail: "2 hosts queued" }] },
-]);
+];
+/** Live mode: the built-in workflows, never run. */
+export const workflowsSlice = createSlice<Workflow[]>("easm3.workflows", seedEaWorkflows, { live: () => seedEaWorkflows().filter((w) => w.shipped).map((w) => ({ ...w, runs: [] })) });
 
 /* =========================================================================================== derived analytics */
 export const daysLeft = (iso: string) => Math.round((new Date(iso).getTime() - Date.now()) / DAY);
@@ -998,7 +1010,7 @@ export function remediationSig(f: EaFinding) { return `${f.vulnId}`; }
 export interface AssetLink { state: "linked" | "ambiguous" | "unlinked"; lob?: string; matches: Asset[]; elsewhere: Asset[] }
 export function linkAssets(host: EaHost, targetLob: string | undefined, assets: Asset[]): AssetLink {
   const lob = host.lob ?? targetLob;
-  const lobN = LOBS_SEED.find((l) => l.id === lob)?.name;
+  const lobN = eaLobs().find((l) => l.id === lob)?.name;
   const same = assets.filter((a) => a.class === "UnifiedDevice" && a.ip === host.ip);
   const matches = same.filter((a) => a.lob === lobN);
   const elsewhere = same.filter((a) => a.lob !== lobN);
@@ -1194,24 +1206,27 @@ function extendWorld(w: World): World2 {
   return { ...w, cloud, paths, rules, exposurePolicies, reports, reportRuns, tickets, views, daily };
 }
 
-export const cloudSlice = createSlice<CloudResource[]>("easm3.cloud", () => W().cloud);
-export const pathsSlice = createSlice<AttackPath[]>("easm3.paths", () => W().paths);
-export const rulesSlice = createSlice<AlertRule[]>("easm3.rules", () => W().rules);
-export const exposurePoliciesSlice = createSlice<ExposurePolicy[]>("easm3.exposurePolicies", () => W().exposurePolicies);
-export const reportsSlice = createSlice<ReportDef[]>("easm3.reports", () => W().reports);
-export const reportRunsSlice = createSlice<ReportRun[]>("easm3.reportRuns", () => W().reportRuns);
-export const eaTicketsSlice = createSlice<EaTicket[]>("easm3.tickets", () => W().tickets);
-export const viewsSlice = createSlice<SavedView[]>("easm3.views", () => W().views);
-export const dailySlice = createSlice<DailyPoint[]>("easm3.daily", () => W().daily);
-export const vmPushSlice = createSlice<VmPush[]>("easm3.vmpush", () => []);
-export const integrationsSlice = createSlice<Integration[]>("easm3.integrations", (): Integration[] => [
+export const cloudSlice = createSlice<CloudResource[]>("easm3.cloud", () => W().cloud, { live: () => [] });
+export const pathsSlice = createSlice<AttackPath[]>("easm3.paths", () => W().paths, { live: () => [] });
+export const rulesSlice = createSlice<AlertRule[]>("easm3.rules", () => W().rules, { live: () => [] });
+export const exposurePoliciesSlice = createSlice<ExposurePolicy[]>("easm3.exposurePolicies", () => W().exposurePolicies, { live: () => [] });
+export const reportsSlice = createSlice<ReportDef[]>("easm3.reports", () => W().reports, { live: () => [] });
+export const reportRunsSlice = createSlice<ReportRun[]>("easm3.reportRuns", () => W().reportRuns, { live: () => [] });
+export const eaTicketsSlice = createSlice<EaTicket[]>("easm3.tickets", () => W().tickets, { live: () => [] });
+export const viewsSlice = createSlice<SavedView[]>("easm3.views", () => W().views, { live: () => [] });
+export const dailySlice = createSlice<DailyPoint[]>("easm3.daily", () => W().daily, { live: () => [] });
+export const vmPushSlice = createSlice<VmPush[]>("easm3.vmpush", () => [], { live: () => [] });
+const seedEaIntegrations = (): Integration[] => [
   { id: "jira", enabled: true, url: "https://jira.example.com", project: "SECOPS", user: "easm-bot@telecomsec.io", token: "", extra: { issueType: "Bug", priorityMap: "critical=Highest,high=High,medium=Medium,low=Low" }, lastTest: { at: daysAgo(3), ok: true, detail: "Authenticated as easm-bot · project SECOPS" } },
   { id: "servicenow", enabled: true, url: "https://servicenow.example.com", project: "incident", user: "svc_easm", token: "", extra: { assignmentGroup: "Network Security" }, lastTest: { at: daysAgo(3), ok: true, detail: "Table API reachable · incident" } },
   { id: "teams", enabled: true, url: "https://teams.example.com/webhook/attack-surface", extra: {}, lastTest: { at: daysAgo(9), ok: true, detail: "200 OK in 655 ms" } },
   { id: "vm", enabled: true, url: "", extra: { lob: "lob-it", minSeverity: "medium", auto: "off" } },
   { id: "splunk", enabled: true, url: "https://splunk.example.com:8088", extra: { index: "easm", sourcetype: "easm:alert" }, lastTest: { at: daysAgo(1), ok: false, detail: "HTTP 503 Server is busy" } },
   { id: "webhook", enabled: true, url: "https://hooks.example.com/easm/secops", extra: {} },
-]);
+];
+/** Live mode: the same integrations, switched off and not configured. */
+export const integrationsSlice = createSlice<Integration[]>("easm3.integrations", seedEaIntegrations,
+  { live: () => seedEaIntegrations().map((x) => ({ id: x.id, enabled: false, url: "", ...(x.project !== undefined ? { project: "" } : {}), ...(x.user !== undefined ? { user: "" } : {}), ...(x.token !== undefined ? { token: "" } : {}), extra: {} })) });
 
 /* ---------------------------------------------------------------- derived: score breakdown, priority, aggregates */
 export interface ScoreFactor { key: string; label: string; count: number; points: number; to: string }

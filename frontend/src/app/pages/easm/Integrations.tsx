@@ -3,7 +3,8 @@ import { useSearchParams, useNavigate } from "react-router-dom";
 import { PageHeader, Tabs, DataTable, Modal, Field, Toggle, FilterChip, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { BrandIcon } from "../../ui/brands";
-import { LOBS_SEED, personName } from "../../data/core";
+import { personName } from "../../data/core";
+import { eaLobs } from "../../data/easm";
 import { integrationsSlice, vmPushSlice, logEa, lobName, SEVS, SEV_RANK, isOpen, type Integration, type EaTicket, type EaSev } from "../../data/easm";
 import { isLive as consoleLive } from "../../live/writes";
 import { EaFrame } from "./frame";
@@ -105,7 +106,7 @@ function ConnectorModal({ integ, onClose }: { integ: Integration; onClose: () =>
     <Modal open onClose={onClose} title={`Configure ${m.name}`} footer={<><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" onClick={save}>Save</button></>}>
       {integ.id === "vm" ? (
         <>
-          <Field label="Default line of business" hint="Used when a pushed exposure's host has no LOB of its own"><ESelect value={d.extra?.lob ?? ""} onChange={(v) => setD((x) => ({ ...x, extra: { ...(x.extra ?? {}), lob: v } }))} options={LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))} /></Field>
+          <Field label="Default line of business" hint="Used when a pushed exposure's host has no LOB of its own"><ESelect value={d.extra?.lob ?? ""} onChange={(v) => setD((x) => ({ ...x, extra: { ...(x.extra ?? {}), lob: v } }))} options={eaLobs().map((l) => ({ value: l.id, label: l.name }))} /></Field>
           <Field label="Push exposures from severity"><ESelect value={d.extra?.minSeverity ?? "medium"} onChange={(v) => setD((x) => ({ ...x, extra: { ...(x.extra ?? {}), minSeverity: v } }))} options={SEVS.map((s) => ({ value: s, label: cap(s) }))} /></Field>
           <label className="row small" style={{ gap: 8 }}><input type="checkbox" className="checkbox" checked={d.extra?.auto === "validated"} onChange={(e) => setD((x) => ({ ...x, extra: { ...(x.extra ?? {}), auto: e.target.checked ? "validated" : "off" } }))} />Offer “Push validated” for every exposure that a re-test confirms</label>
           <div className="small muted">Assets are linked by IP address <b>within the same line of business only</b>. When an address matches several assets there, the vulnerability is created without an asset link so nobody fixes the wrong machine.</div>

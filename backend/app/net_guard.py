@@ -60,7 +60,7 @@ def _failed(host: str, exc: Exception) -> None:
     with _lock:
         s = _state.setdefault(host, {})
         s["fails"] = s.get("fails", 0) + 1
-        s["last_error"] = type(exc).__name__
+        s["last_error"] = CERT_HINT if is_cert_error(exc) else type(exc).__name__
         s["last_error_at"] = datetime.now(timezone.utc).isoformat()
         if s["fails"] >= FAILURES_TO_TRIP and not s.get("down_until", 0) > time.time():
             s["down_until"] = time.time() + DOWN_SECONDS
@@ -127,37 +127,214 @@ def install() -> None:
         _installed = True
 
 
-def install_extra_cas(folder: str = "/certs") -> int:
-    """Trust the root certificates in `folder` (e.g. a Zscaler root CA) for every outbound
-    HTTPS call: certifi's bundle plus those files, set as SSL_CERT_FILE, which httpx reads.
-    Returns how many certificates were added."""
+# ---------------------------------------------------------------------------
+# Certificate trust (Zscaler and other TLS-inspecting proxies)
+# ---------------------------------------------------------------------------
+# A TLS-inspecting proxy re-signs every HTTPS site with its own root certificate. That root
+# is installed in the laptop's own trust store by IT, but Python does not read the OS store:
+# httpx trusts certifi's bundle only, so CISA KEV, FIRST EPSS, NVD and the rest fail with
+# CERTIFICATE_VERIFY_FAILED. On Python 3.13 there is a second cause: VERIFY_X509_STRICT is on
+# by default and rejects proxy roots whose Basic Constraints are not marked critical
+# (Zscaler's root among them).
+#
+# Fix, applied to every httpx client in the process (certificates are still verified,
+# including the host name):
+#  1. the OS trust store via `truststore`, when it is installed (pip install truststore);
+#  2. plus certifi's bundle;
+#  3. plus every extra root CA found in: EXTRA_CA_BUNDLE / SSL_CERT_FILE / REQUESTS_CA_BUNDLE
+#     (a PEM file), EXTRA_CA_DIR, /certs (Docker), the repository's certs/ and backend/certs/;
+#  4. without the X.509 strict flag (SSL_STRICT_X509=1 keeps it).
+
+_ssl_ctx = None
+_trust_info: dict = {"os_store": False, "extra_files": [], "strict_x509": True, "skipped": []}
+
+
+def _env_on(name: str, default: bool) -> bool:
+    import os
+
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _candidate_ca_files() -> list[str]:
     import glob
     import os
 
-    files = sorted(
-        f for pattern in ("*.pem", "*.crt", "*.cer") for f in glob.glob(os.path.join(folder, pattern))
-    )
-    if not files:
-        return 0
-    try:
-        import certifi
+    files: list[str] = []
+    for var in ("EXTRA_CA_BUNDLE", "SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        value = os.environ.get(var, "").strip()
+        if value and os.path.isfile(value) and value not in files and value != _MERGED_BUNDLE:
+            files.append(value)
+    here = os.path.dirname(os.path.abspath(__file__))
+    folders = [os.environ.get("EXTRA_CA_DIR", "").strip(), "/certs",
+               os.path.join(here, "..", "..", "certs"), os.path.join(here, "..", "certs")]
+    seen: set[str] = set()
+    for folder in folders:
+        if not folder:
+            continue
+        real = os.path.realpath(folder)
+        if real in seen or not os.path.isdir(real):
+            continue
+        seen.add(real)
+        for pattern in ("*.pem", "*.crt", "*.cer"):
+            for f in sorted(glob.glob(os.path.join(real, pattern))):
+                if f not in files:
+                    files.append(f)
+    return files
 
-        bundle = "/tmp/ca-bundle-with-extra.pem"
-        with open(bundle, "w") as out:
-            out.write(open(certifi.where()).read())
-            for f in files:
-                text = open(f, "rb").read().decode("utf-8", "ignore")
-                if "BEGIN CERTIFICATE" not in text:
-                    logger.warning("Skipped %s: not a PEM certificate (export it as Base-64 / PEM)", f)
-                    continue
-                out.write("\n" + text.strip() + "\n")
-        os.environ["SSL_CERT_FILE"] = bundle
-        os.environ["REQUESTS_CA_BUNDLE"] = bundle
-        logger.info("Trusting %d extra root certificate file(s) from %s", len(files), folder)
-        return len(files)
-    except Exception:  # noqa: BLE001 - never block startup on this
-        logger.exception("Could not load extra root certificates")
-        return 0
+
+def _pem_text(path: str) -> str | None:
+    """PEM text of a certificate file; DER files (a Windows .cer export) are converted."""
+    import ssl
+
+    data = open(path, "rb").read()
+    text = data.decode("utf-8", "ignore")
+    if "BEGIN CERTIFICATE" in text:
+        return text
+    try:
+        return ssl.DER_cert_to_PEM_cert(data)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+_MERGED_BUNDLE = "/tmp/vuln-platform-ca-bundle.pem"
+
+
+def build_ssl_context():
+    """The SSL context every outbound HTTPS call uses (see the note above). Always verifies."""
+    import ssl
+
+    import certifi
+
+    global _trust_info
+    info = {"os_store": False, "extra_files": [], "strict_x509": _env_on("SSL_STRICT_X509", False), "skipped": []}
+    ctx = None
+    if _env_on("SSL_USE_OS_TRUST_STORE", True):
+        try:
+            import truststore  # optional: pip install truststore
+
+            ctx = truststore.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+            ctx.load_verify_locations(cafile=certifi.where())
+            info["os_store"] = True
+        except ImportError:
+            ctx = None
+        except Exception:  # noqa: BLE001 - fall back to certifi
+            logger.exception("Could not use the OS trust store; using certifi's bundle")
+            ctx = None
+    if ctx is None:
+        ctx = ssl.create_default_context(cafile=certifi.where())
+    for path in _candidate_ca_files():
+        pem = _pem_text(path)
+        if not pem:
+            info["skipped"].append(path)
+            logger.warning("Skipped %s: not a certificate (export it as PEM / Base-64)", path)
+            continue
+        try:
+            ctx.load_verify_locations(cadata=pem)
+            info["extra_files"].append(path)
+        except ssl.SSLError as exc:
+            info["skipped"].append(path)
+            logger.warning("Skipped %s: %s", path, exc)
+    strict = getattr(ssl, "VERIFY_X509_STRICT", 0)
+    if strict:
+        try:
+            if info["strict_x509"]:
+                ctx.verify_flags |= strict
+            else:
+                ctx.verify_flags &= ~strict
+        except (AttributeError, ValueError):
+            info["strict_x509"] = bool(ctx.verify_flags & strict)
+    ctx.check_hostname = True
+    ctx.verify_mode = ssl.CERT_REQUIRED
+    _trust_info = info
+    return ctx
+
+
+def ssl_context():
+    global _ssl_ctx
+    if _ssl_ctx is None:
+        _ssl_ctx = build_ssl_context()
+    return _ssl_ctx
+
+
+def trust_info() -> dict:
+    """What the process trusts, for the Public sources panel and troubleshooting."""
+    import os
+
+    ssl_context()
+    return {
+        "os_trust_store": _trust_info["os_store"],
+        "extra_certificates": [os.path.basename(f) for f in _trust_info["extra_files"]],
+        "skipped_files": [os.path.basename(f) for f in _trust_info["skipped"]],
+        "strict_x509": _trust_info["strict_x509"],
+    }
+
+
+_patched_transports = False
+
+
+def install_trust() -> None:
+    """Make every httpx client that asks for default verification (verify=True) use
+    ssl_context(). Explicit contexts and an admin's verify=False for a self-signed internal
+    server are left alone. Also writes certifi + the extra CAs to one bundle for libraries
+    that read REQUESTS_CA_BUNDLE (requests, urllib)."""
+    import os
+
+    global _patched_transports
+    if not _patched_transports:
+        for cls in (httpx.HTTPTransport, httpx.AsyncHTTPTransport):
+            original_init = cls.__init__
+
+            def __init__(self, *args, __orig=original_init, **kwargs):
+                if kwargs.get("verify", True) is True and not args:
+                    kwargs["verify"] = ssl_context()
+                __orig(self, *args, **kwargs)
+
+            cls.__init__ = __init__
+        _patched_transports = True
+    ctx_files = _candidate_ca_files()
+    if ctx_files:
+        try:
+            import certifi
+
+            with open(_MERGED_BUNDLE, "w") as out:
+                out.write(open(certifi.where()).read())
+                for f in ctx_files:
+                    pem = _pem_text(f)
+                    if pem:
+                        out.write("\n" + pem.strip() + "\n")
+            os.environ.setdefault("REQUESTS_CA_BUNDLE", _MERGED_BUNDLE)
+        except Exception:  # noqa: BLE001 - never block startup on this
+            logger.exception("Could not write the merged CA bundle")
+    info = trust_info()
+    logger.info("TLS trust: OS store %s, extra root CAs %s, strict X.509 %s",
+                "on" if info["os_trust_store"] else "off (pip install truststore)",
+                ", ".join(info["extra_certificates"]) or "none", "on" if info["strict_x509"] else "off")
+
+
+def install_extra_cas(folder: str | None = None) -> int:
+    """Kept for callers of the old name: installs the trust settings above and returns how
+    many extra certificate files are trusted. `folder` is added as EXTRA_CA_DIR if given."""
+    import os
+
+    global _ssl_ctx
+    if folder:
+        os.environ.setdefault("EXTRA_CA_DIR", folder)
+    _ssl_ctx = None
+    install_trust()
+    return len(_trust_info["extra_files"])
+
+
+def is_cert_error(exc: BaseException) -> bool:
+    text = f"{type(exc).__name__} {exc}"
+    return "CERTIFICATE_VERIFY_FAILED" in text or "certificate verify failed" in text.lower()
+
+
+CERT_HINT = ("TLS certificate not trusted - a TLS-inspecting proxy such as Zscaler is likely "
+             "re-signing this site. Install `truststore` (pip install truststore) or put the "
+             "proxy's root CA in certs/ (see certs/README.md) and restart.")
 
 
 # ---------------------------------------------------------------------------

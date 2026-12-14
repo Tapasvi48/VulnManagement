@@ -3,7 +3,7 @@ import { useSearchParams, useNavigate } from "react-router-dom";
 import { PageHeader, Tabs, DataTable, Modal, Field, Toggle, ConfirmDialog, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
-import { personName } from "../../data/core";
+import { personName, currentUser } from "../../data/core";
 import { certsSlice, savedQueriesSlice, refListsSlice, workflowsSlice, channelsSlice, hostsSlice, findingsSlice, telcoClassify, isOpen, daysLeft, linkAssets, logEa, lobName, type QueryType, type QueryCond, type SavedQuery, type RefList, type Workflow, type EaHost, type EaTarget } from "../../data/easm";
 import { useColl } from "./store";
 import { assetsSlice } from "../../data/core";
@@ -174,7 +174,7 @@ function QueryBuilder() {
       {saveOpen && <Modal open onClose={() => setSaveOpen(false)} title="Save query" size="small" footer={<><div className="spacer" /><button className="btn" onClick={() => setSaveOpen(false)}>Cancel</button>
         <button className="btn primary" disabled={!name.trim()} onClick={() => {
           if (savedQ && !savedQ.shipped && savedQ.name === name.trim()) savedQueriesSlice.set((l) => l.map((q) => (q.id === savedQ.id ? { ...q, type, conditions: conds } : q)));
-          else savedQueriesSlice.set((l) => [...l, { id: uid("q"), name: name.trim(), type, conditions: conds, by: "tapasvi@telecomsec.io", lastRun: new Date().toISOString() }]);
+          else savedQueriesSlice.set((l) => [...l, { id: uid("q"), name: name.trim(), type, conditions: conds, by: currentUser(), lastRun: new Date().toISOString() }]);
           logEa("Saved query", name.trim()); toast("Query saved", "bookmark"); setSaveOpen(false);
         }}>Save</button></>}>
         <Field label="Name"><input className="input" value={name} maxLength={120} onChange={(e) => setName(e.target.value)} autoFocus /></Field>
@@ -198,7 +198,7 @@ function Saved() {
     { key: "by", header: "Owner", render: (q) => q.shipped ? <span className="ea-pill">built-in</span> : <span className="small">{personName(q.by)}</span> },
     { key: "act", header: "", width: 44, render: (q) => <EaMenu items={[
       { label: "Open in builder", icon: "terminal", onClick: () => nav(`/easm/query?q=${q.id}`) },
-      { label: "Duplicate", icon: "copy", onClick: () => { savedQueriesSlice.set((l) => [...l, { ...q, id: uid("q"), name: `${q.name} (copy)`, shipped: false, by: "tapasvi@telecomsec.io" }]); toast("Query duplicated"); } },
+      { label: "Duplicate", icon: "copy", onClick: () => { savedQueriesSlice.set((l) => [...l, { ...q, id: uid("q"), name: `${q.name} (copy)`, shipped: false, by: currentUser() }]); toast("Query duplicated"); } },
       { sep: true, label: "" },
       { label: "Delete", icon: "trash", danger: true, disabled: q.shipped, onClick: () => setDel(q) },
     ]} /> },

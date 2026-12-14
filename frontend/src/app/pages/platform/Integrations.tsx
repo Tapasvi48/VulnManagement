@@ -5,7 +5,7 @@ import {
   useToast, copyText, toCsv, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { ago, fmtDate, personName, assetsSlice, compact } from "../../data/core";
+import { ago, fmtDate, personName, assetsSlice, compact, currentUser } from "../../data/core";
 import { uid } from "../../data/store";
 import {
   integrationsSlice, patchIntegration, entityCounts, INTEGRATIONS, INTEGRATION_CATEGORIES,
@@ -17,7 +17,6 @@ import { Monogram, RowMenu } from "./common";
 import { TargetedScanSettingsCard } from "../../components/TargetedScanSettings";
 import { BackendCard, ModeBadge, FocusConfigPanel, testConnection, backendSync, applyWizard, type ActionResult } from "./IntegrationConfig";
 
-const ME = "tapasvi@telecomsec.io";
 const defOf = (id: string) => INTEGRATIONS.find((d) => d.id === id);
 const total = (o: Record<string, number>) => Object.values(o).reduce((s, x) => s + x, 0);
 function fmtDur(s: number) { return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m ${String(s % 60).padStart(2, "0")}s`; }
@@ -150,7 +149,7 @@ export function ConnectWizard({ def, onClose, onDone, addInstance }: { def: Inte
   };
   const finish = () => {
     const now = new Date().toISOString();
-    const inst: Instance = { id: uid(def.id), name: name.trim() || def.name, region: region || undefined, schedule, createdAt: now, createdBy: ME, config: Object.fromEntries(def.fields.filter((f) => !f.secret).map((f) => [f.key, values[f.key] ?? ""])), enabled: true };
+    const inst: Instance = { id: uid(def.id), name: name.trim() || def.name, region: region || undefined, schedule, createdAt: now, createdBy: currentUser(), config: Object.fromEntries(def.fields.filter((f) => !f.secret).map((f) => [f.key, values[f.key] ?? ""])), enabled: true };
     const job: SyncJob = { id: uid("job"), instanceId: inst.id, startedAt: now, durationSec: 34 + Math.round(Math.random() * 90), created: preview, updated: 0, deleted: 0, status: "success" };
     patchIntegration(def.id, (s) => ({ ...s, connected: true, instances: [...s.instances, inst], jobs: [job, ...s.jobs], lastSync: now }));
     completeStep("connect");

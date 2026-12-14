@@ -85,8 +85,6 @@ export function ConnectState() {
       {conn.lastCheck && !conn.lastCheck.ok && <div className="callout warn small"><Icon name="alert" size={14} /> Last attempt {agoShort(conn.lastCheck.at)}: {conn.lastCheck.detail}</div>}
       <div className="row" style={{ gap: 8 }}>
         <button className="btn primary" disabled={busy} onClick={() => void connect()}><Icon name="plug" size={14} />{busy ? "Checking…" : "Connect"}</button>
-        <button className="btn" onClick={() => easmSampleSlice.set(true)}><Icon name="eye" size={14} />Explore sample data</button>
-        <span className="muted small">Sample data is for this session only and never mixes with your backend's data.</span>
       </div>
     </div>
   );

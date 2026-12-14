@@ -95,4 +95,5 @@ export function seedAdvisories(): Advisory[] {
   }));
 }
 
-export const advisoriesSlice = createSlice<Advisory[]>("advisories", seedAdvisories, { persist: false });
+/** Live mode reads the backend (Vulnerabilities → Advisories); the demo seed never shows there. */
+export const advisoriesSlice = createSlice<Advisory[]>("advisories", seedAdvisories, { persist: false, live: () => [] });

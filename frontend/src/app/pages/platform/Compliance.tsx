@@ -5,7 +5,7 @@ import {
   useToast, copyText, toCsv,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { ago, fmtDate, personName, useScoredVulns } from "../../data/core";
+import { ago, fmtDate, personName, useScoredVulns, currentUser } from "../../data/core";
 import { uid } from "../../data/store";
 import {
   frameworksSlice, frameworkStats, reqStatus, useQueryCtx, cachedQuery, runQuery, currentCtx, REQ_STATUS_LABEL,
@@ -13,7 +13,6 @@ import {
 } from "../../data/platform";
 import { QueryText, ReqStatusPill, RiskPill } from "./common";
 
-const ME = "tapasvi@telecomsec.io";
 const STATUS_COLOR: Record<ReqStatus, string> = { pass: "var(--low)", fail: "var(--crit)", unknown: "var(--med)", na: "var(--line-2)" };
 
 function patchReq(fwId: string, reqId: string, changes: Partial<Requirement>) {
@@ -175,7 +174,7 @@ function FrameworkView({ f }: { f: Framework }) {
           return (
             <div key={sec}>
               <div className="pf-section-head"><span className="grow">{sec}</span><span className="xs muted" style={{ fontWeight: 500 }}>{all.filter((x) => x.status === "pass").length} of {all.filter((x) => x.status !== "na").length} passing</span></div>
-              {list.map(({ q: req, status, count, error }) => (
+              {list.map(({ q: req, status, count, error, noData }) => (
                 <div key={req.id} className="pf-req" onClick={() => setParams({ req: req.id }, { replace: true })} role="button" tabIndex={0} onKeyDown={(e) => e.key === "Enter" && setParams({ req: req.id }, { replace: true })}>
                   <span className="mono small strong">{req.code}</span>
                   <div style={{ minWidth: 0 }}>
@@ -183,7 +182,7 @@ function FrameworkView({ f }: { f: Framework }) {
                     <div className="xs muted ellipsis">{req.description}</div>
                   </div>
                   <div className="small">
-                    {req.query ? (error ? <span style={{ color: "var(--crit)" }}>Query error</span> : (
+                    {req.query ? (error ? <span style={{ color: "var(--crit)" }}>Query error</span> : noData ? <span className="faint">No data yet</span> : (
                       <span className="row" style={{ gap: 6 }}><Icon name="search" size={13} style={{ color: "var(--ink-4)" }} /><b className="num">{count}</b><span className="muted">{req.expect === "some" ? "in scope" : count === 1 ? "violation" : "violations"}</span></span>
                     )) : <span className="faint">{req.evidence.length ? `${req.evidence.length} evidence item${req.evidence.length === 1 ? "" : "s"}` : "Manual"}</span>}
                   </div>
@@ -220,7 +219,7 @@ function RequirementDrawer({ f, req, onClose }: { f: Framework; req: Requirement
 
   const addEvidence = () => {
     if (!evNote.trim() && !evFile) { toast("Write a note or attach a file", "info"); return; }
-    patchReq(f.id, req.id, { evidence: [...req.evidence, { id: uid("evd"), at: new Date().toISOString(), by: ME, note: evNote.trim() || "File attached", fileName: evFile }] });
+    patchReq(f.id, req.id, { evidence: [...req.evidence, { id: uid("evd"), at: new Date().toISOString(), by: currentUser(), note: evNote.trim() || "File attached", fileName: evFile }] });
     setEvNote(""); setEvFile(undefined); setFileKey((k) => k + 1);
     toast("Evidence added");
   };
@@ -241,7 +240,7 @@ function RequirementDrawer({ f, req, onClose }: { f: Framework; req: Requirement
         <Field label="Review">
           <div className="row" style={{ gap: 10, minHeight: 36 }}>
             <span className="small grow">{req.reviewedAt ? <>Reviewed {ago(req.reviewedAt)} by <b>{personName(req.reviewedBy)}</b></> : <span className="muted">Not reviewed yet</span>}</span>
-            <button className="btn sm primary" onClick={() => { patchReq(f.id, req.id, { reviewedAt: new Date().toISOString(), reviewedBy: ME }); toast("Marked reviewed"); }}><Icon name="check" size={14} /> Mark reviewed</button>
+            <button className="btn sm primary" onClick={() => { patchReq(f.id, req.id, { reviewedAt: new Date().toISOString(), reviewedBy: currentUser() }); toast("Marked reviewed"); }}><Icon name="check" size={14} /> Mark reviewed</button>
           </div>
         </Field>
       </div>

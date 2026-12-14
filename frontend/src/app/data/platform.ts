@@ -2,8 +2,8 @@
  * OWNER: platform area. Alerts and alert rules, compliance frameworks, integrations, and the
  * small query language (FIND … WITH … THAT …) used by rules and compliance evidence.
  */
-import { createSlice, uid } from "./store";
-import { assetsSlice, vulnsSlice, casesSlice, findingsSlice, ticketsSlice, workflowsSlice, notificationsSlice, logActivity, type Asset, type Vulnerability, type RemediationCase, type Ticket, type Finding, type ScoredVuln, type CasePriority } from "./core";
+import { createSlice, isLiveMode, uid } from "./store";
+import { assetsSlice, vulnsSlice, casesSlice, findingsSlice, ticketsSlice, workflowsSlice, notificationsSlice, logActivity, currentUser, type Asset, type Vulnerability, type RemediationCase, type Ticket, type Finding, type ScoredVuln, type CasePriority } from "./core";
 import { mulberry32, pick, int, chance, daysAgo, DAY, NOW } from "./rng";
 
 /* =========================================================================================
@@ -15,7 +15,7 @@ import { mulberry32, pick, int, chance, daysAgo, DAY, NOW } from "./rng";
 export type QClass = "UnifiedDevice" | "UnifiedIdentity" | "Asset" | "UnifiedVulnerability" | "RemediationCase";
 export const Q_CLASSES: QClass[] = ["UnifiedDevice", "UnifiedIdentity", "Asset", "UnifiedVulnerability", "RemediationCase"];
 export interface QueryCtx { assets: Asset[]; vulns: Vulnerability[]; cases: RemediationCase[] }
-export interface QueryResult { ok: true; cls: QClass; count: number; ids: string[]; assetIds: string[]; vulnIds: string[]; caseIds: string[] }
+export interface QueryResult { ok: true; cls: QClass; count: number; /** Records of the queried class that were checked (0: no data yet). */ scanned: number; ids: string[]; assetIds: string[]; vulnIds: string[]; caseIds: string[] }
 export interface QueryError { ok: false; error: string }
 
 type Op = "=" | "!=" | ">" | "<" | ">=" | "<=" | "~=";
@@ -109,7 +109,8 @@ const isAssetCls = (c: QClass) => c === "UnifiedDevice" || c === "UnifiedIdentit
 export function runQuery(q: string, ctx: QueryCtx): QueryResult | QueryError {
   try {
     const { main, rel } = parseQuery(q);
-    let primary = pool(main.cls, ctx).filter((r) => matches(r, main.groups));
+    const all = pool(main.cls, ctx);
+    let primary = all.filter((r) => matches(r, main.groups));
     const related = new Set<string>();
     if (rel) {
       const relSet = pool(rel.cls, ctx).filter((r) => matches(r, rel.groups));
@@ -133,7 +134,7 @@ export function runQuery(q: string, ctx: QueryCtx): QueryResult | QueryError {
     if (rel) add(rel.cls, [...related]);
     if (main.cls === "RemediationCase" && !rel) primary.forEach((c) => { const rc = c as RemediationCase; rc.vulnIds.forEach((v) => vulnIds.add(v)); rc.assetIds.forEach((a) => assetIds.add(a)); });
     if (main.cls === "UnifiedVulnerability" && !rel) primary.forEach((v) => (v as Vulnerability).assetIds.forEach((a) => assetIds.add(a)));
-    return { ok: true, cls: main.cls, count: ids.length, ids, assetIds: [...assetIds], vulnIds: [...vulnIds], caseIds: [...caseIds] };
+    return { ok: true, cls: main.cls, count: ids.length, scanned: all.length, ids, assetIds: [...assetIds], vulnIds: [...vulnIds], caseIds: [...caseIds] };
   } catch (e) {
     return { ok: false, error: e instanceof Error ? e.message : String(e) };
   }
@@ -260,13 +261,15 @@ function seedAlerts(rules: AlertRule[]): Alert[] {
     ["Default SNMP community on core router", "High"], ["Unmanaged device joined prod VLAN", "Medium"],
   ] as const;
   const devices = ctx.assets.filter((a) => a.class === "UnifiedDevice");
+  // Historical alerts point at devices; with no devices (an empty estate) there are none.
+  if (!devices.length) return out;
   histNames.forEach(([t, sev], k) => {
     const assets = Array.from({ length: int(r, 1, 6) }, () => pick(r, devices).id);
     const first = daysAgo(int(r, 8, 40));
     const dismissed = k % 2 === 0;
     out.push({
       id: `ALR-${2380 + k}`, ruleId: "", title: t, severity: sev, status: dismissed ? "dismissed" : "acknowledged",
-      assetIds: [...new Set(assets)], vulnIds: chance(r, 0.6) ? [pick(r, ctx.vulns).id] : [], firstSeen: first, lastSeen: daysAgo(int(r, 3, 7)),
+      assetIds: [...new Set(assets)], vulnIds: ctx.vulns.length && chance(r, 0.6) ? [pick(r, ctx.vulns).id] : [], firstSeen: first, lastSeen: daysAgo(int(r, 3, 7)),
       acknowledgedBy: dismissed ? undefined : "sam.chen@telecomsec.io",
       events: [{ id: uid("ev"), at: first, actor: "system", text: "Alert raised by a rule that has since been deleted" }, { id: uid("ev"), at: daysAgo(3), actor: "sam.chen@telecomsec.io", text: dismissed ? "dismissed the alert: expected behaviour" : "acknowledged the alert" }],
     });
@@ -274,14 +277,15 @@ function seedAlerts(rules: AlertRule[]): Alert[] {
   return out;
 }
 
-export const alertRulesSlice = createSlice<AlertRule[]>("platform.alertRules", seedRules);
-export const alertsSlice = createSlice<Alert[]>("platform.alerts", () => seedAlerts(alertRulesSlice.get()));
+/** Live mode: no rules or alerts until the user creates a rule (templates stay in RULE_TEMPLATES). */
+export const alertRulesSlice = createSlice<AlertRule[]>("platform.alertRules", seedRules, { live: () => [] });
+export const alertsSlice = createSlice<Alert[]>("platform.alerts", () => seedAlerts(alertRulesSlice.get()), { live: () => [] });
 
 export function nextAlertId() {
   const n = Math.max(2400, ...alertsSlice.get().map((a) => Number(a.id.split("-")[1]) || 0)) + 1;
   return `ALR-${n}`;
 }
-export function addAlertEvent(id: string, text: string, actor = ME) {
+export function addAlertEvent(id: string, text: string, actor = currentUser()) {
   alertsSlice.set((l) => l.map((a) => (a.id === id ? { ...a, events: [...a.events, { id: uid("ev"), at: new Date().toISOString(), actor, text }] } : a)));
 }
 
@@ -319,7 +323,7 @@ export function evaluateRule(ruleId: string): { ok: boolean; count: number; erro
   if (isNew && rule.actions.ticketWorkflowId && alertId) {
     ticketId = createTicketForAlert(alertId, rule.actions.ticketWorkflowId, res.vulnIds, res.assetIds);
   }
-  logActivity(`ran alert rule "${rule.name}": ${res.count} matches`, ME, "/alerts/rules");
+  logActivity(`ran alert rule "${rule.name}": ${res.count} matches`, currentUser(), "/alerts/rules");
   return { ok: true, count: res.count, alertId, ticketId, isNew };
 }
 
@@ -336,7 +340,7 @@ export function createTicketForAlert(alertId: string, workflowId: string, vulnId
   const t: Ticket = {
     id, title: `[Alert ${alertId}] ${alert?.title ?? "Alert"}`, workflowId, status: "To Do", priority: alert?.severity === "Critical" ? "Highest" : alert?.severity === "High" ? "High" : "Medium",
     descriptionHtml: `<p>Raised automatically by the alert rule <strong>${alert?.title ?? ""}</strong>.</p><p><strong>Affected assets (${assetIds.length})</strong></p><ul>${names.map((x) => `<li><p>${x}</p></li>`).join("")}</ul>`,
-    reporter: ME, vulnIds: vulnIds.slice(0, 50), assetIds: assetIds.slice(0, 50), lob: assets.find((a) => a.id === assetIds[0])?.lob ?? "Core Network",
+    reporter: currentUser(), vulnIds: vulnIds.slice(0, 50), assetIds: assetIds.slice(0, 50), lob: assets.find((a) => a.id === assetIds[0])?.lob ?? "",
     createdAt: now, updatedAt: now, comments: [], events: [{ id: uid("e"), at: now, actor: "system", text: `created from alert ${alertId}` }],
   };
   ticketsSlice.set((l) => [t, ...l]);
@@ -623,14 +627,33 @@ function seedFrameworks(): Framework[] {
     return { id: f.id, name: f.name, short: f.short, description: f.description, version: f.version, category: f.category, owner: f.owner, lastReview: daysAgo(6 + fi * 9), sections: f.sections.map((s) => s[0]), requirements: reqs };
   });
 }
-export const frameworksSlice = createSlice<Framework[]>("platform.frameworks", seedFrameworks);
+/**
+ * Live mode: the same framework and requirement catalog, with no owner, evidence, review or
+ * preset status and no demo LOB scoping. Requirements with an evidence query follow the live data;
+ * the others stay Unknown until someone reviews them.
+ */
+function catalogFrameworks(): Framework[] {
+  return FW_SEED.map((f) => {
+    const reqs: Requirement[] = [];
+    f.sections.forEach(([section, list]) => list.forEach(([code, title, description, query, expect, o]) => {
+      reqs.push({
+        id: `${f.id}-${code.replace(/[^A-Za-z0-9]+/g, "-").replace(/-+$/, "").toLowerCase()}`, code, title, description, section,
+        query, expect, auto: !!query, status: "unknown", priority: o?.p, ai: o?.ai, notes: "", evidence: [],
+      });
+    }));
+    return { id: f.id, name: f.name, short: f.short, description: f.description, version: f.version, category: f.category, owner: "", lastReview: "", sections: f.sections.map((s) => s[0]), requirements: reqs };
+  });
+}
+export const frameworksSlice = createSlice<Framework[]>("platform.frameworks", seedFrameworks, { live: catalogFrameworks });
 
 /** Effective status: follows the evidence query when `auto` is on. */
-export function reqStatus(req: Requirement, ctx: QueryCtx): { status: ReqStatus; count?: number; error?: string } {
+export function reqStatus(req: Requirement, ctx: QueryCtx): { status: ReqStatus; count?: number; error?: string; noData?: boolean } {
   if (!req.query) return { status: req.status };
   const r = cachedQuery(req.query, ctx);
   if (!r.ok) return { status: req.auto ? "unknown" : req.status, error: r.error };
   if (!req.auto) return { status: req.status, count: r.count };
+  // Nothing of the queried class exists yet (e.g. an empty live backend): no evidence either way.
+  if (r.scanned === 0) return { status: "unknown", count: 0, noData: true };
   const pass = req.expect === "some" ? r.count > 0 : r.count === 0;
   return { status: pass ? "pass" : "fail", count: r.count };
 }
@@ -699,11 +722,11 @@ export function entityCounts(id: string): Record<string, number> {
   if (id === "aws") out.UnifiedDevice = assets.filter((a) => a.deviceId?.startsWith("arn:aws")).length;
   if (id === "jira") out.Ticket = ticketsSlice.get().filter((t) => t.workflowId !== "wf-snow").length;
   if (id === "servicenow") out.Ticket = ticketsSlice.get().filter((t) => t.workflowId === "wf-snow").length;
-  if (id === "github") { out.CodeRepo = 214; out.Finding = (out.Finding ?? 0) + 1180; }
+  if (id === "github" && !isLiveMode()) { out.CodeRepo = 214; out.Finding = (out.Finding ?? 0) + 1180; }
   if (id === "cisa-kev") out.ThreatIntel = vulnsSlice.get().filter((v) => v.kev).length;
   if (id === "epss" || id === "nvd") out.ThreatIntel = vulnsSlice.get().filter((v) => v.cve.startsWith("CVE")).length;
-  if (id === "slack") out.Notification = 1264;
-  if (id === "teams") out.Notification = 412;
+  if (id === "slack" && !isLiveMode()) out.Notification = 1264;
+  if (id === "teams" && !isLiveMode()) out.Notification = 412;
   return out;
 }
 
@@ -726,7 +749,9 @@ function seedIntegrations(): IntegrationState[] {
     return { id: d.id, connected, instances, jobs, lastSync: jobs[0]?.startedAt, settings: { ingestInformational: false, autoClose: true, tagPrefix: d.id, ownershipFromTags: d.category === "Cloud" } };
   });
 }
-export const integrationsSlice = createSlice<IntegrationState[]>("platform.integrations", seedIntegrations);
+/** Live mode: nothing connected, no instances or sync history until the user adds them. */
+const emptyIntegrations = (): IntegrationState[] => INTEGRATIONS.map((d) => ({ id: d.id, connected: false, instances: [], jobs: [], settings: { ingestInformational: false, autoClose: true, tagPrefix: d.id, ownershipFromTags: d.category === "Cloud" } }));
+export const integrationsSlice = createSlice<IntegrationState[]>("platform.integrations", seedIntegrations, { live: emptyIntegrations });
 export function patchIntegration(id: string, fn: (s: IntegrationState) => IntegrationState) {
   integrationsSlice.set((l) => l.map((s) => (s.id === id ? fn(s) : s)));
 }
@@ -746,7 +771,7 @@ export const AI_PLATFORMS = ["Anthropic", "AWS SageMaker", "Foqal Agent", "Inter
    sign-out. No credential is seeded.
    ========================================================================================= */
 export interface BackendConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string }; /** Ignore VITE_API_BASE_URL and stay on demo data. */ forceDemo?: boolean }
-export const backendSlice = createSlice<BackendConn>("platform.backend", () => ({ baseUrl: "", timeoutSec: 15 }));
+export const backendSlice = createSlice<BackendConn>("platform.backend", () => ({ baseUrl: "", timeoutSec: 15 }), { live: "shared" });
 const TOKEN_KEY = "tsuvm.live.token";
 let backendToken = (() => { try { return window.localStorage.getItem(TOKEN_KEY) ?? ""; } catch { return ""; } })();
 export function setBackendToken(t: string) {
@@ -913,7 +938,18 @@ function seedFocus(): FocusConfigs {
     },
   };
 }
-export const focusConfigSlice = createSlice<FocusConfigs>("platform.focusConfig", seedFocus);
+/** Live mode: the same defaults with nothing configured (no account, secret or sent message). */
+function liveFocus(): FocusConfigs {
+  const d = seedFocus();
+  const none = { configured: false };
+  return {
+    jira: { ...d.jira, server: "", email: "", token: none, labels: "vulnerability" },
+    servicenow: { ...d.servicenow, instanceUrl: "", username: "", password: none, enabled: false },
+    crowdstrike: { ...d.crowdstrike, clientId: none, clientSecret: none },
+    teams: { ...d.teams, url: none, mention: "", sent: [] },
+  };
+}
+export const focusConfigSlice = createSlice<FocusConfigs>("platform.focusConfig", seedFocus, { live: liveFocus });
 export function patchFocus<K extends FocusId>(id: K, fn: (c: FocusConfigs[K]) => FocusConfigs[K]) {
   focusConfigSlice.set((s) => ({ ...s, [id]: fn(s[id]) }));
 }
@@ -1020,17 +1056,19 @@ export function buildAttackSurface(assets: Asset[], findings: Finding[], scored:
   const exposed: ExposedAsset[] = [];
   const certs: TlsCert[] = [];
   const lobIdx = (l: string) => Math.max(0, Object.keys(LOB_ZONE).indexOf(l));
+  // Live mode shows only what the data says: the host's own name and IP and the ports a scan found.
+  const live = isLiveMode();
   for (const a of assets) {
     if (a.class !== "UnifiedDevice" || !a.public) continue;
     const h = hashNum(a.id);
     const nets = ["203.0.113", "198.51.100", "192.0.2"];
-    const publicIp = `${nets[lobIdx(a.lob) % 3]}.${1 + Math.floor(h * 253)}`;
+    const publicIp = live ? a.ip ?? "" : `${nets[lobIdx(a.lob) % 3]}.${1 + Math.floor(h * 253)}`;
     const zone = LOB_ZONE[a.lob] ?? "telecomsec.io";
-    const fqdn = `${(a.hostname ?? a.displayName).toLowerCase().replace(/[^a-z0-9-]/g, "-")}.${zone}`;
+    const fqdn = live ? (a.hostname ?? a.displayName).toLowerCase() : `${(a.hostname ?? a.displayName).toLowerCase().replace(/[^a-z0-9-]/g, "-")}.${zone}`;
     const mine = (fByAsset.get(a.id) ?? []).filter((f) => f.state === "open");
     const portSet = new Map<number, Finding[]>();
     for (const f of mine) { if (!f.port) continue; const l = portSet.get(f.port) ?? []; l.push(f); portSet.set(f.port, l); }
-    const base = baselinePorts(a);
+    const base = live ? [] : baselinePorts(a);
     base.forEach((p, i) => { if (!portSet.has(p) && (i === 0 || hashNum(a.id + ":" + p) < 0.55)) portSet.set(p, []); });
     const services: ExposedService[] = [];
     for (const [port, fs] of portSet) {
@@ -1041,7 +1079,7 @@ export function buildAttackSurface(assets: Asset[], findings: Finding[], scored:
       const firstSeen = detected.length ? new Date(Math.min(...detected)).toISOString() : new Date(NOW - Math.round(3 + hashNum(a.id + "/" + port) * 240) * DAY).toISOString();
       const risky = !!RISKY_REASON[wk.cat] || port === 23;
       let tls: TlsCert | undefined;
-      if (TLS_PORTS.has(port)) {
+      if (TLS_PORTS.has(port) && !live) {
         const hh = hashNum(a.id + "#" + port);
         const daysLeft = Math.round(hh * 420 - 25);
         tls = { id: `${a.id}-${port}`, assetId: a.id, host: port === 443 ? fqdn : `${fqdn}:${port}`, port, issuer: ISSUERS[Math.floor(hashNum(a.id + "iss") * ISSUERS.length)], expiresAt: new Date(NOW + daysLeft * DAY).toISOString(), daysLeft, selfSigned: hh > 0.9 };
@@ -1056,8 +1094,8 @@ export function buildAttackSurface(assets: Asset[], findings: Finding[], scored:
   }
   exposed.sort((x, y) => y.maxRisk - x.maxRisk);
   const services = exposed.flatMap((e) => e.services);
-  const domains: DomainRow[] = exposed.map((e) => ({ fqdn: e.fqdn, zone: e.fqdn.split(".").slice(1).join("."), assetId: e.asset.id, ip: e.publicIp, lob: e.asset.lob, record: "A" as const, tls: e.services.find((s) => s.port === 443)?.tls, status: "live" as const, firstSeen: e.firstExposed }));
-  const apex: DomainRow[] = [
+  const domains: DomainRow[] = exposed.filter((e) => e.fqdn).map((e) => ({ fqdn: e.fqdn, zone: e.fqdn.split(".").slice(1).join("."), assetId: e.asset.id, ip: e.publicIp, lob: e.asset.lob, record: "A" as const, tls: e.services.find((s) => s.port === 443)?.tls, status: "live" as const, firstSeen: e.firstExposed }));
+  const apex: DomainRow[] = live ? [] : [
     { fqdn: "telecomsec.io", zone: "telecomsec.io", record: "A", ip: "203.0.113.10", status: "live", firstSeen: daysAgo(2400) },
     { fqdn: "www.telecomsec.io", zone: "telecomsec.io", record: "CNAME", target: "telecomsec.io", status: "live", firstSeen: daysAgo(2400) },
     { fqdn: "my.telecomsec.io", zone: "telecomsec.io", record: "CNAME", target: "selfcare.billing.telecomsec.io", lob: "Billing & BSS", status: "live", firstSeen: daysAgo(900) },

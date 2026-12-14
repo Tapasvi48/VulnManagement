@@ -20,9 +20,9 @@ import {
 
 /* ---------------------------------------------------------------- connection */
 export interface EasmConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string; user?: string; role?: string; version?: string }; lastSync?: string }
-export const easmConnSlice = createSlice<EasmConn>("easm3.conn", () => ({ baseUrl: "", timeoutSec: 15 }));
+export const easmConnSlice = createSlice<EasmConn>("easm3.conn", () => ({ baseUrl: "", timeoutSec: 15 }), { live: "shared" });
 /** Console live mode without an EASM server: the user may look at sample data for this session only. */
-export const easmSampleSlice = createSlice<boolean>("easm3.sample", () => false, { persist: false });
+export const easmSampleSlice = createSlice<boolean>("easm3.sample", () => false, { persist: false, live: "shared" });
 let easmToken = "";
 export function setEasmToken(t: string) { easmToken = t.trim(); }
 export const hasEasmToken = () => !!easmToken;
@@ -231,7 +231,7 @@ export const REMOTE = {
 export type RemoteKey = keyof typeof REMOTE;
 export type RemoteRow<K extends RemoteKey> = ReturnType<(typeof REMOTE)[K]["map"]>[number];
 export interface RemoteState { rows?: unknown[]; error?: string; loading?: boolean; at?: string; base?: string }
-export const remoteSlice = createSlice<Record<string, RemoteState>>("easm3.remote", () => ({}), { persist: false });
+export const remoteSlice = createSlice<Record<string, RemoteState>>("easm3.remote", () => ({}), { persist: false, live: "shared" });
 const inflight = new Map<string, Promise<void>>();
 export function loadRemote(k: RemoteKey): Promise<void> {
   const cur = inflight.get(k);

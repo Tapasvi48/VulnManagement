@@ -7,7 +7,8 @@ import { NavLink, useLocation, useNavigate } from "react-router-dom";
 import { Icon, Mark } from "../ui/icons";
 import { Avatar, EmptyState, Popover, TopbarProvider, cx, setNavigator, pathToHash, hashToPath, useLocalState, useToast } from "../ui/kit";
 import { notificationsSlice, sessionSlice, ago, PEOPLE, type Role } from "../data/core";
-import { resetAll } from "../data/store";
+import { isLiveMode, resetAll } from "../data/store";
+import { partnerOrgs } from "../data/partners";
 import type { Area } from "./area";
 import { CommandPalette } from "./CommandPalette";
 import { AskAI } from "./AskAI";
@@ -95,7 +96,7 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
   const area = areas.find((a) => a.Subnav && a.subnavPrefixes?.some((p) => loc.pathname === p || loc.pathname.startsWith(p + "/")));
   const Sub = area?.Subnav;
   const liveSession = useLiveSession();
-  const me = session.userName || PEOPLE.find((p) => p[1] === session.userEmail)?.[0] || (liveSession ? session.userEmail || "Signed in" : "Tapasvi Arora");
+  const me = session.userName || (isLiveMode() ? session.userEmail || "Signed in" : PEOPLE.find((p) => p[1] === session.userEmail)?.[0] || "Tapasvi Arora");
   const doneSteps = onboarding.steps.filter((s) => s.done).length;
   const roleLabel = (r: Role) => (r === "oem" ? "OEM partner" : r === "msp" ? "MSP partner" : r[0].toUpperCase() + r.slice(1));
 
@@ -177,7 +178,7 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
               {!liveSession && <div className="subnav-group" style={{ paddingTop: 6 }}>View as</div>}
               {!liveSession && (["admin", "analyst", "viewer", "oem", "msp"] as Role[]).map((r) => (
                 <button key={r} className="menu-item" aria-pressed={session.viewAs === r} onClick={() => {
-                  sessionSlice.set((s) => ({ ...s, viewAs: r, organization: r === "oem" ? "Ericsson (OEM)" : r === "msp" ? "Accenture (MSP)" : undefined }));
+                  sessionSlice.set((s) => ({ ...s, viewAs: r, organization: r === "oem" || r === "msp" ? (isLiveMode() ? partnerOrgs()[0] : r === "oem" ? "Ericsson (OEM)" : "Accenture (MSP)") : undefined }));
                   close();
                   if (r === "oem" || r === "msp") nav("/remediation/portal");
                   toast(`Viewing as ${roleLabel(r)}`);

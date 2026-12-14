@@ -1,7 +1,7 @@
 import { useMemo, useState } from "react";
-import { vulnsSlice, personName, fmtDate, ago, useAssetMap } from "../../data/core";
+import { vulnsSlice, personName, fmtDate, ago, useAssetMap, currentUser } from "../../data/core";
 import {
-  exceptionsSlice, exceptionStatus, decideException, extendException, syncServiceNow, daysLeft, ME,
+  exceptionsSlice, exceptionStatus, decideException, extendException, syncServiceNow, daysLeft,
   EXC_STATUS_LABEL, EXC_TONE, type ExceptionStatus, type RiskException,
 } from "../../data/remediation";
 import {
@@ -124,7 +124,7 @@ export function ExceptionsPage() {
             <div className="row wrap" style={{ gap: 8 }}>
               <button className="btn sm" onClick={() => setEmailFor(sel)}><Icon name="mail" size={14} /> {sel.eff === "requested" ? `Email approval request to ${personName(sel.approver)}` : `Email ${personName(sel.requester)}`}</button>
             </div>
-            {sel.requester === ME && sel.eff === "requested" && <Callout tone="info" icon="info">You requested this exception. Segregation of duties means {personName(sel.approver)} approves it; admins can still decide in this demo.</Callout>}
+            {sel.requester === currentUser() && sel.eff === "requested" && <Callout tone="info" icon="info">You requested this exception. Segregation of duties means {personName(sel.approver)} approves it; admins can still decide in this demo.</Callout>}
             <div className="col" style={{ gap: 6 }}>
               <div className="section-label">Vulnerabilities ({sel.vulnIds.length})</div>
               {sel.vulnIds.map((id) => { const v = vulnById.get(id); return v && (

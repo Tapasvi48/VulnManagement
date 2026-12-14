@@ -5,7 +5,7 @@
  * integration settings. Demo mode records the request locally; live mode calls /api/scans/targeted.
  */
 import { createSlice, uid } from "./store";
-import { assetsSlice, casesSlice, lobsSlice, vulnsSlice, logActivity, type Asset } from "./core";
+import { assetsSlice, casesSlice, lobsSlice, vulnsSlice, logActivity, type Asset, currentUser } from "./core";
 import { addCaseEvent } from "./remediation";
 import { isLive } from "../live/writes";
 import * as api from "../live/api";
@@ -21,7 +21,7 @@ export const targetedScanSettingsSlice = createSlice<TargetedScanSettings>("targ
     { lob: "Radio Access", tenable_io_scan_id: "", tenable_sc_scan_id: "1043", tenable_sc_policy_id: "", tenable_sc_repository_id: "" },
     { lob: "Cloud Platform", tenable_io_scan_id: "311", tenable_sc_scan_id: "", tenable_sc_policy_id: "", tenable_sc_repository_id: "" },
   ],
-}));
+}), { live: () => ({ enabled: false, default_source: "tenable_io", max_targets: 512, lobs: [] }) }); // live: read from the backend
 
 export interface TargetedScan {
   id: string;
@@ -40,7 +40,7 @@ export interface TargetedScan {
   remoteRef?: string;
   message?: string;
 }
-export const targetedScansSlice = createSlice<TargetedScan[]>("targetedScans", () => []);
+export const targetedScansSlice = createSlice<TargetedScan[]>("targetedScans", () => [], { live: () => [] });
 
 export interface ScanRequest {
   lob: string;
@@ -94,7 +94,7 @@ function scanFromApi(s: api.ApiTargetedScan, r: ScanRequest): TargetedScan {
 }
 
 /** Ask Tenable to rescan the hosts for one LOB. Throws with the reason when nothing is sent (off, no scan id, nothing to scan). */
-export async function requestTargetedScan(r: ScanRequest, actor = "tapasvi@telecomsec.io"): Promise<TargetedScan> {
+export async function requestTargetedScan(r: ScanRequest, actor = currentUser()): Promise<TargetedScan> {
   let scan: TargetedScan;
   if (isLive()) {
     const s = await api.targetedScans.launch({

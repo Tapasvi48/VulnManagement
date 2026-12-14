@@ -6,7 +6,7 @@ import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
 import { PageHeader, DataTable, FilterChip, SearchInput, Modal, Field, useToast, Popover, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { assetsSlice, personName } from "../../data/core";
+import { assetsSlice, personName, currentUser } from "../../data/core";
 import { uid } from "../../data/store";
 import {
   viewsSlice, linkAssets, telcoClassify, daysLeft, isOpen, lobName, SEV_RANK,
@@ -338,7 +338,7 @@ function SaveViewModal({ type, q, filters, onClose, onSaved }: { type: AssetType
   const [name, setName] = useState("");
   const toast = useToast();
   const n = Object.values(filters).filter((v) => v.length).length + (q ? 1 : 0);
-  const save = () => { const v: SavedView = { id: uid("sv"), type, name: name.trim(), q, filters, by: "tapasvi@telecomsec.io", createdAt: new Date().toISOString() }; viewsSlice.set((l) => [...l, v]); toast(`View “${v.name}” saved`, "bookmark"); onSaved(v); onClose(); };
+  const save = () => { const v: SavedView = { id: uid("sv"), type, name: name.trim(), q, filters, by: currentUser(), createdAt: new Date().toISOString() }; viewsSlice.set((l) => [...l, v]); toast(`View “${v.name}” saved`, "bookmark"); onSaved(v); onClose(); };
   return (
     <Modal open onClose={onClose} title={`Save a view of ${lowerLabel(type)}`} size="small" footer={<><span className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!name.trim()} onClick={save}>Save view</button></>}>
       <Field label="Name"><input className="input" autoFocus value={name} maxLength={60} onChange={(e) => setName(e.target.value)} onKeyDown={(e) => e.key === "Enter" && name.trim() && save()} placeholder="e.g. Billing hosts with risk 60+" /></Field>

@@ -6,9 +6,9 @@
  */
 import {
   casesSlice, logActivity, ouForLob, vulnsSlice,
-  type CaseOrigin, type CasePriority, type RemediationCase, type Vulnerability,
+  type CaseOrigin, type CasePriority, type RemediationCase, type Vulnerability, currentUser,
 } from "./core";
-import { addCaseEvent, ME } from "./remediation";
+import { addCaseEvent } from "./remediation";
 import { isLive } from "../live/writes";
 import { liveCreateCase } from "../live/cases";
 
@@ -95,7 +95,7 @@ export async function createManualCase(input: NewCaseInput): Promise<Remediation
   if (all.length) vulnsSlice.set((l) => l.map((v) => (c.vulnIds.includes(v.id) && !v.caseId ? { ...v, caseId: id } : v)));
   addCaseEvent(id, `opened the case${input.advisory ? ` from ${input.advisory.sourceId}` : ""}`);
   if (input.cves.length) addCaseEvent(id, `watching ${input.cves.length} CVE${input.cves.length === 1 ? "" : "s"}: ${input.cves.slice(0, 6).join(", ")}${watched.length ? ` (${watched.length} already found)` : ""}`);
-  logActivity(`opened ${id}`, ME, `/remediation/cases/${id}`);
+  logActivity(`opened ${id}`, currentUser(), `/remediation/cases/${id}`);
   return c;
 }
 

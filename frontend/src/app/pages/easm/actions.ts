@@ -58,7 +58,7 @@ export async function addTarget(inp: TargetInput): Promise<Outcome<{ choose?: { 
   return ok(`Seed added${inp.autoscan ? " — first scan queued" : ""}`);
 }
 function mkTarget(inp: TargetInput, kind: EaTarget["kind"], size: number): EaTarget {
-  return { id: uid("tg"), label: inp.label || inp.value, kind, value: parseScope(inp.value).normalized, owner: inp.owner, lob: inp.lob, tags: inp.tags, enabled: true, scheduleMinutes: inp.scheduleMinutes, maxIps: inp.maxIps, profile: inp.profile, surface: inp.surface, scannerId: inp.scannerId || undefined, note: inp.note, createdAt: new Date().toISOString(), createdBy: "tapasvi@telecomsec.io", scopeSize: Math.max(1, size) };
+  return { id: uid("tg"), label: inp.label || inp.value, kind, value: parseScope(inp.value).normalized, owner: inp.owner, lob: inp.lob, tags: inp.tags, enabled: true, scheduleMinutes: inp.scheduleMinutes, maxIps: inp.maxIps, profile: inp.profile, surface: inp.surface, scannerId: inp.scannerId || undefined, note: inp.note, createdAt: new Date().toISOString(), createdBy: currentUser(), scopeSize: Math.max(1, size) };
 }
 export async function editTarget(id: string, changes: Partial<EaTarget>): Promise<Outcome> {
   if (isRemote()) {
@@ -161,7 +161,7 @@ export async function acceptBaseline(): Promise<Outcome> {
   portsSlice.set((l) => l.map((p) => ({ ...p, baselined: true })));
   findingsSlice.set((l) => l.map((f) => ({ ...f, baselined: true })));
   changesSlice.set((l) => l.map((c) => ({ ...c, acknowledged: true })));
-  baselineSlice.set({ at: new Date().toISOString(), by: "tapasvi@telecomsec.io" });
+  baselineSlice.set({ at: new Date().toISOString(), by: currentUser() });
   logEa("Accepted baseline", "All seeds");
   return ok("Baseline accepted — current state is the new known-good");
 }
@@ -237,15 +237,15 @@ import {
   eaTicketsSlice, leakedSlice, cloudSlice, pathsSlice, reportRunsSlice, reportsSlice, campaignsSlice, vmPushSlice, integrationsSlice, TECHNIQUES, linkAssets, lobName,
   type TestingStatus, type Validation, type EaFinding, type EaHost, type EaTicket, type LeakedCred, type AttackPath, type Campaign, type ReportDef,
 } from "../../data/easm";
-import { vulnsSlice, assetsSlice, LOBS_SEED, type Vulnerability, type Severity } from "../../data/core";
+import { vulnsSlice, assetsSlice, type Vulnerability, type Severity, currentUser } from "../../data/core";
+import { eaLobs } from "../../data/easm";
 import { isLive as consoleLive, liveUploadScan } from "../../live/writes";
 
 /** Analyst decisions the server has no column for (testing status, validation verdicts) are kept here in both modes. */
 export interface Overlay { testing: Record<string, TestingStatus>; validation: Record<string, { v: Validation; log: { at: string; by: string; text: string }[] }> }
-export const overlaySlice = createSlice<Overlay>("easm3.overlay", () => ({ testing: {}, validation: {} }));
+export const overlaySlice = createSlice<Overlay>("easm3.overlay", () => ({ testing: {}, validation: {} }), { live: () => ({ testing: {}, validation: {} }) });
 export const testingOf = (o: Overlay, id: string, base?: TestingStatus): TestingStatus => o.testing[id] ?? base ?? "unknown";
 export const validationOf = (o: Overlay, f: EaFinding) => o.validation[f.id] ?? { v: f.validation ?? "unvalidated", log: f.validationLog ?? [] };
-const ME = "tapasvi@telecomsec.io";
 
 export function setTesting(ids: string[], status: TestingStatus): Outcome {
   overlaySlice.set((o) => ({ ...o, testing: { ...o.testing, ...Object.fromEntries(ids.map((id) => [id, status])) } }));
@@ -261,7 +261,7 @@ export async function validateFindings(list: EaFinding[]): Promise<Outcome> {
     const r = await easmFetch<{ message?: string }>("/scan", { method: "POST", body: { mode: "full", ips } });
     if (!r.ok) return fail(r.error ?? "Could not queue the re-test");
     const at = new Date().toISOString();
-    overlaySlice.set((o) => ({ ...o, validation: { ...o.validation, ...Object.fromEntries(list.map((f) => [f.id, { v: (o.validation[f.id]?.v ?? f.validation ?? "unvalidated") as Validation, log: [...(o.validation[f.id]?.log ?? f.validationLog ?? []), { at, by: ME, text: `Re-test queued on the EASM server (${r.data?.message ?? "scan"})` }] }])) } }));
+    overlaySlice.set((o) => ({ ...o, validation: { ...o.validation, ...Object.fromEntries(list.map((f) => [f.id, { v: (o.validation[f.id]?.v ?? f.validation ?? "unvalidated") as Validation, log: [...(o.validation[f.id]?.log ?? f.validationLog ?? []), { at, by: currentUser(), text: `Re-test queued on the EASM server (${r.data?.message ?? "scan"})` }] }])) } }));
     reload("scans");
     return ok(`Re-test queued for ${ips.length} address(es); verdicts update when the scan finishes`);
   }
@@ -275,7 +275,7 @@ export async function validateFindings(list: EaFinding[]): Promise<Outcome> {
   return ok(`${list.length} finding${list.length === 1 ? "" : "s"} re-tested`);
 }
 export function setValidation(f: EaFinding, v: Validation, note: string): Outcome {
-  overlaySlice.set((o) => ({ ...o, validation: { ...o.validation, [f.id]: { v, log: [...(o.validation[f.id]?.log ?? f.validationLog ?? []), { at: new Date().toISOString(), by: ME, text: note || `Marked ${v}` }] } } }));
+  overlaySlice.set((o) => ({ ...o, validation: { ...o.validation, [f.id]: { v, log: [...(o.validation[f.id]?.log ?? f.validationLog ?? []), { at: new Date().toISOString(), by: currentUser(), text: note || `Marked ${v}` }] } } }));
   return ok(`Marked ${v.replace("-", " ")}`);
 }
 
@@ -334,7 +334,7 @@ export async function pushToVm(list: EaFinding[], hostById: Map<string, EaHost>,
       const file = new File([findingsToNessusCsv(items, hostById)], `easm-exposures-${at.slice(0, 10)}.csv`, { type: "text/csv" });
       await liveUploadScan(file, lob);
     } catch (e) { return fail(`The vulnerability module refused the import: ${e instanceof Error ? e.message : String(e)}`); }
-    vmPushSlice.set((l) => [{ id: uid("vp"), at, by: ME, findingIds: items.map((f) => f.id), created: items.length, updated: 0, mode: "live", detail: `Uploaded as a scan import to ${lobName(lob)}` }, ...l]);
+    vmPushSlice.set((l) => [{ id: uid("vp"), at, by: currentUser(), findingIds: items.map((f) => f.id), created: items.length, updated: 0, mode: "live", detail: `Uploaded as a scan import to ${lobName(lob)}` }, ...l]);
     findingsSlice.set((l) => l.map((f) => (items.some((x) => x.id === f.id) ? { ...f, pushedAt: at } : f)));
     return ok(`${items.length} exposure(s) sent to the vulnerability module as a scan import`);
   }
@@ -348,7 +348,7 @@ export async function pushToVm(list: EaFinding[], hostById: Map<string, EaHost>,
     if (link?.state === "ambiguous") ambiguous++;
     const assetIds = link?.state === "linked" ? link.matches.map((a) => a.id) : [];
     const key = f.vulnId.startsWith("CVE-") ? f.vulnId : `EASM-${f.vulnId}`;
-    const lobN = LOBS_SEED.find((l) => l.id === lob)?.name ?? "Unassigned";
+    const lobN = eaLobs().find((l) => l.id === lob)?.name ?? "Unassigned";
     const i = vulns.findIndex((v) => v.cve === key && v.lob === lobN);
     if (i >= 0) { const v = vulns[i]; vulns[i] = { ...v, assetIds: [...new Set([...v.assetIds, ...assetIds])], findingsCount: v.findingsCount + 1, lastSeen: at, tags: [...new Set([...v.tags, "easm"])] }; updated++; continue; }
     const v: Vulnerability = { id: uid("uv"), cve: key, title: f.name, description: `${f.category} on ${f.ip}${f.port ? ":" + f.port : ""}${h?.hostname ? ` (${h.hostname})` : ""}. Found by external attack surface scanning.`, vendor: "", product: "",
@@ -358,7 +358,7 @@ export async function pushToVm(list: EaFinding[], hostById: Map<string, EaHost>,
   }
   vulnsSlice.set(vulns);
   findingsSlice.set((l) => l.map((f) => (items.some((x) => x.id === f.id) ? { ...f, pushedAt: at } : f)));
-  vmPushSlice.set((l) => [{ id: uid("vp"), at, by: ME, findingIds: items.map((f) => f.id), created, updated, mode: "demo", detail: `${created} new, ${updated} merged by CVE within the LOB${ambiguous ? `; ${ambiguous} left unlinked because the IP matches several assets in that LOB` : ""}` }, ...l]);
+  vmPushSlice.set((l) => [{ id: uid("vp"), at, by: currentUser(), findingIds: items.map((f) => f.id), created, updated, mode: "demo", detail: `${created} new, ${updated} merged by CVE within the LOB${ambiguous ? `; ${ambiguous} left unlinked because the IP matches several assets in that LOB` : ""}` }, ...l]);
   logEa("Pushed to vulnerability module", `${items.length} finding(s)`);
   return ok(`${created} new and ${updated} updated in Vulnerabilities${ambiguous ? ` · ${ambiguous} not linked (ambiguous IP)` : ""}`);
 }
@@ -446,10 +446,10 @@ export async function runReport(r: ReportDef, send: boolean): Promise<Outcome> {
   const at = new Date().toISOString();
   if (isRemote() && send) {
     const res = await easmFetch<{ ok?: boolean; detail?: string }>("/report/send", { method: "POST", body: { hours: r.kind === "delta" ? 168 : 720 } });
-    if (!res.ok) { reportRunsSlice.set((l) => [{ id: uid("rr"), reportId: r.id, at, by: ME, status: "failed", pages: 0, detail: res.error ?? "failed" }, ...l]); return fail(res.error ?? "Send failed"); }
+    if (!res.ok) { reportRunsSlice.set((l) => [{ id: uid("rr"), reportId: r.id, at, by: currentUser(), status: "failed", pages: 0, detail: res.error ?? "failed" }, ...l]); return fail(res.error ?? "Send failed"); }
   }
   if (send && !r.recipients.length) return fail("Add at least one recipient to send this report");
-  reportRunsSlice.set((l) => [{ id: uid("rr"), reportId: r.id, at, by: ME, status: send ? "sent" : "ready", pages: r.kind === "executive" ? 6 : 14, detail: send ? `Sent to ${r.recipients.join(", ")}` : "Generated — open it to print or save as PDF" }, ...l]);
+  reportRunsSlice.set((l) => [{ id: uid("rr"), reportId: r.id, at, by: currentUser(), status: send ? "sent" : "ready", pages: r.kind === "executive" ? 6 : 14, detail: send ? `Sent to ${r.recipients.join(", ")}` : "Generated — open it to print or save as PDF" }, ...l]);
   reportsSlice.set((l) => l.map((x) => (x.id === r.id ? { ...x, lastRun: at } : x)));
   return ok(send ? `Report sent to ${r.recipients.length} recipient(s)` : "Report generated");
 }

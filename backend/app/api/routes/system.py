@@ -291,7 +291,7 @@ def intel_sync(full: bool = False, db: Session = Depends(get_db)) -> dict:
 def get_public_ssl(db: Session = Depends(get_db)) -> dict:
     from app import net_guard
 
-    return {"verify": net_guard.public_verify()}
+    return {"verify": net_guard.public_verify(), "trust": net_guard.trust_info()}
 
 
 @router.put("/public-ssl")

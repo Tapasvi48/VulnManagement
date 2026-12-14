@@ -5,7 +5,8 @@
 import { useEffect, useMemo, useState } from "react";
 import type { Ticket } from "../data/core";
 import { assetsSlice, casesSlice, ousSlice, usersSlice, vulnsSlice, workflowsSlice } from "../data/core";
-import { createTicket, PARTNER_ORGS } from "../data/remediation";
+import { createTicket } from "../data/remediation";
+import { usePartnerOrgs } from "../data/partners";
 import { isLive, liveCreateTicket } from "../live/writes";
 import { Modal, useToast } from "../ui/kit";
 import { BrandIcon } from "../ui/brands";
@@ -54,6 +55,7 @@ export function CreateTicketModal(p: CreateTicketProps) {
   const toast = useToast();
   const workflows = workflowsSlice.use();
   const users = usersSlice.use();
+  const partners = usePartnerOrgs();
   const [workflowId, setWorkflowId] = useState("");
   const [title, setTitle] = useState("");
   const [html, setHtml] = useState("");
@@ -126,7 +128,7 @@ export function CreateTicketModal(p: CreateTicketProps) {
           <label htmlFor="ct-org">Share with partner (optional)</label>
           <select id="ct-org" className={`select lg rm-sel${org ? "" : " rm-placeholder"}`} value={org} onChange={(e) => setOrg(e.target.value)}>
             <option value="">Internal only</option>
-            {PARTNER_ORGS.map((o) => <option key={o} value={o}>{o}</option>)}
+            {partners.map((o) => <option key={o} value={o}>{o}</option>)}
           </select>
         </div>
       </div>

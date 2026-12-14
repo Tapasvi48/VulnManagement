@@ -268,7 +268,7 @@ async def lifespan(application: FastAPI):
 
 from app import net_guard  # noqa: E402
 
-net_guard.install_extra_cas()
+net_guard.install_trust()
 net_guard.install()
 
 app = FastAPI(title="Vulnerability Management Platform", version="0.1.0", lifespan=lifespan)

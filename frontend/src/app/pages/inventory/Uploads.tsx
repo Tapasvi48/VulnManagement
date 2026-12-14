@@ -1,10 +1,11 @@
 /** Uploads (/inventory/uploads): OEM inventory files → column mapping → validated preview → import with a diff. */
+import { isLiveMode } from "../../data/store";
 import { useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { ago, lobsSlice, logActivity } from "../../data/core";
 import { nodeTypeKey, nodeTypesSlice } from "../../data/governance";
 import {
-  NF_CATALOG, PLANE_LABEL, SITES, STATES, TEAM_OF, inventoryNodesSlice, isIpv4, modelFor, nfOf, nodeEvent, releasesFor, uploadsSlice, vrfFor,
+  NF_CATALOG, PLANE_LABEL, SITES, STATES, teamOf, inventoryNodesSlice, isIpv4, modelFor, nfOf, nodeEvent, releasesFor, uploadsSlice, vrfFor,
   type LifecycleState, type NetworkNode, type NodeInterface, type Plane, type UploadRecord,
 } from "../../data/inventory";
 import { Icon } from "../../ui/icons";
@@ -188,6 +189,12 @@ BLRWF-OSS-19,OSS,Nokia,BLR-WF-DC1,10.22.50.5,OAM,GUI,RAN-OAM,210,
 BLRWF-OSS-19,OSS,Nokia,BLR-WF-DC1,10.22.51.5,Southbound,Southbound to EMS 1,RAN-OAM,211,
 BLRWF-OSS-19,OSS,Nokia,BLR-WF-DC1,10.250.50.5,iLO,iLO / BMC,OOB-MGMT,900,
 BLRWF-ENB-77,eNodeB,Nokia,BLR-WF-DC1,10.22.60.77,OAM,OAM,RAN-OAM,220,10.200.60.77`;
+/* Live mode shows the column layout with placeholder values only (no sample network). */
+const wideTemplate = () => isLiveMode() ? `${WIDE_TEMPLATE.split("\n")[0]}
+SITE1-AMF-01,AMF,<vendor>,<model>,<release>,SITE-1,<region>,<serial>,10.0.0.11,10.0.1.11,,,10.0.9.11,` : WIDE_TEMPLATE;
+const longTemplate = () => isLiveMode() ? `${LONG_TEMPLATE.split("\n")[0]}
+SITE1-OSS-01,OSS,<vendor>,SITE-1,10.0.0.5,OAM,GUI,OAM,210,
+SITE1-OSS-01,OSS,<vendor>,SITE-1,10.0.9.5,iLO,iLO / BMC,OOB-MGMT,900,` : LONG_TEMPLATE;
 function sampleCsv(nodes: NetworkNode[]) {
   const mme = nodes.find((n) => n.nodeType === "MME") ?? nodes[0];
   const oss = nodes.find((n) => n.nodeType === "OSS") ?? nodes[1];
@@ -293,7 +300,7 @@ export function UploadsPage() {
         const site = SITES.find((s) => s.site === p.site) ?? SITES.find((s) => s.circle === p.circle) ?? SITES[num % SITES.length];
         const vendor = p.vendor ?? "Unknown";
         const rels = releasesFor(vendor);
-        const team = TEAM_OF[lob] ?? TEAM_OF["Core Network"];
+        const team = teamOf(lob);
         const n: NetworkNode = {
           id, name: p.name, hostname: p.hostname ?? p.name.toLowerCase(), serial: p.serial ?? "", nodeType: p.nodeType, vendor, model: p.model ?? modelFor(vendor, p.nodeType), swRelease: p.swRelease ?? "unknown", recommendedRelease: rels[rels.length - 1],
           lob, site: site.site, dataCenter: site.dc, region: site.region, circle: site.circle, plmn: site.plmn, cluster: p.cluster,
@@ -369,15 +376,15 @@ export function UploadsPage() {
               <div className="row wrap">
                 <button className="btn primary" disabled={!paste.trim()} onClick={() => readText("pasted.csv", paste, "paste")}>Read pasted CSV</button>
                 <span className="spacer" />
-                <button className="btn sm" onClick={() => readText("OEM_delivery_sample.csv", sampleCsv(nodes), "csv")}><Icon name="file" size={14} />Load OEM sample</button>
-                <button className="btn sm" onClick={() => readText("per_interface_sample.csv", LONG_TEMPLATE, "csv")}><Icon name="file" size={14} />Per-interface sample</button>
+                {!isLiveMode() && <button className="btn sm" onClick={() => readText("OEM_delivery_sample.csv", sampleCsv(nodes), "csv")}><Icon name="file" size={14} />Load OEM sample</button>}
+                {!isLiveMode() && <button className="btn sm" onClick={() => readText("per_interface_sample.csv", LONG_TEMPLATE, "csv")}><Icon name="file" size={14} />Per-interface sample</button>}
               </div>
             </div>
           </Card>
           <Card title="Template" sub="Copy the header row into your OEM sheet" actions={<Seg size="sm" value={tpl} onChange={setTpl} options={[{ value: "wide", label: "IP column per plane" }, { value: "long", label: "One row per interface" }]} />}>
             <div className="col" style={{ gap: 10 }}>
-              <div className="codeblock" style={{ fontSize: 11.5, maxHeight: 190, overflow: "auto", whiteSpace: "pre" }}>{tpl === "wide" ? WIDE_TEMPLATE : LONG_TEMPLATE}</div>
-              <div className="row"><button className="btn sm" onClick={async () => toast((await copyText(tpl === "wide" ? WIDE_TEMPLATE : LONG_TEMPLATE)) ? "Template copied" : "The browser blocked clipboard access")}><Icon name="copy" size={14} />Copy template</button><span className="muted xs">Several IPs in one cell: separate with ; or space</span></div>
+              <div className="codeblock" style={{ fontSize: 11.5, maxHeight: 190, overflow: "auto", whiteSpace: "pre" }}>{tpl === "wide" ? wideTemplate() : longTemplate()}</div>
+              <div className="row"><button className="btn sm" onClick={async () => toast((await copyText(tpl === "wide" ? wideTemplate() : longTemplate())) ? "Template copied" : "The browser blocked clipboard access")}><Icon name="copy" size={14} />Copy template</button><span className="muted xs">Several IPs in one cell: separate with ; or space</span></div>
               <div className="small" style={{ color: "var(--ink-2)" }}>
                 Recognised OEM export headers include <span className="mono">NE Name</span>, <span className="mono">NE Type</span>, <span className="mono">Vendor</span>, <span className="mono">Site ID</span>, <span className="mono">SW Version</span>, <span className="mono">OAM IP</span>, <span className="mono">Signalling IP</span>, <span className="mono">User Plane IP</span>, <span className="mono">ILO IP</span>, <span className="mono">VIP</span>. Types such as vMME, EPG, ENM or DEA are normalised to the telco catalog; anything else is flagged as a new node type.
               </div>

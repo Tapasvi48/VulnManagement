@@ -2,7 +2,8 @@
 import { createSlice } from "../data/store";
 
 export interface OnboardingStep { id: string; title: string; body: string; to: string; done: boolean; cta: string }
-export const onboardingSlice = createSlice<{ steps: OnboardingStep[]; tourSeen: boolean; dismissed: boolean }>("onboarding", () => ({
+type Onboarding = { steps: OnboardingStep[]; tourSeen: boolean; dismissed: boolean };
+const seedOnboarding = (): Onboarding => ({
   tourSeen: false,
   dismissed: false,
   steps: [
@@ -15,7 +16,9 @@ export const onboardingSlice = createSlice<{ steps: OnboardingStep[]; tourSeen: 
     { id: "alert", title: "Create an alert rule", body: "Get notified when an internet-exposed asset gets a KEV vulnerability.", to: "/alerts/rules", done: false, cta: "Create a rule" },
     { id: "tour", title: "Take the product tour", body: "Two minutes on how raw findings become a to-do list.", to: "/vulnerabilities", done: false, cta: "Start the tour" },
   ],
-}));
+});
+/** Live mode: nothing done yet (the demo marks the first steps as done). */
+export const onboardingSlice = createSlice<Onboarding>("onboarding", seedOnboarding, { live: () => { const o = seedOnboarding(); return { ...o, steps: o.steps.map((x) => ({ ...x, done: false })) }; } });
 export function completeStep(id: string) {
   onboardingSlice.set((s) => ({ ...s, steps: s.steps.map((x) => (x.id === id ? { ...x, done: true } : x)) }));
 }

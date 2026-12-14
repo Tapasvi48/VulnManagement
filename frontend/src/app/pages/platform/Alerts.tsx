@@ -5,7 +5,7 @@ import {
   useToast, copyText, toCsv, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { ago, fmtDate, personName, useAssetMap, useScoredVulns, riskPct } from "../../data/core";
+import { ago, fmtDate, personName, useAssetMap, useScoredVulns, riskPct, currentUser } from "../../data/core";
 import { alertsSlice, alertRulesSlice, addAlertEvent, evaluateRule, ALERT_SEVERITIES, type Alert } from "../../data/platform";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { SendEmailModal } from "../../components/SendEmailModal";
@@ -13,7 +13,6 @@ import { BrandIcon } from "../../ui/brands";
 import { DropButton, QueryText, RiskPill, RowMenu, SEV_COLOR } from "./common";
 
 type View = "open" | "snoozed" | "acknowledged" | "dismissed" | "all";
-const ME = "tapasvi@telecomsec.io";
 const SEV_RANK: Record<string, number> = { Critical: 5, High: 4, Medium: 3, Low: 2, Info: 1 };
 
 const isSnoozed = (a: Alert) => a.status === "open" && !!a.snoozedUntil && new Date(a.snoozedUntil).getTime() > Date.now();
@@ -23,8 +22,8 @@ export function setAlertStatus(ids: string[], status: Alert["status"], text: str
   const now = new Date().toISOString();
   alertsSlice.set((l) => l.map((a) => ids.includes(a.id) ? {
     ...a, status, snoozedUntil: status === "open" ? a.snoozedUntil : undefined,
-    acknowledgedBy: status === "acknowledged" ? ME : a.acknowledgedBy,
-    events: [...a.events, { id: `ev-${now}-${a.id}`, at: now, actor: ME, text }],
+    acknowledgedBy: status === "acknowledged" ? currentUser() : a.acknowledgedBy,
+    events: [...a.events, { id: `ev-${now}-${a.id}`, at: now, actor: currentUser(), text }],
   } : a));
 }
 export function snoozeAlert(id: string, days: number) {
@@ -273,7 +272,7 @@ function AlertDrawer({ alert: a, onClose }: { alert: Alert; onClose: () => void 
 
       <CreateTicketModal open={ticketOpen} onClose={() => setTicketOpen(false)} vulnIds={a.vulnIds} assetIds={a.assetIds} defaultTitle={`[${a.id}] ${a.title}`}
         onCreated={(t) => {
-          alertsSlice.set((l) => l.map((x) => x.id === a.id ? { ...x, ticketId: t.id, status: x.status === "open" ? "acknowledged" : x.status, acknowledgedBy: x.acknowledgedBy ?? ME } : x));
+          alertsSlice.set((l) => l.map((x) => x.id === a.id ? { ...x, ticketId: t.id, status: x.status === "open" ? "acknowledged" : x.status, acknowledgedBy: x.acknowledgedBy ?? currentUser() } : x));
           addAlertEvent(a.id, `created ticket ${t.id}`);
           toast(`Ticket ${t.id} created`, "ticket");
         }} />

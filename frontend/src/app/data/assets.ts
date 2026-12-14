@@ -169,6 +169,7 @@ function genSbom(): SbomComponent[] {
   const assets = assetsSlice.get().filter((a) => a.class === "UnifiedDevice");
   const linux = assets.filter((a) => a.os === "Linux");
   const servers = assets.filter((a) => a.kind !== "workstation");
+  if (!assets.length) return [];
   const out: SbomComponent[] = COMPONENTS.map((c, i) => {
     const [name, version, ecosystem, license, supplier, product, fixVersion, latest] = c;
     const pool = ecosystem === "deb" ? linux.filter((a) => /Ubuntu|Bottlerocket|Amazon/.test(a.osVersion ?? "")) : ecosystem === "rpm" ? linux.filter((a) => /RHEL|Oracle|SLES|Wind/.test(a.osVersion ?? "")) : ecosystem === "npm" ? servers.filter((a) => a.lob !== "Core Network") : servers;
@@ -194,7 +195,8 @@ function genSbom(): SbomComponent[] {
   }
   return out;
 }
-export const sbomSlice = createSlice<SbomComponent[]>("sbom", genSbom, { persist: false });
+/** Live mode: no SBOM until an SBOM source is connected (the demo components are generated). */
+export const sbomSlice = createSlice<SbomComponent[]>("sbom", genSbom, { persist: false, live: () => [] });
 
 export const COPYLEFT = /GPL|LGPL|MPL|EPL/;
 export function licenseRisk(l: string): "copyleft" | "weak" | "permissive" | "commercial" {
@@ -237,7 +239,7 @@ export const smartClassesSlice = createSlice<SmartClass[]>("smartClasses", () =>
     rules: [{ id: "r1", prop: "edrInstalled", op: "=", value: "false" }, { id: "r2", prop: "criticality", op: ">=", value: "4" }], color: "#dc2626", icon: "shield", owner: "tapasvi@telecomsec.io", createdAt: daysAgo(14), updatedAt: daysAgo(1) },
   { id: "sc-stale", name: "Legacy operating systems", description: "Hosts on Windows Server 2016, Windows 10 or RHEL 7 that are approaching or past end of support.", target: "UnifiedDevice", match: "any",
     rules: [{ id: "r1", prop: "osVersion", op: "~=", value: "2016" }, { id: "r2", prop: "osVersion", op: "~=", value: "RHEL 7" }, { id: "r3", prop: "osVersion", op: "~=", value: "Windows 10" }], color: "#a16207", icon: "clock", owner: "dan.okafor@telecomsec.io", createdAt: daysAgo(40), updatedAt: daysAgo(20) },
-]);
+], { live: () => [] });
 
 /* ============================== saved queries + history ============================== */
 export interface SavedQuery { id: string; name: string; description: string; query: string; tags: string[]; owner: string; createdAt: string; pinned?: boolean }
@@ -252,12 +254,12 @@ export const savedQueriesSlice = createSlice<SavedQuery[]>("savedQueries", () =>
   { id: "q-9", name: "Critical devices without EDR", description: "Criticality 4+ devices with no EDR agent reporting.", query: "FIND UnifiedDevice WITH edrInstalled = false AND criticality >= 4 RETURN displayName, nodeType, oem, lob, hostType, openVulnCount, maxRisk", tags: ["edr", "hygiene"], owner: "tapasvi@telecomsec.io", createdAt: daysAgo(3), pinned: true },
   { id: "q-10", name: "Assets sharing an IP (kept separate)", description: "Devices whose IP is also reported by another asset: VMs on their KVM host's IP, or private ranges reused across lines of business. They are never merged.", query: "FIND UnifiedDevice WITH sharedIpCount > 0 RETURN displayName, ip, lob, hostType, hypervisor, identityKey", tags: ["identity"], owner: "tapasvi@telecomsec.io", createdAt: daysAgo(2) },
   { id: "q-8", name: "Windows servers in Enterprise IT", description: "Inventory of Windows Server hosts in Enterprise IT.", query: "FIND UnifiedDevice WITH osVersion ~= 'Windows Server' AND lob = 'Enterprise IT' RETURN displayName, osVersion, ip, managed", tags: ["inventory"], owner: "maria.lopez@telecomsec.io", createdAt: daysAgo(5) },
-]);
+], { live: () => [] });
 export interface QueryRun { id: string; query: string; at: string; count: number; ms: number; ok: boolean }
 export const queryHistorySlice = createSlice<QueryRun[]>("queryHistory", () => [
   { id: "h-1", query: "FIND UnifiedDevice WITH public = true AND criticality >= 4 THAT HAS UnifiedVulnerability WITH severity = 'Critical' RETURN displayName, ip LIMIT 50", at: daysAgo(0.2), count: 9, ms: 4, ok: true },
   { id: "h-2", query: "FIND UnifiedIdentity WITH nhi = true AND aiPlatform = 'OpenAI'", at: daysAgo(1.1), count: 6, ms: 2, ok: true },
-]);
+], { live: () => [] });
 
 /* ============================== LOB uploads + inventory mapping ============================== */
 export interface UploadRecord {
@@ -320,18 +322,17 @@ function seedUploads(): UploadRecord[] {
   }
   return out.sort((a, b) => b.uploadedAt.localeCompare(a.uploadedAt));
 }
-export const uploadsSlice = createSlice<UploadRecord[]>("lobUploads", seedUploads);
+export const uploadsSlice = createSlice<UploadRecord[]>("lobUploads", seedUploads, { live: () => [] });
 
 export const inventoryMappingsSlice = createSlice<InventoryMapping[]>("inventoryMappings", () =>
   LOBS_SEED.filter((l) => l.id !== "lob-cloud").map((l) => ({
     lobId: l.id, hostIdColumn: "Hostname", hostIdField: "hostname" as const,
     fields: { nodeType: "Node Type", owner: "Owner Email", criticality: "Business Criticality", oem: "Hardware Vendor", appOem: "Software Vendor", environment: "Env", region: "Site", domain: "Circle" },
     updatedAt: daysAgo(20), appliedAt: daysAgo(20),
-  }))
-);
+  })), { live: () => [] });
 
 /** Query handed to the search console by other pages ("Open as query"); the console runs it on open. */
-export const searchDraftSlice = createSlice<{ query: string; at: number } | null>("searchDraft", () => null);
+export const searchDraftSlice = createSlice<{ query: string; at: number } | null>("searchDraft", () => null, { live: "shared" });
 export function openInSearch(query: string, navigate: (to: string) => void) {
   searchDraftSlice.set({ query, at: Date.now() });
   navigate("/search");

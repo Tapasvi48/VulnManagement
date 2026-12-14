@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { DataTable, Modal, Field, Toggle, ConfirmDialog, Drawer, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
-import { LOBS_SEED } from "../../data/core";
+import { eaLobs } from "../../data/easm";
 import {
   rulesSlice, exposurePoliciesSlice, channelsSlice, evaluatePolicy, logEa, lobName, SEVS, SEV_RANK, isOpen, daysLeft,
   type AlertRule, type RuleTrigger, type ExposurePolicy, type PolicyCheck, type EaSev,
@@ -85,7 +85,7 @@ function RuleModal({ rule, onClose }: { rule: AlertRule | null; onClose: () => v
       <div className="grid g2">
         <Field label="When"><ESelect value={d.trigger} onChange={(v) => set({ trigger: v as RuleTrigger })} options={(Object.keys(TRIGGER_LABEL) as RuleTrigger[]).map((k) => ({ value: k, label: TRIGGER_LABEL[k] }))} /></Field>
         <Field label="Minimum severity"><ESelect value={d.minSeverity} onChange={(v) => set({ minSeverity: v as EaSev })} options={SEVS.map((s) => ({ value: s, label: cap(s) }))} /></Field>
-        <Field label="Line of business"><ESelect value={d.lob} onChange={(v) => set({ lob: v })} options={[{ value: "", label: "All LOBs" }, ...LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))]} /></Field>
+        <Field label="Line of business"><ESelect value={d.lob} onChange={(v) => set({ lob: v })} options={[{ value: "", label: "All LOBs" }, ...eaLobs().map((l) => ({ value: l.id, label: l.name }))]} /></Field>
         <Field label="Throttle" hint="Group repeats into one alert"><ESelect value={String(d.throttleMin)} onChange={(v) => set({ throttleMin: Number(v) })} options={[{ value: "0", label: "Every event" }, { value: "60", label: "Once an hour" }, { value: "240", label: "Every 4 hours" }, { value: "1440", label: "Once a day" }]} /></Field>
       </div>
       <Field label="Deliver to">
@@ -166,7 +166,7 @@ function PolicyModal({ onClose }: { onClose: () => void }) {
         <Field label="Framework"><ESelect value={d.framework} onChange={(v) => set({ framework: v as ExposurePolicy["framework"] })} options={["Internal", "GSMA FS.11", "NIS2", "PCI DSS 4.0", "ISO 27001", "CIS"]} /></Field>
         <Field label="Control reference"><input className="input" value={d.control} maxLength={40} onChange={(e) => set({ control: e.target.value })} placeholder="e.g. 4.2.1" /></Field>
         <Field label="Severity"><ESelect value={d.severity} onChange={(v) => set({ severity: v as EaSev })} options={SEVS.map((s) => ({ value: s, label: cap(s) }))} /></Field>
-        <Field label="Line of business"><ESelect value={d.lob} onChange={(v) => set({ lob: v })} options={[{ value: "", label: "All LOBs" }, ...LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))]} /></Field>
+        <Field label="Line of business"><ESelect value={d.lob} onChange={(v) => set({ lob: v })} options={[{ value: "", label: "All LOBs" }, ...eaLobs().map((l) => ({ value: l.id, label: l.name }))]} /></Field>
       </div>
       <Field label="Description"><textarea className="textarea" rows={3} value={d.description} maxLength={400} onChange={(e) => set({ description: e.target.value })} /></Field>
     </Modal>

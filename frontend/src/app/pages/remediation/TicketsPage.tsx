@@ -1,11 +1,12 @@
 import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ticketsSlice, workflowsSlice, personName, ago, type Ticket, type TicketStatus } from "../../data/core";
-import { moveTicket, externalKey, latestVendor, useTicketFix, vendorUpdatesSlice, PARTNER_ORGS, TICKET_STATUSES, VENDOR_STATUSES, VENDOR_STATUS_LABEL, daysLeft } from "../../data/remediation";
+import { moveTicket, externalKey, latestVendor, useTicketFix, vendorUpdatesSlice, TICKET_STATUSES, VENDOR_STATUSES, VENDOR_STATUS_LABEL, daysLeft } from "../../data/remediation";
 import {
   Avatar, DataTable, FilterChip, Kpi, PageHeader, SearchInput, Seg, Tag, copyText, cx, toCsv, useLocalState, useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
+import { usePartnerOrgs } from "../../data/partners";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { BrandIcon } from "../../ui/brands";
 import { CaseLink, Due, FloatingMenu, orgBrand, Priority, PRIO_RANK, FixProgress, ResolveDialog, TICKET_DOT, TicketStatusBadge } from "./shared";
@@ -29,6 +30,7 @@ function StatusMenu({ t, onMove }: { t: Ticket; onMove: (t: Ticket, s: TicketSta
 }
 
 export function TicketsPage() {
+  const partners = usePartnerOrgs();
   const nav = useNavigate();
   const toast = useToast();
   const [params] = useSearchParams();
@@ -96,7 +98,7 @@ export function TicketsPage() {
       <FilterChip label="Workflow" selected={wf} onChange={setWf} options={workflows.map((w) => ({ value: w.id, label: `${w.name} (${w.system})`, count: count((t) => t.workflowId === w.id) }))} />
       <FilterChip label="Assignee" selected={assignee} onChange={setAssignee} options={assignees.map((a) => ({ value: a, label: a === "none" ? "Unassigned" : personName(a), count: count((t) => (t.assignee ?? "none") === a) }))} />
       <FilterChip label="Priority" selected={prio} onChange={setPrio} options={["Highest", "High", "Medium", "Low"].map((p) => ({ value: p, label: p, count: count((t) => t.priority === p) }))} />
-      <FilterChip label="Partner organization" selected={org} onChange={setOrg} options={[...PARTNER_ORGS, "none"].map((o) => ({ value: o, label: o === "none" ? "Internal (no partner)" : o, count: count((t) => (t.organization ?? "none") === o) }))} />
+      <FilterChip label="Partner organization" selected={org} onChange={setOrg} options={[...partners, "none"].map((o) => ({ value: o, label: o === "none" ? "Internal (no partner)" : o, count: count((t) => (t.organization ?? "none") === o) }))} />
       <FilterChip label="Vendor status" selected={vstat} onChange={setVstat} options={[...VENDOR_STATUSES, "none"].map((v) => ({ value: v, label: v === "none" ? "No vendor status" : VENDOR_STATUS_LABEL[v as (typeof VENDOR_STATUSES)[number]], count: tickets.filter((t) => (overallMap.get(t.id) ?? "none") === v).length }))} />
       <button className={cx("fchip", hideDone && "active")} onClick={() => setHideDone(!hideDone)}><Icon name="eye" size={14} /> Hide done</button>
       {(wf.length > 0 || assignee.length > 0 || prio.length > 0 || org.length > 0 || vstat.length > 0 || q || hideDone) && <button className="btn ghost sm" onClick={() => { setWf([]); setAssignee([]); setPrio([]); setOrg([]); setVstat([]); setQ(""); setHideDone(false); }}>Clear all</button>}

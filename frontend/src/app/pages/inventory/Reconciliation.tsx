@@ -3,7 +3,7 @@ import { useMemo, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { ago, lobsSlice, logActivity } from "../../data/core";
 import {
-  BUCKET_INFO, LOB_SCANNER, NF_CATALOG, SITES, STATES, TEAM_OF, cmdbSlice, inventoryNodesSlice, modelFor, nodeEvent, patchNode, reconcile, releasesFor, scanObsSlice,
+  BUCKET_INFO, LOB_SCANNER, NF_CATALOG, SITES, STATES, teamOf, cmdbSlice, inventoryNodesSlice, modelFor, nodeEvent, patchNode, reconcile, releasesFor, scanObsSlice,
   scanTargetRows, scannerFor, vrfFor, type LifecycleState, type NetworkNode, type ReconBucket, type ReconRow, type ScanObservation,
 } from "../../data/inventory";
 import { Icon } from "../../ui/icons";
@@ -154,7 +154,7 @@ function CreateFromScanModal({ obs, onClose }: { obs: ScanObservation[] | null; 
       const id = `ne-${String(num).padStart(4, "0")}`;
       const l = lob || o.lob;
       const site = SITES[num % SITES.length];
-      const team = TEAM_OF[l] ?? TEAM_OF["Core Network"];
+      const team = teamOf(l);
       const rels = releasesFor(vendor);
       const name = (o.hostname ?? `UNKNOWN-${o.ip.replace(/\./g, "-")}`).toUpperCase();
       return {

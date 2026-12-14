@@ -278,6 +278,35 @@ function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
 }
 
 /* ------------------------------------------------------------------ page */
+/** Live mode: what the backend trusts for HTTPS, so a Zscaler / proxy certificate problem is visible. */
+function CertificateTrust() {
+  const [st, setSt] = useState<api.PublicSsl | null>(null);
+  const [err, setErr] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    api.publicSsl.get().then((s) => { if (alive) setSt(s); }).catch((e) => { if (alive) setErr(e instanceof Error ? e.message : String(e)); });
+    return () => { alive = false; };
+  }, []);
+  const t = st?.trust;
+  const ok = !!t && (t.os_trust_store || t.extra_certificates.length > 0);
+  return (
+    <Section title="Certificate trust" icon="lock"
+      sub="Behind Zscaler or another TLS-inspecting proxy, the feeds fail with CERTIFICATE_VERIFY_FAILED unless the backend trusts the proxy's root certificate. Certificates are always verified.">
+      {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load: {err}</div>}
+      {!st && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+      {t && (
+        <div className="col" style={{ gap: 6 }}>
+          <span className="small"><b>Operating system certificate store:</b> {t.os_trust_store ? "used (picks up the Zscaler root IT installed)" : "not used (run pip install truststore and restart the backend)"}</span>
+          <span className="small"><b>Extra root certificates:</b> {t.extra_certificates.length ? t.extra_certificates.join(", ") : "none (put the proxy root in the certs folder)"}</span>
+          {t.skipped_files.length > 0 && <span className="small" style={{ color: "var(--crit)" }}><b>Not certificates, skipped:</b> {t.skipped_files.join(", ")}</span>}
+          {!ok && <span className="muted small">Steps are in certs/README.md in the repository.</span>}
+          {st && !st.verify && <span className="small" style={{ color: "var(--high)" }}>Certificate checks for the public feeds are switched off. With the proxy root trusted, they can be switched back on.</span>}
+        </div>
+      )}
+    </Section>
+  );
+}
+
 export function IntelFeedsPage() {
   const live = isLive();
   const session = useLiveSession();
@@ -422,6 +451,7 @@ export function IntelFeedsPage() {
 
       {(status || loadError) && <NewCveSync admin={admin} now={now} />}
       {(status || loadError) && <AdvisorySources admin={admin} now={now} />}
+      {live && <CertificateTrust />}
 
       {status && (
         <Section title="Feeds" icon="database" sub="Each feed keeps its last good data when a pull fails; the error is shown here until the next successful pull.">

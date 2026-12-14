@@ -14,7 +14,7 @@ import type { RiskException, ExceptionStatus } from "../data/remediation";
 import type {
   AssetSummary, AuthUser, LiveLob, LiveRowExtras, RiskExceptionRecord, UniqueVulnerability, UniqueVulnerabilityDetail, ApiTicket, ApiTicketDetail, ApiTicketStatus, ApiTicketPriority,
 } from "./api";
-import { PARTNER_ORGS } from "../data/remediation";
+import { partnerOrgs } from "../data/partners";
 
 const SEV: Record<string, Severity> = { critical: "Critical", high: "High", medium: "Medium", low: "Low", info: "Low", informational: "Low" };
 export const severityOf = (s?: string | null): Severity => SEV[(s ?? "").toLowerCase()] ?? "Low";
@@ -244,11 +244,12 @@ const PRIO: Record<string, Ticket["priority"]> = { critical: "Highest", high: "H
 export const PRIO_TO_API: Record<Ticket["priority"], ApiTicketPriority> = { Highest: "critical", High: "high", Medium: "medium", Low: "low" };
 /** "Ericsson (OEM)" → "Ericsson": the backend keys partner sharing on the organization name. */
 export const orgName = (o?: string | null) => (o ?? "").replace(/\s*\((OEM|MSP)\)$/, "").trim();
-/** The backend's organization name in the console's form ("Ericsson" → "Ericsson (OEM)" when it is a known partner). */
+/** The backend's organization name in the console's form: the known partner entry whose name matches (in live mode the
+ *  partner list comes from the live data itself, so this keeps the backend's spelling), else the name as given. */
 export function consoleOrg(o?: string | null): string | undefined {
   const n = orgName(o);
   if (!n) return undefined;
-  return PARTNER_ORGS.find((x) => orgName(x).toLowerCase() === n.toLowerCase()) ?? n;
+  return partnerOrgs().find((x) => orgName(x).toLowerCase() === n.toLowerCase()) ?? n;
 }
 const esc = (s: string) => s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
 
@@ -272,7 +273,7 @@ export function mapTicket(t: ApiTicket | ApiTicketDetail, prev?: Ticket): Ticket
     priority: PRIO[(t.priority ?? "").toLowerCase()] ?? "Medium",
     assignee: t.assignee ?? undefined,
     // Newer backends store the partner organization; older ones shared a ticket by making the organization its assignee.
-    organization: "organization" in t ? consoleOrg(t.organization) : prev?.organization ?? (t.assignee && !t.assignee.includes("@") && PARTNER_ORGS.some((x) => orgName(x).toLowerCase() === t.assignee!.toLowerCase()) ? consoleOrg(t.assignee) : undefined),
+    organization: "organization" in t ? consoleOrg(t.organization) : prev?.organization ?? (t.assignee && !t.assignee.includes("@") && partnerOrgs().some((x) => orgName(x).toLowerCase() === t.assignee!.toLowerCase()) ? consoleOrg(t.assignee) : undefined),
     reporter: prev?.reporter ?? "system",
     caseId: t.case_ref ?? prev?.caseId,
     party: t.party ? (t.party === "internal" ? "internal" : consoleOrg(t.party)) : prev?.party,

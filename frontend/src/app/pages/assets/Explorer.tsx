@@ -1,7 +1,7 @@
 /** Asset explorer: filter chips, table / graph views, find, bulk actions and a column picker. */
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { assetsSlice, lobsSlice, logActivity, ousSlice, vulnsSlice } from "../../data/core";
+import { assetsSlice, lobsSlice, logActivity, ousSlice, vulnsSlice, currentUser } from "../../data/core";
 import { openInSearch, smartClassesSlice, type Rule } from "../../data/assets";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
@@ -476,7 +476,7 @@ function SaveClassModal({ open, onClose, target, filters, match, count }: { open
       footer={<><span className="muted small">{count} members today</span><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button>
         <button className="btn primary" disabled={!name.trim() || multi} onClick={() => {
           const id = uid("sc");
-          smartClassesSlice.set((l) => [...l, { id, name: name.trim(), description: desc.trim() || "Saved from the asset explorer.", target, match, rules, color: "#4f46e5", icon: "layers", owner: "tapasvi@telecomsec.io", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]);
+          smartClassesSlice.set((l) => [...l, { id, name: name.trim(), description: desc.trim() || "Saved from the asset explorer.", target, match, rules, color: "#4f46e5", icon: "layers", owner: currentUser(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]);
           logActivity(`created smart class "${name.trim()}"`);
           toast(`Smart class "${name.trim()}" saved`); onClose(); setName(""); setDesc(""); nav(`/assets/smart-classes/${id}`);
         }}>Save smart class</button></>}>

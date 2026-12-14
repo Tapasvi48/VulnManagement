@@ -1,7 +1,7 @@
 /** Query console: query language editor, results as table / graph / JSON, history and a saved query library. */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
-import { ago, logActivity, personName } from "../../data/core";
+import { ago, logActivity, personName, currentUser } from "../../data/core";
 import { queryHistorySlice, savedQueriesSlice, searchDraftSlice, smartClassesSlice, type SavedQuery } from "../../data/assets";
 import { uid } from "../../data/store";
 import { Icon } from "../../ui/icons";
@@ -154,7 +154,7 @@ export function SearchPage() {
                     const target = res.parsed.target.length === 1 ? (res.parsed.target[0] as "UnifiedDevice" | "UnifiedIdentity") : "*";
                     smartClassesSlice.set((l) => [...l, { id, name: `Saved search ${l.length + 1}`, description: `Created from the query console: ${ran?.src}`, target, match: c && c.kind === "or" ? "any" : "all",
                       rules: flat.map((t) => t.kind === "term" ? { id: uid("r"), prop: t.prop, op: t.value === null ? (t.op === "=" ? "missing" : "exists") : t.op, value: t.value === null ? "" : String(t.value) } : { id: uid("r"), prop: "displayName", op: "exists", value: "" }),
-                      color: "#2563eb", icon: "terminal", owner: "tapasvi@telecomsec.io", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]);
+                      color: "#2563eb", icon: "terminal", owner: currentUser(), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() }]);
                     toast("Saved as a smart class"); nav(`/assets/smart-classes/${id}`);
                   }}><Icon name="layers" size={14} /> Save as smart class</button>
                 )}
@@ -227,7 +227,7 @@ function SaveQueryModal({ query, onClose }: { query: string; onClose: () => void
   return (
     <Modal open onClose={onClose} title="Save query"
       footer={<><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!name.trim()} onClick={() => {
-        savedQueriesSlice.set((l) => [{ id: uid("q"), name: name.trim(), description: desc.trim() || "Saved from the query console.", query, tags: tags.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean), owner: "tapasvi@telecomsec.io", createdAt: new Date().toISOString() }, ...l]);
+        savedQueriesSlice.set((l) => [{ id: uid("q"), name: name.trim(), description: desc.trim() || "Saved from the query console.", query, tags: tags.split(",").map((t) => t.trim().toLowerCase()).filter(Boolean), owner: currentUser(), createdAt: new Date().toISOString() }, ...l]);
         logActivity(`saved query "${name.trim()}"`, undefined, "/search");
         toast("Query saved to the library"); onClose();
       }}>Save</button></>}>

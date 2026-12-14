@@ -3,7 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { PageHeader, Tabs, DataTable, Modal, Field, ConfirmDialog, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
-import { personName } from "../../data/core";
+import { personName, currentUser } from "../../data/core";
 import { reportsSlice, reportRunsSlice, logEa, type ReportDef, type ReportRun } from "../../data/easm";
 import { EaFrame } from "./frame";
 import { ESelect, EaMenu, agoShort, dateTime, cap } from "./common";
@@ -13,7 +13,6 @@ import { AssessmentView } from "./assessment";
 type Tab = "library" | "preview" | "history";
 const KIND_LABEL: Record<ReportDef["kind"], string> = { executive: "Executive summary", technical: "Technical findings", delta: "Changes (delta)", telecom: "Telecom exposure", compliance: "Compliance evidence" };
 const KIND_ICON: Record<ReportDef["kind"], string> = { executive: "trending", technical: "bug", delta: "activity", telecom: "wifi", compliance: "shieldCheck" };
-const ME = "tapasvi@telecomsec.io";
 
 export function ReportsPage() {
   const [sp, setSp] = useSearchParams();
@@ -91,7 +90,7 @@ function Library({ onOpen }: { onOpen: (r: ReportDef) => void }) {
 
 function ReportModal({ report, onClose }: { report: ReportDef | null; onClose: () => void }) {
   const toast = useToast();
-  const [d, setD] = useState<ReportDef>(report ?? { id: uid("rp"), name: "", kind: "executive", scope: "All seeds", schedule: "weekly", recipients: [], format: "PDF", createdBy: ME });
+  const [d, setD] = useState<ReportDef>(report ?? { id: uid("rp"), name: "", kind: "executive", scope: "All seeds", schedule: "weekly", recipients: [], format: "PDF", createdBy: currentUser() });
   const [rcpt, setRcpt] = useState(d.recipients.join(", "));
   const set = (c: Partial<ReportDef>) => setD((x) => ({ ...x, ...c }));
   const emails = rcpt.split(/[,;\s]+/).map((x) => x.trim()).filter(Boolean);

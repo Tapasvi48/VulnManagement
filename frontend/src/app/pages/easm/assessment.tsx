@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { useToast, copyText, toCsv } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { LOBS_SEED } from "../../data/core";
+import { eaLobs } from "../../data/easm";
 import { baselineSlice, scoreBreakdown, priorityOf, isOpen, daysLeft, telcoClassify, lobName, CATEGORIES, SEVS, logEa, type EaFinding, type EaHost, type EaPort } from "../../data/easm";
 import { isRemote, easmFetch } from "../../live/easm";
 import { useColl } from "./store";
@@ -71,7 +71,7 @@ export function AssessmentView({ initialLob = "", title = "External attack surfa
     <>
       <div className="ea-filters">
         <ESelect value={surface} onChange={setSurface} placeholder="All surfaces" options={[{ value: "external", label: "External surface" }, { value: "internal", label: "Internal surface" }]} />
-        <ESelect value={lob} onChange={setLob} placeholder="All lines of business" options={LOBS_SEED.map((l) => ({ value: l.id, label: l.name }))} />
+        <ESelect value={lob} onChange={setLob} placeholder="All lines of business" options={eaLobs().map((l) => ({ value: l.id, label: l.name }))} />
         <span className="spacer" />
         <EaMenu button="btn" icon="copy" label="Copy" width={230} items={[
           { label: "Copy report as text", icon: "file", onClick: () => void copy("text") },

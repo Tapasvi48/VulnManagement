@@ -3,11 +3,11 @@ import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ago, lobsSlice, logActivity, sessionSlice } from "../../data/core";
 import {
-  EMAIL_EVENTS, MERGE_FIELDS, RECORD_KINDS, contactTypesSlice, emailTemplatesSlice, eventKind, kindLabel, templateKind, type EmailTemplate, type RecordKind,
+  EMAIL_EVENTS, MERGE_FIELDS, RECORD_KINDS, contactTypesSlice, emailTemplatesSlice, eventKind, kindLabel, mergeSample, templateKind, type EmailTemplate, type RecordKind,
 } from "../../data/governance";
 import { checkFields, listRecords, mergeValues, recordLabel, sendEmail, suggestedRecipients } from "../../data/notifications";
 import { notifySettingsSlice } from "../../data/settings";
-import { remove, uid, upsert } from "../../data/store";
+import { isLiveMode, remove, uid, upsert } from "../../data/store";
 import { Icon } from "../../ui/icons";
 import { ConfirmDialog, EmptyState, Field, Menu, Popover, SearchInput, Select, Toggle, cx, useToast } from "../../ui/kit";
 import { RecordPicker, SendEmailModal } from "../../components/SendEmailModal";
@@ -109,7 +109,7 @@ function FieldPicker({ kind, onPick }: { kind: RecordKind; onPick: (key: string)
                   <button key={f.key} type="button" className="menu-item" style={{ alignItems: "flex-start" }} onMouseDown={(e) => e.preventDefault()} onClick={() => { onPick(f.key); close(); setQ(""); }}>
                     <span className="grow col" style={{ gap: 2, minWidth: 0 }}>
                       <span className="row" style={{ gap: 8 }}><span className="st-merge">{`{{${f.key}}}`}</span><span className="strong small ellipsis">{f.label}</span>{f.list && <span className="faint xs">list</span>}</span>
-                      <span className="faint xs">{f.desc} · e.g. {f.sample.split("\n")[0]}</span>
+                      <span className="faint xs">{f.desc} · e.g. {mergeSample(f).split("\n")[0]}</span>
                     </span>
                   </button>
                 ))}
@@ -219,7 +219,7 @@ function Editor({ t, onDeleted, onDuplicated }: { t: EmailTemplate; onDeleted: (
         </div>
         <div className="st-mail">
           <div className="mh">
-            <span>From</span><span className="ellipsis">{from.fromName} &lt;no-reply@telecomsec.io&gt;</span>
+            <span>From</span><span className="ellipsis">{from.fromName}{isLiveMode() ? (from.replyTo ? <> &lt;{from.replyTo}&gt;</> : null) : <> &lt;no-reply@telecomsec.io&gt;</>}</span>
             <span>To</span><span className="ellipsis" title={sug.to.join(", ")}>{sug.to.length ? sug.to.join(", ") : <span className="faint">No owner or contact for this record — add recipients when sending</span>}</span>
             {sug.cc.length > 0 && <><span>CC</span><span className="ellipsis" title={sug.cc.join(", ")}>{sug.cc.join(", ")}</span></>}
             <span>Subject</span><span className="strong" style={{ overflowWrap: "anywhere" }}><Rendered text={d.subject} values={values} /></span>

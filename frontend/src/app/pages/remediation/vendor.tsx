@@ -4,7 +4,7 @@ import { Link } from "react-router-dom";
 import { ago, fmtDate, personName, vulnsSlice, type Ticket } from "../../data/core";
 import {
   addAttachment, addTicketComment, attachmentsSlice, fmtBytes, latestVendor, partnerProgressSlice, removeAttachment, vendorUpdatesSlice, verifyNotAffected,
-  FP_PENDING_TAG, useTicketFix, ME, VENDOR_STATUSES, VENDOR_STATUS_HELP, VENDOR_STATUS_LABEL, VENDOR_STATUS_TONE, type VendorInput, type VendorStatus, type VendorUpdate,
+  FP_PENDING_TAG, useTicketFix, VENDOR_STATUSES, VENDOR_STATUS_HELP, VENDOR_STATUS_LABEL, VENDOR_STATUS_TONE, type VendorInput, type VendorStatus, type VendorUpdate,
 } from "../../data/remediation";
 import { Avatar, Badge, ConfirmDialog, Tag, cx, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
@@ -242,4 +242,3 @@ export function VendorUpdatesPanel({ ticket, compact }: { ticket: Ticket; compac
   );
 }
 
-export { ME };

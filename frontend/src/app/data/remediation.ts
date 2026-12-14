@@ -5,9 +5,9 @@
 import { createSlice, uid } from "./store";
 import { DAY, NOW, daysAgo, daysFromNow } from "./rng";
 import {
-  assetsSlice, casesSlice, lobsSlice, sessionSlice, assetParty, partyLabel, INTERNAL_PARTY, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
+  assetsSlice, casesSlice, lobsSlice, assetParty, partyLabel, INTERNAL_PARTY, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
   type AppNotification, type CaseStatus, type ClosureReason, type RemediationCase, type Severity, type SolutionStatus,
-  type Ticket, type TicketEvent, type TicketStatus, type VulnResolution, type Vulnerability, type Finding,
+  type Ticket, type TicketEvent, type TicketStatus, type VulnResolution, type Vulnerability, type Finding, currentUser,
 } from "./core";
 import { mappingFor } from "./settings";
 import type { SlaPolicy } from "./governance";
@@ -17,7 +17,6 @@ import {
 } from "../live/writes";
 import { liveCaseFields, liveCaseStatus } from "../live/cases";
 
-export const ME = "tapasvi@telecomsec.io";
 export const TICKET_STATUSES: TicketStatus[] = ["To Do", "In Progress", "Waiting on vendor", "In Review", "Done"];
 export { PARTNER_ORGS } from "./core";
 
@@ -27,13 +26,13 @@ export function notify(title: string, body: string, link?: string, tone: AppNoti
 }
 
 /* ============================== case events / checklist ============================== */
-export const caseEventsSlice = createSlice<Record<string, TicketEvent[]>>("rmCaseEvents", () => ({}));
-export const caseStepsDoneSlice = createSlice<Record<string, number[]>>("rmCaseSteps", () => ({}));
+export const caseEventsSlice = createSlice<Record<string, TicketEvent[]>>("rmCaseEvents", () => ({}), { live: () => ({}) });
+export const caseStepsDoneSlice = createSlice<Record<string, number[]>>("rmCaseSteps", () => ({}), { live: () => ({}) });
 
-export function addCaseEvent(caseId: string, text: string, actor = ME) {
+export function addCaseEvent(caseId: string, text: string, actor = currentUser()) {
   caseEventsSlice.set((m) => ({ ...m, [caseId]: [{ id: uid("ce"), at: new Date().toISOString(), actor, text }, ...(m[caseId] ?? [])] }));
 }
-function addTicketEvent(t: Ticket, text: string, actor = ME): Ticket {
+function addTicketEvent(t: Ticket, text: string, actor = currentUser()): Ticket {
   const at = new Date().toISOString();
   return { ...t, updatedAt: at, events: [...t.events, { id: uid("e"), at, actor, text }] };
 }
@@ -79,11 +78,11 @@ export function createTicket(n: NewTicket): Ticket {
   const t: Ticket = {
     id: nextTicketId(), title: n.title.trim() || "Untitled ticket", descriptionHtml: n.descriptionHtml, workflowId: n.workflowId,
     status: "To Do", priority: n.priority ?? (c ? (c.priority === "Critical" ? "Highest" : c.priority) as Ticket["priority"] : firstVuln?.severity === "Critical" ? "Highest" : firstVuln?.severity === "High" ? "High" : "Medium"),
-    assignee: n.assignee || undefined, reporter: ME, caseId: c?.id, vulnIds, assetIds,
+    assignee: n.assignee || undefined, reporter: currentUser(), caseId: c?.id, vulnIds, assetIds,
     lob: n.lob ?? firstVuln?.lob ?? "Core Network", organization: n.organization, createdAt: now, updatedAt: now,
     dueDate: n.dueDate ?? c?.dueDate ?? daysFromNow(30), comments: [],
     events: [
-      { id: uid("e"), at: now, actor: ME, text: c ? `created the ticket from ${c.id}` : `created the ticket for ${vulnIds.length} vulnerabilit${vulnIds.length === 1 ? "y" : "ies"}` },
+      { id: uid("e"), at: now, actor: currentUser(), text: c ? `created the ticket from ${c.id}` : `created the ticket for ${vulnIds.length} vulnerabilit${vulnIds.length === 1 ? "y" : "ies"}` },
       ...(n.assignee ? [{ id: uid("e"), at: now, actor: "system", text: `assigned to ${personName(n.assignee)}` }] : []),
     ],
   };
@@ -97,7 +96,7 @@ export function createTicket(n: NewTicket): Ticket {
   const vset = new Set(vulnIds);
   vulnsSlice.set((l) => l.map((v) => (vset.has(v.id) ? { ...v, ticketIds: [...new Set([...v.ticketIds, t.id])], status: v.status === "resolved" ? v.status : "in_progress" } : v)));
   notify(`${t.id} created`, `${t.title}${t.assignee ? ` · assigned to ${personName(t.assignee)}` : ""}`, `/remediation/tickets/${t.id}`, "info");
-  logActivity(`created ticket ${t.id}: ${t.title}`, ME, `/remediation/tickets/${t.id}`);
+  logActivity(`created ticket ${t.id}: ${t.title}`, currentUser(), `/remediation/tickets/${t.id}`);
   completeStep("ticket");
   return t;
 }
@@ -110,7 +109,7 @@ const RESOLUTION_TO_CLOSURE: Partial<Record<VulnResolution, ClosureReason>> = { 
  * resolution mapping then sets the status of the linked vulnerabilities and the case.
  * Returns a short summary of what changed for the toast.
  */
-export function moveTicket(id: string, status: TicketStatus, resolution?: string, actor = ME): string {
+export function moveTicket(id: string, status: TicketStatus, resolution?: string, actor = currentUser()): string {
   const t = ticketsSlice.get().find((x) => x.id === id);
   if (!t) return "";
   if (t.status === status && status !== "Done") return "";
@@ -137,7 +136,7 @@ export function moveTicket(id: string, status: TicketStatus, resolution?: string
   return summary;
 }
 
-export function addTicketComment(id: string, body: string, author = ME) {
+export function addTicketComment(id: string, body: string, author = currentUser()) {
   if (isLive()) { const t = ticketsSlice.get().find((x) => x.id === id); if (t) void liveTicketComment(t, body); }
   patchTicket(id, (t) => ({ ...t, updatedAt: new Date().toISOString(), comments: [...t.comments, { id: uid("c"), author, at: new Date().toISOString(), body }] }));
 }
@@ -160,18 +159,18 @@ export function setCaseStatus(caseId: string, status: CaseStatus, reason?: Closu
       patchTicket(t.id, (x) => addTicketEvent({ ...x, status: "Done", resolution: jira }, `moved to Done (${jira}) because ${c.id} was closed`));
     }
     notify(`${c.id} closed`, `${c.title}`, `/remediation/cases/${c.id}`, "low");
-    logActivity(`closed ${c.id} (${reason ?? "resolved"})`, ME, `/remediation/cases/${c.id}`);
+    logActivity(`closed ${c.id} (${reason ?? "resolved"})`, currentUser(), `/remediation/cases/${c.id}`);
   } else if (status === "open") {
     patchCase(caseId, { status, closureReason: undefined });
     const tickets = caseTickets(c.id);
     if (!c.liveId) patchVulns(c.vulnIds, (v) => (v.status === "resolved" ? { ...v, status: tickets.length ? "in_progress" : "open", resolution: undefined, solutionStatus: "solution_available" } : v));
     addCaseEvent(caseId, note ? `reopened the case — “${note}”` : "reopened the case");
     for (const t of tickets) if (t.status === "Done") patchTicket(t.id, (x) => addTicketEvent({ ...x, status: "To Do", resolution: undefined }, `reopened because ${c.id} was reopened`));
-    logActivity(`reopened ${c.id}`, ME, `/remediation/cases/${c.id}`);
+    logActivity(`reopened ${c.id}`, currentUser(), `/remediation/cases/${c.id}`);
   } else {
     patchCase(caseId, { status });
     addCaseEvent(caseId, "marked the fix as deployed; awaiting verification by rescan");
-    logActivity(`set ${c.id} to awaiting verification`, ME, `/remediation/cases/${c.id}`);
+    logActivity(`set ${c.id} to awaiting verification`, currentUser(), `/remediation/cases/${c.id}`);
   }
 }
 /** The case's tickets: one per responsible party (OEM / MSP / internal) per LOB once split, plus any raised by hand. */
@@ -184,7 +183,7 @@ export function caseTickets(caseId: string, tickets: Ticket[] = ticketsSlice.get
  * review -> awaiting verification (rescan); a ticket active again -> open. Mirrors the backend's
  * rollup (app/remediation/cases.rollup).
  */
-export function rollupCase(caseId: string, cause?: string, actor = ME) {
+export function rollupCase(caseId: string, cause?: string, actor = currentUser()) {
   const c = casesSlice.get().find((x) => x.id === caseId);
   const tickets = caseTickets(caseId);
   if (!c || !tickets.length) return;
@@ -225,7 +224,7 @@ export function updateCase(caseId: string, changes: Partial<RemediationCase>, te
   if (isLive() && before?.liveId) void liveCaseFields(before, changes);
   patchCase(caseId, changes);
   addCaseEvent(caseId, text);
-  logActivity(`${text} on ${caseId}`, ME, `/remediation/cases/${caseId}`);
+  logActivity(`${text} on ${caseId}`, currentUser(), `/remediation/cases/${caseId}`);
 }
 
 /* ============================== exceptions ============================== */
@@ -291,7 +290,7 @@ export const exceptionsSlice = createSlice<RiskException[]>("rmExceptions", () =
     });
   });
   return out;
-});
+}, { live: () => [] });
 export function nextExceptionId() {
   const max = exceptionsSlice.get().reduce((m, e) => Math.max(m, Number(e.id.replace(/\D+/g, "")) || 0), 2000);
   return `EXC-${max + 1}`;
@@ -299,15 +298,15 @@ export function nextExceptionId() {
 function patchException(id: string, fn: (e: RiskException) => RiskException) {
   exceptionsSlice.set((l) => l.map((e) => (e.id === id ? fn(e) : e)));
 }
-function excEvent(e: RiskException, text: string, actor = ME): RiskException {
+function excEvent(e: RiskException, text: string, actor = currentUser()): RiskException {
   return { ...e, history: [...e.history, { id: uid("h"), at: new Date().toISOString(), actor, text }] };
 }
 export function requestException(x: Omit<RiskException, "id" | "status" | "createdAt" | "history" | "requester">): RiskException {
-  const e: RiskException = { ...x, id: nextExceptionId(), status: "requested", requester: ME, createdAt: new Date().toISOString(), history: [{ id: uid("h"), at: new Date().toISOString(), actor: ME, text: "requested the exception" }] };
+  const e: RiskException = { ...x, id: nextExceptionId(), status: "requested", requester: currentUser(), createdAt: new Date().toISOString(), history: [{ id: uid("h"), at: new Date().toISOString(), actor: currentUser(), text: "requested the exception" }] };
   exceptionsSlice.set((l) => [e, ...l]);
-  if (isLive()) void liveRequestException(e, sessionSlice.get().userEmail || ME).catch((err) => { exceptionsSlice.set((l) => l.filter((x) => x.id !== e.id)); reportLiveError("Exception not requested", err); });
+  if (isLive()) void liveRequestException(e, currentUser()).catch((err) => { exceptionsSlice.set((l) => l.filter((x) => x.id !== e.id)); reportLiveError("Exception not requested", err); });
   notify(`Exception ${e.id} requested`, `${personName(e.approver)} has been asked to approve ${e.vulnIds.length} vulnerabilit${e.vulnIds.length === 1 ? "y" : "ies"}.`, "/remediation/exceptions", "info");
-  logActivity(`requested risk exception ${e.id}`, ME, "/remediation/exceptions");
+  logActivity(`requested risk exception ${e.id}`, currentUser(), "/remediation/exceptions");
   return e;
 }
 export function decideException(id: string, decision: "approved" | "rejected" | "revoked", note?: string) {
@@ -326,12 +325,12 @@ export function decideException(id: string, decision: "approved" | "rejected" | 
     patchException(id, (x) => excEvent({ ...x, status: "rejected", decisionNote: note || "Revoked", expiresAt: new Date().toISOString() }, "revoked the exception"));
     if (!isLive()) patchVulns(e.vulnIds, (v) => (v.resolution === "risk_accepted" ? { ...v, status: "open", resolution: undefined } : v));
   }
-  logActivity(`${decision} risk exception ${id}`, ME, "/remediation/exceptions");
+  logActivity(`${decision} risk exception ${id}`, currentUser(), "/remediation/exceptions");
 }
 export function extendException(id: string, days: number) {
   if (isLive()) void liveExtendException(id, days);
   patchException(id, (x) => excEvent({ ...x, expiresAt: new Date(Math.max(Date.now(), new Date(x.expiresAt).getTime()) + days * DAY).toISOString(), status: x.status === "rejected" ? x.status : "approved" }, `extended the expiry by ${days} days`));
-  logActivity(`extended risk exception ${id} by ${days} days`, ME, "/remediation/exceptions");
+  logActivity(`extended risk exception ${id} by ${days} days`, currentUser(), "/remediation/exceptions");
 }
 export function syncServiceNow(): { created: number; updated: number } {
   let created = 0; let updated = 0;
@@ -396,7 +395,7 @@ export const partnerProgressSlice = createSlice<Record<string, PartnerProgress>>
     out[t.id] = { progress: t.status === "Done" ? 100 : t.status === "In Review" ? 90 : t.status === "Waiting on vendor" ? 40 + (i % 3) * 10 : t.status === "In Progress" ? 25 + (i % 4) * 10 : 0, updatedAt: daysAgo(1 + (i % 5)), by: t.organization!, eta: daysFromNow(7 + i * 3) };
   });
   return out;
-});
+}, { live: () => ({}) }); // live mode: only what partners and users record here
 
 const VERSIONS: Record<string, string[]> = {
   "Ericsson (OEM)": ["Cloud Core 1.14 CP3", "vEPG 3.21 EP2", "CCDM 1.12.4", "PCC 1.30 HF1"],
@@ -421,7 +420,7 @@ export const vendorUpdatesSlice = createSlice<VendorUpdate[]>("rmVendorUpdates",
     });
   });
   return out;
-});
+}, { live: () => [] }); // live mode: only what partners and users record here
 export const attachmentsSlice = createSlice<TicketAttachment[]>("rmAttachments", () => {
   const out: TicketAttachment[] = [];
   ticketsSlice.get().filter((t) => t.organization && t.status !== "To Do").forEach((t, i) => {
@@ -430,7 +429,7 @@ export const attachmentsSlice = createSlice<TicketAttachment[]>("rmAttachments",
     out.push({ id: uid("at"), ticketId: t.id, name: org.includes("OEM") ? `${org.split(" ")[0]}_security_advisory_${t.id}.pdf` : `change_plan_${t.id}.docx`, size: 182_000 + i * 23_517, type: org.includes("OEM") ? "application/pdf" : "application/msword", by: org, at: daysAgo(2 + (i % 4)) });
   });
   return out;
-});
+}, { live: () => [] }); // live mode: only what partners and users record here
 
 /** Latest vendor update per vulnerability (key = vulnId) and for the ticket overall (key = ""). */
 export function latestVendor(updates: VendorUpdate[], ticketId: string): Map<string, VendorUpdate> {
@@ -496,7 +495,7 @@ export function verifyNotAffected(ticketId: string, vulnId: string, confirm: boo
   }));
   const cve = vulnsSlice.get().find((v) => v.id === vulnId)?.cve ?? vulnId;
   patchTicket(ticketId, (x) => addTicketEvent(x, confirm ? `verified the vendor's not-affected statement and closed ${cve} as a false positive` : `rejected the vendor's not-affected statement for ${cve}`));
-  logActivity(confirm ? `closed ${cve} as a false positive (vendor not affected)` : `rejected the not-affected statement for ${cve}`, ME, `/remediation/tickets/${ticketId}`);
+  logActivity(confirm ? `closed ${cve} as a false positive (vendor not affected)` : `rejected the not-affected statement for ${cve}`, currentUser(), `/remediation/tickets/${ticketId}`);
 }
 
 export function partnerUpdate(ticketId: string, org: string, p: { progress?: number; status?: TicketStatus; note?: string; eta?: string }) {
@@ -671,7 +670,7 @@ export function applySplit(c: RemediationCase, entries: SplitEntry[]): { created
   if (created.length || updated.length) {
     addCaseEvent(c.id, `split into tickets per responsible party: ${created.length} created${updated.length ? `, ${updated.length} updated` : ""} (${[...new Set(entries.filter((e) => e.action !== "none").map((e) => partyLabel(e.party)))].join(", ")})`);
     if (c.status === "resolved") patchCase(c.id, { status: "open", closureReason: undefined });
-    logActivity(`split ${c.id} into ${created.length} vendor / internal tickets`, ME, `/remediation/cases/${c.id}`);
+    logActivity(`split ${c.id} into ${created.length} vendor / internal tickets`, currentUser(), `/remediation/cases/${c.id}`);
   }
   return { created, updated };
 }

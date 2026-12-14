@@ -7,7 +7,7 @@ import { CATEGORIES, type Category, lobName, lobColor, SEVS, telcoClassify, type
 
 /* ---------------------------------------------------------------- UI state shared by every EASM page */
 export interface EntityRef { type: AssetType; id: string }
-export const eaUi = createSlice<{ entity: EntityRef | null; back: EntityRef[]; finding: string | null; asset: string | null }>("easm3.ui", () => ({ entity: null, back: [], finding: null, asset: null }), { persist: false });
+export const eaUi = createSlice<{ entity: EntityRef | null; back: EntityRef[]; finding: string | null; asset: string | null }>("easm3.ui", () => ({ entity: null, back: [], finding: null, asset: null }), { persist: false, live: "shared" });
 /** Open an entity in the drawer; opening from inside the drawer keeps a back stack. */
 export const openEntity = (type: AssetType, id: string) => eaUi.set((s) => ({ ...s, back: s.entity && (s.entity.type !== type || s.entity.id !== id) ? [...s.back, s.entity].slice(-8) : s.back, entity: { type, id } }));
 export const closeEntity = () => eaUi.set((s) => ({ ...s, entity: null, back: [] }));

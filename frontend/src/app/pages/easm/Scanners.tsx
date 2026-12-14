@@ -2,7 +2,7 @@ import { useState } from "react";
 import { PageHeader, Modal, Field, ConfirmDialog, useToast, copyText, Progress } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
-import { personName } from "../../data/core";
+import { personName, currentUser } from "../../data/core";
 import { nodesSlice, logEa, type ScannerNode } from "../../data/easm";
 import { isRemote, easmFetch, loadRemote, easmBase } from "../../live/easm";
 import { useColl } from "./store";
@@ -142,7 +142,7 @@ function CreateNode({ onClose, onCreated }: { onClose: () => void; onCreated: (n
       return onCreated(name.trim(), { token: r.data?.token ?? "", id: String(r.data?.id ?? "") });
     }
     const t = token(); const id = `sn-${uid().slice(0, 6)}`;
-    nodesSlice.set((l) => [...l, { id, name: name.trim(), status: "offline", version: "", tokenHint: t.slice(-4), createdAt: new Date().toISOString(), createdBy: "tapasvi@telecomsec.io", queue: 0, site, note: site, os: "", cpu: 0, maxConcurrent: slots }]);
+    nodesSlice.set((l) => [...l, { id, name: name.trim(), status: "offline", version: "", tokenHint: t.slice(-4), createdAt: new Date().toISOString(), createdBy: currentUser(), queue: 0, site, note: site, os: "", cpu: 0, maxConcurrent: slots }]);
     logEa("node.create", name.trim());
     onCreated(name.trim(), { token: t, id });
   };

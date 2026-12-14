@@ -6,7 +6,7 @@ import { useCallback, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   assetsSlice, casesSlice, findingsSlice, ticketsSlice, lobsSlice, riskSlice, useScoredVulns, useAssetMap, riskPct,
-  ago, compact, personName, PEOPLE, SOURCES, SEV_ORDER, STATUS_LABEL, CASE_STATUS_LABEL, RESOLUTION_LABEL,
+  ago, compact, personName, people as peopleList, SOURCES, SEV_ORDER, STATUS_LABEL, CASE_STATUS_LABEL, RESOLUTION_LABEL,
   type Asset, type Finding, type Lob, type RemediationCase, type ScoredVuln, type Severity, type VulnStatus,
 } from "../../data/core";
 import { linkTicket, portfolioRiskPct } from "../../data/vulns";
@@ -333,7 +333,7 @@ export function VulnsPage() {
   const lobOpts = lobs.map((l) => ({ value: l.name, label: l.name, count: dimCounts.lob.get(l.name) ?? 0 }));
   const oemOpts = toOpts(dimCounts.oem);
   const nodeOpts = toOpts(dimCounts.node);
-  const assigneeOpts = [{ value: "__none", label: "Unassigned" }, ...PEOPLE.map(([n, e]) => ({ value: e, label: n }))];
+  const assigneeOpts = [{ value: "__none", label: "Unassigned" }, ...peopleList().map(([n, e]) => ({ value: e, label: n }))];
   const setFilter = (k: keyof Filters) => (v: string[]) => { setF({ ...f, [k]: v }); setSelected([]); };
 
   const live = isLive();
@@ -440,7 +440,7 @@ export function VulnsPage() {
             <>
               <FilterChip label="Priority" options={["Critical", "High", "Medium", "Low"]} selected={f.priority} onChange={setFilter("priority")} />
               <FilterChip label="Status" options={Object.entries(CASE_STATUS_LABEL).map(([value, label]) => ({ value, label }))} selected={f.caseStatus} onChange={setFilter("caseStatus")} />
-              <FilterChip label="Owner" options={[{ value: "__none", label: "No owner" }, ...PEOPLE.map(([n, e]) => ({ value: e, label: n }))]} selected={f.owner} onChange={setFilter("owner")} searchable />
+              <FilterChip label="Owner" options={[{ value: "__none", label: "No owner" }, ...peopleList().map(([n, e]) => ({ value: e, label: n }))]} selected={f.owner} onChange={setFilter("owner")} searchable />
             </>
           )}
           {filtersActive && <button className="btn ghost" onClick={() => { setF(EMPTY); setSelected([]); }}><Icon name="x" size={14} />Clear filters</button>}

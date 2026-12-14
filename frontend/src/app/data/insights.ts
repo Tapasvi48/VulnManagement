@@ -6,7 +6,7 @@
  */
 import { createSlice, uid } from "./store";
 import { DAY, NOW, daysAgo } from "./rng";
-import { logActivity, type Vulnerability, type Severity } from "./core";
+import { currentUser, logActivity, type Vulnerability, type Severity } from "./core";
 import { bucketStart, bucketLabel, type Exposure, type Granularity } from "./history";
 
 /* ============================== filters ============================== */
@@ -273,14 +273,16 @@ function seedDashboard(t: DashboardTemplate): Dashboard {
   };
 }
 
-export const dashboardsSlice = createSlice<Dashboard[]>("insights.dashboards", () => DASHBOARD_TEMPLATES.map(seedDashboard));
+/** Live mode: the same dashboard templates (their widgets read the live data), owned by nobody yet. */
+export const dashboardsSlice = createSlice<Dashboard[]>("insights.dashboards", () => DASHBOARD_TEMPLATES.map(seedDashboard),
+  { live: () => DASHBOARD_TEMPLATES.map((t) => ({ ...seedDashboard(t), owner: "", createdAt: new Date().toISOString(), updatedAt: new Date().toISOString() })) });
 
 /**
  * One-time upgrade for dashboards saved before round 2: adds the newly seeded dashboards and
  * refreshes seeded dashboards whose layout the user never changed. User-made dashboards are kept.
  */
 const SEED_VERSION = 2;
-const metaSlice = createSlice<{ seedVersion: number }>("insights.meta", () => ({ seedVersion: 0 }));
+const metaSlice = createSlice<{ seedVersion: number }>("insights.meta", () => ({ seedVersion: 0 }), { live: "shared" });
 try {
   if (metaSlice.get().seedVersion < SEED_VERSION) {
     dashboardsSlice.set((list) => {
@@ -307,7 +309,7 @@ export function createDashboard(input: { name: string; description: string; temp
   const d: Dashboard = {
     id: uid("dash"), name: input.name.trim() || "Untitled dashboard", description: input.description.trim(),
     widgets: tpl ? tpl.widgets.map((x) => ({ ...x, id: uid("w") })) : [],
-    starred: false, owner: input.owner ?? "tapasvi@telecomsec.io", filters: { ...DEFAULT_FILTERS, ...(tpl?.filters ?? {}) }, template: tpl?.id,
+    starred: false, owner: input.owner ?? currentUser(), filters: { ...DEFAULT_FILTERS, ...(tpl?.filters ?? {}) }, template: tpl?.id,
     createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   };
   dashboardsSlice.set((l) => [d, ...l]);
@@ -318,7 +320,7 @@ export function duplicateDashboard(id: string): Dashboard | undefined {
   const src = dashboardsSlice.get().find((d) => d.id === id);
   if (!src) return undefined;
   const d: Dashboard = {
-    ...src, id: uid("dash"), name: `${src.name} (copy)`, starred: false, owner: "tapasvi@telecomsec.io", filters: dashFilters(src), range: undefined,
+    ...src, id: uid("dash"), name: `${src.name} (copy)`, starred: false, owner: currentUser(), filters: dashFilters(src), range: undefined,
     widgets: src.widgets.map((x) => ({ ...x, id: uid("w") })), createdAt: new Date().toISOString(), updatedAt: new Date().toISOString(),
   };
   dashboardsSlice.set((l) => { const i = l.findIndex((x) => x.id === id); const c = l.slice(); c.splice(i + 1, 0, d); return c; });

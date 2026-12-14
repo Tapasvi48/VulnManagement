@@ -1,8 +1,8 @@
 import { useMemo, useState } from "react";
 import { Link } from "react-router-dom";
-import { casesSlice, vulnsSlice, personName, fmtDate, logActivity, type Severity, type Vulnerability } from "../../data/core";
+import { casesSlice, vulnsSlice, personName, fmtDate, logActivity, type Severity, type Vulnerability, currentUser } from "../../data/core";
 import { slaSlice } from "../../data/governance";
-import { slaDue, slaDays, daysLeft, notify, ME, exceptionsSlice, exceptedVulnIds } from "../../data/remediation";
+import { slaDue, slaDays, daysLeft, notify, exceptionsSlice, exceptedVulnIds } from "../../data/remediation";
 import { Avatar, Card, CvssPill, DataTable, Kpi, Modal, PageHeader, SearchInput, SeverityBadge, Tabs, copyText, toCsv, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { VulnDrawer } from "../../components/VulnDrawer";
@@ -79,7 +79,7 @@ export function DeadlinesPage() {
     const list = recipients(remind.groups, remind.owner);
     const vulnCount = list.reduce((s, o) => s + remind.groups.reduce((x, g) => x + o[g], 0), 0);
     const what = remind.groups.map((g) => (g === "overdue" ? "overdue" : g === "week" ? "due this week" : "later")).join(" and ");
-    logActivity(`sent SLA reminders to ${list.length} owner${list.length === 1 ? "" : "s"} for ${vulnCount} ${what} vulnerabilities`, ME, "/remediation/deadlines");
+    logActivity(`sent SLA reminders to ${list.length} owner${list.length === 1 ? "" : "s"} for ${vulnCount} ${what} vulnerabilities`, currentUser(), "/remediation/deadlines");
     notify("SLA reminders sent", `${list.length} owner${list.length === 1 ? "" : "s"} reminded about ${vulnCount} ${what} vulnerabilities.`, "/remediation/deadlines", "info");
     toast(`Reminders sent to ${list.length} owner${list.length === 1 ? "" : "s"} (${vulnCount} vulnerabilities)`, "send");
     setRemind(null);
