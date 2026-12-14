@@ -4,6 +4,7 @@ import os
 import threading
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
+from pathlib import Path
 
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
@@ -116,6 +117,16 @@ def _fail_interrupted_jobs(db) -> None:
         from app.ingestion import staging
 
         staging.cleanup()
+
+        # Say once where uploads land and whether it is writable, so a missing bind mount (the
+        # file written by one process, read by another) is visible in the logs.
+        from app.config import settings as _settings
+
+        _uploads = Path(_settings.upload_dir)
+        logger.info(
+            "Uploads dir: %s (exists=%s writable=%s)",
+            _uploads, _uploads.exists(), os.access(_uploads, os.W_OK),
+        )
 
         from app.prioritization import telecom_intel
 

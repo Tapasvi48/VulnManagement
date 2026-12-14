@@ -12,6 +12,7 @@ import logging
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
+from pathlib import Path
 
 from sqlalchemy.orm import Session
 
@@ -738,6 +739,14 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
 
     from app.ingestion.inventory_parser import is_inventory_header
     from app.ingestion.tabular import open_table
+
+    # Belt and braces with the apply-mapping guard: if the file vanished between the request and
+    # this job, fail with the recovery step instead of "could not be opened: [Errno 2] ...".
+    if not Path(inv.storage_path).exists():
+        raise ValueError(
+            "The uploaded file is no longer on the server (a restart or cleanup removed it). "
+            "Upload it again; the column mapping is kept."
+        )
 
     # Streamed from the stored file (the upload request no longer parses it): the rows are
     # read once, here, as lists of cells.

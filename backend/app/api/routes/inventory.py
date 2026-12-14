@@ -295,6 +295,15 @@ def apply_mapping(
     inv = get_scoped(db, InventoryImport, inventory_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")
+    # The job streams the stored file; if it is gone (the container was recreated without the
+    # uploads volume, or a cleanup removed it) say so before the file is opened in the background,
+    # where it would only surface as "could not be opened: [Errno 2] ...".
+    if not Path(inv.storage_path).exists():
+        raise HTTPException(
+            status_code=410,
+            detail="The uploaded file is no longer on the server (a restart or cleanup removed it). "
+                   "Upload it again; your column mapping is kept.",
+        )
 
     where = {k: (inv.column_mapping or {}).get(k) for k in ("sheet", "header_row")}
     where = {k: v for k, v in where.items() if v and not getattr(payload, k)}

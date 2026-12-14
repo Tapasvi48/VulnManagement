@@ -415,6 +415,27 @@ def test_field_first_reapply_and_delete_revert_the_template_fields(client, db, e
     assert db.query(HostAsset).filter(HostAsset.lob == "Packet Core").count() == 0
 
 
+def test_apply_mapping_says_the_file_is_gone_instead_of_failing_the_job(client, db, env, tmp_path):
+    """A recreated container without the uploads volume keeps the import row but loses the file;
+    apply-mapping must answer 410 (and leave the import waiting) instead of queuing a job that
+    dies with "The workbook could not be opened: [Errno 2] ..."."""
+    from app.models.inventory_import import InventoryImport
+
+    lob = env["lob"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))})
+    assert r.status_code == 200, r.text
+    inv_id = r.json()["id"]
+    (tmp_path / f"inventory_{inv_id}.csv").unlink()
+
+    resp = client.post(f"/api/inventory/{inv_id}/apply-mapping", json={"fields": TEMPLATE_FIELDS})
+    assert resp.status_code == 410
+    assert "upload it again" in resp.json()["detail"].lower()
+    db.expire_all()
+    inv = db.get(InventoryImport, inv_id)
+    assert inv is not None and inv.status == "awaiting_mapping"
+    assert inv.error_message is None
+
+
 def test_template_profile_round_trip_and_auto_apply(client, env):
     fields = {"ip": "Mgmt Address", "node_name": "Element Name", "os_version": "NE Software", "node_type": ""}
     r = client.put("/api/imports/profiles/inventory/OEM export", json={"fields": fields})
