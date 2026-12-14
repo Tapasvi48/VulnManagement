@@ -38,6 +38,10 @@ from app.ingestion.importers.common import (
     to_float,
 )
 
+from app.csv_limits import raise_field_limit
+
+raise_field_limit()  # Tenable Plugin Output cells exceed csv's 131072-character default
+
 SOURCE = "generic"
 SETTINGS_KEY = "importer_generic"
 FIELDS = ("ip", "fqdn", "hostname", "mac", "os", "name", "plugin_id", "severity", "cves", "cvss_v2", "cvss_v3",

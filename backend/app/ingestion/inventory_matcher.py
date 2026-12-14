@@ -15,7 +15,7 @@ from datetime import datetime, timezone
 
 from sqlalchemy.orm import Session
 
-from app.grouping.pipeline import regroup_lob
+from app.grouping.pipeline import regroup_hosts
 from app.models.host_asset import HostAsset
 from app.models.inventory_import import InventoryImport, InventoryRecord
 from app.models.line_of_business import LineOfBusiness
@@ -530,9 +530,10 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
 
     changed = {h.id for h in hosts if h.touched and ((h.scan_count or 0) > 0 or h.last_scanned_at)
                and h.orig_facts is not None and h.facts() != h.orig_facts}
+    regroup = {h.id for h in hosts if h.id in changed and _identity(h.facts()) != _identity(h.orig_facts)}
     _write_light_hosts(db, hosts + created)
     _write_records(db, records)
-    return matched, unmatched, ambiguous, changed
+    return matched, unmatched, ambiguous, changed, regroup
 
 
 # What a host change must touch: its groups (node type, owner, LOB and the template fields
@@ -546,6 +547,12 @@ def _host_facts(db: Session, lob_name: str) -> dict:
                           HostAsset.internet_exposed, HostAsset.edr_installed, HostAsset.custom_fields)
         .filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None)))
     }
+
+
+def _identity(facts: tuple | None) -> tuple | None:
+    """The part of _host_facts a host's groups are keyed on (node type, owner, LOB, template
+    fields); the rest (criticality, exposure, EDR) only changes scores."""
+    return None if facts is None else (facts[0], facts[1], facts[2], facts[6])
 
 
 def _changed_hosts(before: dict, after: dict) -> set:
@@ -751,7 +758,7 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
                 yield item
 
         if template_fields is not None:
-            matched, unmatched, ambiguous, changed = _match_template(
+            matched, unmatched, ambiguous, changed, regroup = _match_template(
                 db, inv, table.columns, counting(table.rows), template_fields, lob_name, on_rows)
             before = after = None
         else:
@@ -823,7 +830,9 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
         )
     db.flush()
     if before is not None:
-        changed = _changed_hosts(before, _host_facts(db, lob_name))
+        after = _host_facts(db, lob_name)
+        changed = _changed_hosts(before, after)
+        regroup = {h for h in changed if _identity(before.get(h)) != _identity(after.get(h))}
     progress.update("regrouping", rows=total)
     db.commit()
 
@@ -840,10 +849,14 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     # are skipped.
     # Rescored: the vulnerabilities the changed hosts were in (they lose those hosts, or are
     # gone and other LOBs' groups of the same key change) and the ones they are in now.
+    # Only the changed hosts' findings are regrouped (regroup_hosts) - not the whole LOB - and
+    # only for hosts whose node type, owner, LOB or template fields changed: a criticality,
+    # exposure or EDR change keeps the groups and only rescores them.
     before_keys = _dedup_keys_of_hosts(db, changed)
     touched: set[str] = set()
     if before_keys:
-        regroup_lob(db, inv.lob_id)
+        if regroup:
+            regroup_hosts(db, inv.lob_id, regroup)
         touched = before_keys | _dedup_keys_of_hosts(db, changed)
     progress.update("scoring", 0, len(touched))
     db.commit()
@@ -865,7 +878,8 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     progress.inv = inv
     inv.status = "complete"
     inv.finished_at = datetime.now(timezone.utc)
-    progress.update("done", regrouped=bool(before_keys), rescored=len(touched), hosts_changed=len(changed))
+    progress.update("done", regrouped=bool(before_keys), rescored=len(touched), hosts_changed=len(changed),
+                    hosts_regrouped=len(regroup) if before_keys else 0)
     db.commit()
     logger.info(
         "Inventory match complete for import=%s: %d matched, %d unmatched, %d scanned host(s) changed, "

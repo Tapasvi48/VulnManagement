@@ -1712,6 +1712,12 @@ export interface ScoringOptions {
   max_control_reduction: number;
   /** Signals the saved enabled_signals list knew about - round-tripped, never edited. */
   known_signals?: string[];
+  /** Threat caps: the most a finding may score for its threat rating, whatever node
+   *  criticality / blast radius / exposure add. 0 switches one cap off. */
+  score_caps_enabled?: boolean;
+  score_cap_info?: number;
+  score_cap_low?: number;
+  score_cap_medium?: number;
 }
 
 export interface ScoringConfig {
@@ -1972,6 +1978,10 @@ export interface TelecomProfile {
   peak_share: number;
   default_peak_share: number;
   formula: string;
+  /** Criticality by an asset column other than node type (OEM, MSP, LOB): each value with its host count and rule. */
+  rule_fields?: { field_key: string; label: string; values: { value: string; host_count: number; weight: number | null }[] }[];
+  /** Set on a save that changed a rule: the assets and vulnerabilities rescored at once. */
+  rescore?: { hosts: number; vulnerabilities: number; background: boolean } | null;
 }
 
 export interface TelecomCustomEntry {
@@ -1991,6 +2001,8 @@ export interface TelecomProfileUpdate {
   mappings?: Record<string, string | null>;
   /** {inventory value: 1-10}; null removes the override. */
   node_type_rules?: Record<string, number | null>;
+  /** {field key (oem, support_org, lob): {value: 1-10 or null to remove}}. */
+  field_rules?: Record<string, Record<string, number | null>>;
   custom_entries?: TelecomCustomEntry[];
   factor_overrides?: Record<string, Record<string, number>>;
 }

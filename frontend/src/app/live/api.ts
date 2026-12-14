@@ -403,6 +403,10 @@ export interface IntelFeedStatus {
   cves_changed: number;
   vulns_rescored: number;
   duration_seconds: number | null;
+  /** The URL the feed calls, its host and the connectivity-test source id. */
+  url?: string | null; host?: string | null; source_id?: string | null;
+  /** When the host is skipped as unreachable: until when, and the reason in plain words. */
+  retry_at?: string | null; guard_note?: string | null;
 }
 /** The refresh job, polled like the reprioritize job. status: idle (never ran) | running | complete | failed. */
 export interface IntelRefreshJob {
@@ -456,6 +460,43 @@ export const newCves = {
 export interface TlsTrust { os_trust_store: boolean; extra_certificates: string[]; skipped_files: string[]; strict_x509: boolean }
 export interface PublicSsl { verify: boolean; trust?: TlsTrust }
 export const publicSsl = { get: () => get<PublicSsl>("/api/system/public-ssl") };
+
+/* ------------------------------------------------------------------ connectivity diagnostics (app/connectivity.py) */
+export interface ConnStep { step: "dns" | "tcp" | "proxy_dns" | "proxy_tcp" | "proxy_connect" | "tls" | "http" | string; ok: boolean; ms: number; detail: string; status?: number;
+  chain?: { subject: string; issuer: string; subject_cn: string; issuer_cn: string; not_after?: string }[] }
+export interface ConnResult {
+  id?: string; name?: string; url: string; host: string; port: number; proxy: string | null; ok: boolean; reason: string;
+  failed_step: string | null; steps: ConnStep[]; tested_at: string; duration_ms?: number;
+  certificate: { trusted: boolean; chain: NonNullable<ConnStep["chain"]> } | null;
+}
+export interface ConnSource {
+  id: string; name: string; group: "intel" | "exploit" | "advisory" | "integration" | string; url: string; test_url: string; role: string;
+  sync: string | null; public: boolean; host: string; proxy: string | null;
+  guard: { down: boolean; retry_at: string | null; fails: number; last_error: string | null; note: string | null } | null;
+  last_test: ConnResult | null;
+}
+export interface ProxySummary { https_proxy: string | null; http_proxy: string | null; all_proxy: string | null; no_proxy: string | null; note: string }
+export interface ConnOverview { offline: boolean; proxy: ProxySummary; trust: TlsTrust; verify: boolean; sources: ConnSource[] }
+export const connectivity = {
+  overview: () => get<ConnOverview>("/api/system/connectivity"),
+  /** Admin only. One source, or every source when `source` is omitted. */
+  test: (source?: string) => call<{ results: ConnResult[]; proxy: ProxySummary; trust: TlsTrust }>("POST", "/api/system/connectivity/test", { body: source ? { source } : {}, timeoutSec: 120 }),
+  reset: () => call<ConnOverview>("POST", "/api/system/connectivity/reset"),
+};
+
+/* ------------------------------------------------------------------ CrowdStrike Falcon (Spotlight / ExPRT) */
+export interface CsSyncState { status: "running" | "complete" | "failed" | string; started_at?: string | null; finished_at?: string | null; cves_written?: number; error?: string; notes?: string[] }
+export interface CsStatus {
+  configured: boolean; sync: CsSyncState | null; total_cves: number; by_exprt: Record<string, number>; actively_used: number; cisa_kev: number;
+  with_actors: number; telecom_actor_cves: number; last_synced_at: string | null; scan_cves: number; scan_cves_covered: number;
+}
+export const crowdstrike = {
+  status: () => get<CsStatus>("/api/crowdstrike/status"),
+  test: () => call<{ ok: boolean; detail: string }>("POST", "/api/crowdstrike/test", { timeoutSec: 60 }),
+  sync: (full = false) => call<CsStatus>("POST", "/api/crowdstrike/sync", { body: { full } }),
+};
+/** Advisory sync of one source (csaf, msrc, osv, ghsa, rss). Admin only. */
+export const advisorySyncOne = (source: string) => call<unknown>("POST", `/api/advisories/sync/${encodeURIComponent(source)}`);
 
 /* ------------------------------------------------------------------ vendor advisories */
 export interface ApiAdvisory {

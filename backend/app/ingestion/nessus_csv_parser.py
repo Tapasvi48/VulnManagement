@@ -16,6 +16,10 @@ from collections.abc import Iterator
 
 from app.ingestion.nessus_xml_parser import ParsedHostFinding
 
+from app.csv_limits import cap_text, raise_field_limit
+
+raise_field_limit()  # Tenable Plugin Output cells exceed csv's 131072-character default
+
 _RISK_TO_SEVERITY = {
     "none": 0, "info": 0, "informational": 0,
     "low": 1, "medium": 2, "moderate": 2, "high": 3, "critical": 4,
@@ -414,7 +418,7 @@ def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, s
             # are stored once, under their field - plugin output and descriptions used to be
             # stored twice per finding).
             source_columns = {
-                header: _clean(row.get(header)) for header in unmapped_headers
+                header: cap_text(_clean(row.get(header)))[0] for header in unmapped_headers
             }
 
             yield ParsedHostFinding(

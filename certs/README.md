@@ -45,3 +45,10 @@ operating system store is used and which extra certificates were loaded. The bac
 the same at startup (`TLS trust: …`). Then press **Refresh now** on the feeds.
 
 Files here are not committed, apart from this README.
+
+## Proxy (HTTPS_PROXY / NO_PROXY)
+
+Trusting the root is enough with Zscaler in tunnel mode. If your network needs an explicit proxy,
+set `HTTPS_PROXY=http://proxy-host:port` (and `NO_PROXY` for internal hosts) before starting the
+backend - Python does not read PAC files or the Windows / macOS proxy settings. Details and the
+per-feed connectivity test (DNS, proxy CONNECT, TLS chain, HTTP status): `docs/network.md`.

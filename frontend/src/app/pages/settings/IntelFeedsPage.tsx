@@ -17,6 +17,7 @@ import { useLiveSession, LiveBadge } from "../../live/ui";
 import * as api from "../../live/api";
 import type { IntelFeedStatus, IntelRefreshJob, IntelStatus, NewCveStatus } from "../../live/api";
 import { SettingsFrame, Section } from "./common";
+import { ConnectivitySection, CrowdStrikeCard, PrioritizationInputs } from "./IntelConnectivity";
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const HOUR = 3_600_000;
@@ -278,35 +279,6 @@ function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
 }
 
 /* ------------------------------------------------------------------ page */
-/** Live mode: what the backend trusts for HTTPS, so a Zscaler / proxy certificate problem is visible. */
-function CertificateTrust() {
-  const [st, setSt] = useState<api.PublicSsl | null>(null);
-  const [err, setErr] = useState<string | null>(null);
-  useEffect(() => {
-    let alive = true;
-    api.publicSsl.get().then((s) => { if (alive) setSt(s); }).catch((e) => { if (alive) setErr(e instanceof Error ? e.message : String(e)); });
-    return () => { alive = false; };
-  }, []);
-  const t = st?.trust;
-  const ok = !!t && (t.os_trust_store || t.extra_certificates.length > 0);
-  return (
-    <Section title="Certificate trust" icon="lock"
-      sub="Behind Zscaler or another TLS-inspecting proxy, the feeds fail with CERTIFICATE_VERIFY_FAILED unless the backend trusts the proxy's root certificate. Certificates are always verified.">
-      {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load: {err}</div>}
-      {!st && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
-      {t && (
-        <div className="col" style={{ gap: 6 }}>
-          <span className="small"><b>Operating system certificate store:</b> {t.os_trust_store ? "used (picks up the Zscaler root IT installed)" : "not used (run pip install truststore and restart the backend)"}</span>
-          <span className="small"><b>Extra root certificates:</b> {t.extra_certificates.length ? t.extra_certificates.join(", ") : "none (put the proxy root in the certs folder)"}</span>
-          {t.skipped_files.length > 0 && <span className="small" style={{ color: "var(--crit)" }}><b>Not certificates, skipped:</b> {t.skipped_files.join(", ")}</span>}
-          {!ok && <span className="muted small">Steps are in certs/README.md in the repository.</span>}
-          {st && !st.verify && <span className="small" style={{ color: "var(--high)" }}>Certificate checks for the public feeds are switched off. With the proxy root trusted, they can be switched back on.</span>}
-        </div>
-      )}
-    </Section>
-  );
-}
-
 export function IntelFeedsPage() {
   const live = isLive();
   const session = useLiveSession();
@@ -323,6 +295,8 @@ export function IntelFeedsPage() {
   runningRef.current = running;
   const wasRunning = useRef(false);
   const cancelDemo = useRef<(() => void) | null>(null);
+  const [testReq, setTestReq] = useState<{ id: string; n: number } | null>(null);
+  const testSource = (id: string) => setTestReq((r) => ({ id, n: (r?.n ?? 0) + 1 }));
 
   // Live: poll the status - every 2 s while a refresh runs, every 30 s otherwise.
   useEffect(() => {
@@ -403,7 +377,7 @@ export function IntelFeedsPage() {
 
   return (
     <SettingsFrame id="intel-feeds" title={<span className="row" style={{ gap: 10 }}>Threat intel feeds <LiveBadge title="Read live from the backend" /></span>}
-      sub="CISA KEV, FIRST EPSS and NVD CVSS are pulled on a schedule; open vulnerabilities whose KEV listing, EPSS or CVSS changed are rescored."
+      sub="CrowdStrike ExPRT when connected, then CISA KEV, FIRST EPSS, NVD CVSS, public exploit sources and vendor advisories. Feeds are pulled on a schedule; open vulnerabilities whose intel changed are rescored."
       actions={<>
         {!admin && <span className="muted small">Only an admin can start a refresh</span>}
         <button className="btn primary" disabled={!canRefresh} onClick={() => void refreshNow()}
@@ -449,9 +423,10 @@ export function IntelFeedsPage() {
         </Section>
       )}
 
+      {(status || loadError) && <CrowdStrikeCard admin={admin} />}
       {(status || loadError) && <NewCveSync admin={admin} now={now} />}
       {(status || loadError) && <AdvisorySources admin={admin} now={now} />}
-      {live && <CertificateTrust />}
+      {(status || loadError) && <ConnectivitySection admin={admin} request={testReq} />}
 
       {status && (
         <Section title="Feeds" icon="database" sub="Each feed keeps its last good data when a pull fails; the error is shown here until the next successful pull.">
@@ -464,7 +439,7 @@ export function IntelFeedsPage() {
                 const st = feedState(f, status.interval_hours);
                 return [
                   <tr key={f.feed}>
-                    <td><div className="strong">{f.label}</div><div className="muted small">{f.description}</div></td>
+                    <td><div className="strong">{f.label}</div><div className="muted small">{f.description}</div>{f.url && <div className="mono small muted" style={{ wordBreak: "break-all" }}>{f.url}</div>}</td>
                     <td><Badge tone={st.tone}>{st.label}</Badge></td>
                     <td title={f.last_attempt_at ? `Last attempt ${fmtTime(f.last_attempt_at)}` : undefined}>{fmtTime(f.last_success_at)}</td>
                     <td>{f.last_success_at ? relTime(f.last_success_at, now).replace(" ago", "") : "—"}</td>
@@ -479,6 +454,12 @@ export function IntelFeedsPage() {
                         <span className={f.ok ? "muted small" : "small"} style={{ color: f.ok ? undefined : "var(--crit)" }}>
                           <Icon name={f.ok ? "info" : "alert"} size={13} /> {f.ok ? "Note" : "Error"}{f.last_attempt_at ? ` (${relTime(f.last_attempt_at, now)})` : ""}: {f.last_error}
                         </span>
+                        {!f.ok && (
+                          <span className="small row wrap" style={{ gap: 8, marginTop: 2 }}>
+                            <span className="muted">{f.guard_note ? f.guard_note : f.retry_at ? `Retried after ${fmtTime(f.retry_at)}` : status.interval_hours > 0 && status.next_run_at ? `Next try with the scheduled refresh ${relTime(status.next_run_at, now)}` : "Retried on the next refresh"}{f.host ? ` · host ${f.host}` : ""}</span>
+                            {f.source_id && <button className="btn ghost sm" onClick={() => testSource(f.source_id!)}><Icon name="activity" size={12} /> Test connection</button>}
+                          </span>
+                        )}
                       </td>
                     </tr>
                   ) : null,
@@ -488,6 +469,8 @@ export function IntelFeedsPage() {
           </table>
         </Section>
       )}
+
+      {(status || loadError) && <PrioritizationInputs />}
 
       {status && (
         <Section title="Schedule" icon="clock" sub="Hours between scheduled refreshes (0 turns the schedule off). Also on the exploit-intel settings API as intel_refresh_interval_hours.">

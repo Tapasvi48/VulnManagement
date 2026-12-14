@@ -6,7 +6,15 @@ from app.api.deps import get_db
 from app.grouping.pipeline import rebuild_all_groups
 from app.models.host_asset import HostAsset
 from app.models.template import VulnFieldDefinition
-from app.prioritization.pipeline import DEFAULT_NODE_CRITICALITY, prioritize_dedup_keys
+from app.prioritization.pipeline import (
+    DEFAULT_NODE_CRITICALITY,
+    changed_rule_values,
+    hosts_matching_rule_values,
+    normalized_rules,
+    prioritize_dedup_keys,
+    rescore_hosts,
+    rule_value_key,
+)
 from app.prioritization.telecom_catalog import (
     DEFAULT_FACTOR_WEIGHTS,
     DEFAULT_PEAK_SHARE,
@@ -23,7 +31,10 @@ from app.schemas.grouping_settings import (
     CriticalityValuesOut,
     DedupFieldsOut,
     DedupFieldsUpdate,
+    FieldRuleRow,
+    FieldRules,
     PrioritizationTiersOut,
+    RescoreOut,
     RebuildGroupsResult,
     TelecomEntryOut,
     TelecomFactorOut,
@@ -109,8 +120,35 @@ def update_node_criticality_setting(
         invalid = [w for w in weights.values() if not (1 <= w <= 10)]
         if invalid:
             raise HTTPException(status_code=400, detail="Criticality weights must be 1-10")
+    before = get_criticality_rules(db)
     set_criticality_rules(db, payload.rules)
-    return CriticalityRulesOut(rules=get_criticality_rules(db))
+    rescore = _rescore_changed(db, before, get_criticality_rules(db), {}, {})
+    return CriticalityRulesOut(rules=get_criticality_rules(db), rescore=rescore)
+
+
+def _catalog_levels(db: Session, profile: dict) -> dict[str, int | None]:
+    """What the telecom catalog rates each node type of the estate (None: no match / off)."""
+    catalog = TelecomCatalog(profile)
+    values = [r[0] for r in db.query(HostAsset.node_type).filter(HostAsset.node_type.isnot(None)).distinct()]
+    out: dict[str, int | None] = {}
+    for value in values:
+        entry = catalog.match(value) if catalog.enabled and value else None
+        out[value] = entry.criticality if entry is not None else None
+    return out
+
+
+def _rescore_changed(db: Session, rules_before: dict, rules_after: dict,
+                     levels_before: dict, levels_after: dict) -> RescoreOut | None:
+    """A criticality save takes effect at once: the vulnerabilities on every asset whose
+    rule or catalog rating it changed are rescored (they used to wait for a manual
+    Re-prioritize, so a new level looked as if it did nothing)."""
+    changed = changed_rule_values(rules_before, rules_after)
+    moved = {v for v in set(levels_before) | set(levels_after) if levels_before.get(v) != levels_after.get(v)}
+    if moved:
+        changed.setdefault("node_type", set()).update(rule_value_key(v) for v in moved)
+    if not changed:
+        return None
+    return RescoreOut(**rescore_hosts(db, hosts_matching_rule_values(db, changed)))
 
 
 @router.get("/node-criticality/values", response_model=CriticalityValuesOut)
@@ -193,7 +231,9 @@ _TELECOM_FORMULA = (
 def _telecom_profile_out(db: Session) -> TelecomProfileOut:
     profile = get_telecom_profile(db)
     catalog = TelecomCatalog(profile)
-    node_type_rules = get_criticality_rules(db).get("node_type", {})
+    all_rules = get_criticality_rules(db)
+    rules_norm = normalized_rules(all_rules)
+    node_rule_of = rules_norm.get("node_type", {})
 
     counts = {
         value: n
@@ -208,7 +248,7 @@ def _telecom_profile_out(db: Session) -> TelecomProfileOut:
     for value in sorted(counts, key=lambda v: (-counts[v], v)):
         manual = catalog.manual_match(value)
         found = catalog.match(value) if catalog.enabled else None
-        rule = node_type_rules.get(value)
+        rule = node_rule_of.get(rule_value_key(value))
         inventory.append(
             TelecomInventoryRow(
                 value=value,
@@ -229,7 +269,7 @@ def _telecom_profile_out(db: Session) -> TelecomProfileOut:
             )
         )
         row = TelecomMatchedValue(
-            value=value, host_count=counts[value], overridden_by_rule=value in node_type_rules
+            value=value, host_count=counts[value], overridden_by_rule=rule is not None
         )
         entry = catalog.match(value)
         if entry is None:
@@ -273,7 +313,35 @@ def _telecom_profile_out(db: Session) -> TelecomProfileOut:
         peak_share=catalog.peak_share,
         default_peak_share=DEFAULT_PEAK_SHARE,
         formula=_TELECOM_FORMULA,
+        rule_fields=_field_rule_rows(db, all_rules, rules_norm),
     )
+
+
+# Asset columns a criticality rule can match besides node type (see host_rule_value).
+_RULE_FIELDS = {"oem": "OEM", "support_org": "Support organization (MSP)", "lob": "Line of business"}
+
+
+def _field_rule_rows(db: Session, rules: dict, rules_norm: dict) -> list[FieldRules]:
+    """Every OEM, support organization and LOB of the estate with its asset count and the
+    rule set for it - plus rules for values no asset carries (yet), so none is hidden."""
+    out: list[FieldRules] = []
+    for field_key, label in _RULE_FIELDS.items():
+        column = getattr(HostAsset, field_key)
+        counts: dict[str, int] = {}
+        shown: dict[str, str] = {}
+        for value, n in (
+            db.query(column, func.count()).filter(column.isnot(None), column != "").group_by(column)
+        ):
+            key = rule_value_key(value)
+            counts[key] = counts.get(key, 0) + n
+            shown.setdefault(key, value)
+        for value in rules.get(field_key, {}):
+            shown.setdefault(rule_value_key(value), value)
+        weights = rules_norm.get(field_key, {})
+        rows = [FieldRuleRow(value=shown[k], host_count=counts.get(k, 0), weight=weights.get(k)) for k in shown]
+        rows.sort(key=lambda r: (r.weight is None, -r.host_count, r.value.lower()))
+        out.append(FieldRules(field_key=field_key, label=label, values=rows))
+    return out
 
 
 @router.get("/telecom-criticality", response_model=TelecomProfileOut)
@@ -291,9 +359,14 @@ def update_telecom_criticality(
     """Merges the submitted slice over the stored profile. Everything is validated and
     clamped by telecom_catalog.normalize_profile on the way in."""
     current = get_telecom_profile(db)
+    rules_before = get_criticality_rules(db)
+    levels_before = _catalog_levels(db, current)
     submitted = payload.model_dump(exclude_unset=True)
     mapping_patch = submitted.pop("mappings", None)
     rule_patch = submitted.pop("node_type_rules", None)
+    field_patch = submitted.pop("field_rules", None) or {}
+    if rule_patch:
+        field_patch = {**field_patch, "node_type": {**field_patch.get("node_type", {}), **rule_patch}}
     merged = {**current, **{k: v for k, v in submitted.items() if v is not None}}
     if mapping_patch:
         from app.prioritization.telecom_catalog import mapping_key
@@ -305,22 +378,33 @@ def update_telecom_criticality(
             else:
                 mappings.pop(mapping_key(value), None)
         merged["mappings"] = mappings
-    set_telecom_profile(db, merged)
-    if rule_patch:
+    if field_patch:
         rules = get_criticality_rules(db)
-        node_rules = dict(rules.get("node_type", {}))
-        for value, weight in rule_patch.items():
-            if weight is None:
-                node_rules.pop(value, None)
-            elif 1 <= weight <= 10:
-                node_rules[value] = weight
+        for field_key, patch in field_patch.items():
+            if field_key not in _RULE_FIELDS and field_key != "node_type":
+                raise HTTPException(status_code=400, detail=f"Unknown criticality field {field_key!r}")
+            field_rules = dict(rules.get(field_key, {}))
+            for value, weight in (patch or {}).items():
+                value = " ".join(str(value).split())
+                # One rule per value whatever its spelling: a save replaces "mme" with "MME".
+                for existing in [v for v in field_rules if rule_value_key(v) == rule_value_key(value)]:
+                    field_rules.pop(existing)
+                if weight is None:
+                    continue
+                if not 1 <= weight <= 10:
+                    raise HTTPException(status_code=400, detail="Criticality must be 1-10")
+                if value:
+                    field_rules[value] = weight
+            if field_rules:
+                rules[field_key] = field_rules
             else:
-                raise HTTPException(status_code=400, detail="Criticality must be 1-10")
-        rules["node_type"] = node_rules
-        if not node_rules:
-            rules.pop("node_type")
+                rules.pop(field_key, None)
         set_criticality_rules(db, rules)
-    return _telecom_profile_out(db)
+    set_telecom_profile(db, merged)
+    out = _telecom_profile_out(db)
+    out.rescore = _rescore_changed(db, rules_before, get_criticality_rules(db), levels_before,
+                                   _catalog_levels(db, get_telecom_profile(db)))
+    return out
 
 
 @router.get("/telecom-criticality/resolve", response_model=TelecomResolveOut)
@@ -570,9 +654,14 @@ async def import_telecom_catalog(file: UploadFile = File(...), db: Session = Dep
         if before == (mappings.get(key), node_rules.get(value), len(custom)):
             result["unchanged"] += 1
 
+    rules_before = get_criticality_rules(db)
+    levels_before = _catalog_levels(db, profile)
     set_telecom_profile(db, {**profile, "mappings": mappings, "custom_entries": custom})
     rules["node_type"] = node_rules
     if not node_rules:
         rules.pop("node_type")
     set_criticality_rules(db, rules)
+    rescore = _rescore_changed(db, rules_before, get_criticality_rules(db), levels_before,
+                               _catalog_levels(db, get_telecom_profile(db)))
+    result["rescore"] = rescore.model_dump() if rescore else None
     return result

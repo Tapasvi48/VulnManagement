@@ -53,6 +53,10 @@ from app.models.threat_intel import ScannerKbEntry
 from app.prioritization import feed_http
 from app.settings_store import get_secret
 
+from app.csv_limits import raise_field_limit
+
+raise_field_limit()  # Tenable Plugin Output cells exceed csv's 131072-character default
+
 SOURCE = "rapid7"
 PRODUCT = "Rapid7 InsightVM"
 SETTINGS_KEY = "importer_rapid7"

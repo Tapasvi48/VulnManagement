@@ -39,15 +39,37 @@ def _public(host: str) -> bool:
     return any(host == s or host.endswith("." + s) for s in _PUBLIC_SUFFIXES)
 
 
+def _iso_ts(ts: float | None) -> str | None:
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat() if ts else None
+
+
 def status() -> list[dict]:
-    """Per public host: ok / down, last success, last error."""
+    """Per public host: ok / down, last success, last error, and when a host marked down is
+    tried again (retry_at)."""
     now = time.time()
     with _lock:
         return [
             {"host": host, "reachable": not (s.get("down_until", 0) > now) and s.get("fails", 0) < FAILURES_TO_TRIP,
+             "fails": s.get("fails", 0), "down": s.get("down_until", 0) > now,
+             "retry_at": _iso_ts(s.get("down_until")) if s.get("down_until", 0) > now else None,
              "last_ok": s.get("last_ok"), "last_error": s.get("last_error"), "last_error_at": s.get("last_error_at")}
             for host, s in sorted(_state.items())
         ]
+
+
+def host_state(host: str) -> dict | None:
+    host = (host or "").lower()
+    return next((row for row in status() if row["host"] == host), None)
+
+
+def reset(host: str | None = None) -> None:
+    """Forget the failures of one host (or of every host) so the next request really tries it -
+    used by the connectivity test and "Reset and retry all"."""
+    with _lock:
+        if host is None:
+            _state.clear()
+        else:
+            _state.pop(host.lower(), None)
 
 
 def _ok(host: str) -> None:
@@ -106,10 +128,14 @@ def _guarded(self, request: httpx.Request) -> httpx.Response:
     if offline():
         raise httpx.ConnectError(f"{host} skipped: public intel is offline (PUBLIC_INTEL_OFFLINE)", request=request)
     with _lock:
-        down = _state.get(host, {}).get("down_until", 0) > time.time()
-    if down:
-        raise httpx.ConnectError(f"{host} skipped: unreachable from this network", request=request)
-    transport = self if _verify_public or _insecure_transport is None else _insecure_transport
+        st = dict(_state.get(host, {}))
+    if st.get("down_until", 0) > time.time():
+        until = datetime.fromtimestamp(st["down_until"], timezone.utc).strftime("%H:%M UTC")
+        raise httpx.ConnectError(
+            f"{host} skipped: unreachable from this network ({FAILURES_TO_TRIP} failed attempts, last "
+            f"{'certificate not trusted' if st.get('last_error') == CERT_HINT else st.get('last_error') or 'connection error'}; retry after {until} - or run the connectivity test)",
+            request=request)
+    transport = self if _verify_public or _insecure_transport is None else _insecure_for(request)
     try:
         response = _original(transport, request)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ProxyError) as exc:
@@ -117,6 +143,53 @@ def _guarded(self, request: httpx.Request) -> httpx.Response:
         raise
     _ok(host)
     return response
+
+
+_insecure_by_proxy: dict[str, httpx.HTTPTransport] = {}
+
+
+def _insecure_for(request: httpx.Request) -> httpx.HTTPTransport:
+    """The admin's opt-in no-verify transport for a public feed - through the same proxy the
+    client would use (HTTPS_PROXY / NO_PROXY), so switching checks off never drops the proxy."""
+    proxy = proxy_for(str(request.url))
+    key = proxy or ""
+    with _lock:
+        transport = _insecure_by_proxy.get(key)
+        if transport is None:
+            transport = httpx.HTTPTransport(verify=False, proxy=proxy) if proxy else _insecure_transport
+            _insecure_by_proxy[key] = transport
+    return transport
+
+
+def proxy_for(url: str) -> str | None:
+    """The proxy httpx uses for `url` from the environment (HTTPS_PROXY / HTTP_PROXY /
+    ALL_PROXY, NO_PROXY honoured), or None for a direct connection. Python does not read PAC
+    files or the Windows / macOS proxy settings - see docs/network.md."""
+    import urllib.request
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(url)
+    proxies = urllib.request.getproxies_environment()
+    host = parts.hostname or ""
+    if proxies.get("no") and urllib.request.proxy_bypass_environment(host, proxies):
+        return None
+    proxy = proxies.get(parts.scheme) or proxies.get("all")
+    if proxy and "://" not in proxy:
+        proxy = "http://" + proxy
+    return proxy or None
+
+
+def mask_proxy(proxy: str | None) -> str | None:
+    """A proxy URL with any user:password replaced, safe to show and log."""
+    if not proxy:
+        return None
+    from urllib.parse import urlsplit
+
+    parts = urlsplit(proxy)
+    if parts.username or parts.password:
+        netloc = "***:***@" + (parts.hostname or "") + (f":{parts.port}" if parts.port else "")
+        return parts._replace(netloc=netloc).geturl()
+    return proxy
 
 
 def install() -> None:

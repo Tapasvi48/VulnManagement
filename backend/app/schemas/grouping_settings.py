@@ -29,6 +29,29 @@ class CriticalityRulesOut(BaseModel):
     rules: dict[str, dict[str, int]]
     # What an unmatched value scores. The user-facing contract: "5, average, if not specified".
     default_weight: int = 5
+    # After a save: the assets the changed rules match and the vulnerabilities rescored.
+    rescore: "RescoreOut | None" = None
+
+
+class RescoreOut(BaseModel):
+    hosts: int
+    vulnerabilities: int
+    # True when there were too many to rescore before answering: the scoring progress shows it.
+    background: bool = False
+
+
+class FieldRuleRow(BaseModel):
+    value: str
+    host_count: int
+    weight: int | None = None
+
+
+class FieldRules(BaseModel):
+    """Criticality by an asset column other than node type: OEM, support organization, LOB."""
+
+    field_key: str
+    label: str
+    values: list[FieldRuleRow] = []
 
 
 class CriticalityRulesUpdate(BaseModel):
@@ -123,6 +146,8 @@ class TelecomProfileOut(BaseModel):
     peak_share: float
     default_peak_share: float
     formula: str
+    rule_fields: list[FieldRules] = []
+    rescore: RescoreOut | None = None
 
 
 class TelecomCustomEntryIn(BaseModel):
@@ -144,6 +169,8 @@ class TelecomProfileUpdate(BaseModel):
     mappings: dict[str, str | None] | None = None
     # {inventory value: 1-10} explicit overrides - null removes one.
     node_type_rules: dict[str, int | None] | None = None
+    # {field_key (oem | support_org | lob): {value: 1-10 or null to remove}}
+    field_rules: dict[str, dict[str, int | None]] | None = None
     custom_entries: list[TelecomCustomEntryIn] | None = None
     factor_overrides: dict[str, dict[str, int]] | None = None
 
@@ -155,3 +182,6 @@ class TelecomResolveOut(BaseModel):
     entry_name: str | None = None
     criticality: int
     reason: str
+
+
+CriticalityRulesOut.model_rebuild()

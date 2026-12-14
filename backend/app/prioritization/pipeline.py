@@ -278,6 +278,64 @@ def _collect_plugin_ids(db: Session, group_ids: list) -> set[str]:
     }
 
 
+# -- criticality rules: which host value a rule's field reads, matched case-insensitively ----
+# OEM, support organization (MSP) and LOB are asset columns since the inventory template
+# writes them there (app/ingestion/inventory_matcher.py); a rule on "oem" used to read only
+# custom_fields and so never matched an asset whose OEM came from the template.
+_RULE_COLUMN_FIELDS = {
+    "node_type": "node_type", "lob": "lob",
+    "oem": "oem", "hardware_make_oem": "oem",
+    "msp": "support_org", "support_org": "support_org",
+}
+
+
+def rule_value_key(value) -> str:
+    """How a rule value and a host value are compared: trimmed, case-insensitive ("MME",
+    "mme " and "Mme" are one node type)."""
+    return " ".join(str(value).split()).lower() if value is not None else ""
+
+
+def normalized_rules(rules: dict[str, dict[str, int]]) -> dict[str, dict[str, int]]:
+    """{field: {rule_value_key(value): weight}} - the highest weight where two spellings of
+    one value were both given a rule."""
+    out: dict[str, dict[str, int]] = {}
+    for field_key, weights in (rules or {}).items():
+        norm = out.setdefault(field_key, {})
+        for value, weight in (weights or {}).items():
+            key = rule_value_key(value)
+            if key and weight is not None and (key not in norm or weight > norm[key]):
+                norm[key] = weight
+    return out
+
+
+def host_rule_value(field_key: str, node_type=None, custom: dict | None = None, columns: dict | None = None):
+    """The value a criticality rule on `field_key` reads for one host: its column (node type,
+    OEM, support organization, LOB) or, failing that, its inventory field."""
+    column = _RULE_COLUMN_FIELDS.get(field_key)
+    if field_key == "node_type":
+        return node_type
+    value = (columns or {}).get(column) if column else None
+    if value in (None, ""):
+        value = (custom or {}).get(field_key)
+    return value
+
+
+def _host_columns(host) -> dict:
+    return {k: getattr(host, k, None) for k in ("oem", "support_org", "lob")}
+
+
+def best_rule_for_host(node_type, custom, columns, rules_norm) -> tuple[int, str, str] | None:
+    best: tuple[int, str, str] | None = None
+    for field_key, weights in rules_norm.items():
+        value = host_rule_value(field_key, node_type, custom, columns)
+        if value in (None, ""):
+            continue
+        weight = weights.get(rule_value_key(value))
+        if weight is not None and (best is None or weight > best[0]):
+            best = (weight, field_key, str(value))
+    return best
+
+
 def _max_host_criticality_rank(db: Session, group_ids: list) -> int | None:
     """Highest CRITICALITY_RANK across the hosts carrying these groups, or None when none of
     them were individually flagged on the inventory table."""
@@ -314,16 +372,12 @@ def _max_rule_criticality(
         .filter(VulnerabilityGroupInstance.vulnerability_group_id.in_(group_ids))
         .all()
     )
+    rules_norm = normalized_rules(rules)
     best = None
     for host in hosts:
-        custom = host.custom_fields or {}
-        for field_key, weights in rules.items():
-            value = host.node_type if field_key == "node_type" else custom.get(field_key)
-            if value in (None, ""):
-                continue
-            weight = weights.get(value)
-            if weight is not None and (best is None or weight > best):
-                best = weight
+        hit = best_rule_for_host(host.node_type, host.custom_fields, _host_columns(host), rules_norm)
+        if hit is not None and (best is None or hit[0] > best):
+            best = hit[0]
     return best
 
 
@@ -352,16 +406,12 @@ def _best_rule_match(
         .filter(VulnerabilityGroupInstance.vulnerability_group_id.in_(group_ids))
         .all()
     )
+    rules_norm = normalized_rules(rules)
     best: tuple[int, str, str] | None = None
     for host in hosts:
-        custom = host.custom_fields or {}
-        for field_key, weights in rules.items():
-            value = host.node_type if field_key == "node_type" else custom.get(field_key)
-            if value in (None, ""):
-                continue
-            weight = weights.get(value)
-            if weight is not None and (best is None or weight > best[0]):
-                best = (weight, field_key, str(value))
+        hit = best_rule_for_host(host.node_type, host.custom_fields, _host_columns(host), rules_norm)
+        if hit is not None and (best is None or hit[0] > best[0]):
+            best = hit
     return best
 
 
@@ -449,15 +499,9 @@ def host_node_criticality(
     per-asset label, then the strongest field rule, then the telecom catalog, then 5."""
     if host.criticality in CRITICALITY_RANK:
         return NodeCriticality(CRITICALITY_RANK[host.criticality], "asset_label", "per-asset label")
-    best = None
-    custom = host.custom_fields or {}
-    for field_key, weights in rules.items():
-        value = host.node_type if field_key == "node_type" else custom.get(field_key)
-        weight = weights.get(value) if value not in (None, "") else None
-        if weight is not None and (best is None or weight > best[0]):
-            best = (weight, f"rule {field_key} = {value}")
+    best = best_rule_for_host(host.node_type, host.custom_fields, _host_columns(host), normalized_rules(rules))
     if best is not None:
-        return NodeCriticality(best[0], "rule", best[1])
+        return NodeCriticality(best[0], "rule", f"rule {best[1]} = {best[2]}")
     entry = catalog.match(host.node_type) if catalog.enabled and host.node_type else None
     if entry is not None:
         return NodeCriticality(entry.criticality, "telecom_catalog", entry.name)
@@ -545,6 +589,76 @@ def _scanner_facts(db: Session, group_ids: list) -> ScannerFacts:
         .one()
     )
     out.add(*row)
+    return out
+
+
+def keys_needing_rescore(db: Session, dedup_keys, scan_import_id) -> set[str]:
+    """Of `dedup_keys` (a scan's vulnerabilities whose group content and open hosts did not
+    change), the ones a full rescore would still score differently: a group not scored yet,
+    or one to which this scan's findings add a scanner fact the score reads - a new plugin,
+    the scanner's exploit flag, a network port, a higher VPR, another exploit framework, a
+    risk acceptance or an earlier end-of-life date (the per-group facts ScoringContext reads
+    over every instance). Everything else a score reads (CVEs, CVSS, severity, node type,
+    owner, open hosts and their exposure / EDR, first-seen dates, cached intel) is covered by
+    the content and lifecycle change sets the caller already rescored.
+
+    One aggregate per 2,000 keys, split by "from this scan or not" - the same per-plugin
+    aggregate scoring runs, without the intel lookups, scoring and writes."""
+    from sqlalchemy import case
+
+    keys = sorted(dedup_keys)
+    out: set[str] = set()
+    vgi = VulnerabilityGroupInstance
+    port = RawFinding.raw_row["port"].astext
+    ease = RawFinding.raw_row["exploit_ease"].astext
+    exploit = func.bool_or(
+        RawFinding.exploit_available.is_(True)
+        | ease.ilike("%exploits are available%")
+        | ease.ilike("%no exploit is required%")
+    )
+    net = func.bool_or(func.coalesce(port, "").notin_(("", "0")))
+    mine = case((RawFinding.scan_import_id == scan_import_id, True), else_=False)
+
+    def empty() -> dict:
+        return {"plugins": set(), "exploit": False, "net": False, "scanner": ScannerFacts()}
+
+    def signature(f: dict) -> tuple:
+        sf = f["scanner"]
+        return (frozenset(f["plugins"]), f["exploit"], f["net"], sf.vpr, frozenset(sf.frameworks),
+                sf.risk_accepted, sf.eol_date)
+
+    for start in range(0, len(keys), 2000):
+        chunk = keys[start:start + 2000]
+        key_of: dict = {}
+        for gid, key, risk, bucket in db.query(
+            VulnerabilityGroup.id, VulnerabilityGroup.dedup_key,
+            VulnerabilityGroup.risk_score, VulnerabilityGroup.priority_bucket,
+        ).filter(VulnerabilityGroup.dedup_key.in_(chunk)):
+            key_of[gid] = key
+            if risk is None or not bucket:
+                out.add(key)
+        if not key_of:
+            continue
+        old: dict[str, dict] = {}
+        new: dict[str, dict] = {}
+        for gid, plugin_id, is_mine, has_exploit, reachable, *scanner_cols in (
+            db.query(vgi.vulnerability_group_id, RawFinding.plugin_id, mine, exploit, net, *_scanner_columns())
+            .join(NormalizedFinding, NormalizedFinding.id == vgi.normalized_finding_id)
+            .join(RawFinding, RawFinding.id == NormalizedFinding.raw_finding_id)
+            .filter(vgi.vulnerability_group_id.in_(list(key_of)))
+            .group_by(vgi.vulnerability_group_id, RawFinding.plugin_id, mine)
+        ):
+            key = key_of[gid]
+            targets = (new.setdefault(key, empty()),) if is_mine else (
+                old.setdefault(key, empty()), new.setdefault(key, empty()))
+            for f in targets:
+                f["plugins"].add(plugin_id)
+                f["exploit"] = f["exploit"] or bool(has_exploit)
+                f["net"] = f["net"] or bool(reachable)
+                f["scanner"].add(*scanner_cols)
+        for key, f in new.items():
+            if key not in out and signature(f) != signature(old.get(key) or empty()):
+                out.add(key)
     return out
 
 
@@ -793,15 +907,14 @@ def _node_criticality_from_facts(
     if ranks:
         return NodeCriticality(max(ranks), "asset_label", "per-asset criticality label")
     best: tuple[int, str, str] | None = None
-    for node_type, custom in facts.host_rows:
-        custom = dict(custom) if custom else {}
-        for field_key, weights in rules.items():
-            value = node_type if field_key == "node_type" else custom.get(field_key)
-            if value in (None, ""):
-                continue
-            weight = weights.get(value)
-            if weight is not None and (best is None or weight > best[0]):
-                best = (weight, field_key, str(value))
+    rules_norm = normalized_rules(rules)
+    for node_type, values in facts.host_rows:
+        # values: the host's value for every rule field, already read from its column or
+        # inventory field (ScoringContext.load_chunk).
+        values = dict(values) if values else {}
+        hit = best_rule_for_host(node_type, values, None, rules_norm)
+        if hit is not None and (best is None or hit[0] > best[0]):
+            best = hit
     if best is not None:
         weight, field_key, value = best
         return NodeCriticality(weight, "rule", f"rule {field_key} = {value}")
@@ -919,8 +1032,18 @@ class ScoringContext:
                 f["scanner"].add(*scanner_cols)
 
             rule_fields = sorted(k for k in self.rules if k != "node_type")
+
+            def rule_expr(k: str):
+                # The column a rule field reads (OEM, support organization, LOB), else the
+                # inventory field - see host_rule_value.
+                column = _RULE_COLUMN_FIELDS.get(k)
+                text_value = HostAsset.custom_fields[k].astext
+                if column:
+                    return func.coalesce(func.nullif(getattr(HostAsset, column), ""), text_value)
+                return text_value
+
             custom = (
-                func.jsonb_build_object(*[x for k in rule_fields for x in (literal(k), HostAsset.custom_fields[k])])
+                func.jsonb_build_object(*[x for k in rule_fields for x in (literal(k), rule_expr(k))])
                 if rule_fields else cast(literal(None), JSONB)
             )
             for gid, label, node_type, values in (
@@ -1412,6 +1535,7 @@ def score_dedup_key(
                     open_host_count=open_host_count,
                     rating_cvss=cs.rating_cvss,
                     vpr_score=scanner_facts.vpr,
+                    scanner_severity=normalized_severity,
                     control_reduction=control_reduction,
                     evidence=evidence,
                     evidence_cve_count=signals.evidence_cve_count,
@@ -1528,6 +1652,8 @@ def score_dedup_key(
         }
         breakdown["base_score"] = scored.base_score
         breakdown["adjustments"] = scored.adjustments
+        breakdown["threat_level"] = scored.threat_level
+        breakdown["cap"] = scored.cap
         breakdown["context"] = {
             "affected_hosts": context.affected_hosts,
             "exposed_hosts": context.exposed_hosts,
@@ -2119,6 +2245,90 @@ def rescore_for_cves(
                               enrich=enrich, open_only=open_only)
     return len(keys)
 
+
+
+def _rule_sql_value(field_key: str):
+    from sqlalchemy import literal
+
+    if field_key == "node_type":
+        expr = HostAsset.node_type
+    else:
+        column = _RULE_COLUMN_FIELDS.get(field_key)
+        text_value = HostAsset.custom_fields[field_key].astext
+        expr = func.coalesce(func.nullif(getattr(HostAsset, column), ""), text_value) if column else text_value
+    # rule_value_key in SQL: trimmed, inner whitespace collapsed, lower case.
+    return func.lower(func.regexp_replace(func.trim(expr), literal(r"\s+"), literal(" "), literal("g")))
+
+
+def hosts_matching_rule_values(db: Session, values: dict[str, set[str]]) -> list:
+    """Ids of the assets whose value for each field is one of `values[field]` (compared with
+    rule_value_key)."""
+    from sqlalchemy import or_
+
+    conds = [
+        _rule_sql_value(field_key).in_(sorted({rule_value_key(v) for v in vals}))
+        for field_key, vals in values.items() if vals
+    ]
+    if not conds:
+        return []
+    return [r[0] for r in db.query(HostAsset.id).filter(or_(*conds))]
+
+
+def changed_rule_values(old: dict, new: dict) -> dict[str, set[str]]:
+    """The (field, value) pairs whose rule weight a save added, changed or removed."""
+    a, b = normalized_rules(old), normalized_rules(new)
+    out: dict[str, set[str]] = {}
+    for field_key in set(a) | set(b):
+        before, after = a.get(field_key, {}), b.get(field_key, {})
+        diff = {v for v in set(before) | set(after) if before.get(v) != after.get(v)}
+        if diff:
+            out[field_key] = diff
+    return out
+
+
+# Above this many vulnerabilities a settings save rescores in the background, so the request
+# returns at once; below it the answer already carries the new scores.
+RESCORE_INLINE_MAX = 3000
+
+
+def rescore_hosts(db: Session, host_ids, label: str = "Rescoring after a criticality change") -> dict:
+    """Rescores every vulnerability on these assets - after a criticality rule or the telecom
+    catalog changed what they are worth. Inline for a few thousand vulnerabilities, else in
+    the background (the scoring progress bar shows it). Returns {hosts, vulnerabilities,
+    background}."""
+    from sqlalchemy import any_, bindparam, select
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
+    ids = list(dict.fromkeys(host_ids or ()))
+    keys: set[str] = set()
+    for start in range(0, len(ids), 20000):
+        part = bindparam("ids", ids[start:start + 20000], type_=ARRAY(PG_UUID(as_uuid=True)))
+        keys |= {r[0] for r in db.execute(
+            select(VulnerabilityGroup.dedup_key).distinct()
+            .join(VulnerabilityGroupInstance, VulnerabilityGroupInstance.vulnerability_group_id == VulnerabilityGroup.id)
+            .where(VulnerabilityGroupInstance.host_asset_id == any_(part)))}
+    out = {"hosts": len(ids), "vulnerabilities": len(keys), "background": False}
+    if not keys:
+        return out
+    import os
+
+    if len(keys) <= RESCORE_INLINE_MAX or os.environ.get("DISABLE_BACKGROUND_JOBS", "").lower() in ("1", "true", "yes"):
+        prioritize_dedup_keys(db, keys, max_workers=1, label=label, enrich=False)
+        return out
+    from app.db.session import SessionLocal
+
+    def run():
+        work = SessionLocal()
+        try:
+            prioritize_dedup_keys(work, keys, session_factory=SessionLocal, label=label, enrich=False)
+        except Exception:  # noqa: BLE001 - the next scheduled rescore catches up
+            logger.exception("Background rescore after a criticality change failed")
+        finally:
+            work.close()
+
+    threading.Thread(target=run, name="criticality-rescore", daemon=True).start()
+    out["background"] = True
+    return out
 
 _enrich_lock = threading.Lock()
 

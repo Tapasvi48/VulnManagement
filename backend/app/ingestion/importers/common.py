@@ -32,6 +32,10 @@ from sqlalchemy.orm import Session
 from app.models.app_setting import AppSetting
 from app.settings_store import set_setting
 
+from app.csv_limits import raise_field_limit
+
+raise_field_limit()  # Tenable Plugin Output cells exceed csv's 131072-character default
+
 SEVERITY_NAMES = {0: "None", 1: "Low", 2: "Medium", 3: "High", 4: "Critical"}
 _INVALID_XML = re.compile("[\x00-\x08\x0b\x0c\x0e-\x1f￾￿]")
 _CVE = re.compile(r"CVE-\d{4}-\d{4,}", re.IGNORECASE)

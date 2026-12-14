@@ -142,9 +142,6 @@ def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
 
 
 def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
-    from app.models.remediation import RemediationTicket
-    from app.models.vulnerability_group import VulnEvent
-
     if lob_id is None:
         lob_name = "Unassigned"
         scan_ids = [
@@ -197,48 +194,187 @@ def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
             .filter(VulnerabilityGroup.lob == lob_name)
             .all()
         )
-        findings_of_old: dict = {}
-        for finding_id, group_id in finding_to_old.items():
-            findings_of_old.setdefault(group_id, []).append(finding_id)
-        still_used = {
-            row[0]
-            for row in db.query(VulnerabilityGroupInstance.vulnerability_group_id)
-            .filter(_in_ids(VulnerabilityGroupInstance.vulnerability_group_id, old_ids))
-            .distinct()
-            .all()
-        }
-        for old in old_groups:
-            if old.id in still_used:
-                continue
-            successors = {new_of[f] for f in findings_of_old.get(old.id, ()) if f in new_of}
-            if len(successors) == 1:
-                new = db.get(VulnerabilityGroup, successors.pop())
-                if new is not None and new.id != old.id:
-                    if new.solution_status == old.solution_status or new.solution_status in (None, "solution_not_available"):
-                        for name in _TRACKING_FIELDS:
-                            setattr(new, name, getattr(old, name))
-                    if not new.priority_bucket:
-                        for name in _SCORE_FIELDS:
-                            setattr(new, name, getattr(old, name))
-                    db.query(VulnEvent).filter(VulnEvent.vulnerability_group_id == old.id).update(
-                        {"vulnerability_group_id": new.id}, synchronize_session=False
-                    )
-                    taken = {
-                        r[0] for r in db.query(RemediationTicket.contact_id)
-                        .filter(RemediationTicket.vulnerability_group_id == new.id).all()
-                    }
-                    for ticket in db.query(RemediationTicket).filter(
-                        RemediationTicket.vulnerability_group_id == old.id
-                    ).all():
-                        if ticket.contact_id not in taken:
-                            ticket.vulnerability_group_id = new.id
-            db.delete(old)
+        _hand_over(db, old_groups, finding_to_old, new_of)
         db.commit()
 
     from app.remediation.lifecycle import refresh_lob
 
     refresh_lob(db, lob_name)
     return touched
+
+
+def _hand_over(db: Session, old_groups: list, finding_to_old: dict, new_of: dict) -> None:
+    """Old groups none of whose findings remain: deleted, handing their history (status,
+    deadlines, events, tickets) to the one group all their findings moved to, if one."""
+    from app.models.remediation import RemediationTicket
+    from app.models.vulnerability_group import VulnEvent
+
+    old_ids = [g.id for g in old_groups]
+    findings_of_old: dict = {}
+    for finding_id, group_id in finding_to_old.items():
+        findings_of_old.setdefault(group_id, []).append(finding_id)
+    still_used = {
+        row[0]
+        for row in db.query(VulnerabilityGroupInstance.vulnerability_group_id)
+        .filter(_in_ids(VulnerabilityGroupInstance.vulnerability_group_id, old_ids))
+        .distinct()
+        .all()
+    }
+    for old in old_groups:
+        if old.id in still_used:
+            continue
+        successors = {new_of[f] for f in findings_of_old.get(old.id, ()) if f in new_of}
+        if len(successors) == 1:
+            new = db.get(VulnerabilityGroup, successors.pop())
+            if new is not None and new.id != old.id:
+                if new.solution_status == old.solution_status or new.solution_status in (None, "solution_not_available"):
+                    for name in _TRACKING_FIELDS:
+                        setattr(new, name, getattr(old, name))
+                if not new.priority_bucket:
+                    for name in _SCORE_FIELDS:
+                        setattr(new, name, getattr(old, name))
+                db.query(VulnEvent).filter(VulnEvent.vulnerability_group_id == old.id).update(
+                    {"vulnerability_group_id": new.id}, synchronize_session=False
+                )
+                taken = {
+                    r[0] for r in db.query(RemediationTicket.contact_id)
+                    .filter(RemediationTicket.vulnerability_group_id == new.id).all()
+                }
+                for ticket in db.query(RemediationTicket).filter(
+                    RemediationTicket.vulnerability_group_id == old.id
+                ).all():
+                    if ticket.contact_id not in taken:
+                        ticket.vulnerability_group_id = new.id
+        db.delete(old)
+
+
+def regroup_hosts(db: Session, lob_id: uuid.UUID | None, host_ids) -> set[str]:
+    """regroup_lob for a few hosts: after an inventory changed these hosts' node type or
+    template fields, move only THEIR findings of this LOB to the groups they belong in now.
+
+    The rest of the LOB is left as it is - a full regroup would rebuild it to the same
+    result. The groups the hosts leave get their severity, CVSS, CVEs and host count
+    recomputed from the findings that remain (or are deleted, handing their history to the
+    one group their findings all moved to - as regroup_lob does), the groups they join merge
+    the findings in, and the per-host lifecycle is replayed for these hosts only. Returns the
+    dedup_keys of every group they left or joined.
+
+    A LOB-less inventory (the "Unassigned" bucket, whose groups take the host's own LOB)
+    falls back to the full regroup."""
+    host_ids = list(dict.fromkeys(host_ids or ()))
+    if not host_ids:
+        return set()
+    if lob_id is None:
+        return regroup_lob(db, lob_id)
+    keep = db.expire_on_commit
+    db.expire_on_commit = False
+    try:
+        return _regroup_hosts(db, lob_id, host_ids)
+    finally:
+        db.expire_on_commit = keep
+
+
+def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
+    import logging
+    import time
+
+    from sqlalchemy import any_, bindparam, func
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
+    from app.remediation.lifecycle import refresh_hosts
+
+    lob = db.get(LineOfBusiness, lob_id)
+    if lob is None:
+        return set()
+    lob_name = lob.name
+    VGI = VulnerabilityGroupInstance
+    G = VulnerabilityGroup
+    hosts = bindparam("hosts", host_ids, type_=ARRAY(PG_UUID(as_uuid=True)))
+
+    def placements() -> list[tuple]:
+        return (
+            db.query(VGI.id, VGI.normalized_finding_id, VGI.vulnerability_group_id, G.group_key, G.dedup_key)
+            .join(G, G.id == VGI.vulnerability_group_id)
+            .filter(VGI.host_asset_id == any_(hosts), G.lob == lob_name)
+            .all()
+        )
+
+    t0 = time.perf_counter()
+    times: dict[str, float] = {}
+
+    def mark(name: str) -> None:
+        nonlocal t0
+        now = time.perf_counter()
+        times[name] = round(now - t0, 2)
+        t0 = now
+
+    before = placements()
+    finding_to_old = {r[1]: r[2] for r in before}
+    old_ids = list({r[2] for r in before})
+    touched_keys = {r[4] for r in before}
+    group_keys = {r[3] for r in before}
+    inst_ids = [r[0] for r in before]
+    for start in range(0, len(inst_ids), 20000):
+        db.query(VGI).filter(_in_ids(VGI.id, inst_ids[start:start + 20000])).delete(synchronize_session=False)
+    db.commit()
+    mark("unlink")
+
+    scan_ids = [r[0] for r in db.query(ScanImport.id).filter(ScanImport.lob_id == lob_id)]
+    for scan_id in scan_ids:
+        touched_keys |= group_scan_findings(db, scan_id, host_ids=host_ids)
+    mark("group")
+
+    # The groups the hosts left: their aggregates from the findings that remain (a group
+    # they also joined is recomputed too - merging only ever raises them).
+    old_groups = db.query(G).filter(_in_ids(G.id, old_ids)).all() if old_ids else []
+    if old_groups:
+        sev: dict = {}
+        cvss: dict = {}
+        counts: dict = {}
+        cves: dict = {}
+        for start in range(0, len(old_ids), 5000):
+            part = old_ids[start:start + 5000]
+            base = (
+                db.query(VGI.vulnerability_group_id)
+                .join(NormalizedFinding, NormalizedFinding.id == VGI.normalized_finding_id)
+                .join(RawFinding, RawFinding.id == NormalizedFinding.raw_finding_id)
+                .filter(_in_ids(VGI.vulnerability_group_id, part))
+            )
+            for gid, severity in base.with_entities(VGI.vulnerability_group_id, NormalizedFinding.normalized_severity).distinct():
+                if _SEVERITY_RANK.get(severity, 0) > _SEVERITY_RANK.get(sev.get(gid), 0):
+                    sev[gid] = severity
+            for gid, v3, v2, n in base.with_entities(
+                VGI.vulnerability_group_id, func.max(RawFinding.cvss_v3_score), func.max(RawFinding.cvss_v2_score),
+                func.count(func.distinct(VGI.host_asset_id)),
+            ).group_by(VGI.vulnerability_group_id):
+                cvss[gid] = (v3, v2)
+                counts[gid] = n
+            for gid, cve in base.with_entities(
+                VGI.vulnerability_group_id, func.unnest(RawFinding.cve_list).label("cve")
+            ).distinct():
+                cves.setdefault(gid, set()).add(cve)
+        for group in old_groups:
+            if group.id not in cvss:
+                continue  # none of its findings remain: handed over / deleted below
+            group.max_severity = sev.get(group.id) or "info"
+            group.max_cvss_v3, group.max_cvss_v2 = cvss[group.id]
+            group.cve_list = sorted(cves.get(group.id, ()))
+            group.host_count = counts[group.id]
+
+    mark("aggregates")
+    after = placements()
+    new_of = {r[1]: r[2] for r in after}
+    touched_keys |= {r[4] for r in after}
+    group_keys |= {r[3] for r in after}
+    if old_groups:
+        _hand_over(db, old_groups, finding_to_old, new_of)
+    db.commit()
+    mark("hand_over")
+
+    refresh_hosts(db, lob_name, host_ids, group_keys)
+    mark("lifecycle")
+    logging.getLogger(__name__).info("Regrouped %d host(s) of %s: %s", len(host_ids), lob_name, times)
+    return touched_keys
 
 
 def rebuild_all_groups(db: Session) -> set[str]:
@@ -261,7 +397,8 @@ GROUPING_BATCH = 20000
 
 
 def group_scan_findings(
-    db: Session, scan_import_id: uuid.UUID, changed: set[str] | None = None, on_batch=None
+    db: Session, scan_import_id: uuid.UUID, changed: set[str] | None = None, on_batch=None,
+    host_ids: list | None = None,
 ) -> set[str]:
     """Group every NormalizedFinding produced by one scan import into VulnerabilityGroups.
 
@@ -282,23 +419,28 @@ def group_scan_findings(
     `changed`, when given, receives the dedup_keys whose group this scan created or whose
     content (severity, CVSS, CVEs, template fields, owner) it changed - what a rescan needs to
     rescore besides the vulnerabilities whose open hosts changed.
+
+    `host_ids`, when given, limits it to those hosts' findings (regroup_hosts).
     """
     from types import SimpleNamespace
 
     from sqlalchemy import String, any_, bindparam, func, select
-    from sqlalchemy.dialects.postgresql import ARRAY
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
 
     scan_lob = _resolve_scan_lob(db, scan_import_id)
     dedup_fields = get_dedup_fields(db)
     VGI = VulnerabilityGroupInstance
 
     touched_dedup_keys: set[str] = set()
+    only = bindparam("only_hosts", list(host_ids), type_=ARRAY(PG_UUID(as_uuid=True))) if host_ids is not None else None
     # The scan's hosts, once (a host carries ~50 findings; its columns were re-read per row).
-    hosts = {
-        r[0]: r[1:]
-        for r in db.query(HostAsset.id, HostAsset.node_type, HostAsset.lob, HostAsset.owner, HostAsset.custom_fields)
-        .filter(HostAsset.id.in_(select(RawFinding.host_asset_id).where(RawFinding.scan_import_id == scan_import_id)))
-    }
+    host_q = db.query(HostAsset.id, HostAsset.node_type, HostAsset.lob, HostAsset.owner, HostAsset.custom_fields)
+    if only is not None:
+        host_q = host_q.filter(HostAsset.id == any_(only))
+    else:
+        host_q = host_q.filter(
+            HostAsset.id.in_(select(RawFinding.host_asset_id).where(RawFinding.scan_import_id == scan_import_id)))
+    hosts = {r[0]: r[1:] for r in host_q}
 
     linked = select(VGI.id).where(VGI.normalized_finding_id == NormalizedFinding.id).exists()
     stmt = (
@@ -317,6 +459,8 @@ def group_scan_findings(
         .where(func.coalesce(func.lower(NormalizedFinding.normalized_severity), "") != "info")
         .execution_options(yield_per=GROUPING_BATCH)
     )
+    if only is not None:
+        stmt = stmt.where(RawFinding.host_asset_id == any_(only))
 
     groups: dict[str, VulnerabilityGroup] = {}
     missing: set[str] = set()  # group_keys known not to exist yet in the database

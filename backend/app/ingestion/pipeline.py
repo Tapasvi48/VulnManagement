@@ -13,6 +13,7 @@ from collections.abc import Callable, Iterator
 from sqlalchemy import String, func, text
 from sqlalchemy.orm import Session
 
+from app.csv_limits import cap_text
 from app.grouping.pipeline import group_scan_findings
 from app.ingestion.asset_identity import AssetResolver, HostScanRecorder
 from app.ingestion.nessus_csv_parser import parse_nessus_csv_file, parse_nessus_xlsx_file
@@ -196,14 +197,20 @@ class _FindingWriter:
         raw_rows, norm_rows = [], []
         for host_id, item in self.rows:
             raw_id = uuid.uuid4()
+            # A Plugin Output of hundreds of KB (package lists, certificate dumps) is kept up to
+            # PLUGIN_OUTPUT_MAX_CHARS with a flag on the row - never a reason to fail the row.
+            plugin_output, full_length = cap_text(item.plugin_output)
+            raw_row = item.raw_row or {}
+            if full_length is not None:
+                raw_row = {**raw_row, "plugin_output_truncated": True, "plugin_output_length": full_length}
             raw_rows.append((
                 raw_id, self.scan_import_id, host_id, item.host_ip, item.host_fqdn, item.netbios_name,
                 item.mac_address, item.plugin_id, item.plugin_name, item.severity, item.cvss_v2_score,
                 item.cvss_v3_score, list(item.cve_list or []), item.description, item.solution,
-                item.plugin_output, item.vpr_score, item.exploit_available, Jsonb(item.raw_row or {}),
+                plugin_output, item.vpr_score, item.exploit_available, Jsonb(raw_row),
             ))
             cpe, vendor, product, version = extract_software_identity(
-                item.plugin_output, explicit_cpe=(item.raw_row or {}).get("cpe")
+                plugin_output, explicit_cpe=raw_row.get("cpe")
             )
             name = item.plugin_name.strip() or item.plugin_id
             base_severity = normalized_severity_from_raw(item.severity, item.cvss_v3_score)
@@ -509,6 +516,7 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
     # first-seen dates - see app/remediation/lifecycle.py. A rescan is applied
     # incrementally (only changed pairs written, fixed pairs closed in one UPDATE); an
     # out-of-order or pre-upgrade history is replayed in full.
+    lifecycle_keys: set[str] = set()
     try:
         from sqlalchemy import func as _f
 
@@ -536,7 +544,7 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
         if changed:
             changed = list(changed)
             for start in range(0, len(changed), 5000):
-                touched_dedup_keys |= {
+                lifecycle_keys |= {
                     row[0] for row in db.query(VulnerabilityGroup.dedup_key)
                     .filter(VulnerabilityGroup.group_key.in_(changed[start:start + 5000])).distinct()
                 }
@@ -545,6 +553,23 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
         db.rollback()
 
     stages.mark("lifecycle")
+    # What to rescore: only the vulnerabilities this scan changed - groups it created or whose
+    # content it changed, those whose open hosts changed (here or, through blast radius, in
+    # other vulnerabilities), groups not scored yet, and those to which it added a scanner
+    # fact the score reads. A rescan of the same hosts rescores almost nothing; the rest keep
+    # the scores they have, which is what a full rescore would give them (tested in
+    # tests/test_incremental_rescore.py). Intel is not re-read: scoring uses the cached feeds.
+    touched_dedup_keys |= lifecycle_keys
+    rescore_keys = content_changed | lifecycle_keys
+    try:
+        from app.prioritization.pipeline import keys_needing_rescore
+
+        rescore_keys |= keys_needing_rescore(db, touched_dedup_keys - rescore_keys, scan_import_id)
+    except Exception:
+        logger.exception("Finding what to rescore failed for scan_import=%s; rescoring all", scan_import_id)
+        db.rollback()
+        rescore_keys = set(touched_dedup_keys)
+    stages.mark("rescore_set")
     # Tickets: a rescan that closed (or reopened) their vulnerabilities verifies (or reopens) them.
     try:
         from app.remediation.ticketing import refresh_verification
@@ -566,7 +591,9 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
     scan_import.groups_total = len(touched_dedup_keys)
     scan_import.status = "complete"
     progress.stage_seconds.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
-    progress.update("scoring", scored=0, to_score=len(touched_dedup_keys))
+    # Vulnerabilities whose score stands as it is count as scored from the start.
+    reused = len(touched_dedup_keys - rescore_keys)
+    progress.update("scoring", scored=0, to_score=len(rescore_keys), rescored=len(rescore_keys), unchanged=reused)
     db.commit()
 
     # Score at upload. This was disabled while scoring made one model call per
@@ -581,14 +608,15 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
             # Per scored chunk: the scan shows "N of M scored" while scoring runs.
             # The last chunk is reported when the whole run (exception flags too) is done.
             nonlocal prioritized
-            prioritized = min(done, _total - 1)
+            prioritized = reused + min(done, _total - 1)
             scan_import.groups_prioritized = prioritized
             progress.update("scoring", scored=done, to_score=_total)
             db.commit()
             jobs.check_cancel(db, scan_import_id)
 
-        if touched_dedup_keys and prioritize_dedup_keys(
-            db, touched_dedup_keys, session_factory=SessionLocal,
+        prioritized = reused
+        if not rescore_keys or prioritize_dedup_keys(
+            db, rescore_keys, session_factory=SessionLocal,
             label=f"Scoring {scan_import.filename}", progress_cb=_progress,
         ):
             prioritized = len(touched_dedup_keys)
@@ -607,7 +635,8 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
     scan_import.status = "complete"
     scan_import.finished_at = datetime.now(timezone.utc)
     progress.stage_seconds.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
-    progress.update("done", scored=prioritized, to_score=len(touched_dedup_keys))
+    progress.update("done", scored=len(rescore_keys) if prioritized == len(touched_dedup_keys) else prioritized - reused,
+                    to_score=len(rescore_keys), rescored=len(rescore_keys), unchanged=reused)
     db.commit()
     LAST_STAGE_TIMINGS.clear()
     LAST_STAGE_TIMINGS.update({k: v for k, v in stages.times.items() if not k.startswith("_")})

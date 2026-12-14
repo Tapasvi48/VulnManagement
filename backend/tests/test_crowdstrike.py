@@ -468,7 +468,9 @@ def test_public_ssl_switch_only_affects_public_hosts():
     original = net_guard._original
 
     def record(transport, request):
-        seen.append((request.url.host, transport is net_guard._insecure_transport))
+        # The opt-in no-verify transport (one per proxy in use), never the verifying one.
+        insecure = transport is net_guard._insecure_transport or transport in net_guard._insecure_by_proxy.values()
+        seen.append((request.url.host, insecure))
         return httpx.Response(200, request=request)
 
     net_guard._original = record

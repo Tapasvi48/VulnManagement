@@ -17,6 +17,10 @@ import zipfile
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 
+from app.csv_limits import raise_field_limit
+
+raise_field_limit()  # Tenable Plugin Output cells exceed csv's 131072-character default
+
 HEADER_SCAN_ROWS = 30  # the header must be within the first 30 rows
 
 

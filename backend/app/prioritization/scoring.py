@@ -173,7 +173,28 @@ DEFAULT_OPTIONS = {
     # Context amplifies a threat - it is not a threat by itself: without the gate an
     # informational finding (ICMP timestamp, CVSS 2.1) on a 9/10 node scores Medium.
     "threat_gate": 0.5,
+    # Threat caps: the most a finding may score for its threat rating, whatever the node
+    # criticality, blast radius, exposure or SLA age add. Context amplifies a threat; it must
+    # not turn an informational finding into a priority. Against the default buckets
+    # (Critical >= 80, High >= 60, Medium >= 35):
+    #   Info  20 - stays in the lower half of Low, never reaches the prioritize threshold (35).
+    #   Low   45 - can reach Medium on a crown-jewel node seen across the estate (worth
+    #              scheduling), never High (60): a 15-point margin.
+    #   Medium 75 - can reach High on a critical, exposed node, never Critical (80).
+    #   High / Critical - uncapped.
+    # Evidence floors (KEV, actively exploited) and SOP rules that raise a bucket are applied
+    # after the cap and still win - they are deliberate. 0 switches one cap off.
+    "score_caps_enabled": True,
+    "score_cap_info": 20.0,
+    "score_cap_low": 45.0,
+    "score_cap_medium": 75.0,
 }
+
+# Threat levels the caps apply to, and the option holding each.
+CAP_OPTION = {"INFO": "score_cap_info", "LOW": "score_cap_low", "MEDIUM": "score_cap_medium"}
+# A capped score approaches its cap smoothly over the last CAP_KNEE points instead of piling
+# up at it, so two capped findings still rank by their signals.
+CAP_KNEE = 5.0
 
 # Scores the adjustments push past this are compressed so they approach 100 instead of
 # piling up at it - the worst stay ranked against each other. Unadjusted scores are untouched.
@@ -235,6 +256,8 @@ class ScoreInput:
     cvss_from_severity: str | None = None
     # Tenable VPR (highest across the findings), None when the export has none.
     vpr_score: float | None = None
+    # The scanner's own severity (critical/high/medium/low/info), for the Info threat level.
+    scanner_severity: str | None = None
     # Which evidence tiers apply, e.g. {"cisa_kev", "public_poc"}.
     evidence: set[str] = field(default_factory=set)
     # How many distinct CVEs behind this finding carry exploitation evidence.
@@ -289,6 +312,10 @@ class ScoreBreakdown:
     # [{"key", "label", "factor", "applied", "detail"}]. See compute_score.
     adjustments: list[dict] = field(default_factory=list)
     sla_breached: bool = False
+    # Threat level the cap is chosen by (INFO / LOW / MEDIUM / HIGH / CRITICAL), and the cap
+    # when it lowered the score: {"limit", "level", "uncapped", "label"}; None otherwise.
+    threat_level: str = "LOW"
+    cap: dict | None = None
 
 
 def normalize_weights(
@@ -377,6 +404,9 @@ def normalize_options(options: dict | None) -> dict:
     merged["edr_discount"] = _clamped(merged["edr_discount"], d["edr_discount"], 0.0, 0.5)
     merged["sla_breach_boost"] = _clamped(merged["sla_breach_boost"], d["sla_breach_boost"], 0.0, 1.0)
     merged["threat_gate"] = _clamped(merged["threat_gate"], d["threat_gate"], 0.0, 1.0)
+    merged["score_caps_enabled"] = bool(merged["score_caps_enabled"])
+    for key in CAP_OPTION.values():
+        merged[key] = _clamped(merged[key], d[key], 0.0, 100.0)
 
     stored = raw.get("enabled_signals")
     enabled = [k for k in SIGNAL_KEYS if k in set(stored or ())]
@@ -480,6 +510,43 @@ def threat(inp: ScoreInput, opts: dict, evidence_strength: float, tier_key: str 
         return in_band(rating, cvss), f"ExPRT {rating.capitalize()}{where} (CrowdStrike)", "crowdstrike"
     rating, facts = public_rating(inp)
     return in_band(rating, inp.cvss_v3), f"Public rating {rating.capitalize()} - {', '.join(facts[:4])}", "public"
+
+
+def threat_level(inp: ScoreInput) -> str:
+    """CRITICAL / HIGH / MEDIUM / LOW / INFO - the rating the score cap is chosen by.
+
+    CrowdStrike's ExPRT rating when it rates the CVE, otherwise the public rating. INFO is a
+    public LOW that is informational: the scanner says Info / None, or there is nothing at all
+    to rate (no CVSS, no EPSS, no exploit evidence)."""
+    rating = (inp.exprt_rating or "").strip().upper()
+    if rating in EXPRT_BANDS:
+        return rating
+    rating, _facts = public_rating(inp)
+    if rating == "LOW":
+        sev = (inp.scanner_severity or "").strip().lower()
+        if sev in ("info", "informational", "none") or (
+                inp.cvss_v3 is None and inp.epss_score is None and not inp.evidence):
+            return "INFO"
+    return rating
+
+
+def apply_cap(score: float, level: str, opts: dict) -> tuple[float, dict | None]:
+    """(score, cap info) - see DEFAULT_OPTIONS["score_caps_enabled"]."""
+    key = CAP_OPTION.get(level)
+    if not key or not opts.get("score_caps_enabled", True):
+        return score, None
+    limit = float(opts.get(key) or 0.0)
+    if limit <= 0:
+        return score, None
+    knee = max(0.0, limit - CAP_KNEE)
+    if score <= knee:
+        return score, None
+    span = limit - knee
+    capped = knee + span * (1 - math.exp(-(score - knee) / span)) if span > 0 else limit
+    capped = min(score, capped)
+    word = {"INFO": "informational", "LOW": "low threat", "MEDIUM": "medium threat"}[level]
+    return capped, {"limit": round(limit, 2), "level": level.lower(), "uncapped": round(score, 2),
+                    "label": f"Capped at {limit:g}: {word}"}
 
 
 def bucket_for_score(score: float, thresholds: dict[str, float]) -> str:
@@ -640,8 +707,9 @@ def compute_score(
         "controls", "Compensating controls", 1 - reduction, reduction > 0,
         f"-{round(reduction * 100)}%" if reduction > 0 else "None apply",
     )
+    level = threat_level(inp)
     # Time: past the SLA of the bucket the score would land in without this boost.
-    pre_time = _soft_ceiling(base_score * multiplier, base_score)
+    pre_time, _ = apply_cap(_soft_ceiling(base_score * multiplier, base_score), level, opts)
     sla_breached = False
     sla_detail = "No SLA (not scored or age unknown)"
     if inp.age_days is not None and inp.sla_days:
@@ -652,7 +720,11 @@ def compute_score(
     multiplier *= adjust("sla", "Age vs SLA", 1 + float(opts["sla_breach_boost"]),
                          sla_breached and float(opts["sla_breach_boost"]) > 0, sla_detail)
 
-    score = _soft_ceiling(base_score * multiplier, base_score)
+    uncapped = _soft_ceiling(base_score * multiplier, base_score)
+    score, cap = apply_cap(uncapped, level, opts)
+    if cap is not None:
+        adjustments.append({"key": "cap", "label": "Threat cap", "factor": round(score / uncapped, 3) if uncapped else 1.0,
+                            "applied": True, "detail": cap["label"]})
     return ScoreBreakdown(
         score=round(score, 2),
         bucket=bucket_for_score(score, thresholds),
@@ -665,6 +737,8 @@ def compute_score(
         cve_risk_source=cve_source,
         adjustments=adjustments,
         sla_breached=sla_breached,
+        threat_level=level,
+        cap=cap,
     )
 
 

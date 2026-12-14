@@ -59,9 +59,21 @@ def _scan_time(scan: ScanImport) -> datetime:
     return scan.scan_timestamp or scan.uploaded_at or datetime.now(timezone.utc)
 
 
-def rebuild_lob(db: Session, lob_name: str) -> dict:
-    """Replays every scan of a LOB into vuln_host_state. Returns counts for logging/tests."""
+def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dict:
+    """Replays every scan of a LOB into vuln_host_state. Returns counts for logging/tests.
+
+    With `host_ids`, only those hosts' pairs are replayed and rewritten (each host's
+    timeline is independent of the others', so the rest of the LOB stays as it is)."""
+    from sqlalchemy import any_, bindparam
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
     from app.remediation import deadlines
+
+    only = bindparam("only_hosts", list(host_ids), type_=ARRAY(PG_UUID(as_uuid=True))) if host_ids is not None else None
+
+    def _state_rows():
+        q = db.query(VulnHostState).filter(VulnHostState.lob == lob_name)
+        return q.filter(VulnHostState.host_asset_id == any_(only)) if only is not None else q
 
     across_policies = deadlines.get_policy(db)["close_across_policies"]
     lob_ids = [r[0] for r in db.query(LineOfBusiness.id).filter(LineOfBusiness.name == lob_name).all()]
@@ -73,13 +85,16 @@ def rebuild_lob(db: Session, lob_name: str) -> dict:
     )
     scan_by_id = {s.id: s for s in scans}
     if not scans:
-        db.query(VulnHostState).filter(VulnHostState.lob == lob_name).delete(synchronize_session=False)
+        _state_rows().delete(synchronize_session=False)
         db.commit()
         return {"pairs": 0}
 
     # Observations: (host, scan) -> time, complete, credentialed, group keys found.
     observations: dict[tuple, dict] = {}
-    for hs in db.query(HostScan).filter(HostScan.scan_import_id.in_(scan_by_id)).all():
+    host_scans = db.query(HostScan).filter(HostScan.scan_import_id.in_(scan_by_id))
+    if only is not None:
+        host_scans = host_scans.filter(HostScan.host_asset_id == any_(only))
+    for hs in host_scans.all():
         observations[(hs.host_asset_id, hs.scan_import_id)] = {
             "time": hs.scan_ended_at or hs.scan_started_at or _scan_time(scan_by_id[hs.scan_import_id]),
             "complete": bool(hs.complete),
@@ -93,8 +108,10 @@ def rebuild_lob(db: Session, lob_name: str) -> dict:
         .join(VulnerabilityGroupInstance, VulnerabilityGroupInstance.normalized_finding_id == NormalizedFinding.id)
         .join(VulnerabilityGroup, VulnerabilityGroup.id == VulnerabilityGroupInstance.vulnerability_group_id)
         .filter(RawFinding.scan_import_id.in_(scan_by_id), VulnerabilityGroup.lob == lob_name)
-        .all()
     )
+    if only is not None:
+        rows = rows.filter(RawFinding.host_asset_id == any_(only))
+    rows = rows.all()
     for host_id, scan_id, group_key in rows:
         obs = observations.get((host_id, scan_id))
         if obs is None:
@@ -149,7 +166,7 @@ def rebuild_lob(db: Session, lob_name: str) -> dict:
 
     from sqlalchemy import insert
 
-    db.query(VulnHostState).filter(VulnHostState.lob == lob_name).delete(synchronize_session=False)
+    _state_rows().delete(synchronize_session=False)
     # Bulk insert: a LOB can have lakhs of (vulnerability, host) pairs.
     payload = [
         {"id": uuid.uuid4(), "lob": lob_name, "group_key": key, "host_asset_id": host_id, "status": st["status"],
@@ -165,13 +182,17 @@ def rebuild_lob(db: Session, lob_name: str) -> dict:
     return {"pairs": len(states), "open": sum(1 for s in states.values() if s["status"] == OPEN)}
 
 
-def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = None) -> dict:
-    """Writes first/last seen, open host count, auto-close and reopen onto the LOB's groups.
+def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = None, group_keys=None) -> dict:
+    """Writes first/last seen, open host count, auto-close and reopen onto the LOB's groups
+    (or, with `group_keys`, onto those groups only).
 
     The per-host pairs are summed in SQL (one row per vulnerability), not loaded: a LOB can
     hold lakhs of pairs. Only groups whose values actually change are written."""
-    from sqlalchemy import func
+    from sqlalchemy import String as _Str, any_, bindparam, func
+    from sqlalchemy.dialects.postgresql import ARRAY
     from sqlalchemy.orm import load_only
+
+    keys = bindparam("only_keys", sorted(group_keys), type_=ARRAY(_Str)) if group_keys is not None else None
 
     from app.remediation import deadlines
 
@@ -188,7 +209,8 @@ def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = Non
             func.min(S.first_seen_at),
             func.max(S.last_seen_at).filter(is_open),
             func.max(S.fixed_at),
-        ).filter(S.lob == lob_name).group_by(S.group_key)
+        ).filter(S.lob == lob_name, *([S.group_key == any_(keys)] if keys is not None else []))
+        .group_by(S.group_key)
     }
 
     G = VulnerabilityGroup
@@ -197,7 +219,7 @@ def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = Non
         db.query(G)
         .options(load_only(G.id, G.group_key, G.solution_status, G.closed_reason, G.resolved_at,
                            G.first_seen_at, G.host_count, G.next_followup_at))
-        .filter(G.lob == lob_name)
+        .filter(G.lob == lob_name, *([G.group_key == any_(keys)] if keys is not None else []))
         .all()
     )
     pending = [(g, agg[g.group_key]) for g in groups if g.group_key in agg]
@@ -406,3 +428,11 @@ def refresh_after_scan(db: Session, scan_import_id, *, before_full_replay=None, 
 def refresh_lob(db: Session, lob_name: str) -> dict:
     rebuild_lob(db, lob_name)
     return apply_lifecycle(db, lob_name)
+
+
+def refresh_hosts(db: Session, lob_name: str, host_ids, group_keys) -> dict:
+    """refresh_lob for a few hosts whose findings moved between groups (regroup_hosts):
+    their pairs are replayed, and the groups they left or joined get their dates, host
+    counts and open / closed state again."""
+    rebuild_lob(db, lob_name, host_ids=list(host_ids))
+    return apply_lifecycle(db, lob_name, group_keys=set(group_keys))

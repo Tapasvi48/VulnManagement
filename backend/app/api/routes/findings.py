@@ -280,6 +280,7 @@ def list_findings(
                 protocol=_raw_value(raw_row, "protocol"),
                 port=_raw_value(raw_row, "port"),
                 plugin_output=raw.plugin_output,
+                plugin_output_truncated=bool((raw_row or {}).get("plugin_output_truncated")) if isinstance(raw_row, dict) else False,
                 description=raw.description,
                 solution=raw.solution,
                 # normalized.cpe is the parsed CPE the OEM/product regex ran on; raw_row

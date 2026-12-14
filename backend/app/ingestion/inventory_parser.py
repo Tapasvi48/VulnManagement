@@ -12,6 +12,10 @@ import re
 
 from app.ingestion.tabular import TabularError, open_table
 
+from app.csv_limits import raise_field_limit
+
+raise_field_limit()  # Tenable Plugin Output cells exceed csv's 131072-character default
+
 # Column names an inventory usually has - only used to find the header row.
 _KNOWN = {
     "hostname", "host", "hostnamefqdn", "fqdn", "dnsname", "name", "nodename", "devicename", "assetname", "ip",

@@ -123,6 +123,9 @@ interface Bd {
   cve_profile?: { rating?: string; rating_source?: string; epss_score?: number | null; cvss_v3?: number | null; is_kev?: boolean };
   crowdstrike?: { actors?: string[]; telecom_actors?: string[] };
   /** What the scanner's own columns said (Tenable): VPR, Exploit?, exploit frameworks, accepted risk, end of life. */
+  /** Set when the threat cap lowered the score (see the Risk configuration page). */
+  cap?: { limit: number; level: string; uncapped: number; label: string } | null;
+  threat_level?: string;
   scanner?: { vpr_score?: number | null; exploit_reported?: boolean; exploit_frameworks?: string[]; risk_accepted?: boolean; security_eol_date?: string | null; end_of_life?: boolean };
 }
 
@@ -169,6 +172,11 @@ export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: bo
         {!live.hostsLoaded && !(bd.contributions ?? []).length && <span className="faint xs">Loading the full breakdown…</span>}
       </div>
       <ScannerTags bd={bd} />
+      {bd.cap && (
+        <div className="small" style={{ color: "var(--ink-2)" }} title={`Without the cap the context signals would have scored it ${Math.round(bd.cap.uncapped)}`}>
+          <Icon name="shield" size={13} /> <b>{bd.cap.label}</b> <span className="muted">· {Math.round(bd.cap.uncapped)} before the cap: node criticality and blast radius alone cannot lift a {bd.cap.level === "info" ? "informational finding" : `${bd.cap.level} threat`} higher</span>
+        </div>
+      )}
       <div className="lv-score-meter" title={`Prioritize threshold ${thr}`}>
         <span style={{ width: `${Math.max(0, Math.min(100, score ?? 0))}%`, background: score === null ? "var(--line)" : tone((score ?? 0) / 100) }} />
         <i style={{ left: `${thr}%` }} />

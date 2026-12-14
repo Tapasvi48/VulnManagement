@@ -400,3 +400,56 @@ def cache_clear() -> dict:
 
     cache.clear()
     return cache.stats()
+
+
+# ---------------------------------------------------------------------------
+# Connectivity diagnostics (app/connectivity.py)
+# ---------------------------------------------------------------------------
+
+
+def _admin_only(what: str) -> None:
+    from fastapi import HTTPException
+
+    from app import auth
+
+    user = auth.current_user.get()
+    if user is not None and user.role != "admin":
+        raise HTTPException(status_code=403, detail=f"Only an admin can {what}")
+
+
+@router.get("/connectivity")
+def connectivity(db: Session = Depends(get_db)) -> dict:
+    """Every feed / integration with the URL it calls, the proxy in use, whether the host is
+    currently skipped as unreachable (and until when), and the last test result."""
+    from app import connectivity as conn
+
+    return conn.overview(db)
+
+
+@router.post("/connectivity/test")
+def connectivity_test(payload: dict | None = None, db: Session = Depends(get_db)) -> dict:
+    """Admin: test one source ({"source": id}) or all of them - DNS, TCP / proxy CONNECT, TLS
+    (certificate chain), HTTP - with timings and the failure in plain words. Resets the
+    host-down short-circuit for the hosts it tests."""
+    from fastapi import HTTPException
+
+    from app import connectivity as conn
+
+    _admin_only("test connectivity")
+    source = (payload or {}).get("source") or None
+    results = conn.test(db, source)
+    if source and not results:
+        raise HTTPException(status_code=404, detail=f"Unknown source: {source}")
+    from app import net_guard
+
+    return {"results": results, "proxy": conn.proxy_summary(), "trust": net_guard.trust_info()}
+
+
+@router.post("/connectivity/reset")
+def connectivity_reset(db: Session = Depends(get_db)) -> dict:
+    """Admin: forget every "unreachable, skipped until HH:MM" mark so all sources are tried again."""
+    from app import connectivity as conn
+
+    _admin_only("reset the connectivity state")
+    conn.reset_all()
+    return conn.overview(db)

@@ -47,6 +47,8 @@ class FindingOut(BaseModel):
     protocol: str | None = None
     port: str | None = None
     plugin_output: str | None = None
+    # True when the scanner's Plugin Output was longer than the stored cap (64 KB).
+    plugin_output_truncated: bool = False
     description: str | None = None
     # "Steps to Remediate" in the scan template == raw_finding.solution.
     solution: str | None = None

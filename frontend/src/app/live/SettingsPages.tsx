@@ -11,7 +11,7 @@ import { useToast, cx } from "../ui/kit";
 import { liveDataSlice, loadControls, loadTelecom, loadUsers } from "./sync";
 import {
   liveDeleteControl, liveDeleteSop, liveReprioritize, liveSaveControl, liveSavePolicy, liveSaveScoring, liveSaveSop,
-  liveSaveStatusMap, liveSaveTelecom,
+  liveSaveStatusMap, liveSaveTelecom, reloadVulnData,
 } from "./writes";
 import * as api from "./api";
 import { useLiveSession } from "./ui";
@@ -86,6 +86,22 @@ export function LiveRiskPage() {
           <Num label="Host count cap" help="Hosts at which the spread signal maxes out" value={draft.options.host_count_cap} min={1} onChange={(n) => setO("host_count_cap", n)} disabled={!admin} />
           <Num label="Max control reduction" help="Fraction compensating controls may take off (0–0.9)" value={draft.options.max_control_reduction} min={0} max={0.9} step={0.05} onChange={(n) => setO("max_control_reduction", n)} disabled={!admin} />
           <Num label="Critical node floor" help="Node criticality (1–10) that floors exploited vulns at Critical; 0 = off" value={draft.options.critical_node_floor} min={0} max={10} onChange={(n) => setO("critical_node_floor", n)} disabled={!admin} />
+        </div>
+        <div className="col" style={{ gap: 6, marginTop: 4 }}>
+          <label className="row" style={{ gap: 8, alignItems: "center" }}>
+            <input type="checkbox" className="checkbox" checked={draft.options.score_caps_enabled ?? true} disabled={!admin} onChange={(e) => setO("score_caps_enabled", e.target.checked)} />
+            <b>Cap the score by threat rating</b>
+            <span className="faint xs">Node criticality and blast radius amplify a threat; they cannot carry a low threat to High. Exploit floors and SOP rules still raise a bucket.</span>
+          </label>
+          <div className="lv-grid">
+            <Num label="Informational: at most" help="Default 20 - never leaves Low" value={draft.options.score_cap_info ?? 20} min={0} max={100} onChange={(n) => setO("score_cap_info", n)} disabled={!admin || draft.options.score_caps_enabled === false} />
+            <Num label="Low threat: at most" help="Default 45 - can reach Medium, never High" value={draft.options.score_cap_low ?? 45} min={0} max={100} onChange={(n) => setO("score_cap_low", n)} disabled={!admin || draft.options.score_caps_enabled === false} />
+            <Num label="Medium threat: at most" help="Default 75 - can reach High, never Critical" value={draft.options.score_cap_medium ?? 75} min={0} max={100} onChange={(n) => setO("score_cap_medium", n)} disabled={!admin || draft.options.score_caps_enabled === false} />
+          </div>
+          {([["Informational", draft.options.score_cap_info ?? 20, "medium", "Medium"], ["Low", draft.options.score_cap_low ?? 45, "high", "High"],
+            ["Medium", draft.options.score_cap_medium ?? 75, "critical", "Critical"]] as const).map(([l, v, bucket, name]) =>
+            draft.options.score_caps_enabled !== false && v > 0 && v >= (draft.thresholds[bucket] ?? 100)
+              ? <div key={l} className="small" style={{ color: "var(--high)" }}><Icon name="alert" size={12} /> With a cap of {v}, {l.toLowerCase()} threats can reach {name} (bucket starts at {draft.thresholds[bucket]}).</div> : null)}
         </div>
         {counts && <div className="faint small">Now: {counts.prioritized.toLocaleString()} prioritized of {counts.ranked.toLocaleString()} unique vulnerabilities · {counts.unscored} not scored yet{run?.status === "failed" && run.error ? ` · last run failed: ${run.error}` : ""}</div>}
       </Panel>
@@ -266,17 +282,26 @@ export function LiveNodeTypesPage() {
   const { busy, run } = useSaver();
   const [weights, setWeights] = useState<Record<string, number>>(() => Object.fromEntries((t?.factors ?? []).map((f) => [f.key, f.weight])));
   const [rules, setRules] = useState<Record<string, number | null>>({});
+  const [fieldRules, setFieldRules] = useState<Record<string, Record<string, number | null>>>({});
   const [q, setQ] = useState("");
-  useEffect(() => { if (t) { setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); setRules({}); } }, [t]);
+  const toast = useToast();
+  useEffect(() => { if (t) { setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); setRules({}); setFieldRules({}); } }, [t]);
   const inv = useMemo(() => (t?.inventory ?? []).filter((r) => !q || r.value.toLowerCase().includes(q.toLowerCase()) || (r.entry_name ?? "").toLowerCase().includes(q.toLowerCase())), [t, q]);
   if (!t) return <div className="page"><PageHeader title="Node types" /></div>;
   const wDirty = t.factors.some((f) => weights[f.key] !== f.weight);
-  const rDirty = Object.keys(rules).length > 0;
+  const rDirty = Object.keys(rules).length > 0 || Object.values(fieldRules).some((r) => Object.keys(r).length > 0);
+  const clamp = (v: string) => (v === "" ? null : Math.max(1, Math.min(10, Math.round(Number(v)) || 1)));
+  const saveAll = () => void run("save", async () => {
+    const saved = await liveSaveTelecom({ factor_weights: weights, node_type_rules: rules, field_rules: fieldRules });
+    const r = saved.rescore;
+    if (r) toast(r.background ? `Rescoring ${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets in the background` : `${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets rescored`, "checkCircle");
+    void reloadVulnData();
+  }, "Node criticality saved");
   return (
     <div className="page">
       <PageHeader title="Node types" actions={admin && <>
         <button className="btn" disabled={!!busy} onClick={() => void run("toggle", () => liveSaveTelecom({ enabled: !t.enabled }), t.enabled ? "Telecom criticality off" : "Telecom criticality on")}>{t.enabled ? "Turn off telecom criticality" : "Turn on telecom criticality"}</button>
-        <button className="btn primary" disabled={(!wDirty && !rDirty) || !!busy} onClick={() => void run("save", () => liveSaveTelecom({ factor_weights: weights, node_type_rules: rules }), "Node criticality saved. Re-prioritize to rescore.")}>{busy === "save" ? "Saving…" : "Save"}</button>
+        <button className="btn primary" disabled={(!wDirty && !rDirty) || !!busy} onClick={saveAll}>{busy === "save" ? "Saving…" : "Save"}</button>
       </>} />
       <ReadOnlyNote role={role} />
       <Panel title="Business-impact factors" sub={<>Node type criticality (1–10) comes from these factors: <span className="mono small">{t.formula}</span></>}>
@@ -297,12 +322,37 @@ export function LiveNodeTypesPage() {
                 <td className="small">{r.entry_name ?? <span className="faint">No match</span>}{r.match !== "none" && <span className="faint xs"> · {r.match}</span>}</td>
                 <td>{r.catalog_criticality ?? "—"}</td>
                 <td><input className="input sm" type="number" min={1} max={10} value={o ?? ""} placeholder="—" disabled={!admin} aria-label={`Override for ${r.value}`}
-                  onChange={(e) => setRules({ ...rules, [r.value]: e.target.value === "" ? null : Math.max(1, Math.min(10, Number(e.target.value))) })} /></td>
+                  onChange={(e) => setRules({ ...rules, [r.value]: clamp(e.target.value) })} /></td>
                 <td><b>{r.value in rules && rules[r.value] !== null ? rules[r.value] : r.effective_criticality}</b>/10</td>
               </tr>
             );
-          })}</tbody>
+          })}
+          {inv.length === 0 && <tr><td colSpan={6} className="faint small">{q ? "No node type matches the filter." : "No node types yet. Upload an inventory with a Node type column, or set the node type on an asset."}</td></tr>}
+          </tbody>
         </table>
+      </Panel>
+      <Panel title="Criticality by OEM, MSP and line of business" sub="Set a level (1–10) for every asset with this value. When several apply, the highest wins; a level set on the asset itself always wins. Saving rescores the matching assets' vulnerabilities.">
+        {(t.rule_fields ?? []).every((f) => f.values.length === 0)
+          ? <div className="faint small">No OEM, MSP or line of business values yet. They come from the inventory upload.</div>
+          : <div className="lv-grid" style={{ alignItems: "start" }}>
+            {(t.rule_fields ?? []).filter((f) => f.values.length > 0).map((f) => (
+              <table key={f.field_key} className="lv-table">
+                <thead><tr><th>{f.label}</th><th>Assets</th><th style={{ width: 100 }}>Level</th></tr></thead>
+                <tbody>{f.values.filter((v) => !q || v.value.toLowerCase().includes(q.toLowerCase())).map((v) => {
+                  const edits = fieldRules[f.field_key] ?? {};
+                  const cur = v.value in edits ? edits[v.value] : v.weight;
+                  return (
+                    <tr key={v.value}>
+                      <td><b>{v.value}</b></td>
+                      <td>{v.host_count.toLocaleString()}</td>
+                      <td><input className="input sm" type="number" min={1} max={10} value={cur ?? ""} placeholder="—" disabled={!admin} aria-label={`Level for ${f.label} ${v.value}`}
+                        onChange={(e) => setFieldRules({ ...fieldRules, [f.field_key]: { ...edits, [v.value]: clamp(e.target.value) } })} /></td>
+                    </tr>
+                  );
+                })}</tbody>
+              </table>
+            ))}
+          </div>}
       </Panel>
       <Panel title="Telecom catalog" sub={`${t.entries.length} entries: what each kind of network element is worth to the business.`} actions={<button className="btn sm ghost" onClick={() => void loadTelecom()}><Icon name="refresh" size={13} /> Reload</button>}>
         <table className="lv-table">

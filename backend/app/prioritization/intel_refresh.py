@@ -474,8 +474,14 @@ def status(db: Session) -> dict:
     }
     now = _now()
     feeds = []
+    from app import connectivity
+
     for feed, label, description in FEEDS:
         row = rows.get(feed)
+        try:
+            where = connectivity.feed_context(db, feed)
+        except Exception:  # noqa: BLE001 - the status page must load whatever a setting holds
+            where = {}
         success = row.last_success_at if row else None
         feeds.append({
             "feed": feed,
@@ -493,6 +499,11 @@ def status(db: Session) -> dict:
             "duration_seconds": row.duration_seconds if row else None,
             "watermark": row.watermark if row else None,
             "details": row.details if row else None,
+            "url": where.get("url"),
+            "host": where.get("host"),
+            "source_id": where.get("source_id"),
+            "retry_at": where.get("retry_at"),
+            "guard_note": where.get("guard_note"),
         })
     nxt = next_run_at(db)
     return {

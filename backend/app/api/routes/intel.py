@@ -54,6 +54,13 @@ class IntelFeedStatusOut(BaseModel):
     watermark: str | None = None
     # Per-feed counters of the last attempt (added / removed / pages / not_modified ...).
     details: dict | None = None
+    # Where it reaches (the configured URL and host), the connectivity-test source id, and -
+    # when the host is skipped as unreachable - until when, in plain words.
+    url: str | None = None
+    host: str | None = None
+    source_id: str | None = None
+    retry_at: str | None = None
+    guard_note: str | None = None
 
 
 class IntelRefreshJob(BaseModel):

@@ -387,7 +387,8 @@ def _ranking(db: Session, filters: tuple) -> tuple[list, dict]:
         if rule_fields else literal(None)
     )
     ranked = query.with_entities(
-        HostAsset.id, HostAsset.criticality, HostAsset.node_type, custom, HostAsset.host_key
+        HostAsset.id, HostAsset.criticality, HostAsset.node_type, custom, HostAsset.host_key,
+        HostAsset.oem, HostAsset.support_org, HostAsset.lob,
     ).all()
     # Criticality depends only on (label, node type, rule fields): worked out once per
     # distinct combination, not once per host.
@@ -396,11 +397,12 @@ def _ranking(db: Session, filters: tuple) -> tuple[list, dict]:
     by_combo: dict = {}
     crit: dict = {}
     for h in ranked:
-        combo = (h[1], h[2], repr(sorted((h[3] or {}).items())))
+        combo = (h[1], h[2], repr(sorted((h[3] or {}).items())), h[5], h[6], h[7])
         value = by_combo.get(combo)
         if value is None:
             value = by_combo[combo] = host_node_criticality(
-                SimpleNamespace(criticality=h[1], node_type=h[2], custom_fields=h[3] or {}), rules, catalog)
+                SimpleNamespace(criticality=h[1], node_type=h[2], custom_fields=h[3] or {},
+                                oem=h[5], support_org=h[6], lob=h[7]), rules, catalog)
         crit[h[0]] = value
     worst = _worst_counts(db)
     none = (0, 0, 0, 0)
@@ -493,11 +495,12 @@ def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:
     try:
         touched: set[str] = set()
         if regroup:
-            from app.grouping.pipeline import regroup_lob
+            # Only this asset's findings move (regroup_hosts), not the whole LOB's.
+            from app.grouping.pipeline import regroup_hosts
             from app.models.line_of_business import LineOfBusiness
 
             lob = db.query(LineOfBusiness).filter(LineOfBusiness.name == host.lob).first() if host.lob else None
-            touched |= regroup_lob(db, lob.id if lob is not None else None)
+            touched |= regroup_hosts(db, lob.id if lob is not None else None, [host.id])
         touched |= {
             r[0] for r in db.query(VulnerabilityGroup.dedup_key)
             .join(VulnerabilityGroupInstance, VulnerabilityGroupInstance.vulnerability_group_id == VulnerabilityGroup.id)
