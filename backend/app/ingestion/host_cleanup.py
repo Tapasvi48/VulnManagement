@@ -20,6 +20,11 @@ from app.models.vulnerability_group import VulnerabilityGroupInstance
 
 logger = logging.getLogger(__name__)
 
+# Inventory field keys whose value is an asset column (inventory_matcher._apply_fields and
+# apply_template_fields).
+_COLUMN_KEYS = {"oem": "oem", "hardware_make_oem": "oem", "msp": "support_org", "support_org": "support_org",
+                "os_version": "software_version"}
+
 
 def refresh_scan_stats(db: Session, host_ids: list | None = None) -> None:
     """scan_count / last_scanned_at / last_scan_import_id from the scans that still exist."""
@@ -106,6 +111,16 @@ def revert_inventory_fields(db: Session, records: list[InventoryRecord], keep_im
             elif key == "owner":
                 if host.owner == value:
                     host.owner = replacement
+            elif key in _COLUMN_KEYS:
+                # oem / msp / os_version: an asset column (and, for oem / msp, a custom field).
+                column = _COLUMN_KEYS[key]
+                if getattr(host, column) == str(value).strip()[:255]:
+                    setattr(host, column, str(replacement).strip()[:255] if replacement else None)
+                if custom.get(key) == value:
+                    if replacement is None:
+                        custom.pop(key, None)
+                    else:
+                        custom[key] = replacement
             elif custom.get(key) == value:
                 if replacement is None:
                     custom.pop(key, None)

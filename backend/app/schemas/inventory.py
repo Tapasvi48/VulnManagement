@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, field_validator
+from pydantic import BaseModel, ConfigDict, field_validator, model_validator
 
 from app.schemas.dashboard import CountBucket
 
@@ -30,10 +30,15 @@ class InventoryUploadOut(InventoryImportOut):
 
 
 class ColumnMappingIn(BaseModel):
-    host_id_column: str
-    host_id_field: str
+    """Either the field-first shape `{"fields": {template field: column}}` (the seven inventory
+    template fields, app/ingestion/import_mapping.INVENTORY_TEMPLATE) or the older one: one host
+    identifier column and {field_key: column}."""
+
+    host_id_column: str | None = None
+    host_id_field: str | None = None
     # field_key -> spreadsheet column header (node_type / owner / custom field keys)
     field_map: dict[str, str] = {}
+    fields: dict[str, str | None] | None = None
     # Where the table is (from the import preview): the sheet of a workbook and the 1-based
     # row of the column names. None = as detected at upload.
     sheet: str | None = None
@@ -41,10 +46,16 @@ class ColumnMappingIn(BaseModel):
 
     @field_validator("host_id_field")
     @classmethod
-    def _validate_host_id_field(cls, value: str) -> str:
-        if value not in HOST_ID_FIELDS:
+    def _validate_host_id_field(cls, value: str | None) -> str | None:
+        if value is not None and value not in HOST_ID_FIELDS:
             raise ValueError(f"host_id_field must be one of {sorted(HOST_ID_FIELDS)}")
         return value
+
+    @model_validator(mode="after")
+    def _one_shape(self) -> "ColumnMappingIn":
+        if self.fields is None and (not self.host_id_column or not self.host_id_field):
+            raise ValueError("Send fields ({template field: column}) or host_id_column with host_id_field.")
+        return self
 
 
 class InventoryRecordOut(BaseModel):

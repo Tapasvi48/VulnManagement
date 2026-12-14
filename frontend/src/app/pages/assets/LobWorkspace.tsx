@@ -3,16 +3,14 @@
  * every vulnerability, assets by node type and OEM, remediation progress and SLA, tickets, contacts,
  * and imports with inventory mapping. Actions: assign owner, send email, create ticket, export CSV.
  */
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { Bar, BarChart, CartesianGrid, Cell, ComposedChart, Legend, Line, ResponsiveContainer, Tooltip, XAxis, YAxis } from "recharts";
-import { assetsSlice, ago, fmtDate, lobsSlice, logActivity, personName, riskPct, sessionSlice, STATUS_LABEL, ticketsSlice, type Asset, type ScoredVuln, type Severity, type Ticket } from "../../data/core";
+import { assetsSlice, ago, fmtDate, lobsSlice, logActivity, personName, riskPct, STATUS_LABEL, ticketsSlice, type Asset, type ScoredVuln, type Severity, type Ticket } from "../../data/core";
 import { closedBetween, filterExposures, getExposures, mttr, trend } from "../../data/history";
 import { NOW } from "../../data/rng";
 import { contactsSlice, contactTypesSlice } from "../../data/governance";
-import { INVENTORY_FIELDS, inventoryMappingsSlice, uploadsSlice, type InventoryMapping, type UploadRecord } from "../../data/assets";
-import { uid } from "../../data/store";
-import { readXlsxRows } from "../../data/xlsxLite";
+import { inventoryMappingsSlice, uploadsSlice, type InventoryMapping, type UploadRecord } from "../../data/assets";
 import { Icon } from "../../ui/icons";
 import { Avatar, ConfirmDialog, copyText, CvssPill, DataTable, EmptyState, FilterChip, Kpi, Menu, PageHeader, Progress, SearchInput, Seg, Select, SeverityBadge, Tabs, toCsv, useToast, type Column } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
@@ -28,7 +26,8 @@ import { AssignOwnerModal, ExportMenu, HeatTable, LobMark, MixBar, RiskPill, SEV
 import { LiveBadge, LocalOnly } from "../../live/ui";
 import { isLive, liveStatusSlice } from "../../live/sync";
 import { LiveLobMapping, LiveLobUploads } from "../../live/LobImports";
-import { ColumnMapper } from "../../components/ColumnMapper";
+import { ImportPanel } from "../../live/ImportPanel";
+import { FieldMapper, FilePreview, INVENTORY_TEMPLATE, guessInventory, inventoryRequirements, type FieldMapping } from "../../components/FieldMapper";
 import { liveDeleteLob } from "../../live/writes";
 import * as liveApi from "../../live/api";
 import { TicketStatusBadge, Priority, TICKET_TONE } from "../remediation/shared";
@@ -829,7 +828,7 @@ function ImportsTab({ s, view, onView, onMap, initialUpload }: { s: LobStats; vi
     <>
       <div className="row wrap" style={{ gap: 10 }}>
         <Seg size="sm" value={v} onChange={onView} options={[{ value: "uploads", label: "Uploads" }, { value: "mapping", label: "Inventory mapping" }]} />
-        <span className="muted small grow">{v === "uploads" ? "Scan results and asset inventories for this line of business" : "What each inventory column is: host identifier, asset property or ignored"}</span>
+        <span className="muted small grow">{v === "uploads" ? "Scan results and asset inventories for this line of business" : "Which column of the inventory file each template field takes"}</span>
         {live && <Link to="/vulnerabilities/imports" className="btn sm ghost"><Icon name="upload" size={14} /> All scan imports</Link>}
       </div>
       {v === "uploads" && (live ? <LiveLobUploads lobId={s.lob.id} lobName={s.lob.name} onMap={onMap} /> : <UploadsTab s={s} onMap={onMap} />)}
@@ -839,102 +838,11 @@ function ImportsTab({ s, view, onView, onMap, initialUpload }: { s: LobStats; vi
 }
 
 /* ------------------------------------------------------------------ uploads */
-function parseCsv(text: string): string[][] {
-  const rows: string[][] = [];
-  let row: string[] = [], cur = "", q = false;
-  for (let i = 0; i < text.length; i++) {
-    const c = text[i];
-    if (q) { if (c === '"' && text[i + 1] === '"') { cur += '"'; i++; } else if (c === '"') q = false; else cur += c; continue; }
-    if (c === '"') q = true;
-    else if (c === ",") { row.push(cur.trim()); cur = ""; }
-    else if (c === "\n" || c === "\r") { if (c === "\r" && text[i + 1] === "\n") i++; row.push(cur.trim()); if (row.some((x) => x)) rows.push(row); row = []; cur = ""; }
-    else cur += c;
-  }
-  row.push(cur.trim()); if (row.some((x) => x)) rows.push(row);
-  return rows;
-}
-
-const STAGES = ["Uploading", "Parsing", "Matching hosts to inventory", "Deduplicating findings", "Scoring"];
-
+/** The demo's Uploads view: the shared upload panel (read in the browser, simulated import) and the history. */
 function UploadsTab({ s, onMap }: { s: LobStats; onMap: (id: string) => void }) {
   const uploads = uploadsSlice.use().filter((u) => u.lobId === s.lob.id);
   const toast = useToast();
-  const input = useRef<HTMLInputElement>(null);
-  const [kind, setKind] = useState<"scan" | "inventory">("scan");
-  const [drag, setDrag] = useState(false);
-  const [job, setJob] = useState<{ name: string; pct: number; stage: number } | null>(null);
   const [del, setDel] = useState<UploadRecord | null>(null);
-  const timer = useRef<number>();
-  useEffect(() => () => window.clearInterval(timer.current), []);
-
-  const handle = (file: File) => {
-    const ext = file.name.split(".").pop()?.toLowerCase() ?? "";
-    if (!["nessus", "csv", "xlsx", "xml"].includes(ext)) { toast("Use a .nessus, .csv or .xlsx file", "alert"); return; }
-    const format: UploadRecord["format"] = ext === "csv" ? "csv" : ext === "xlsx" ? "xlsx" : "nessus";
-    const k: UploadRecord["kind"] = format === "nessus" ? "scan" : kind;
-    const finish = (rec: Omit<UploadRecord, "id" | "lobId" | "fileName" | "format" | "sizeBytes" | "uploadedAt" | "uploadedBy" | "kind">) => {
-      let pct = 0;
-      setJob({ name: file.name, pct: 0, stage: 0 });
-      window.clearInterval(timer.current);
-      timer.current = window.setInterval(() => {
-        pct = Math.min(100, pct + 4 + Math.random() * 9);
-        setJob({ name: file.name, pct, stage: Math.min(STAGES.length - 1, Math.floor(pct / (100 / STAGES.length))) });
-        if (pct >= 100) {
-          window.clearInterval(timer.current);
-          const id = uid("up");
-          uploadsSlice.set((l) => [{ id, lobId: s.lob.id, fileName: file.name, format, kind: k, sizeBytes: file.size, uploadedAt: new Date().toISOString(), uploadedBy: sessionSlice.get().userEmail, ...rec }, ...l]);
-          logActivity(`uploaded ${file.name} to ${s.lob.name}`, undefined, `/lobs/${s.lob.id}?tab=imports&view=uploads`);
-          setJob(null);
-          if (rec.status === "awaiting_mapping") { toast(`${file.name}: ${rec.columns?.length} columns detected. Map them to inventory fields.`, "columns"); onMap(id); }
-          else toast(rec.status === "failed" ? `${file.name} could not be parsed${rec.note ? `: ${rec.note}` : ""}` : `${file.name}: ${rec.hosts} hosts, ${rec.findings} findings, ${rec.newVulns} new vulnerabilities`, rec.status === "failed" ? "alert" : "checkCircle");
-        }
-      }, 160);
-    };
-    const reader = new FileReader();
-    reader.onerror = () => toast("The file could not be read", "alert");
-    /** Header + rows (CSV text or the workbook's first sheet) to an upload record. */
-    const fromRows = (rows: string[][], note?: string) => {
-      const start = rows.findIndex((r) => r.filter((x) => x).length >= 2);
-      if (rows.length < 1 || start < 0) { finish({ status: "failed", hosts: 0, findings: 0, newVulns: 0, note: rows.length ? "No header row: no row has two or more filled cells" : "The file is empty" }); return; }
-      const width = Math.max(...rows.slice(start).map((r) => r.length));
-      const header = Array.from({ length: width }, (_, i) => rows[start]![i] || `Column ${i + 1}`);
-      const body = rows.slice(start + 1).map((r) => Array.from({ length: width }, (_, i) => r[i] ?? ""));
-      const where = start ? `Headers on row ${start + 1}` : undefined;
-      if (k === "inventory") {
-        if (!body.length) { finish({ status: "failed", hosts: 0, findings: 0, newVulns: 0, note: "Header row found but no data rows below it" }); return; }
-        finish({ status: "awaiting_mapping", hosts: body.length, findings: 0, newVulns: 0, columns: header, rows: body.slice(0, 500), note: [note, where].filter(Boolean).join(" · ") || undefined });
-      } else {
-        const hostCol = header.findIndex((h) => /host|ip|asset|dns|netbios/i.test(h));
-        const nameCol = header.findIndex((h) => /plugin|name|title|vulnerab|cve/i.test(h));
-        if (nameCol < 0) { finish({ status: "failed", hosts: 0, findings: 0, newVulns: 0, note: `Missing required column: the vulnerability name or plugin ID. Columns in the file: ${header.join(", ")}` }); return; }
-        const hosts = hostCol >= 0 ? new Set(body.map((r) => r[hostCol])).size : Math.max(1, Math.round(body.length / 6));
-        finish({ status: "completed", hosts, findings: body.length, newVulns: Math.round(body.length * 0.05), note: [note, where].filter(Boolean).join(" · ") || undefined });
-      }
-    };
-    if (format === "xlsx") {
-      void readXlsxRows(file).then((rows) => {
-        if (rows) { fromRows(rows, "First sheet"); return; }
-        // A browser that cannot unzip in page: the columns of a typical export instead.
-        const est = Math.max(5, Math.round(file.size / 140));
-        finish(k === "inventory"
-          ? { status: "awaiting_mapping", hosts: Math.min(est, s.devices || est), findings: 0, newVulns: 0, columns: ["Hostname", "IP Address", "Node Type", "Owner", "Criticality", "Vendor", "Environment", "Site"], rows: [], note: "This browser cannot read the workbook; typical columns shown" }
-          : { status: "completed", hosts: Math.min(Math.round(est / 8) + 1, Math.max(1, s.devices)), findings: est, newVulns: Math.round(est / 40), note: "Parsed from the first sheet" });
-      });
-      return;
-    }
-    reader.onload = () => {
-      const text = String(reader.result ?? "");
-      if (format === "nessus") {
-        const hosts = (text.match(/<ReportHost\b/g) ?? []).length;
-        const items = (text.match(/<ReportItem\b/g) ?? []).length;
-        if (!hosts && !items && !/NessusClientData/.test(text)) { finish({ status: "failed", hosts: 0, findings: 0, newVulns: 0, note: "Not a Nessus v2 export" }); return; }
-        finish({ status: "completed", hosts, findings: items, newVulns: Math.round(items * 0.06) });
-        return;
-      }
-      fromRows(parseCsv(text));
-    };
-    reader.readAsText(file);
-  };
 
   const cols: Column<UploadRecord>[] = [
     { key: "file", header: "File", sort: (u) => u.fileName, render: (u) => <div className="row" style={{ gap: 8 }}><Icon name="file" size={16} /><div><div className="strong" style={{ fontWeight: 500 }}>{u.fileName}</div><div className="faint xs">{(u.sizeBytes / 1024 / 1024).toFixed(u.sizeBytes > 1_000_000 ? 1 : 2)} MB · {u.format}{u.note ? ` · ${u.note}` : ""}</div></div></div> },
@@ -951,27 +859,7 @@ function UploadsTab({ s, onMap }: { s: LobStats; onMap: (id: string) => void }) 
   ];
   return (
     <>
-      <section className="card pad col" style={{ gap: 14 }}>
-        <div className="row"><div className="grow"><h3 style={{ fontSize: 15 }}>Upload to {s.lob.name}</h3><div className="muted small">Nessus (.nessus) scan exports, or CSV / Excel files of scan results or asset inventory.</div></div>
-          <span className="muted small">CSV / Excel contains</span><Seg size="sm" value={kind} onChange={setKind} options={[{ value: "scan", label: "Scan results" }, { value: "inventory", label: "Asset inventory" }]} /></div>
-        <div className={`as-drop${drag ? " on" : ""}`} onClick={() => !job && input.current?.click()}
-          onDragOver={(e) => { e.preventDefault(); setDrag(true); }} onDragLeave={() => setDrag(false)} onDrop={(e) => { e.preventDefault(); setDrag(false); const f = e.dataTransfer.files?.[0]; if (f && !job) handle(f); }}>
-          {job ? (
-            <div className="col" style={{ gap: 8, width: "min(460px, 100%)" }}>
-              <div className="row"><Icon name="file" size={16} /><span className="strong grow ellipsis">{job.name}</span><span className="mono small">{Math.round(job.pct)}%</span></div>
-              <Progress value={job.pct} color="var(--primary)" />
-              <div className="muted small">{STAGES[job.stage]}…</div>
-            </div>
-          ) : (
-            <>
-              <span className="as-drop-ico"><Icon name="upload" size={22} /></span>
-              <div className="strong">Drop a file here or click to browse</div>
-              <div className="muted small">.nessus · .csv · .xlsx, up to 200 MB</div>
-            </>
-          )}
-        </div>
-        <input ref={input} type="file" accept=".nessus,.csv,.xlsx,.xml" hidden onChange={(e) => { const f = e.target.files?.[0]; if (f) handle(f); e.target.value = ""; }} />
-      </section>
+      <ImportPanel lobId={s.lob.id} title={`Upload to ${s.lob.name}`} sub="Scan exports (Tenable / Nessus CSV, Excel, .nessus) or an asset inventory (CSV / Excel)." />
       <div className="as-tblcard"><DataTable rows={uploads} columns={cols} rowKey={(u) => u.id} pageSize={15} initialSort={{ key: "by", dir: "desc" }} onRowClick={(u) => u.kind === "inventory" && onMap(u.id)}
         toolbar={<><span className="strong">Upload history</span><span className="chip-count">{uploads.length}</span></>}
         empty={<EmptyState icon="upload" title="No uploads yet" body="Upload a scan export or an inventory file to populate this line of business." />} /></div>
@@ -982,34 +870,10 @@ function UploadsTab({ s, onMap }: { s: LobStats; onMap: (id: string) => void }) 
 }
 
 /* ------------------------------------------------------------------ inventory mapping */
-const GUESS: Record<string, RegExp> = {
-  nodeType: /node|type|role|function/i, owner: /owner|contact|responsible|email/i, criticality: /critical|priority|tier|importance/i, oem: /hardware|hw|oem|vendor|manufacturer/i,
-  appOem: /software|application|app|sw/i, environment: /env/i, region: /site|region|location|dc|datacent/i, domain: /domain|circle|zone|segment/i,
-};
+const TEMPLATE_KEYS = new Set(INVENTORY_TEMPLATE.map((f) => f.key));
+const shortName = (v: string) => (/^\d+\.\d+\.\d+\.\d+$/.test(v) ? v : v.split(".")[0]!);
 
-/** What a demo inventory column can be: the host identifier (by hostname, IP or device id) or an inventory field. */
-const DEMO_TARGETS = [
-  { key: "host_id:hostname", label: "Host identifier: hostname / FQDN", group: "Host identifier", required: "host" },
-  { key: "host_id:ip", label: "Host identifier: IP address", group: "Host identifier", required: "host" },
-  { key: "host_id:deviceId", label: "Host identifier: device ID", group: "Host identifier", required: "host" },
-  ...INVENTORY_FIELDS.map((f) => ({ key: f.key, label: f.label, group: "Inventory field" })),
-];
-function toByColumn(m: { hostIdColumn: string; hostIdField: InventoryMapping["hostIdField"]; fields: Record<string, string> }): Record<string, string> {
-  const out: Record<string, string> = {};
-  for (const [k, c] of Object.entries(m.fields)) if (c) out[c] = k;
-  if (m.hostIdColumn) out[m.hostIdColumn] = `host_id:${m.hostIdField}`;
-  return out;
-}
-function fromByColumn(by: Record<string, string>): { hostIdColumn: string; hostIdField: InventoryMapping["hostIdField"]; fields: Record<string, string> } {
-  let hostIdColumn = "", hostIdField: InventoryMapping["hostIdField"] = "hostname";
-  const fields: Record<string, string> = {};
-  for (const [c, t] of Object.entries(by)) {
-    if (!t) continue;
-    if (t.startsWith("host_id:")) { hostIdColumn = c; hostIdField = t.slice(8) as InventoryMapping["hostIdField"]; } else fields[t] = c;
-  }
-  return { hostIdColumn, hostIdField, fields };
-}
-
+/** The demo's inventory mapping: the seven template fields, each taking a column of the upload. */
 function MappingTab({ s, initialUpload }: { s: LobStats; initialUpload?: string }) {
   const uploads = uploadsSlice.use().filter((u) => u.lobId === s.lob.id && u.kind === "inventory");
   const mappings = inventoryMappingsSlice.use();
@@ -1018,57 +882,58 @@ function MappingTab({ s, initialUpload }: { s: LobStats; initialUpload?: string 
   const [uploadId, setUploadId] = useState<string>(initialUpload && uploads.some((u) => u.id === initialUpload) ? initialUpload : saved?.uploadId && uploads.some((u) => u.id === saved.uploadId) ? saved.uploadId : uploads[0]?.id ?? "");
   const up = uploads.find((u) => u.id === uploadId);
   const columns = up?.columns ?? [];
-  const autoMap = (cols: string[]) => {
-    const f: Record<string, string> = {};
-    for (const fld of INVENTORY_FIELDS) { const c = cols.find((h) => GUESS[fld.key]?.test(h) && !Object.values(f).includes(h)); if (c) f[fld.key] = c; }
-    const hostCol = cols.find((h) => /host|fqdn|name/i.test(h)) ?? cols.find((h) => /ip/i.test(h)) ?? cols[0] ?? "";
-    return { fields: f, hostIdColumn: hostCol, hostIdField: (/ip/i.test(hostCol) && !/host/i.test(hostCol) ? "ip" : "hostname") as InventoryMapping["hostIdField"] };
+  /** The saved mapping when it is field-first and its columns are in this file, else the guess from the headers. */
+  const initial = (): FieldMapping => {
+    const f = saved?.fields ?? {};
+    const keys = Object.keys(f).filter((k) => TEMPLATE_KEYS.has(k));
+    if (keys.length && keys.every((k) => !f[k] || columns.includes(f[k]!))) return Object.fromEntries(keys.map((k) => [k, f[k]!]));
+    return guessInventory(columns);
   };
-  const initial = (): Omit<InventoryMapping, "lobId" | "updatedAt"> => {
-    if (saved && columns.length && Object.values(saved.fields).every((c) => columns.includes(c)) && columns.includes(saved.hostIdColumn)) return { ...saved, uploadId };
-    return { uploadId, ...autoMap(columns) };
-  };
-  const [m, setM] = useState(initial);
+  const [m, setM] = useState<FieldMapping>(initial);
   useEffect(() => { setM(initial()); }, [uploadId]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const assets = assetsSlice.use();
   const lobAssets = assets.filter((a) => a.lob === s.lob.name && a.class === "UnifiedDevice");
   const idx = (col?: string) => (col ? columns.indexOf(col) : -1);
-  /** Match a row to one asset. IPs are not identities: an IP only matches inside this line of business and only
-   *  when exactly one device there reports it (a VM can share its KVM host's IP; other LOBs reuse the range). */
+  const val = (row: string[], k: string) => { const i = idx(m[k]); return i >= 0 ? (row[i] ?? "").trim() : ""; };
+  const namesOf = (a: Asset) => { const n = [a.hostname, a.displayName].filter(Boolean).map((x) => x!.toLowerCase()); return new Set([...n, ...n.map(shortName)]); };
+  /** Node name first, then domain name. An IP matches only inside this line of business, only when one device
+   *  there reports it and its name does not say otherwise (a VM can share its KVM host's IP). */
   const findAsset = (row: string[]): { asset?: Asset; ambiguous?: number } => {
-    const v = (row[idx(m.hostIdColumn)] ?? "").trim().toLowerCase();
-    if (!v) return {};
-    if (m.hostIdField === "ip") {
-      const hits = lobAssets.filter((a) => a.ip?.toLowerCase() === v);
-      return hits.length === 1 ? { asset: hits[0] } : hits.length > 1 ? { ambiguous: hits.length } : {};
+    const name = val(row, "node_name").toLowerCase(), dom = val(row, "domain_name").toLowerCase(), ip = val(row, "ip");
+    for (const n of [name, dom]) {
+      if (!n) continue;
+      const hits = lobAssets.filter((a) => namesOf(a).has(n) || namesOf(a).has(shortName(n)));
+      if (hits.length) return hits.length === 1 ? { asset: hits[0] } : { ambiguous: hits.length };
     }
-    const key = (a: Asset) => (m.hostIdField === "deviceId" ? a.deviceId : a.hostname ?? a.displayName)?.toLowerCase();
-    return { asset: lobAssets.find((a) => key(a) === v) ?? assets.find((a) => a.class === "UnifiedDevice" && key(a) === v) };
+    if (!ip) return {};
+    const rowNames = [name, dom].filter(Boolean).flatMap((n) => [n, shortName(n)]);
+    const hits = lobAssets.filter((a) => a.ip === ip && (!rowNames.length || rowNames.some((n) => namesOf(a).has(n))));
+    return hits.length === 1 ? { asset: hits[0] } : hits.length > 1 ? { ambiguous: hits.length } : {};
   };
   const rows = up?.rows ?? [];
-  const results = rows.map(findAsset);
+  const req = inventoryRequirements(m);
+  const ok = req.every((r) => r.met);
+  const results = ok ? rows.map(findAsset) : rows.map(() => ({}) as { asset?: Asset; ambiguous?: number });
   const matches = results.map((r) => r.asset);
   const matched = matches.filter(Boolean).length;
   const ambiguous = results.filter((r) => r.ambiguous).length;
+  const shown = INVENTORY_TEMPLATE.filter((f) => m[f.key] && !["node_name", "domain_name"].includes(f.key));
 
   const save = (apply: boolean) => {
-    const rec: InventoryMapping = { lobId: s.lob.id, uploadId, hostIdColumn: m.hostIdColumn, hostIdField: m.hostIdField, fields: m.fields, updatedAt: new Date().toISOString(), appliedAt: apply ? new Date().toISOString() : saved?.appliedAt };
+    const idCol = m.node_name || m.domain_name || m.ip || "";
+    const rec: InventoryMapping = { lobId: s.lob.id, uploadId, hostIdColumn: idCol, hostIdField: !m.node_name && !m.domain_name && m.ip ? "ip" : "hostname",
+      fields: Object.fromEntries(Object.entries(m).filter(([, c]) => c)), updatedAt: new Date().toISOString(), appliedAt: apply ? new Date().toISOString() : saved?.appliedAt };
     inventoryMappingsSlice.set((l) => [...l.filter((x) => x.lobId !== s.lob.id), rec]);
     if (!apply) { toast("Mapping saved for " + s.lob.name); return; }
-    const get = (row: string[], key: string) => { const i = idx(m.fields[key]); return i >= 0 ? (row[i] ?? "").trim() : ""; };
     const updates = new Map<string, Partial<Asset>>();
     rows.forEach((row, i) => {
       const a = matches[i]; if (!a) return;
       const ch: Partial<Asset> = { lob: s.lob.name };
-      const nt = get(row, "nodeType"); if (nt) ch.nodeType = nt;
-      const ow = get(row, "owner"); if (ow.includes("@")) ch.owner = ow.toLowerCase();
-      const cr = parseInt(get(row, "criticality"), 10); if (cr >= 1 && cr <= 5) ch.criticality = cr as Asset["criticality"];
-      const oem = get(row, "oem"); if (oem) ch.oem = oem;
-      const env = get(row, "environment").toLowerCase(); if (["prod", "uat", "dev"].includes(env)) ch.environment = env as Asset["environment"];
-      const reg = get(row, "region"); if (reg) ch.region = reg;
-      const extraTags = [get(row, "domain") && `domain:${get(row, "domain").toLowerCase()}`, get(row, "appOem") && `app:${get(row, "appOem").toLowerCase().replace(/\s+/g, "-")}`].filter(Boolean) as string[];
-      if (extraTags.length) ch.tags = [...new Set([...a.tags.filter((t) => !t.startsWith("domain:") && !t.startsWith("app:")), ...extraTags])];
+      const nt = val(row, "node_type"); if (nt) ch.nodeType = nt;
+      const oem = val(row, "oem"); if (oem) ch.oem = oem;
+      const msp = val(row, "msp"); if (msp) ch.supportOrg = msp;
+      const os = val(row, "os_version"); if (os) ch.osVersion = os;
       updates.set(a.id, ch);
     });
     assetsSlice.set((l) => l.map((a) => (updates.has(a.id) ? { ...a, ...updates.get(a.id) } : a)));
@@ -1077,37 +942,36 @@ function MappingTab({ s, initialUpload }: { s: LobStats; initialUpload?: string 
     toast(`${updates.size} assets updated · ${rows.length - updates.size} rows had no matching host`);
   };
 
-  if (!uploads.length) return <div className="card"><EmptyState icon="columns" title="No inventory uploads yet" body="Upload a CSV or Excel export of your CMDB on the Uploads tab, then map its columns to inventory fields here." /></div>;
+  if (!uploads.length) return <div className="card"><EmptyState icon="columns" title="No inventory uploads yet" body="Upload a CSV or Excel export of your CMDB on the Uploads view; its fields are mapped there, before the import. Come back here to change the mapping later." /></div>;
   return (
     <div className="col" style={{ gap: 16 }}>
       <section className="card pad col" style={{ gap: 14 }}>
         <div className="row wrap" style={{ gap: 12 }}>
-          <div className="grow"><h3 style={{ fontSize: 15 }}>Map inventory columns</h3><div className="muted small">Tell the platform which column identifies the host and which columns carry node type, owner and criticality. The mapping is saved for {s.lob.name} and reused for its next upload.</div></div>
+          <div className="grow" style={{ minWidth: 220 }}><h3 style={{ fontSize: 15 }}>Map inventory fields</h3><div className="muted small">Pick the column of the file for each template field. Other columns are not imported. The mapping is saved for {s.lob.name} and reused for its next upload.</div></div>
           <Select className="as-select" value={uploadId} onChange={setUploadId} options={uploads.map((u) => ({ value: u.id, label: `${u.fileName} · ${ago(u.uploadedAt)}` }))} style={{ width: 300, maxWidth: "100%" }} size="sm" />
         </div>
         {up?.status === "awaiting_mapping" && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="info" size={16} style={{ marginTop: 2 }} /><div className="small grow">This file has not been mapped yet, so its {up.hosts} rows have not updated any asset.</div></div>}
-        {m.hostIdField === "ip" && <div className="hint small muted">IPs match only inside {s.lob.name} and only when one device reports them. VMs that share their KVM host's IP stay unmatched rather than being merged.</div>}
-        <ColumnMapper columns={columns} rows={rows.slice(0, 5)} targets={DEMO_TARGETS} value={toByColumn(m)} onChange={(next) => setM({ ...m, ...fromByColumn(next) })}
-          totalRows={rows.length} requirements={[{ label: "Host identifier", met: !!m.hostIdColumn }]} />
+        <FieldMapper fields={INVENTORY_TEMPLATE} columns={columns} rows={rows.slice(0, 5)} value={m} onChange={setM} requirements={req} title="Inventory template fields" />
+        <FilePreview columns={columns} rows={rows} fields={INVENTORY_TEMPLATE} value={m} totalRows={rows.length} />
         <div className="row wrap" style={{ gap: 8 }}>
-          <button className="btn sm ghost" onClick={() => { setM({ ...m, ...autoMap(columns) }); toast("Columns auto-mapped by name"); }}><Icon name="sparkle" size={14} /> Auto-map</button>
-          <span className="muted small grow">{rows.length ? <><b style={{ color: "var(--ink)" }}>{matched}</b> of {rows.length} rows match a known host{ambiguous ? ` · ${ambiguous} shared IP${ambiguous === 1 ? "" : "s"} left unmatched` : ""}{saved?.appliedAt ? ` · last applied ${ago(saved.appliedAt)}` : ""}</> : "No rows were parsed from this file; the mapping is saved for future uploads."}</span>
-          <button className="btn sm" onClick={() => save(false)}>Save mapping</button>
-          <button className="btn sm primary" disabled={!rows.length || !m.hostIdColumn} onClick={() => save(true)}><Icon name="check" size={14} /> Save and apply to {matched} assets</button>
+          <button className="btn sm ghost" onClick={() => { setM(guessInventory(columns)); toast("Fields mapped from the column names"); }}><Icon name="sparkle" size={14} /> Use detected</button>
+          <span className="muted small grow">{!ok ? "" : rows.length ? <><b style={{ color: "var(--ink)" }}>{matched}</b> of {rows.length} rows match an asset of {s.lob.name}{ambiguous ? ` · ${ambiguous} could be several assets (shared IP), left unmatched` : ""}{saved?.appliedAt ? ` · last applied ${ago(saved.appliedAt)}` : ""}</> : "No rows were parsed from this file; the mapping is saved for future uploads."}</span>
+          <button className="btn sm" disabled={!ok} onClick={() => save(false)}>Save mapping</button>
+          <button className="btn sm primary" disabled={!rows.length || !ok} title={!ok ? req[0]!.message : undefined} onClick={() => save(true)}><Icon name="check" size={14} /> Save and apply to {matched} assets</button>
         </div>
       </section>
-      {rows.length > 0 && (
+      {rows.length > 0 && ok && (
         <section className="card flat" style={{ overflow: "hidden" }}>
           <div className="tbl-toolbar"><span className="strong">Preview</span><span className="muted small">First 10 rows as they will be applied</span></div>
           <div className="tbl-wrap">
             <table className="tbl">
-              <thead><tr><th>{m.hostIdColumn || "Host"}</th><th>Matched asset</th>{INVENTORY_FIELDS.filter((f) => m.fields[f.key]).map((f) => <th key={f.key}>{f.label}</th>)}</tr></thead>
+              <thead><tr><th>Host</th><th>Matched asset</th>{shown.map((f) => <th key={f.key}>{f.label}</th>)}</tr></thead>
               <tbody>
                 {rows.slice(0, 10).map((r, i) => (
                   <tr key={i}>
-                    <td className="mono small">{r[idx(m.hostIdColumn)]}</td>
-                    <td>{matches[i] ? <span className="badge tone-low"><Icon name="check" size={12} />{matches[i]!.displayName}</span> : results[i].ambiguous ? <span className="badge tone-high" title={`${results[i].ambiguous} devices in this line of business report this IP; assets are never merged on IP`}>Shared IP, not matched</span> : <span className="badge tone-neutral">No match</span>}</td>
-                    {INVENTORY_FIELDS.filter((f) => m.fields[f.key]).map((f) => <td key={f.key}>{r[idx(m.fields[f.key])] || <span className="faint">—</span>}</td>)}
+                    <td className="mono small">{val(r, "node_name") || val(r, "domain_name") || val(r, "ip")}</td>
+                    <td>{matches[i] ? <span className="badge tone-low"><Icon name="check" size={12} />{matches[i]!.displayName}</span> : results[i]!.ambiguous ? <span className="badge tone-high" title={`${results[i]!.ambiguous} devices in this line of business could be this row; assets are never merged on IP`}>Several assets, not matched</span> : <span className="badge tone-neutral">No match</span>}</td>
+                    {shown.map((f) => <td key={f.key}>{val(r, f.key) || <span className="faint">—</span>}</td>)}
                   </tr>
                 ))}
               </tbody>

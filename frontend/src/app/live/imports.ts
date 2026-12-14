@@ -8,7 +8,7 @@
  * re-read so the results show at once.
  */
 import { createSlice } from "../data/store";
-import { notificationsSlice, type AppNotification } from "../data/core";
+import { notificationsSlice, type AppNotification, type Asset } from "../data/core";
 import * as api from "./api";
 import { LIVE_ERROR_EVENT, LIVE_INFO_EVENT } from "./writes";
 
@@ -242,3 +242,79 @@ async function pollInventory(key: string, id: string) {
 
 /** Forget finished jobs (the panel's "Clear"). */
 export function clearFinished() { importJobsSlice.set((l) => l.filter((j) => j.phase === "uploading" || j.phase === "processing")); }
+
+/* ------------------------------------------------------------------ demo (no backend) */
+/**
+ * The demo's import: the same job, stages and result as live mode, simulated in the browser from
+ * the rows already read. A scan adds an upload record with its host and finding counts; an
+ * inventory writes the mapped template fields (node type, OEM, MSP, OS / software version) onto
+ * the line of business's assets it matches - by node name, then domain name, the IP only when one
+ * asset of the LOB has it and its name does not say otherwise.
+ */
+export function simulateImport(file: File, lob: { id: string; name: string }, kind: ImportKind, table: { columns: string[]; rows: string[][]; format: "csv" | "xlsx" | "nessus" },
+  fields: Record<string, string>): ImportJob {
+  const key = `demo-${kind}-${Date.now()}-${++seq}`;
+  const total = table.rows.length;
+  add({ key, kind, lobId: lob.id, filename: file.name, size: file.size, phase: "uploading", uploadPct: 0, rowsTotal: total, startedAt: new Date().toISOString() });
+  const stages = kind === "scan" ? ["parsing", "inserting", "grouping", "lifecycle", "scoring"] : ["matching"];
+  let t = 0;
+  const timer = setInterval(() => {
+    t += 1;
+    const j = get(key);
+    if (!j) { clearInterval(timer); return; }
+    if (j.phase === "uploading") {
+      const pct = Math.min(100, j.uploadPct + 34);
+      patch(key, pct >= 100 ? { uploadPct: 100, phase: "processing", stage: stages[0], percent: 0, rows: 0 } : { uploadPct: pct });
+      return;
+    }
+    const percent = Math.min(100, (j.percent ?? 0) + (kind === "scan" ? 9 : 20));
+    const stage = stages[Math.min(stages.length - 1, Math.floor((percent / 100) * stages.length))];
+    patch(key, { percent, stage, rows: Math.round((Math.min(100, percent * 2) / 100) * total) });
+    if (percent >= 100 || t > 60) { clearInterval(timer); void finishDemo(key, lob, kind, table, fields); }
+  }, 260);
+  return get(key)!;
+}
+
+async function finishDemo(key: string, lob: { id: string; name: string }, kind: ImportKind, table: { columns: string[]; rows: string[][]; format: "csv" | "xlsx" | "nessus" }, fields: Record<string, string>) {
+  const [{ assetsSlice, logActivity, sessionSlice }, { uploadsSlice }, { uid }] = await Promise.all([import("../data/core"), import("../data/assets"), import("../data/store")]);
+  const job = get(key);
+  if (!job) return;
+  const col = (k: string) => (fields[k] ? table.columns.indexOf(fields[k]!) : -1);
+  const val = (r: string[], k: string) => { const i = col(k); return i >= 0 ? (r[i] ?? "").trim() : ""; };
+  const now = new Date().toISOString();
+  const base = { id: uid("up"), lobId: lob.id, fileName: job.filename, format: table.format, sizeBytes: job.size, uploadedAt: now, uploadedBy: sessionSlice.get().userEmail };
+  if (kind === "scan") {
+    const hosts = new Set(table.rows.map((r) => val(r, "host") || val(r, "fqdn")).filter(Boolean)).size || (table.format === "nessus" ? 1 : 0);
+    const unique = new Set(table.rows.map((r) => val(r, "plugin_id") || val(r, "plugin_name")).filter(Boolean)).size;
+    const findings = table.rows.length;
+    uploadsSlice.set((l) => [{ ...base, kind: "scan" as const, status: "completed" as const, hosts, findings, newVulns: unique }, ...l]);
+    patch(key, { phase: "done", stage: "done", percent: 100, rows: findings, findings, unique, prioritized: unique, hosts, finishedAt: now });
+    logActivity(`imported scan ${job.filename} to ${lob.name}: ${findings} findings`, undefined, `/lobs/${lob.id}?tab=imports`);
+    notify(`Scan ${job.filename} imported`, `${findings.toLocaleString()} findings, ${unique.toLocaleString()} unique vulnerabilities, ${unique.toLocaleString()} prioritized`, "low", "/vulnerabilities", `import:demo:${key}`);
+    return;
+  }
+  const assets = assetsSlice.get().filter((a) => a.class === "UnifiedDevice" && a.lob === lob.name);
+  const short = (s: string) => (/^\d+\.\d+\.\d+\.\d+$/.test(s) ? s : s.split(".")[0]!);
+  const namesOf = (a: (typeof assets)[number]) => { const n = [a.hostname, a.displayName].filter(Boolean).map((x) => x!.toLowerCase()); return new Set([...n, ...n.map(short)]); };
+  const updates = new Map<string, Partial<Asset>>();
+  let matched = 0;
+  for (const r of table.rows) {
+    const name = val(r, "node_name").toLowerCase(), dom = val(r, "domain_name").toLowerCase(), ip = val(r, "ip");
+    const rowNames = [name, dom].filter(Boolean).flatMap((n) => [n, short(n)]);
+    let hits = name ? assets.filter((a) => namesOf(a).has(name) || namesOf(a).has(short(name))) : [];
+    if (!hits.length && dom) hits = assets.filter((a) => namesOf(a).has(dom));
+    if (!hits.length && ip) hits = assets.filter((a) => a.ip === ip && (!rowNames.length || rowNames.some((n) => namesOf(a).has(n))));
+    if (hits.length !== 1) continue;
+    matched++;
+    const ch: Partial<Asset> = {};
+    for (const [k, prop] of [["node_type", "nodeType"], ["oem", "oem"], ["msp", "supportOrg"], ["os_version", "osVersion"]] as const) { const v = val(r, k); if (v) ch[prop] = v; }
+    updates.set(hits[0]!.id, ch);
+  }
+  assetsSlice.set((l) => l.map((a) => (updates.has(a.id) ? { ...a, ...updates.get(a.id) } : a)));
+  const unmatched = table.rows.length - matched;
+  uploadsSlice.set((l) => [{ ...base, kind: "inventory" as const, status: "mapped" as const, hosts: table.rows.length, findings: 0, newVulns: 0, columns: table.columns, rows: table.rows.slice(0, 500), matched }, ...l]);
+  patch(key, { phase: "done", stage: "done", status: "complete", percent: 100, rows: table.rows.length, matched, unmatched, finishedAt: now,
+    note: unmatched ? `${unmatched} row${unmatched === 1 ? "" : "s"} name no asset of ${lob.name} yet; with the backend they become assets that wait for their first scan.` : undefined });
+  logActivity(`imported inventory ${job.filename} to ${lob.name}: ${updates.size} assets updated`, undefined, `/lobs/${lob.id}?tab=imports`);
+  notify(`Inventory ${job.filename} applied`, `${table.rows.length.toLocaleString()} rows: ${matched.toLocaleString()} matched assets, ${unmatched.toLocaleString()} not in ${lob.name} yet`, "low", `/lobs/${lob.id}?tab=assets`, `import:demo:${key}`);
+}

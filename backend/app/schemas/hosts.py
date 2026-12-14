@@ -45,6 +45,8 @@ class HostSummaryOut(BaseModel):
     # (app/remediation/ownership.py).
     oem: str | None = None
     support_org: str | None = None
+    # OS / software version from the inventory (template field "OS / software version").
+    software_version: str | None = None
     responsible_party: str | None = None
     # Whether any inventory row names this asset. False = seen only by scans ("not in
     # inventory"): its vulnerabilities are listed and scored all the same, and an inventory
@@ -68,6 +70,7 @@ class HostUpdate(BaseModel):
     edr_installed: bool | None = None
     oem: str | None = None
     support_org: str | None = None
+    software_version: str | None = None
 
 
 class HostDetailOut(HostSummaryOut):

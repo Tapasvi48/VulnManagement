@@ -463,3 +463,20 @@ passes on the live tree, 495 tests. With another `TEST_DATABASE_URL` only the kn
   (`GET /api/advisories/sources`), "Run Tenable scan" on cases, vulnerabilities and advisories.
 * vuln_platform at 0050 with ownership rules (OEM Ericsson / Nokia, node type Workstation ->
   Accenture) and CASE-0002..0004 (OpenSSH, Log4Shell, glibc) split into vendor + internal tickets.
+
+## Template-driven import mapping (migration 0051)
+
+* Inventory maps 7 template fields only: `ip`, `domain_name`, `node_type`, `node_name`, `oem`,
+  `msp`, `os_version`. Other sheet columns are not imported. At least one of IP / Domain name /
+  Node name must be mapped (400 otherwise).
+* `POST /api/imports/preview` (inventory) adds `template`, `template_mapping`, `template_guessed`,
+  `template_problems`, `profile`; scan preview adds `scan.profile` (saved profile auto-applied
+  when its columns are all in the file).
+* `POST /api/inventory/uploads` and `/api/imports` take form field `fields` (JSON
+  `{field: column}`); stored as `column_mapping = {"fields": {...}, sheet, header_row}`.
+  `apply-mapping` accepts `{"fields": {...}}`. Old `mapping` / `host_id_column` shape still works.
+* Identity: node name, then domain (fqdn), IP only when exactly one LOB asset has it and its
+  names don't contradict the row. Never unified by IP alone.
+* Migration 0051 adds `host_asset.software_version` (OS / software version), exposed on host
+  summary/detail and PATCH. msp -> `support_org`, oem -> `oem`. vuln_platform is at 0051.
+* Tests: `tests/test_import_flow.py` (6 template tests).

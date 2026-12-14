@@ -161,18 +161,28 @@ export interface ImportPreview {
   kind: "scan" | "inventory"; kind_guess: "scan" | "inventory"; format: string; mappable: boolean;
   sheets: string[]; sheet: string | null; header_row: number | null; columns: string[]; rows: string[][]; total_rows: number | null;
   notes: string[]; encoding?: string | null; delimiter?: string | null;
-  scan: { fields: ImportField[]; mapping: Record<string, string>; guessed?: Record<string, string>; problems: string[] };
-  inventory: { fields: ImportField[]; mapping: Record<string, string>; guessed?: Record<string, string>; problems: string[] } | null;
+  scan: { fields: ImportField[]; mapping: Record<string, string>; guessed?: Record<string, string>; problems: string[]; profile?: string | null };
+  inventory: {
+    fields: ImportField[]; mapping: Record<string, string>; guessed?: Record<string, string>; problems: string[];
+    /** Field-first mapping (newer backends): the seven template fields and {field: column}. */
+    template?: { key: string; label: string; hint?: string; identifier?: boolean }[];
+    template_mapping?: Record<string, string>; template_guessed?: Record<string, string>; template_problems?: string[];
+    /** The saved mapping applied automatically (its columns are all in the file). */
+    profile?: string | null;
+  } | null;
 }
-export interface ImportOptions { mapping?: Record<string, string>; sheet?: string | null; headerRow?: number | null }
-export interface ImportProfile { mapping: Record<string, string>; sheet?: string; header_row?: number }
+/** `mapping` = {column: field} (scans, older inventory shape); `fields` = {template field: column} (inventory). */
+export interface ImportOptions { mapping?: Record<string, string>; fields?: Record<string, string>; sheet?: string | null; headerRow?: number | null }
+/** A saved mapping: `mapping` {column: field} for scans, `fields` {template field: column} for inventories. */
+export interface ImportProfile { mapping?: Record<string, string>; fields?: Record<string, string>; sheet?: string; header_row?: number }
 export interface InventoryImportRecord {
   id: string; lob_id: string; filename: string; file_format: string; status: string; detected_columns: string[];
-  column_mapping: { host_id_column?: string; host_id_field?: string; field_map?: Record<string, string>; sheet?: string; header_row?: number };
+  column_mapping: { host_id_column?: string; host_id_field?: string; field_map?: Record<string, string>; fields?: Record<string, string>; sheet?: string; header_row?: number };
   row_count: number; matched_count: number; unmatched_count: number; error_message: string | null; uploaded_at: string; sample_rows?: Record<string, string>[];
 }
 function appendOptions(form: FormData, o: ImportOptions) {
-  if (o.mapping) form.append("mapping", JSON.stringify(o.mapping));
+  if (o.fields) form.append("fields", JSON.stringify(o.fields));
+  else if (o.mapping) form.append("mapping", JSON.stringify(o.mapping));
   if (o.sheet) form.append("sheet", o.sheet);
   if (o.headerRow) form.append("header_row", String(o.headerRow));
 }
@@ -209,49 +219,17 @@ export const imports = {
 export const inventory = {
   list: (lobId: string) => get<InventoryImportRecord[]>(`/api/lobs/${lobId}/inventory`),
   get: (id: string) => get<InventoryImportRecord>(`/api/inventory/${id}`),
-  /** With `opts.mapping` ({column: target}) the inventory is matched at once; without, it waits for apply-mapping. */
+  /** With `opts.fields` ({template field: column}) the inventory is matched at once; without, it waits for apply-mapping. */
   upload: (lobId: string, file: File, opts: ImportOptions, onProgress?: (sent: number, total: number) => void) => {
     const form = new FormData();
     form.append("file", file, file.name);
     appendOptions(form, opts);
     return upload<InventoryImportRecord>(`/api/lobs/${lobId}/inventory/upload`, form, onProgress);
   },
-  applyMapping: (id: string, m: { host_id_column: string; host_id_field: string; field_map: Record<string, string> }) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/apply-mapping`, m),
+  /** `{fields}` = {template field: column} (the seven inventory fields), or the older host identifier shape. */
+  applyMapping: (id: string, m: { fields: Record<string, string> } | { host_id_column: string; host_id_field: string; field_map: Record<string, string> }) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/apply-mapping`, m),
   remove: (id: string) => call<void>("DELETE", `/api/inventory/${id}`),
-  /** Every target an inventory column can take: one host identifier, the asset columns, the template's inventory fields. */
-  fields: async (): Promise<ImportField[]> => {
-    const tf = await get<{ asset_fields: { key: string; label: string }[]; template_fields: { key: string; label: string }[] }>("/api/inventory/target-fields");
-    return [
-      ...INVENTORY_HOST_TARGETS,
-      ...tf.asset_fields.map((f) => ({ key: f.key, label: f.label, group: "Asset" })),
-      ...tf.template_fields.map((f) => ({ key: f.key, label: f.label, group: "Inventory field" })),
-    ];
-  },
 };
-export const INVENTORY_HOST_TARGETS: ImportField[] = [
-  { key: "host_id:fqdn", label: "Host identifier: hostname / FQDN", group: "Host identifier", required: "host" },
-  { key: "host_id:ip", label: "Host identifier: IP address (matched within this LOB)", group: "Host identifier", required: "host" },
-  { key: "host_id:netbios", label: "Host identifier: NetBIOS name", group: "Host identifier", required: "host" },
-];
-/** A stored inventory mapping as {column: target}, the shape the column mapper edits. */
-export function byColumn(m: InventoryImportRecord["column_mapping"] | undefined): Record<string, string> {
-  const out: Record<string, string> = {};
-  if (!m) return out;
-  for (const [field, col] of Object.entries(m.field_map ?? {})) if (col) out[col] = field;
-  if (m.host_id_column) out[m.host_id_column] = `host_id:${m.host_id_field ?? "fqdn"}`;
-  return out;
-}
-/** {column: target} back to the apply-mapping body; null when no host identifier is mapped. */
-export function toColumnMapping(byCol: Record<string, string>): { host_id_column: string; host_id_field: string; field_map: Record<string, string> } | null {
-  let host: [string, string] | null = null;
-  const field_map: Record<string, string> = {};
-  for (const [col, t] of Object.entries(byCol)) {
-    if (!t) continue;
-    if (t.startsWith("host_id:")) host = [col, t.slice(8)];
-    else field_map[t] = col;
-  }
-  return host ? { host_id_column: host[0], host_id_field: host[1], field_map } : null;
-}
 
 /* ------------------------------------------------------------------ tickets */
 export type ApiTicketStatus = "open" | "in_progress" | "waiting_vendor" | "resolved" | "verified";

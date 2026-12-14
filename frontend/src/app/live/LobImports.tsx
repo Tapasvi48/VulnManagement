@@ -1,14 +1,15 @@
 /**
  * The LOB workspace's "Imports & mapping" tab in live mode: the shared upload panel fixed to the
  * line of business, the history of its scan and inventory imports from the backend (a failed one
- * shows its reason in the row), and the inventory mapping screen - the file's columns and first
- * rows with a dropdown per column - which re-applies the mapping to an inventory already uploaded.
+ * shows its reason in the row), and the inventory mapping screen - the seven template fields, each
+ * taking a column of the file, with the file's first rows - which re-applies the mapping to an
+ * inventory already uploaded.
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { DataTable, EmptyState, Badge, type Column } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { ago, fmtDate } from "../data/core";
-import { ColumnMapper, inventoryRequirements } from "../components/ColumnMapper";
+import { FieldMapper, FilePreview, INVENTORY_TEMPLATE, guessInventory, inventoryRequirements, type FieldMapping } from "../components/FieldMapper";
 import { ImportPanel } from "./ImportPanel";
 import { ScanStatusCell } from "./ImportsPage";
 import { liveDataSlice, liveStatusSlice, loadScans } from "./sync";
@@ -81,13 +82,23 @@ export function LiveLobUploads({ lobId, lobName, onMap }: { lobId: string; lobNa
   );
 }
 
+/** The stored mapping of an inventory as {template field: column}; an older per-column one is translated. */
+function templateOf(rec: api.InventoryImportRecord): FieldMapping {
+  const cm = rec.column_mapping ?? {};
+  if (cm.fields) return Object.fromEntries(Object.entries(cm.fields).filter(([, c]) => c && rec.detected_columns.includes(c)));
+  const out: FieldMapping = guessInventory(rec.detected_columns);
+  if (cm.host_id_column) out[cm.host_id_field === "ip" ? "ip" : "node_name"] = cm.host_id_column;
+  const from: Record<string, string> = { node_type: "node_type", oem: "oem", hardware_make_oem: "oem", support_org: "msp", msp: "msp" };
+  for (const [f, c] of Object.entries(cm.field_map ?? {})) if (from[f] && c) out[from[f]!] = c;
+  return out;
+}
+
 /** Re-map the columns of an inventory already uploaded and apply it. */
 export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; lobName: string; initialId?: string }) {
   const inv = useInventories(lobId);
   const [id, setId] = useState(initialId ?? "");
   const [rec, setRec] = useState<api.InventoryImportRecord | null>(null);
-  const [fields, setFields] = useState<api.ImportField[]>(api.INVENTORY_HOST_TARGETS);
-  const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [mapping, setMapping] = useState<FieldMapping>({});
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState("");
@@ -95,12 +106,11 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
   const canWrite = role === "admin" || role === "analyst";
 
   useEffect(() => { if (!id && inv.list?.length) setId(inv.list[0]!.id); }, [inv.list, id]);
-  useEffect(() => { api.inventory.fields().then(setFields, () => undefined); }, []);
   useEffect(() => {
     if (!id) return;
     let off = false;
     setRec(null); setErr(""); setMsg("");
-    api.inventory.get(id).then((r) => { if (off) return; setRec(r); setMapping(api.byColumn(r.column_mapping)); }, (e) => { if (!off) setErr(errText(e)); });
+    api.inventory.get(id).then((r) => { if (off) return; setRec(r); setMapping(templateOf(r)); }, (e) => { if (!off) setErr(errText(e)); });
     return () => { off = true; };
   }, [id]);
 
@@ -108,37 +118,37 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
   const rows = useMemo(() => (rec?.sample_rows ?? []).slice(0, 5).map((r) => columns.map((c) => String(r[c] ?? ""))), [rec, columns]);
   const req = inventoryRequirements(mapping);
   const apply = async () => {
-    const body = api.toColumnMapping(mapping);
-    if (!body || !rec) return;
+    if (!rec || !req.every((r) => r.met)) return;
     setBusy(true); setErr(""); setMsg("");
     try {
-      const r = await api.inventory.applyMapping(rec.id, body);
+      const fields = Object.fromEntries(Object.entries(mapping).filter(([, c]) => c));
+      const r = await api.inventory.applyMapping(rec.id, { fields });
       trackInventory(r);
       setRec((x) => (x ? { ...x, status: r.status, column_mapping: r.column_mapping } : x));
       setMsg("Applying the mapping. The assets, vulnerabilities and scores of this line of business update when it finishes; a notification follows.");
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
 
-  if (inv.list && !inv.list.length) return <div className="card"><EmptyState icon="columns" title="No inventory uploads yet" body={`Upload a CSV or Excel inventory for ${lobName} on the Uploads view; its columns are mapped there, before the import. Come back here to change the mapping later.`} /></div>;
+  if (inv.list && !inv.list.length) return <div className="card"><EmptyState icon="columns" title="No inventory uploads yet" body={`Upload a CSV or Excel inventory for ${lobName} on the Uploads view; its fields are mapped there, before the import. Come back here to change the mapping later.`} /></div>;
   return (
     <section className="card pad col" style={{ gap: 14 }}>
       <div className="row wrap" style={{ gap: 12 }}>
-        <div className="grow"><h3 style={{ fontSize: 15 }}>Map inventory columns</h3><div className="muted small">Pick what every column of the file is: one host identifier (hostname, IP or NetBIOS; an IP matches only inside {lobName}), asset properties, or Ignore.</div></div>
+        <div className="grow" style={{ minWidth: 220 }}><h3 style={{ fontSize: 15 }}>Map inventory fields</h3><div className="muted small">Pick the column of the file for each template field. Other columns are not imported. A host needs a Node name, Domain name or IP; an IP alone matches only inside {lobName}.</div></div>
         <select className="select sm as-select" style={{ width: 300, maxWidth: "100%" }} value={id} onChange={(e) => setId(e.target.value)} aria-label="Inventory upload">
           {(inv.list ?? []).map((u) => <option key={u.id} value={u.id}>{u.filename} · {ago(u.uploaded_at)}</option>)}
         </select>
       </div>
-      {err && <div className="lv-status error" role="alert"><Icon name="alert" size={15} className="lv-status-ico" /><span className="lv-status-msg">{err}</span></div>}
-      {!rec && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Reading the file's columns…</span></div>}
+      {err && <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>The mapping could not be applied</b><span className="why">{err}</span></div></div>}
+      {!rec && !err && <div className="imp-busy"><span className="lv-spin" />Reading the file's columns…</div>}
       {rec && (
         <>
           {rec.status === "awaiting_mapping" && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="info" size={16} style={{ marginTop: 2 }} /><div className="small grow">This file has not been mapped yet, so its {rec.row_count} rows have not updated any asset.</div></div>}
-          {rec.status === "failed" && rec.error_message && <div className="lv-status error"><span className="lv-status-msg"><b>The last attempt failed.</b> {rec.error_message}</span></div>}
-          <ColumnMapper columns={columns} rows={rows} targets={fields.map((f) => ({ key: f.key, label: f.label, group: f.group, required: f.required }))} value={mapping} onChange={setMapping}
-            headerRow={rec.column_mapping?.header_row ?? null} totalRows={rec.row_count} requirements={req} disabled={!canWrite} />
+          {rec.status === "failed" && rec.error_message && <div className="imp-error"><Icon name="alert" size={16} className="ico" /><div><b>The last attempt failed</b><span className="why">{rec.error_message}</span></div></div>}
+          <FieldMapper fields={INVENTORY_TEMPLATE} columns={columns} rows={rows} value={mapping} onChange={setMapping} requirements={req} disabled={!canWrite} title="Inventory template fields" />
+          <FilePreview columns={columns} rows={rows} fields={INVENTORY_TEMPLATE} value={mapping} headerRow={rec.column_mapping?.header_row ?? null} totalRows={rec.row_count} />
           <div className="row wrap" style={{ gap: 8 }}>
             <span className="muted small grow">{rec.status === "complete" ? `Last applied: ${rec.matched_count} matched scanned hosts, ${rec.unmatched_count} not scanned yet.` : ""}{msg && <> {msg}</>}</span>
-            {canWrite && <button className="btn sm primary" disabled={busy || !req.every((r) => r.met) || rec.status === "matching"} onClick={() => void apply()}><Icon name="check" size={14} /> {rec.status === "matching" ? "Applying…" : "Apply mapping"}</button>}
+            {canWrite && <button className="btn sm primary" disabled={busy || !req.every((r) => r.met) || rec.status === "matching"} title={!req.every((r) => r.met) ? req[0]!.message : undefined} onClick={() => void apply()}><Icon name="check" size={14} /> {rec.status === "matching" ? "Applying…" : "Apply mapping"}</button>}
           </div>
         </>
       )}

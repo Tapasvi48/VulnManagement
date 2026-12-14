@@ -8,10 +8,15 @@ POST   /api/imports/preview                 multipart: file, kind (auto | scan |
                                             file cannot be read (400).
 GET    /api/imports/profiles?kind=scan|inventory
 PUT    /api/imports/profiles/{kind}/{name}  {"mapping": {column: field}, "sheet", "header_row"}
+                                            (inventory: {"fields": {template field: column}, ...})
+A saved profile whose columns are all in the previewed file is applied automatically (its
+name comes back as scan.profile / inventory.profile).
 DELETE /api/imports/profiles/{kind}/{name}
 
 The import itself: POST /api/scans/upload (mapping, sheet, header_row form fields) and
-POST /api/lobs/{lob_id}/inventory/upload (the same fields; with a mapping it is applied at once).
+POST /api/lobs/{lob_id}/inventory/upload (`fields` = {template field: column} for the seven inventory
+template fields - IP, Domain name, Node type, Node name, OEM, MSP, OS / software version; the older
+`mapping` = {column: target} still works; with either the inventory is applied at once).
 """
 
 from __future__ import annotations
@@ -55,6 +60,7 @@ async def preview(
     sheet: str | None = Form(None),
     header_row: int | None = Form(None),
     mapping: str | None = Form(None),
+    fields: str | None = Form(None),
     db: Session = Depends(get_db),
 ) -> dict:
     fmt = file_kind(file.filename)
@@ -99,10 +105,22 @@ async def preview(
         if not isinstance(chosen, dict):
             raise HTTPException(status_code=400, detail="mapping must be a JSON object of {column: field}.")
 
+    chosen_fields: dict | None = None
+    if fields:
+        try:
+            chosen_fields = json.loads(fields)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.") from exc
+        if not isinstance(chosen_fields, dict):
+            raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.")
+
     scan_guess = guess_mapping(columns)
     kind_guess = import_mapping.guess_kind(scan_guess)
     final_kind = kind if kind in KINDS else kind_guess
-    scan_map = chosen if (chosen is not None and final_kind == "scan") else scan_guess
+    # A saved mapping whose columns are all in this file is applied at once.
+    scan_profile = import_mapping.matching_profile(db, "scan", columns)
+    scan_default = dict(scan_profile[1]["mapping"]) if scan_profile else scan_guess
+    scan_map = chosen if (chosen is not None and final_kind == "scan") else scan_default
     _, scan_problems = check_mapping(columns, scan_map)
 
     inv_fields = import_mapping.inventory_fields(db)
@@ -110,10 +128,21 @@ async def preview(
     inv_map = chosen if (chosen is not None and final_kind == "inventory") else inv_guess
     _, inv_problems = import_mapping.inventory_column_mapping(columns, inv_map, inv_fields)
 
+    # Field-first inventory mapping: the seven template fields, each one column or none.
+    tmpl_guess = import_mapping.guess_template_mapping(columns)
+    inv_profile = import_mapping.matching_profile(db, "inventory", columns)
+    tmpl_default = dict(inv_profile[1]["fields"]) if inv_profile else tmpl_guess
+    tmpl_map, tmpl_problems = import_mapping.check_template_mapping(
+        columns, chosen_fields if chosen_fields is not None else tmpl_default)
+
     return {
         **out, "kind": final_kind, "kind_guess": kind_guess, "mappable": True,
-        "scan": {"fields": SCAN_FIELDS, "mapping": scan_map, "guessed": scan_guess, "problems": scan_problems},
-        "inventory": {"fields": inv_fields, "mapping": inv_map, "guessed": inv_guess, "problems": inv_problems},
+        "scan": {"fields": SCAN_FIELDS, "mapping": scan_map, "guessed": scan_guess, "problems": scan_problems,
+                 "profile": scan_profile[0] if scan_profile else None},
+        "inventory": {"fields": inv_fields, "mapping": inv_map, "guessed": inv_guess, "problems": inv_problems,
+                      "template": import_mapping.INVENTORY_TEMPLATE, "template_mapping": tmpl_map,
+                      "template_guessed": tmpl_guess, "template_problems": tmpl_problems,
+                      "profile": inv_profile[0] if inv_profile else None},
     }
 
 

@@ -31,6 +31,7 @@ def _host_columns():
         "owner": HostAsset.owner,
         "oem": HostAsset.oem,
         "support_org": HostAsset.support_org,
+        "software_version": HostAsset.software_version,
         "criticality": HostAsset.criticality,
         "operating_system": HostAsset.operating_system,
         "scanner_uuid": HostAsset.scanner_uuid,
@@ -290,7 +291,8 @@ def update_host(
                 + ", ".join(CRITICALITY_RANK),
             )
     regroup = "node_type" in data and (data["node_type"] or None) != host.node_type
-    for key in ("criticality", "owner", "internet_exposed", "edr_installed", "node_type", "oem", "support_org"):
+    for key in ("criticality", "owner", "internet_exposed", "edr_installed", "node_type", "oem", "support_org",
+                "software_version"):
         if key in data:
             value = data[key]
             setattr(host, key, value.strip() or None if isinstance(value, str) else value)
@@ -343,6 +345,7 @@ def _summary(h: HostAsset, severity_counts: list, crit=None, rules: list | None 
     return HostSummaryOut(
         oem=h.oem,
         support_org=h.support_org,
+        software_version=h.software_version,
         responsible_party=party_for(h, rules or []),
         id=h.id,
         host_ip=h.host_ip,

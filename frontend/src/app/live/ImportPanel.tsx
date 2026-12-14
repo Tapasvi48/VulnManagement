@@ -1,261 +1,460 @@
 /**
- * The one upload flow of live mode, used by /vulnerabilities/imports, the LOB workspace's
- * "Imports & mapping" tab and /inventory/uploads: pick the line of business, the file and what it
- * is (scan or inventory, detected from its headers), look at its headers and first 5 rows, set
- * what every column is, then import - with the upload's real progress from the first byte and the
- * backend job's stages after it. Errors (a file that cannot be read, a missing column, rows that
- * could not be imported) show here as the backend words them.
+ * The upload screen, in three steps, used by /vulnerabilities/imports, the LOB workspace's
+ * "Imports & mapping" tab and /inventory/uploads, in live mode and in the demo:
+ *
+ *   1 Choose file - drop zone, the file as a chip, the line of business, Scan / Inventory (detected
+ *     from the headers).
+ *   2 Map fields - one row per template field (inventory: IP, Domain name, Node type, Node name,
+ *     OEM, MSP, OS / software version; scan: Host / IP, DNS name, Plugin ID, CVE...), each taking a
+ *     column of the file or "Not in this file", with a sample value; then a compact preview of the
+ *     file with the mapped columns tagged. Other columns are not imported.
+ *   3 Import - what will be imported, the progress through the job's stages, then the counts and
+ *     links to the vulnerabilities / assets.
+ *
+ * Live mode reads the file with POST /api/imports/preview and imports through the backend; the
+ * demo reads it in the browser (CSV, or the first sheet of an .xlsx) and simulates the import.
  */
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Card, Seg, Progress, Badge, cx } from "../ui/kit";
+import { Link } from "react-router-dom";
+import { Card, Seg, Progress, cx } from "../ui/kit";
 import { Icon } from "../ui/icons";
-import { ColumnMapper, scanRequirements, inventoryRequirements, type MapTarget } from "../components/ColumnMapper";
-import { liveDataSlice } from "./sync";
+import { lobsSlice, sessionSlice } from "../data/core";
+import {
+  FieldMapper, FilePreview, INVENTORY_TEMPLATE, SCAN_TEMPLATE, SCAN_ROW_KEYS, guessInventory, inventoryRequirements, scanRequirements, type FieldMapping,
+} from "../components/FieldMapper";
+import { liveDataSlice, isLive } from "./sync";
 import { useLiveSession } from "./ui";
 import * as api from "./api";
-import { importJobsSlice, startScanImport, startInventoryImport, clearFinished, stageIndex, overallPct, SCAN_STAGES, INVENTORY_STAGES, type ImportJob } from "./imports";
+import { readLocalTable, demoProfilesSlice } from "./localImport";
+import { importJobsSlice, startScanImport, startInventoryImport, simulateImport, clearFinished, stageIndex, overallPct, SCAN_STAGES, INVENTORY_STAGES, type ImportJob } from "./imports";
 
 type Kind = "auto" | "scan" | "inventory";
+type EffKind = "scan" | "inventory";
 const TABULAR = /\.(csv|tsv|txt|xlsx|xlsm|xls)$/i;
+const ACCEPT = ".csv,.tsv,.txt,.xlsx,.xlsm,.xls,.nessus,.xml";
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const fmtBytes = (n: number) => (n >= 1 << 20 ? `${(n / (1 << 20)).toFixed(1)} MB` : n >= 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`);
+const clean = (m: FieldMapping) => Object.fromEntries(Object.entries(m).filter(([, v]) => v)) as FieldMapping;
+
+/** What the panel works from, live (backend preview) or demo (read in the browser). */
+interface Pv {
+  format: string; columns: string[]; rows: string[][]; allRows?: string[][]; totalRows: number | null;
+  sheets: string[]; sheet: string | null; headerRow: number | null; notes: string[]; encoding?: string | null; delimiter?: string | null;
+  kindGuess: EffKind;
+  inv: FieldMapping; invGuess: FieldMapping; invProfile?: string | null;
+  scan: FieldMapping; scanGuess: FieldMapping; scanExtras: Record<string, string>; scanProfile?: string | null;
+}
+/** {column: field} of a scan to the field rows plus the other recognised columns (kept as they are). */
+function splitScan(byColumn: Record<string, string>): { rows: FieldMapping; extras: Record<string, string> } {
+  const rows: FieldMapping = {}, extras: Record<string, string> = {};
+  for (const [c, f] of Object.entries(byColumn ?? {})) { if (!f) continue; if (SCAN_ROW_KEYS.has(f)) { if (!rows[f]) rows[f] = c; } else extras[c] = f; }
+  return { rows, extras };
+}
+function fromLive(p: api.ImportPreview): Pv {
+  const s = splitScan(p.scan?.mapping ?? {});
+  const g = splitScan(p.scan?.guessed ?? p.scan?.mapping ?? {});
+  const inv = p.inventory?.template_mapping ?? guessInventory(p.columns);
+  return { format: p.format, columns: p.columns, rows: p.rows, totalRows: p.total_rows, sheets: p.sheets ?? [], sheet: p.sheet, headerRow: p.header_row, notes: p.notes ?? [],
+    encoding: p.encoding, delimiter: p.delimiter, kindGuess: p.kind_guess,
+    inv, invGuess: p.inventory?.template_guessed ?? inv, invProfile: p.inventory?.profile ?? null,
+    scan: s.rows, scanGuess: g.rows, scanExtras: s.extras, scanProfile: p.scan?.profile ?? null };
+}
+/** Column -> field for the scan upload: the field rows, then the other recognised columns no row took. */
+function scanColumnMapping(rows: FieldMapping, extras: Record<string, string>): Record<string, string> {
+  const out: Record<string, string> = {};
+  const taken = new Set(Object.values(rows).filter(Boolean));
+  for (const [c, f] of Object.entries(extras)) if (!taken.has(c)) out[c] = f;
+  for (const [f, c] of Object.entries(rows)) if (c) out[c] = f;
+  return out;
+}
+/** A demo-read .nessus: one row per finding (host, plugin ID). */
+async function readNessus(file: File): Promise<{ columns: string[]; rows: string[][] }> {
+  const text = await file.text();
+  if (!/NessusClientData/.test(text.slice(0, 65536))) throw new Error("This is not a Nessus v2 export (.nessus): no NessusClientData_v2 element.");
+  const rows: string[][] = [];
+  for (const block of text.split("<ReportHost").slice(1)) {
+    const host = /name="([^"]*)"/.exec(block)?.[1] ?? "";
+    for (const m of block.matchAll(/pluginID="(\d+)"/g)) rows.push([host, m[1]!]);
+  }
+  return { columns: ["host", "plugin_id"], rows };
+}
 
 export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Upload a scan or inventory", sub }: {
   lobId?: string; defaultKind?: Kind; title?: string; sub?: string;
 }) {
-  const lobs = liveDataSlice.useSelect((d) => d.apiLobs) ?? [];
+  const live = isLive();
+  const apiLobs = liveDataSlice.useSelect((d) => d.apiLobs) ?? [];
+  const demoLobs = lobsSlice.use();
+  const lobs: { id: string; name: string }[] = live ? apiLobs : demoLobs;
   const role = useLiveSession()?.user?.role;
-  const canWrite = role === "admin" || role === "analyst";
+  const viewAs = sessionSlice.useSelect((s) => s.viewAs);
+  const canWrite = live ? role === "admin" || role === "analyst" : viewAs === "admin" || viewAs === "analyst";
   const [lob, setLob] = useState(fixedLob ?? "");
   const [kind, setKind] = useState<Kind>(defaultKind);
   const [file, setFile] = useState<File | null>(null);
-  const [preview, setPreview] = useState<api.ImportPreview | null>(null);
+  const [pv, setPv] = useState<Pv | null>(null);
   const [previewing, setPreviewing] = useState(false);
   const [error, setError] = useState("");
-  const [mapping, setMapping] = useState<Record<string, string>>({});
+  const [inv, setInv] = useState<FieldMapping>({});
+  const [scan, setScan] = useState<FieldMapping>({});
   const [sheet, setSheet] = useState<string | null>(null);
   const [headerRow, setHeaderRow] = useState<number | null>(null);
   const [profiles, setProfiles] = useState<Record<string, api.ImportProfile>>({});
   const [profileName, setProfileName] = useState("");
-  const [savedMsg, setSavedMsg] = useState("");
+  const [profileMsg, setProfileMsg] = useState("");
   const [submitting, setSubmitting] = useState(false);
-  const [lastKey, setLastKey] = useState<string | null>(null);
+  const [jobKey, setJobKey] = useState<string | null>(null);
+  const [over, setOver] = useState(false);
   const input = useRef<HTMLInputElement>(null);
   const reqSeq = useRef(0);
+  const demoProfiles = demoProfilesSlice.use();
   useEffect(() => { if (fixedLob) setLob(fixedLob); }, [fixedLob]);
 
   const tabular = !!file && TABULAR.test(file.name);
-  const effKind: "scan" | "inventory" = kind === "auto" ? (preview?.kind_guess ?? "scan") : kind;
-  const side = preview ? (effKind === "scan" ? preview.scan : preview.inventory) : null;
-  const targets: MapTarget[] = useMemo(() => (side?.fields ?? []).map((f) => ({ key: f.key, label: f.label, group: f.group, required: f.required })), [side]);
-  const requirements = effKind === "scan" ? scanRequirements(mapping) : inventoryRequirements(mapping);
+  const nessus = !!file && !tabular;
+  const effKind: EffKind = nessus ? "scan" : kind === "auto" ? (pv?.kindGuess ?? "inventory") : kind;
+  const fields = effKind === "inventory" ? INVENTORY_TEMPLATE : SCAN_TEMPLATE;
+  const value = effKind === "inventory" ? inv : scan;
+  const setValue = (m: FieldMapping) => { (effKind === "inventory" ? setInv : setScan)(m); setProfileMsg(""); };
+  const requirements = effKind === "inventory" ? inventoryRequirements(inv) : scanRequirements(scan, pv?.scanExtras);
+  const lobName = useMemo(() => new Map(lobs.map((l) => [l.id, l.name])), [lobs]);
 
-  /** Read the file's header and first rows (again, after a sheet / header-row change). */
-  const runPreview = async (f: File, o: { sheet?: string | null; headerRow?: number | null; kind?: Kind } = {}): Promise<api.ImportPreview | null> => {
+  /** Profiles of the kind in use: the backend's, or the demo's saved in this browser. */
+  useEffect(() => {
+    if (!canWrite) return;
+    if (!live) { setProfiles(demoProfiles[effKind] ?? {}); return; }
+    let off = false;
+    api.imports.profiles(effKind).then((r) => { if (!off) setProfiles(r.profiles ?? {}); }).catch(() => { if (!off) setProfiles({}); });
+    return () => { off = true; };
+  }, [effKind, canWrite, live, demoProfiles]);
+
+  /** Applies a saved profile to the current preview; returns what it could not find in the file. */
+  const profileInto = (p: api.ImportProfile, k: EffKind, cols: string[], extras: Record<string, string>): { inv?: FieldMapping; scan?: FieldMapping; extras?: Record<string, string>; missing: string[] } => {
+    const have = new Set(cols);
+    if (k === "inventory") {
+      const next: FieldMapping = {};
+      const missing: string[] = [];
+      for (const [f, c] of Object.entries(p.fields ?? {})) { if (!c) continue; if (have.has(c)) next[f] = c; else missing.push(c); }
+      return { inv: next, missing };
+    }
+    const s = splitScan(Object.fromEntries(Object.entries(p.mapping ?? {}).filter(([c]) => have.has(c))));
+    return { scan: s.rows, extras: { ...extras, ...s.extras }, missing: Object.keys(p.mapping ?? {}).filter((c) => !have.has(c)) };
+  };
+
+  const readFile = async (f: File, o: { sheet?: string | null; headerRow?: number | null } = {}): Promise<Pv | null> => {
     const my = ++reqSeq.current;
     setPreviewing(true); setError("");
     try {
-      const p = await api.imports.preview(f, { kind: o.kind ?? kind, sheet: o.sheet ?? undefined, headerRow: o.headerRow ?? undefined });
+      let next: Pv;
+      if (live) {
+        next = fromLive(await api.imports.preview(f, { kind: "auto", sheet: o.sheet ?? undefined, headerRow: o.headerRow ?? undefined }));
+      } else {
+        const t = await readLocalTable(f);
+        const s = splitScan(Object.fromEntries(Object.entries(t.scan).map(([k, c]) => [c, k])));
+        next = { format: t.format, columns: t.columns, rows: t.rows.slice(0, 5), allRows: t.rows, totalRows: t.totalRows, sheets: [], sheet: null, headerRow: t.headerRow, notes: t.notes,
+          delimiter: t.delimiter, kindGuess: t.kindGuess, inv: t.inventory, invGuess: t.inventory, scan: s.rows, scanGuess: s.rows, scanExtras: {} };
+        // A saved mapping whose columns are all in this file is applied at once (as the backend does).
+        const fits = (p: api.ImportProfile, k: EffKind) => { const used = k === "inventory" ? Object.values(p.fields ?? {}).filter(Boolean) : Object.keys(p.mapping ?? {}); return used.length > 0 && used.every((c) => t.columns.includes(c)); };
+        for (const k of ["inventory", "scan"] as const) {
+          const hit = Object.entries(demoProfilesSlice.get()[k] ?? {}).filter(([, p]) => fits(p, k)).sort((a, b) => Object.keys(b[1].fields ?? b[1].mapping ?? {}).length - Object.keys(a[1].fields ?? a[1].mapping ?? {}).length)[0];
+          if (!hit) continue;
+          const r = profileInto(hit[1], k, t.columns, {});
+          if (k === "inventory") { next.inv = r.inv!; next.invProfile = hit[0]; } else { next.scan = r.scan!; next.scanExtras = r.extras!; next.scanProfile = hit[0]; }
+        }
+      }
       if (my !== reqSeq.current) return null;
-      setPreview(p);
-      setSheet(p.sheet); setHeaderRow(p.header_row);
-      const k = (o.kind ?? kind) === "auto" ? p.kind_guess : (o.kind ?? kind) as "scan" | "inventory";
-      setMapping({ ...((k === "scan" ? p.scan : p.inventory)?.mapping ?? {}) });
-      return p;
+      setPv(next); setSheet(next.sheet); setHeaderRow(next.headerRow);
+      setInv({ ...next.inv }); setScan({ ...next.scan });
+      const auto = [next.invProfile && `inventory mapping "${next.invProfile}"`, next.scanProfile && `scan mapping "${next.scanProfile}"`].filter(Boolean);
+      setProfileMsg(auto.length ? `Applied the saved ${auto.join(" and ")}: its columns are all in this file.` : "");
+      return next;
     } catch (e) {
-      if (my === reqSeq.current) { setPreview(null); setError(errText(e)); }
+      if (my === reqSeq.current) { setPv(null); setError(errText(e)); }
       return null;
     } finally { if (my === reqSeq.current) setPreviewing(false); }
   };
 
   const pick = (f: File | null) => {
-    setFile(f); setPreview(null); setError(""); setMapping({}); setSheet(null); setHeaderRow(null); setSavedMsg("");
-    if (f && TABULAR.test(f.name)) void runPreview(f, { sheet: null, headerRow: null });
+    setFile(f); setPv(null); setError(""); setInv({}); setScan({}); setSheet(null); setHeaderRow(null); setProfileMsg(""); setJobKey(null);
+    if (!f) { if (input.current) input.current.value = ""; return; }
+    if (TABULAR.test(f.name)) void readFile(f);
+    else if (!/\.(nessus|xml)$/i.test(f.name)) setError(`Unsupported file type for '${f.name}'. Use .csv, .xlsx or .nessus.`);
   };
-  const changeKind = (k: Kind) => {
-    setKind(k); setSavedMsg("");
-    if (!preview) return;
-    const eff = k === "auto" ? preview.kind_guess : k;
-    setMapping({ ...((eff === "scan" ? preview.scan : preview.inventory)?.mapping ?? {}) });
-  };
-
-  // Saved mappings of the kind in use.
-  useEffect(() => {
-    if (!canWrite) return;
-    let off = false;
-    api.imports.profiles(effKind).then((r) => { if (!off) setProfiles(r.profiles ?? {}); }).catch(() => { if (!off) setProfiles({}); });
-    return () => { off = true; };
-  }, [effKind, canWrite]);
+  const reset = () => { pick(null); setKind(defaultKind); };
 
   const applyProfile = async (name: string) => {
     const p = profiles[name];
-    if (!p || !preview || !file) return;
-    setProfileName(name);
-    // A profile saved on another sheet or header row: read the file there first.
-    const other = (p.sheet && p.sheet !== sheet) || (p.header_row && p.header_row !== headerRow);
-    const pv = other ? await runPreview(file, { sheet: p.sheet ?? sheet, headerRow: p.header_row ?? headerRow }) : preview;
-    if (!pv) return;
-    const cols = new Set(pv.columns);
-    const next: Record<string, string> = {};
-    for (const [c, k] of Object.entries(p.mapping)) if (cols.has(c)) next[c] = k;
-    setMapping(next);
-    const missing = Object.keys(p.mapping).filter((c) => !cols.has(c));
-    setSavedMsg(missing.length ? `Applied "${name}". Not in this file: ${missing.join(", ")}.` : `Applied "${name}".`);
+    if (!p || !pv || !file) return;
+    const other = live && ((p.sheet && p.sheet !== sheet) || (p.header_row && p.header_row !== headerRow));
+    const base = other ? await readFile(file, { sheet: p.sheet ?? sheet, headerRow: p.header_row ?? headerRow }) : pv;
+    if (!base) return;
+    const r = profileInto(p, effKind, base.columns, base.scanExtras);
+    if (r.inv) setInv(r.inv);
+    if (r.scan) { setScan(r.scan); setPv({ ...base, scanExtras: r.extras ?? base.scanExtras }); }
+    setProfileMsg(r.missing.length ? `Applied "${name}". Not in this file: ${r.missing.join(", ")}.` : `Applied "${name}".`);
   };
   const saveProfile = async () => {
     const name = profileName.trim();
-    if (!name) return;
-    const m = Object.fromEntries(Object.entries(mapping).filter(([, v]) => v));
+    if (!name || !pv) return;
+    const body: api.ImportProfile = effKind === "inventory" ? { fields: clean(inv) } : { mapping: scanColumnMapping(scan, pv.scanExtras) };
+    if (sheet) body.sheet = sheet;
+    if (headerRow) body.header_row = headerRow;
     try {
-      await api.imports.saveProfile(effKind, name, { mapping: m, sheet: sheet ?? undefined, header_row: headerRow ?? undefined });
-      setProfiles((p) => ({ ...p, [name]: { mapping: m, sheet: sheet ?? undefined, header_row: headerRow ?? undefined } }));
-      setSavedMsg(`Saved the mapping as "${name}".`);
-    } catch (e) { setSavedMsg(`Could not save the mapping: ${errText(e)}`); }
+      if (live) await api.imports.saveProfile(effKind, name, body);
+      else demoProfilesSlice.set((s) => ({ ...s, [effKind]: { ...(s[effKind] ?? {}), [name]: body } }));
+      setProfiles((x) => ({ ...x, [name]: body }));
+      setProfileMsg(`Saved as "${name}". It is applied by itself to the next file with these columns.`);
+      setProfileName("");
+    } catch (e) { setProfileMsg(`Could not save the mapping: ${errText(e)}`); }
   };
 
-  const nessus = !!file && !tabular;
-  const ready = !!file && !!lob && !submitting && !previewing && (nessus ? effKind === "scan" : !!preview && requirements.every((r) => r.met));
+  const job = importJobsSlice.useSelect((l) => (jobKey ? l.find((j) => j.key === jobKey) ?? null : null));
+  const started = !!job;
+  const lobObj = lob ? { id: lob, name: lobName.get(lob) ?? "this line of business" } : null;
+  const mappedCount = fields.filter((f) => value[f.key]).length;
+  const blocker = !file ? "Choose a file first."
+    : error && !pv ? "Fix the file problem above."
+      : previewing ? "Reading the file…"
+        : !lob ? "Pick the line of business."
+          : nessus && kind === "inventory" ? "An inventory must be a CSV or Excel file."
+            : tabular && !pv ? "The file could not be read."
+              : tabular && !requirements.every((r) => r.met) ? requirements.find((r) => !r.met)!.message
+                : "";
   const submit = async () => {
-    if (!file || !lob) return;
+    if (!file || !lobObj || blocker) return;
     setSubmitting(true); setError("");
-    const m = Object.fromEntries(Object.entries(mapping).filter(([, v]) => v));
-    const opts: api.ImportOptions = tabular ? { mapping: m, sheet, headerRow } : {};
-    const job = effKind === "inventory" ? await startInventoryImport(file, lob, opts) : await startScanImport(file, lob, opts);
-    setLastKey(job.key);
-    setSubmitting(false);
-    if (job.phase !== "failed") { setFile(null); setPreview(null); setMapping({}); if (input.current) input.current.value = ""; }
+    try {
+      if (!live) {
+        let table: { columns: string[]; rows: string[][]; format: "csv" | "xlsx" | "nessus" };
+        let map: FieldMapping;
+        if (nessus) { const t = await readNessus(file); table = { ...t, format: "nessus" }; map = { host: "host", plugin_id: "plugin_id" }; }
+        else { table = { columns: pv!.columns, rows: pv!.allRows ?? pv!.rows, format: pv!.format === "xlsx" ? "xlsx" : "csv" }; map = clean(value); }
+        setJobKey(simulateImport(file, lobObj, effKind, table, map).key);
+        return;
+      }
+      const opts: api.ImportOptions = !tabular ? {} : effKind === "inventory"
+        ? { fields: clean(inv), sheet, headerRow }
+        : { mapping: scanColumnMapping(scan, pv!.scanExtras), sheet, headerRow };
+      const j = effKind === "inventory" ? await startInventoryImport(file, lob, opts) : await startScanImport(file, lob, opts);
+      setJobKey(j.key);
+    } catch (e) { setError(errText(e)); } finally { setSubmitting(false); }
   };
 
   const jobs = importJobsSlice.useSelect((l) => l);
-  const shown = jobs.filter((j) => (fixedLob ? j.lobId === fixedLob : true)).slice(0, 6);
-  const lobName = new Map(lobs.map((l) => [l.id, l.name]));
+  const others = jobs.filter((j) => j.key !== jobKey && (fixedLob ? j.lobId === fixedLob : true)).slice(0, 5);
+  const stepOn = started ? 3 : !file || !pv && !nessus ? 1 : 2;
 
   return (
-    <Card pad title={title} sub={sub ?? "Tenable / Nessus CSV, Excel (.xlsx) or .nessus scans, and asset inventories (CSV / Excel). Check the columns before importing; progress shows from the first byte."}>
+    <Card pad title={title} sub={sub ?? "Tenable / Nessus CSV, Excel or .nessus scans, and asset inventories (CSV / Excel)."}>
       {!canWrite ? (
-        <div className="muted small">An analyst or admin uploads scans and inventories.</div>
+        <div className="imp-note"><Icon name="lock" size={14} className="ico" />An analyst or admin uploads scans and inventories.</div>
       ) : (
-        <div className="col" style={{ gap: 12 }}>
-          <div className="row wrap" style={{ gap: 12, alignItems: "flex-end" }}>
-            {!fixedLob && (
-              <div className="field" style={{ minWidth: 200 }}>
-                <label htmlFor="imp-lob">Line of business</label>
-                <select id="imp-lob" className="select" value={lob} onChange={(e) => setLob(e.target.value)}>
-                  <option value="">Select…</option>
-                  {lobs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
-                </select>
-              </div>
-            )}
-            <div className="field grow" style={{ minWidth: 240 }}>
-              <label htmlFor="imp-file">File</label>
-              <input id="imp-file" ref={input} className="input" type="file" accept=".csv,.tsv,.txt,.xlsx,.xlsm,.xls,.nessus,.xml,.json,.zip" onChange={(e) => pick(e.target.files?.[0] ?? null)} />
-            </div>
-            <div className="field">
-              <label>What it is</label>
-              <Seg<Kind> size="sm" value={kind} onChange={changeKind} options={[
-                { value: "auto", label: preview && kind === "auto" ? `Auto (${preview.kind_guess})` : "Auto-detect" },
-                { value: "scan", label: "Scan" },
-                { value: "inventory", label: "Inventory" },
-              ]} />
-            </div>
-          </div>
+        <div className="imp">
+          <ol className="imp-stepper" aria-label="Steps">
+            {["Choose file", "Map fields", "Import"].map((l, i) => (
+              <li key={l} className={cx(stepOn === i + 1 && "on", stepOn > i + 1 && "done")}><span className="n">{stepOn > i + 1 ? <Icon name="check" size={12} /> : i + 1}</span>{l}</li>
+            ))}
+          </ol>
 
-          {previewing && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Reading the file's headers and first rows…</span></div>}
-          {error && <div className="lv-status error" role="alert"><Icon name="alert" size={15} className="lv-status-ico" /><span className="lv-status-msg"><b>{preview || !file ? "Import failed." : "Could not read the file."}</b> {error}</span></div>}
-          {nessus && effKind === "inventory" && <div className="lv-status error" role="alert"><span className="lv-status-msg">An inventory must be a CSV or Excel file.</span></div>}
-          {nessus && effKind === "scan" && <div className="lv-status"><Icon name="info" size={15} /><span className="lv-status-msg">{file!.name} ({fmtBytes(file!.size)}) is read as a scanner export; it has no columns to map.</span></div>}
-
-          {preview && (
-            <div className="col" style={{ gap: 10 }}>
-              <div className="row wrap" style={{ gap: 12, alignItems: "flex-end" }}>
-                {preview.sheets.length > 1 && (
+          {/* ------------------------------------------------ 1 choose file */}
+          <section className={cx("imp-step", stepOn === 1 ? "on" : "done")} aria-labelledby="imp-s1">
+            <div className="imp-step-head"><span className="t" id="imp-s1"><span className="n">1</span>Choose file</span><span className="d">A scanner export or an asset inventory of one line of business.</span></div>
+            <div className="imp-step-body">
+              {!file ? (
+                <div className={cx("imp-drop", over && "over")} role="button" tabIndex={0} aria-label="Choose a file to upload"
+                  onClick={() => input.current?.click()} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.current?.click(); } }}
+                  onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
+                  onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files?.[0]; if (f) pick(f); }}>
+                  <span className="ico"><Icon name="upload" size={20} /></span>
+                  <span className="big">Drop a file here, or click to browse</span>
+                  <span className="muted small">Scans and inventories up to 200 MB</span>
+                  <span className="fmts"><span>.csv</span><span>.xlsx</span><span>.nessus</span></span>
+                </div>
+              ) : (
+                <div className="imp-file">
+                  <span className="ico"><Icon name={nessus ? "shield" : "table"} size={18} /></span>
+                  <div className="grow" style={{ minWidth: 0 }}>
+                    <div className="nm" title={file.name}>{file.name}</div>
+                    <div className="meta"><span>{fmtBytes(file.size)}</span>{pv && <span>{pv.format.toUpperCase()}{pv.sheet ? ` · sheet ${pv.sheet}` : ""}</span>}{pv?.totalRows != null && <span>{pv.totalRows.toLocaleString()} rows</span>}{nessus && <span>Nessus export</span>}</div>
+                  </div>
+                  {!started && <button className="btn sm ghost" onClick={() => input.current?.click()}>Replace</button>}
+                  {!started && <button className="icon-btn sm" aria-label="Remove the file" title="Remove the file" onClick={reset}><Icon name="x" size={15} /></button>}
+                </div>
+              )}
+              <input ref={input} type="file" hidden accept={ACCEPT} onChange={(e) => pick(e.target.files?.[0] ?? null)} />
+              {previewing && <div className="imp-busy"><span className="lv-spin" />Reading the file's headers and first rows…</div>}
+              {error && (
+                <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>{pv || !file ? "The import could not start" : "The file could not be read"}</b><span className="why">{error}</span></div></div>
+              )}
+              <div className="imp-opts">
+                {!fixedLob ? (
                   <div className="field">
-                    <label htmlFor="imp-sheet">Sheet</label>
-                    <select id="imp-sheet" className="select sm" value={sheet ?? ""} onChange={(e) => { setSheet(e.target.value); void runPreview(file!, { sheet: e.target.value, headerRow: null }); }}>
-                      {preview.sheets.map((s) => <option key={s} value={s}>{s}</option>)}
+                    <label htmlFor="imp-lob">Line of business</label>
+                    <select id="imp-lob" className={cx("select", !lob && "placeholder")} value={lob} disabled={started} onChange={(e) => setLob(e.target.value)}>
+                      <option value="">Select a line of business…</option>
+                      {lobs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
                     </select>
                   </div>
-                )}
+                ) : <div className="field"><label>Line of business</label><div className="strong" style={{ height: 36, display: "flex", alignItems: "center" }}>{lobName.get(fixedLob) ?? "This line of business"}</div></div>}
                 <div className="field">
-                  <label htmlFor="imp-hdr">Header row</label>
-                  <input id="imp-hdr" className="input sm" type="number" min={1} style={{ width: 90 }} value={headerRow ?? ""} onChange={(e) => setHeaderRow(e.target.value ? Number(e.target.value) : null)}
-                    onBlur={() => { if (headerRow && headerRow !== preview.header_row) void runPreview(file!, { sheet, headerRow }); }}
-                    onKeyDown={(e) => { if (e.key === "Enter" && headerRow) void runPreview(file!, { sheet, headerRow }); }} />
+                  <label>File type</label>
+                  <Seg<Kind> value={nessus ? "scan" : kind} onChange={(k) => { if (!started && !nessus) { setKind(k); setProfileMsg(""); } }} options={[
+                    { value: "auto", label: "Auto-detect" }, { value: "scan", label: "Scan" }, { value: "inventory", label: "Inventory" },
+                  ]} />
                 </div>
-                <div className="field">
-                  <label htmlFor="imp-prof">Saved mapping</label>
-                  <select id="imp-prof" className="select sm" value="" onChange={(e) => void applyProfile(e.target.value)} disabled={!Object.keys(profiles).length}>
-                    <option value="">{Object.keys(profiles).length ? "Apply a saved mapping…" : "None saved yet"}</option>
-                    {Object.keys(profiles).sort().map((n) => <option key={n} value={n}>{n}</option>)}
-                  </select>
+              </div>
+              {file && (pv || nessus) && <span className="imp-detect"><Icon name="sparkle" size={13} />{nessus ? "A .nessus file is always a scan." : kind === "auto" ? `Detected from the headers: ${pv!.kindGuess === "scan" ? "scan results" : "asset inventory"}.` : `Set to ${kind}. The headers look like ${pv!.kindGuess === "scan" ? "scan results" : "an asset inventory"}.`}</span>}
+            </div>
+          </section>
+
+          {/* ------------------------------------------------ 2 map fields */}
+          <section className={cx("imp-step", stepOn === 2 ? "on" : stepOn > 2 ? "done" : "off")} aria-labelledby="imp-s2">
+            <div className="imp-step-head"><span className="t" id="imp-s2"><span className="n">2</span>Map fields</span>
+              <span className="d">{effKind === "inventory" ? "Pick the column of your file for each template field. Columns you do not pick are not imported." : "Pick the column for each scan field. Other columns the scanner export is known to have are kept as detected."}</span></div>
+            <div className="imp-step-body">
+              {!file || (!pv && !nessus) ? <div className="imp-note"><Icon name="info" size={14} className="ico" />{previewing ? "Reading the file…" : "Choose a CSV or Excel file to map its columns."}</div>
+                : nessus ? <div className="imp-note"><Icon name="checkCircle" size={14} className="ico" />Nothing to map: a .nessus export carries its own fields.</div>
+                  : started ? <div className="imp-note"><Icon name="checkCircle" size={14} className="ico" />{mappedCount} of {fields.length} fields mapped.</div>
+                    : pv && (
+                      <>
+                        <div className="imp-tools">
+                          {live && pv.sheets.length > 1 && (
+                            <div className="field">
+                              <label htmlFor="imp-sheet">Sheet</label>
+                              <select id="imp-sheet" className="select sm" value={sheet ?? ""} onChange={(e) => { setSheet(e.target.value); void readFile(file!, { sheet: e.target.value, headerRow: null }); }}>
+                                {pv.sheets.map((s) => <option key={s} value={s}>{s}</option>)}
+                              </select>
+                            </div>
+                          )}
+                          {live && (
+                            <div className="field">
+                              <label htmlFor="imp-hdr">Header row</label>
+                              <input id="imp-hdr" className="input sm" type="number" min={1} style={{ width: 90 }} value={headerRow ?? ""} onChange={(e) => setHeaderRow(e.target.value ? Number(e.target.value) : null)}
+                                onBlur={() => { if (headerRow && headerRow !== pv.headerRow) void readFile(file!, { sheet, headerRow }); }}
+                                onKeyDown={(e) => { if (e.key === "Enter" && headerRow) void readFile(file!, { sheet, headerRow }); }} />
+                            </div>
+                          )}
+                          <div className="field">
+                            <label htmlFor="imp-prof">Saved mapping</label>
+                            <select id="imp-prof" className="select sm" style={{ minWidth: 200 }} value="" onChange={(e) => void applyProfile(e.target.value)} disabled={!Object.keys(profiles).length}
+                              title={Object.keys(profiles).length ? undefined : "Save a mapping below to reuse it"}>
+                              <option value="">{Object.keys(profiles).length ? "Apply a saved mapping…" : "None saved yet"}</option>
+                              {Object.keys(profiles).sort().map((n) => <option key={n} value={n}>{n}</option>)}
+                            </select>
+                          </div>
+                          <button className="btn sm ghost" onClick={() => { setValue({ ...(effKind === "inventory" ? pv.invGuess : pv.scanGuess) }); setProfileMsg("Back to the mapping detected from the headers."); }}><Icon name="reset" size={13} /> Use detected</button>
+                          <span className="fmt">{pv.format.toUpperCase()}{pv.encoding ? ` · ${pv.encoding}` : ""}{pv.delimiter ? ` · "${pv.delimiter === "\t" ? "tab" : pv.delimiter}" separated` : ""}</span>
+                        </div>
+                        {profileMsg && <div className="imp-note"><Icon name="info" size={14} className="ico" />{profileMsg}</div>}
+                        {pv.notes.map((n) => <div key={n} className="imp-note"><Icon name="info" size={14} className="ico" />{n}</div>)}
+                        <FieldMapper fields={fields} columns={pv.columns} rows={pv.rows} value={value} onChange={setValue} requirements={requirements}
+                          title={effKind === "inventory" ? "Inventory template fields" : "Scan fields"} />
+                        {effKind === "scan" && Object.keys(pv.scanExtras).length > 0 && (
+                          <div className="imp-note"><Icon name="info" size={14} className="ico" />Also imported as detected: {Object.entries(pv.scanExtras).filter(([c]) => !Object.values(scan).includes(c)).map(([c]) => c).join(", ") || "none"}.</div>
+                        )}
+                        <FilePreview columns={pv.columns} rows={pv.rows} fields={fields} value={value} headerRow={pv.headerRow} totalRows={pv.totalRows} />
+                        <div className="row wrap" style={{ gap: 8 }}>
+                          <input className="input sm" style={{ width: 240, maxWidth: "100%" }} placeholder="Name this mapping to reuse it" value={profileName} onChange={(e) => setProfileName(e.target.value)} aria-label="Mapping name"
+                            onKeyDown={(e) => { if (e.key === "Enter") void saveProfile(); }} />
+                          <button className="btn sm" disabled={!profileName.trim() || !mappedCount} title={!mappedCount ? "Map at least one field first" : !profileName.trim() ? "Type a name first" : undefined} onClick={() => void saveProfile()}><Icon name="bookmark" size={13} /> Save mapping</button>
+                        </div>
+                      </>
+                    )}
+            </div>
+          </section>
+
+          {/* ------------------------------------------------ 3 import */}
+          <section className={cx("imp-step", stepOn === 3 ? "on" : "off")} aria-labelledby="imp-s3">
+            <div className="imp-step-head"><span className="t" id="imp-s3"><span className="n">3</span>Import</span><span className="d">Check the summary, then import. Progress shows from the first byte.</span></div>
+            <div className="imp-step-body">
+              <div className="imp-sum">
+                <div><div className="k">Rows found</div><div className="v">{pv?.totalRows != null ? pv.totalRows.toLocaleString() : nessus ? "—" : "0"}</div></div>
+                <div><div className="k">Fields mapped</div><div className="v">{nessus ? "—" : `${pv ? mappedCount : 0} of ${fields.length}`}</div></div>
+                <div><div className="k">Type</div><div className="v sm">{!file ? "—" : effKind === "inventory" ? "Asset inventory" : "Scan results"}</div></div>
+                <div><div className="k">Line of business</div><div className="v sm" title={lobObj?.name}>{lobObj?.name ?? "—"}</div></div>
+              </div>
+              {!started ? (
+                <div className="imp-go">
+                  <button className="btn primary" disabled={!!blocker || submitting} onClick={() => void submit()}>
+                    <Icon name="upload" size={14} /> {submitting ? "Starting…" : effKind === "inventory" ? "Import inventory" : "Import scan"}
+                  </button>
+                  {blocker && <span className="imp-why"><Icon name="info" size={13} />{blocker}</span>}
                 </div>
-                <button className="btn sm ghost" onClick={() => setMapping({ ...(side?.guessed ?? side?.mapping ?? {}) })} title="Back to the mapping detected from the headers"><Icon name="reset" size={13} /> Detected mapping</button>
-                <span className="spacer grow" />
-                <span className="faint xs">{preview.format.toUpperCase()}{preview.encoding ? ` · ${preview.encoding}` : ""}{preview.delimiter ? ` · "${preview.delimiter === "\t" ? "tab" : preview.delimiter}" separated` : ""}</span>
-              </div>
-              {preview.notes.map((n) => <div key={n} className="faint small">{n}</div>)}
-              <ColumnMapper columns={preview.columns} rows={preview.rows} targets={targets} value={mapping} onChange={(m) => { setMapping(m); setSavedMsg(""); }}
-                headerRow={preview.header_row} totalRows={preview.total_rows} requirements={requirements} />
-              <div className="row wrap" style={{ gap: 8 }}>
-                <input className="input sm" style={{ width: 220 }} placeholder="Name to save this mapping as" value={profileName} onChange={(e) => setProfileName(e.target.value)} aria-label="Mapping name" />
-                <button className="btn sm" disabled={!profileName.trim() || !Object.values(mapping).some(Boolean)} onClick={() => void saveProfile()}><Icon name="check" size={13} /> Save mapping</button>
-                {savedMsg && <span className="muted small">{savedMsg}</span>}
-              </div>
+              ) : (
+                <>
+                  <JobCard job={job!} />
+                  <div className="imp-go"><button className="btn" onClick={reset}><Icon name="plus" size={14} /> Upload another file</button></div>
+                </>
+              )}
+            </div>
+          </section>
+
+          {others.length > 0 && (
+            <div className="imp-recent">
+              <div className="row"><span className="strong small">Earlier imports in this session</span><span className="spacer grow" />
+                {others.some((j) => j.phase === "done" || j.phase === "failed") && <button className="btn sm ghost" onClick={() => { clearFinished(); }}>Clear finished</button>}</div>
+              {others.map((j) => <JobCard key={j.key} job={j} lobName={fixedLob ? undefined : lobName.get(j.lobId)} compact />)}
             </div>
           )}
-
-          <div className="row wrap" style={{ gap: 10 }}>
-            <button className="btn primary" disabled={!ready} onClick={() => void submit()}>
-              <Icon name="upload" size={14} /> {submitting ? "Starting…" : effKind === "inventory" ? "Import inventory" : "Import scan"}
-            </button>
-            {!lob && file && <span className="muted small">Pick the line of business.</span>}
-            {preview && !requirements.every((r) => r.met) && <span className="small" style={{ color: "var(--crit)" }}>Map the required {requirements.filter((r) => !r.met).map((r) => r.label.toLowerCase()).join(" and ")} column first.</span>}
-          </div>
-        </div>
-      )}
-
-      {shown.length > 0 && (
-        <div className="col" style={{ gap: 8, marginTop: 14 }}>
-          <div className="row"><span className="strong small">This session's imports</span><span className="spacer grow" />
-            {shown.some((j) => j.phase === "done" || j.phase === "failed") && <button className="btn sm ghost" onClick={clearFinished}>Clear finished</button>}</div>
-          {shown.map((j) => <JobProgress key={j.key} job={j} lobName={fixedLob ? undefined : lobName.get(j.lobId)} highlight={j.key === lastKey} />)}
         </div>
       )}
     </Card>
   );
 }
 
-/** One import, live: the upload bar, then the job's stages with rows read of the total. */
-export function JobProgress({ job, lobName, highlight }: { job: ImportJob; lobName?: string; highlight?: boolean }) {
+/** One import: the stages with the current one, the progress bar, then the counts and where to look. */
+export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: string; compact?: boolean }) {
   const stages = job.kind === "scan" ? SCAN_STAGES : INVENTORY_STAGES;
   const at = stageIndex(job);
   const running = job.phase === "uploading" || job.phase === "processing";
-  const pct = Math.round(overallPct(job));
-  const rowsLine = job.rows ? `${job.rows.toLocaleString()}${job.rowsTotal ? ` of ${job.rowsTotal.toLocaleString()}` : ""} rows read` : job.rowsTotal ? `${job.rowsTotal.toLocaleString()} rows` : "";
+  const pct = Math.round(job.phase === "uploading" ? job.uploadPct : overallPct(job));
+  const rowsLine = job.rows ? `${job.rows.toLocaleString()}${job.rowsTotal ? ` of ${job.rowsTotal.toLocaleString()}` : ""} rows read` : "";
+  const lobLink = `/lobs/${job.lobId}`;
   return (
-    <div className={cx("lv-status", job.phase === "failed" && "error")} style={{ flexDirection: "column", alignItems: "stretch", gap: 8, marginBottom: 0, outline: highlight ? "1px solid color-mix(in srgb, var(--accent) 40%, transparent)" : undefined }}>
-      <div className="row" style={{ gap: 8 }}>
-        {running ? <span className="lv-spin" /> : <Icon name={job.phase === "failed" ? "alert" : "check"} size={15} className={job.phase === "failed" ? "lv-status-ico" : undefined} />}
-        <span className="lv-status-msg">
-          <b>{job.kind === "scan" ? "Scan" : "Inventory"} {job.filename}</b>{lobName ? <span className="muted"> · {lobName}</span> : null}
-          {job.phase === "uploading" && <> · uploading {Math.round(job.uploadPct)}%{job.size ? ` of ${fmtBytes(job.size)}` : ""}</>}
-          {job.phase === "processing" && <> · {stages[at]?.label ?? job.stage}{rowsLine ? ` · ${rowsLine}` : ""}{job.stage === "scoring" && job.toScore ? ` · ${job.scored ?? 0} of ${job.toScore} scored` : ""}</>}
-          {job.phase === "done" && job.kind === "scan" && <> · imported: {(job.findings ?? 0).toLocaleString()} findings, {(job.unique ?? 0).toLocaleString()} unique vulnerabilities, {(job.prioritized ?? 0).toLocaleString()} prioritized</>}
-          {job.phase === "done" && job.kind === "inventory" && (job.status === "complete" ? <> · applied: {(job.rowsTotal ?? 0).toLocaleString()} rows, {(job.matched ?? 0).toLocaleString()} matched scanned hosts, {(job.unmatched ?? 0).toLocaleString()} not scanned yet</> : <> · {job.note}</>)}
-          {job.phase === "failed" && <> · <b>failed</b></>}
-        </span>
-        <span className="mono xs muted">{job.phase === "failed" ? "" : `${pct}%`}</span>
+    <div className={cx("imp-job", job.phase === "failed" && "failed", job.phase === "done" && "done")}>
+      <div className="top">
+        {running ? <span className="lv-spin" /> : <Icon name={job.phase === "failed" ? "alert" : "checkCircle"} size={16} style={{ color: job.phase === "failed" ? "var(--crit)" : "var(--accent)" }} />}
+        <span className="nm" title={job.filename}>{job.kind === "scan" ? "Scan" : "Inventory"} · {job.filename}{lobName ? <span className="muted" style={{ fontWeight: 400 }}> · {lobName}</span> : null}</span>
+        <span className="pct">{job.phase === "failed" ? "Failed" : job.phase === "done" ? "Done" : `${pct}%`}</span>
       </div>
-      {running && <Progress value={job.phase === "uploading" ? job.uploadPct : pct} />}
       {running && (
-        <div className="row wrap xs" style={{ gap: 6 }}>
-          {stages.slice(0, -1).map((s, i) => (
-            <Badge key={s.key} tone={i < at ? "low" : i === at ? "info" : "neutral"}>{s.label}</Badge>
-          ))}
+        <>
+          <Progress value={pct} />
+          {!compact && (
+            <div className="imp-stages">
+              {stages.slice(0, -1).map((s, i) => (
+                <span key={s.key} className={cx("imp-stage", i < at && "done", i === at && "on")}>{i < at ? <Icon name="check" size={11} /> : null}{s.label}</span>
+              ))}
+            </div>
+          )}
+          <div className="muted xs">{job.phase === "uploading" ? `Uploading${job.size ? ` ${fmtBytes(job.size)}` : ""}` : stages[at]?.label ?? job.stage}{rowsLine ? ` · ${rowsLine}` : ""}{job.stage === "scoring" && job.toScore ? ` · ${job.scored ?? 0} of ${job.toScore} scored` : ""}</div>
+        </>
+      )}
+      {job.phase === "done" && job.kind === "scan" && (
+        <div className="imp-counts">
+          <div><span className="v">{(job.findings ?? 0).toLocaleString()}</span><span className="k">findings</span></div>
+          <div><span className="v">{(job.unique ?? 0).toLocaleString()}</span><span className="k">unique vulnerabilities</span></div>
+          <div><span className="v">{(job.prioritized ?? 0).toLocaleString()}</span><span className="k">prioritized</span></div>
+          {job.hosts != null && <div><span className="v">{job.hosts.toLocaleString()}</span><span className="k">hosts</span></div>}
         </div>
       )}
-      {job.phase === "failed" && job.error && <div className="small" style={{ whiteSpace: "pre-wrap" }}>{job.error}</div>}
-      {job.phase === "done" && job.note && job.kind === "scan" && <div className="small muted">{job.note}</div>}
+      {job.phase === "done" && job.kind === "inventory" && (job.status === "complete" ? (
+        <div className="imp-counts">
+          <div><span className="v">{(job.rowsTotal ?? job.rows ?? 0).toLocaleString()}</span><span className="k">rows applied</span></div>
+          <div><span className="v">{(job.matched ?? 0).toLocaleString()}</span><span className="k">matched {job.key.startsWith("demo-") ? "assets" : "scanned hosts"}</span></div>
+          <div><span className="v">{(job.unmatched ?? 0).toLocaleString()}</span><span className="k">{job.key.startsWith("demo-") ? "not in this LOB yet" : "not scanned yet"}</span></div>
+        </div>
+      ) : <div className="small muted">{job.note}</div>)}
+      {job.phase === "done" && job.note && job.status === "complete" && <div className="imp-note"><Icon name="info" size={14} className="ico" />{job.note}</div>}
+      {job.phase === "done" && job.kind === "scan" && job.note && <div className="imp-note"><Icon name="info" size={14} className="ico" />{job.note}</div>}
+      {job.phase === "failed" && <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>The import failed</b><span className="why">{job.error || "No reason was given."}</span></div></div>}
+      {job.phase === "done" && !compact && (
+        <div className="imp-links">
+          {job.kind === "scan" ? <Link className="btn sm" to={`${lobLink}?tab=vulnerabilities`}><Icon name="shield" size={13} /> View vulnerabilities</Link>
+            : <Link className="btn sm" to={`${lobLink}?tab=assets`}><Icon name="server" size={13} /> View assets</Link>}
+          <Link className="btn sm ghost" to={`${lobLink}?tab=imports`}><Icon name="list" size={13} /> Imports of this line of business</Link>
+        </div>
+      )}
     </div>
   );
 }

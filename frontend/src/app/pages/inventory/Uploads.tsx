@@ -1,6 +1,6 @@
 /** Uploads (/inventory/uploads): OEM inventory files → column mapping → validated preview → import with a diff. */
 import { isLiveMode } from "../../data/store";
-import { useMemo, useRef, useState } from "react";
+import { useMemo, useRef, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
 import { ago, lobsSlice, logActivity } from "../../data/core";
 import { nodeTypeKey, nodeTypesSlice } from "../../data/governance";
@@ -218,22 +218,39 @@ type Step = "upload" | "map" | "preview" | "done";
 interface Loaded { fileName: string; format: UploadRecord["format"]; headers: string[]; rows: string[][] }
 interface Result { created: NetworkNode[]; updated: { node: NetworkNode; changes: string[]; ifaces: number }[]; skipped: PRow[]; newTypes: string[]; ifaces: number }
 
-/** Live mode: the shared upload flow (columns and first rows, a field per column, real progress). */
+const UPLOAD_SUB = "Inventories (CSV / Excel) enrich the hosts of a line of business: map the template fields (IP, Domain name, Node type, Node name, OEM, MSP, OS / software version) to your columns; the rest of the sheet is not imported. Scans add vulnerabilities.";
+
+/** Live mode: the shared upload flow (choose file, map the template fields, import with real progress). */
 function LiveUploadsPage() {
   return (
     <div className="page iv-page">
       <PageHeader title="Uploads" crumbs={[{ label: "Network inventory", to: "/inventory" }]} />
-      <ImportPanel defaultKind="inventory" title="Upload an asset inventory or a scan" sub="Inventories (CSV / Excel) enrich the hosts of a line of business by hostname, or by IP inside that line of business only. Scans add vulnerabilities. Check every column's mapping on the first rows before importing." />
+      <ImportPanel defaultKind="inventory" title="Upload an asset inventory or a scan" sub={UPLOAD_SUB} />
       <div className="muted small" style={{ marginTop: 12 }}>Every import of a line of business is listed in its workspace, under Imports &amp; mapping; scans are also under <Link className="link" to="/vulnerabilities/imports">Scan imports</Link>.</div>
     </div>
   );
 }
 
 export function UploadsPage() {
-  return isLiveMode() ? <LiveUploadsPage /> : <LocalUploadsPage />;
+  return isLiveMode() ? <LiveUploadsPage /> : <DemoUploadsPage />;
 }
 
-function LocalUploadsPage() {
+/** The demo: the same upload flow as live mode (read in the browser, simulated import), and the network
+ *  element importer (OEM files with an IP column per plane) one click away. */
+function DemoUploadsPage() {
+  const [mode, setMode] = useState<"assets" | "network">("assets");
+  const switcher = <Seg size="sm" value={mode} onChange={setMode} options={[{ value: "assets", label: "Asset inventory & scans" }, { value: "network", label: "Network elements (per-plane IPs)" }]} />;
+  if (mode === "network") return <LocalUploadsPage switcher={switcher} />;
+  return (
+    <div className="page iv-page">
+      <PageHeader title="Uploads" crumbs={[{ label: "Network inventory", to: "/inventory" }]} actions={switcher} />
+      <ImportPanel defaultKind="inventory" title="Upload an asset inventory or a scan" sub={UPLOAD_SUB} />
+      <div className="muted small" style={{ marginTop: 12 }}>Every import of a line of business is listed in its workspace, under Imports &amp; mapping; all of them under <Link className="link" to="/vulnerabilities/imports">Scan imports</Link>.</div>
+    </div>
+  );
+}
+
+function LocalUploadsPage({ switcher }: { switcher?: ReactNode }) {
   const nodes = inventoryNodesSlice.use();
   const uploads = uploadsSlice.use();
   const lobs = lobsSlice.use();
@@ -381,7 +398,7 @@ function LocalUploadsPage() {
 
   return (
     <div className="page iv-page">
-      <PageHeader title="Uploads" crumbs={[{ label: "Network inventory", to: "/inventory" }]} actions={step !== "upload" ? <button className="btn" onClick={reset}><Icon name="reset" size={16} />Start over</button> : undefined} />
+      <PageHeader title="Uploads" crumbs={[{ label: "Network inventory", to: "/inventory" }]} actions={<>{switcher}{step !== "upload" ? <button className="btn" onClick={reset}><Icon name="reset" size={16} />Start over</button> : null}</>} />
       <div className="iv-steps">{steps.map((s, i) => <span key={s.v} className={cx("iv-step", i === si && "on", i < si && "done")}><span className="n">{i < si ? <Icon name="check" size={11} /> : i + 1}</span>{s.l}</span>)}</div>
 
       {step === "upload" && (

@@ -297,3 +297,141 @@ def test_hosts_seen_only_in_a_scan_are_assets_of_its_lob(db, env, client):
     hosts = db.query(HostAsset).filter(HostAsset.host_ip == "10.99.0.1").all()
     assert sorted(h.lob for h in hosts) == ["Packet Core", "RAN"]
     assert {s.status for s in db.query(ScanImport).all()} == {"complete"}
+
+
+# --- field-first inventory mapping (the seven template fields) ------------------------------------
+
+TEMPLATE_HEADERS = ["Remarks", "Rack", "NE Software", "Managed By", "Mgmt Address", "Circle", "Element Name",
+                    "Equipment Maker", "FQDN", "Serial", "Function", "Owner Email"]
+TEMPLATE_ROWS = [
+    ("spare", "R12", "RHEL 8.6", "Ericsson MS", "10.20.0.1", "Mumbai", "mme01", "Ericsson", "mme01.core.example",
+     "SN1", "MME", "ops@example.net"),
+    ("", "R13", "SR OS 22.10.R1", "Nokia MS", "10.20.7.7", "Delhi", "PE-ROUTER-07", "Nokia", "", "SN2", "Router",
+     "net@example.net"),
+]
+TEMPLATE_FIELDS = {"ip": "Mgmt Address", "domain_name": "FQDN", "node_type": "Function", "node_name": "Element Name",
+                   "oem": "Equipment Maker", "msp": "Managed By", "os_version": "NE Software"}
+
+
+def test_preview_offers_the_seven_template_fields_with_a_guess(client, env):
+    body = client.post("/api/imports/preview", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))},
+                       data={"kind": "inventory"}).json()
+    inv = body["inventory"]
+    assert [f["label"] for f in inv["template"]] == ["IP", "Domain name", "Node type", "Node name", "OEM", "MSP",
+                                                     "OS / software version"]
+    guess = inv["template_mapping"]
+    assert guess["node_name"] == "Element Name" and guess["domain_name"] == "FQDN" and guess["ip"] == "Mgmt Address"
+    assert guess["oem"] == "Equipment Maker" and guess["node_type"] == "Function" and guess["msp"] == "Managed By"
+    assert inv["template_problems"] == []
+    # Nothing is said about the columns that are not mapped.
+    assert not any("Remarks" in p or "Rack" in p for p in inv["template_problems"])
+
+
+def test_field_first_inventory_imports_only_the_seven_fields(client, db, env):
+    lob = env["lob"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))},
+                    data={"fields": json.dumps(TEMPLATE_FIELDS)})
+    assert r.status_code == 200, r.text
+    assert r.json()["column_mapping"]["fields"] == TEMPLATE_FIELDS
+    record = client.get(f"/api/inventory/{r.json()['id']}").json()
+    assert record["status"] == "complete" and record["row_count"] == 2
+
+    db.expire_all()
+    mme = db.query(HostAsset).filter(HostAsset.host_fqdn == "mme01.core.example").one()
+    assert (mme.host_ip, mme.netbios_name, mme.node_type, mme.oem, mme.support_org, mme.software_version, mme.lob) == (
+        "10.20.0.1", "mme01", "MME", "Ericsson", "Ericsson MS", "RHEL 8.6", "Packet Core")
+    pe = db.query(HostAsset).filter(HostAsset.netbios_name == "PE-ROUTER-07").one()
+    assert pe.software_version == "SR OS 22.10.R1" and pe.host_ip == "10.20.7.7" and pe.host_fqdn is None
+    # The other columns (owner, serial, circle, rack, remarks) were not imported anywhere.
+    for host in (mme, pe):
+        assert host.owner is None
+        assert not {"Owner Email", "Serial", "Circle", "Rack", "Remarks"} & set(host.custom_fields or {})
+        assert "ops@example.net" not in json.dumps(host.custom_fields)
+    records = client.get(f"/api/inventory/{r.json()['id']}/records").json()
+    assert all(set(rec["row"]) <= set(TEMPLATE_FIELDS) for rec in records)
+    # The asset detail shows the OS / software version.
+    detail = client.get(f"/api/hosts/{mme.id}").json()
+    assert detail["software_version"] == "RHEL 8.6" and detail["support_org"] == "Ericsson MS"
+
+
+def test_field_first_mapping_needs_an_identifier_and_real_columns(client, env):
+    lob = env["lob"]
+    content = _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS)
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", content)},
+                    data={"fields": json.dumps({"node_type": "Function", "oem": "Equipment Maker", "ip": ""})})
+    assert r.status_code == 400
+    assert "Map at least one of IP, Domain name or Node name" in r.json()["detail"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", content)},
+                    data={"fields": json.dumps({"node_name": "Hostname"})})
+    assert r.status_code == 400 and "Node name: column 'Hostname' is not in the file" in r.json()["detail"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", content)},
+                    data={"fields": json.dumps({"node_name": "Element Name", "colour": "Rack"})})
+    assert r.status_code == 400 and "'colour' is not an inventory template field" in r.json()["detail"]
+    # The preview says the same before anything is uploaded.
+    body = client.post("/api/imports/preview", files={"file": ("cmdb.csv", content)},
+                       data={"kind": "inventory", "fields": json.dumps({"oem": "Equipment Maker"})}).json()
+    assert any("a host needs an identifier" in p for p in body["inventory"]["template_problems"])
+
+
+def test_field_first_inventory_never_unifies_assets_by_ip_alone(client, db, env):
+    """A scanned KVM host and the VM inventoried with the same IP stay two assets; the inventory
+    row with only the IP attaches to the one asset of the LOB that has it."""
+    lob = env["lob"]
+    content = _csv(["Plugin ID", "Name", "Host", "DNS Name", "Risk"],
+                   [("1", "Telnet enabled", "10.30.0.5", "kvm05.core.example", "High"),
+                    ("2", "SNMP default community", "10.30.0.9", "", "High")])
+    assert _upload_scan(client, lob, "kvm.csv", content).status_code == 200
+    inv = _csv(["IP", "Node", "Type", "OS"],
+               [("10.30.0.5", "vnf-sbc-01", "SBC", "SBC 9.1"),   # same IP as the KVM host, another name
+                ("10.30.0.9", "", "Router", "IOS-XE 17.9"),       # IP only: the one asset with it
+                ("10.30.0.5", "kvm05", "KVM host", "RHEL 9.2")])  # the KVM host by its short name
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("inv.csv", inv)},
+                    data={"fields": json.dumps({"ip": "IP", "node_name": "Node", "node_type": "Type", "os_version": "OS"})})
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    at_ip = db.query(HostAsset).filter(HostAsset.host_ip == "10.30.0.5").all()
+    assert sorted(h.node_type for h in at_ip) == ["KVM host", "SBC"]
+    kvm = next(h for h in at_ip if h.host_fqdn == "kvm05.core.example")
+    assert kvm.scan_count == 1 and kvm.software_version == "RHEL 9.2"
+    router = db.query(HostAsset).filter(HostAsset.host_ip == "10.30.0.9").one()
+    assert router.node_type == "Router" and router.scan_count == 1
+    record = client.get(f"/api/inventory/{r.json()['id']}").json()
+    assert record["matched_count"] == 2 and record["unmatched_count"] == 1
+
+
+def test_field_first_reapply_and_delete_revert_the_template_fields(client, db, env):
+    lob = env["lob"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))})
+    inv_id = r.json()["id"]
+    assert r.json()["status"] == "awaiting_mapping"
+    assert client.post(f"/api/inventory/{inv_id}/apply-mapping", json={"fields": {"oem": "Equipment Maker"}}).status_code == 400
+    r = client.post(f"/api/inventory/{inv_id}/apply-mapping", json={"fields": TEMPLATE_FIELDS})
+    assert r.status_code == 200, r.text
+    db.expire_all()
+    assert db.query(HostAsset).filter(HostAsset.software_version == "RHEL 8.6").count() == 1
+    assert client.delete(f"/api/inventory/{inv_id}").status_code == 204
+    db.expire_all()
+    # The assets only this inventory created are gone with it.
+    assert db.query(HostAsset).filter(HostAsset.lob == "Packet Core").count() == 0
+
+
+def test_template_profile_round_trip_and_auto_apply(client, env):
+    fields = {"ip": "Mgmt Address", "node_name": "Element Name", "os_version": "NE Software", "node_type": ""}
+    r = client.put("/api/imports/profiles/inventory/OEM export", json={"fields": fields})
+    assert r.status_code == 200, r.text
+    assert r.json()["fields"] == {"ip": "Mgmt Address", "node_name": "Element Name", "os_version": "NE Software"}
+    saved = client.get("/api/imports/profiles", params={"kind": "inventory"}).json()["profiles"]
+    assert saved == {"OEM export": {"fields": {"ip": "Mgmt Address", "node_name": "Element Name",
+                                               "os_version": "NE Software"}}}
+    assert client.put("/api/imports/profiles/inventory/bad", json={"fields": {"oem": "Equipment Maker"}}).status_code == 400
+    assert client.put("/api/imports/profiles/inventory/bad", json={"fields": {"color": "Rack"}}).status_code == 400
+    # A file with those headers gets the saved mapping, not the guess.
+    body = client.post("/api/imports/preview", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))},
+                       data={"kind": "inventory"}).json()
+    assert body["inventory"]["profile"] == "OEM export"
+    assert body["inventory"]["template_mapping"] == saved["OEM export"]["fields"]
+    # A file without them gets the guess.
+    other = client.post("/api/imports/preview", files={"file": ("x.csv", _csv(["Hostname", "Vendor"], [("a", "b")]))},
+                        data={"kind": "inventory"}).json()
+    assert other["inventory"]["profile"] is None and other["inventory"]["template_mapping"] == {
+        "node_name": "Hostname", "oem": "Vendor"}

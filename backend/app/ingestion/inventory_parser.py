@@ -19,6 +19,7 @@ _KNOWN = {
     "owneremail", "criticality", "businesscriticality", "vendor", "oem", "hardwarevendor", "hardwaremakeoem", "msp",
     "supportorg", "environment", "env", "site", "location", "region", "circle", "lob", "model", "serial",
     "serialnumber", "os", "operatingsystem", "edr", "edrinstalled", "internetexposed", "internetfacing", "exposure",
+    "domainname", "domain", "nename", "netype", "osversion", "softwareversion", "swversion", "ossoftwareversion",
 }
 
 

@@ -162,6 +162,201 @@ def _disambiguate(hosts: list[HostAsset], row: dict[str, str], host_attr: str) -
     return hits if len(hits) == 1 else []
 
 
+# --- field-first (template) mapping ----------------------------------------------------------
+
+# Template fields whose value is written to an asset column (the inventory template,
+# app/ingestion/import_mapping.INVENTORY_TEMPLATE). ip / domain_name / node_name identify the host.
+TEMPLATE_COLUMN = {"node_type": "node_type", "oem": "oem", "msp": "support_org", "os_version": "software_version"}
+
+
+def _short(name: str) -> str:
+    return name.split(".")[0] if name and not _is_ip(name) else name
+
+
+def _is_ip(value: str) -> bool:
+    import ipaddress
+
+    try:
+        ipaddress.ip_address(value)
+        return True
+    except ValueError:
+        return False
+
+
+def _host_names(host: HostAsset) -> set[str]:
+    """Every name an asset is known by (FQDN, its short form, NetBIOS name, the inventory's
+    node name), lower case."""
+    known = host.identifiers or {}
+    values = [host.host_fqdn, host.netbios_name, (host.custom_fields or {}).get("node_name"),
+              *known.get("fqdn", []), *known.get("netbios", [])]
+    out = {str(v).strip().lower() for v in values if v and str(v).strip()}
+    return out | {_short(v) for v in out}
+
+
+class _TemplateIndex:
+    """This LOB's assets (and unassigned ones) by name, by FQDN and by IP."""
+
+    def __init__(self, db: Session, lob_name: str):
+        from sqlalchemy import or_
+
+        self.by_name: dict[str, list[HostAsset]] = {}
+        self.by_fqdn: dict[str, list[HostAsset]] = {}
+        self.by_ip: dict[str, list[HostAsset]] = {}
+        for host in db.query(HostAsset).filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None))).all():
+            self.add(host)
+
+    def add(self, host: HostAsset) -> None:
+        for name in _host_names(host):
+            bucket = self.by_name.setdefault(name, [])
+            if host not in bucket:
+                bucket.append(host)
+        known = host.identifiers or {}
+        for fqdn in {str(v).strip().lower() for v in [host.host_fqdn, *known.get("fqdn", [])] if v}:
+            bucket = self.by_fqdn.setdefault(fqdn, [])
+            if host not in bucket:
+                bucket.append(host)
+        for ip in {str(v).strip() for v in [host.host_ip, *known.get("ip", [])] if v}:
+            bucket = self.by_ip.setdefault(ip, [])
+            if host not in bucket:
+                bucket.append(host)
+
+
+def _narrow(hosts: list[HostAsset], domain: str, ip: str) -> list[HostAsset]:
+    """Several assets share the name: keep the one whose FQDN, then IP, the row also gives."""
+    if len(hosts) <= 1:
+        return hosts
+    if domain:
+        hit = [h for h in hosts if domain in _host_names(h)]
+        if len(hit) == 1:
+            return hit
+        hosts = hit or hosts
+    if ip:
+        hit = [h for h in hosts if h.host_ip == ip or ip in (h.identifiers or {}).get("ip", [])]
+        if len(hit) == 1:
+            return hit
+    return hosts
+
+
+def match_template_row(index: _TemplateIndex, node_name: str, domain: str, ip: str) -> tuple[list[HostAsset], bool]:
+    """(the asset the row describes, ambiguous). Node name first, then domain name; the IP is
+    only a hint inside the LOB: it picks an asset only when exactly one there has it and that
+    asset's names do not contradict the row's (a VM and its KVM host share an IP)."""
+    name = node_name.strip().lower()
+    dom = domain.strip().lower()
+    if name:
+        found = list(index.by_name.get(name, []))
+        if "." in name:
+            found += [h for h in index.by_name.get(_short(name), []) if h not in found]
+        if found:
+            found = _narrow(found, dom, ip)
+            return (found, False) if len(found) == 1 else ([], True)
+    if dom:
+        found = list(index.by_fqdn.get(dom, [])) or list(index.by_name.get(dom, []))
+        if found:
+            found = _narrow(found, "", ip)
+            return (found, False) if len(found) == 1 else ([], True)
+    if ip:
+        row_names = {n for n in (name, _short(name), dom, _short(dom)) if n}
+        found = [h for h in index.by_ip.get(ip, []) if not row_names or not _host_names(h) or _host_names(h) & row_names]
+        if len(found) == 1:
+            return found, False
+        if len(found) > 1:
+            return [], True
+    return [], False
+
+
+def _new_template_host(db: Session, node_name: str, domain: str, ip: str, lob_name: str) -> HostAsset:
+    """An asset for a row no scan or earlier inventory has named. The node name is its NetBIOS-
+    style short name (an FQDN-looking one is its FQDN), the domain name its FQDN, the IP a hint."""
+    primary = (node_name or domain or ip).strip()
+    base = f"{lob_name.lower()}|{primary.lower()}"
+    key, n = base, 1
+    while db.query(HostAsset.id).filter(HostAsset.host_key == key).first() is not None:
+        n += 1
+        key = f"{base}#{n}"
+    host = HostAsset(host_key=key, lob=lob_name, identifiers={}, custom_fields={}, scan_count=0)
+    _fill_identity(host, node_name, domain, ip)
+    db.add(host)
+    db.flush()
+    return host
+
+
+def _fill_identity(host: HostAsset, node_name: str, domain: str, ip: str) -> None:
+    """Identifiers the asset lacks, from the row (never overwrites what a scan reported)."""
+    node_name, domain, ip = node_name.strip(), domain.strip(), ip.strip()
+    if domain and not host.host_fqdn:
+        host.host_fqdn = domain[:255]
+    if node_name:
+        if "." in node_name and not _is_ip(node_name):
+            if not host.host_fqdn:
+                host.host_fqdn = node_name[:255]
+        elif not host.netbios_name:
+            host.netbios_name = node_name[:255]
+    if ip and not host.host_ip and _is_ip(ip):
+        host.host_ip = ip[:64]
+
+
+def apply_template_fields(host: HostAsset, values: dict[str, str], lob_name: str) -> None:
+    """Writes the template fields of one row onto its asset: node type, OEM, MSP (the support
+    organization) and OS / software version are asset columns; the node name is also kept in
+    custom_fields (with the OEM and MSP, as before)."""
+    custom = dict(host.custom_fields or {})
+    for key, value in values.items():
+        value = str(value or "").strip()
+        if not value:
+            continue
+        if key == "node_type":
+            host.node_type = value[:128]
+        elif key == "oem":
+            host.oem = value[:255]
+            custom["oem"] = value
+        elif key == "msp":
+            host.support_org = value[:255]
+            custom["msp"] = value
+        elif key == "os_version":
+            host.software_version = value[:255]
+        elif key == "node_name":
+            custom["node_name"] = value
+    host.custom_fields = custom
+    host.lob = lob_name
+
+
+def _match_template(db: Session, inv: InventoryImport, rows: list[dict], fields: dict[str, str], lob_name: str) -> tuple[int, int, int]:
+    """Matches every row with the field-first mapping. Only the mapped columns are read."""
+    index = _TemplateIndex(db, lob_name)
+    matched = unmatched = ambiguous = 0
+    for row in rows:
+        values = {key: str(row.get(column, "") or "").strip() for key, column in fields.items() if column}
+        node_name, domain, ip = values.get("node_name", ""), values.get("domain_name", ""), values.get("ip", "")
+        identifier = node_name or domain or ip
+        if not identifier:
+            unmatched += 1
+            db.add(InventoryRecord(inventory_import_id=inv.id, host_identifier=None, matched_host_asset_id=None,
+                                   row=values, mapped_fields=values))
+            continue
+        hosts, unclear = match_template_row(index, node_name, domain, ip)
+        if unclear:
+            ambiguous += 1
+            unmatched += 1
+            db.add(InventoryRecord(inventory_import_id=inv.id, host_identifier=identifier, matched_host_asset_id=None,
+                                   row=values, mapped_fields=values))
+            continue
+        if not hosts:
+            host = _new_template_host(db, node_name, domain, ip, lob_name)
+            hosts = [host]
+        host = hosts[0]
+        if (host.scan_count or 0) > 0 or host.last_scanned_at:
+            matched += 1
+        else:
+            unmatched += 1
+        _fill_identity(host, node_name, domain, ip)
+        apply_template_fields(host, values, lob_name)
+        index.add(host)
+        db.add(InventoryRecord(inventory_import_id=inv.id, host_identifier=identifier, matched_host_asset_id=host.id,
+                               row=values, mapped_fields=values))
+    return matched, unmatched, ambiguous
+
+
 @unscoped_fn
 def run_inventory_match(
     inventory_import_id: uuid.UUID, session_factory: Callable[[], Session]
@@ -177,12 +372,13 @@ def run_inventory_match(
         lob_name = lob.name if lob is not None else "Unassigned"
 
         mapping = inv.column_mapping or {}
+        template_fields = mapping.get("fields") if isinstance(mapping.get("fields"), dict) else None
         host_id_column = mapping.get("host_id_column")
         host_id_field = mapping.get("host_id_field")
         field_map: dict[str, str] = mapping.get("field_map", {})
         host_attr = _HOST_FIELD_ATTR.get(host_id_field)
-        if not host_id_column or host_attr is None:
-            raise ValueError("column_mapping requires host_id_column and a valid host_id_field")
+        if template_fields is None and (not host_id_column or host_attr is None):
+            raise ValueError("column_mapping requires fields, or host_id_column and a valid host_id_field")
 
         inv.status = "matching"
         db.commit()
@@ -192,12 +388,17 @@ def run_inventory_match(
         _columns, rows = parse_inventory(contents, inv.file_format, sheet=mapping.get("sheet") or None,
                                          header_row=mapping.get("header_row") or None)
 
-        host_index = _build_host_index(db, host_attr, lob_name)
-
         matched = 0
         unmatched = 0
         ambiguous = 0
-        for row in rows:
+        if template_fields is not None:
+            matched, unmatched, ambiguous = _match_template(db, inv, rows, template_fields, lob_name)
+            rows_to_match: list[dict] = []
+        else:
+            rows_to_match = rows
+        host_index = _build_host_index(db, host_attr, lob_name) if rows_to_match else {}
+
+        for row in rows_to_match:
             identifier = (row.get(host_id_column) or "").strip()
             mapped = {
                 field_key: row.get(column, "")
@@ -241,11 +442,20 @@ def run_inventory_match(
         inv.row_count = len(rows)
         inv.matched_count = matched
         inv.unmatched_count = unmatched
-        inv.error_message = (
-            f"{ambiguous} row(s) name an IP that several assets in this LOB share (e.g. a KVM host "
-            "and its VMs) and carry no host name or MAC to tell them apart - they were not applied. "
-            "Map the host-name column as the identifier instead."
-        ) if ambiguous else None
+        if not ambiguous:
+            inv.error_message = None
+        elif template_fields is not None:
+            inv.error_message = (
+                f"{ambiguous} row(s) could be more than one asset of this LOB (an IP several assets share, e.g. "
+                "a KVM host and its VMs, or a repeated node name) and nothing else on the row tells them apart - "
+                "they were not applied. Map the Node name or Domain name column too."
+            )
+        else:
+            inv.error_message = (
+                f"{ambiguous} row(s) name an IP that several assets in this LOB share (e.g. a KVM host "
+                "and its VMs) and carry no host name or MAC to tell them apart - they were not applied. "
+                "Map the host-name column as the identifier instead."
+            )
         db.commit()
 
         # Re-applying with a different mapping can leave assets an earlier run created and

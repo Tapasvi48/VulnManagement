@@ -173,7 +173,7 @@ export function critLevelOf(h: AssetSummary): Asset["criticality"] {
 
 export function mapAsset(h: AssetSummary): Asset {
   const cf = (h.custom_fields ?? {}) as Record<string, unknown>;
-  const x = h as AssetSummary & { in_inventory?: boolean | null; internet_exposed?: boolean | null; edr_installed?: boolean | null; oem?: string | null; hypervisor?: string | null; host_type?: string | null; environment?: string | null };
+  const x = h as AssetSummary & { in_inventory?: boolean | null; internet_exposed?: boolean | null; edr_installed?: boolean | null; oem?: string | null; software_version?: string | null; support_org?: string | null; hypervisor?: string | null; host_type?: string | null; environment?: string | null };
   const oem = x.oem ?? pickField(cf, ["oem", "vendor", "oemvendor", "hardwarevendor", "hardwaremakeoem", "hardwaremake", "manufacturer", "make"]);
   const edrRaw = pickField(cf, ["edr", "edrinstalled", "edrstatus", "edragent", "agent", "crowdstrike", "falcon"]);
   const edrProduct = pickField(cf, ["edrproduct", "edrname", "edrvendor"]);
@@ -191,6 +191,8 @@ export function mapAsset(h: AssetSummary): Asset {
     kind: h.node_type ? "network-element" : "server",
     sources: h.scan_count ? ["Tenable.sc"] : [],
     os: h.operating_system ?? undefined,
+    // The inventory's "OS / software version" (template field), else the scanner's OS.
+    osVersion: x.software_version ?? undefined,
     hostname: h.host_fqdn ?? h.netbios_name ?? undefined,
     ip: h.host_ip ?? undefined,
     mac: h.mac_address ?? undefined,
@@ -207,6 +209,7 @@ export function mapAsset(h: AssetSummary): Asset {
     environment: env.startsWith("uat") || env.startsWith("stag") || env.startsWith("test") ? "uat" : env.startsWith("dev") ? "dev" : "prod",
     nodeType: h.node_type ?? undefined,
     oem,
+    supportOrg: x.support_org ?? undefined,
     edrInstalled,
     edrProduct: edrProduct ?? (edrInstalled ? edrRaw && !truthy(edrRaw) ? edrRaw : "EDR" : undefined),
     hostType,

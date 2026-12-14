@@ -38,6 +38,9 @@ class HostAsset(Base):
     # organization a split case ticket is assigned to (migration 0050).
     oem: Mapped[str | None] = mapped_column(String(255), nullable=True)
     support_org: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
+    # OS / software release of the node as the inventory states it (template field "OS /
+    # software version", migration 0051); operating_system below is what the scanner reported.
+    software_version: Mapped[str | None] = mapped_column(String(255), nullable=True)
 
     # Analyst-assigned asset criticality (critical/high/medium/low/info). Unlike the node
     # type criticality weights this is a per-asset fact, set on the inventory hosts table.

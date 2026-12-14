@@ -41,11 +41,15 @@ async def upload_inventory(
     sheet: str | None = Form(None),
     header_row: int | None = Form(None),
     mapping: str | None = Form(None),
+    # Field-first mapping: {template field: column} for the seven inventory template fields
+    # (ip, domain_name, node_type, node_name, oem, msp, os_version); only those columns are
+    # imported. Takes precedence over `mapping`.
+    fields: str | None = Form(None),
     db: Session = Depends(get_db),
 ) -> InventoryUploadOut:
     import json
 
-    from app.ingestion.import_mapping import inventory_column_mapping, inventory_fields
+    from app.ingestion.import_mapping import check_template_mapping, inventory_column_mapping, inventory_fields
     from app.ingestion.tabular import TabularError
 
     lob = get_scoped(db, LineOfBusiness, lob_id)
@@ -77,7 +81,16 @@ async def upload_inventory(
         raise HTTPException(status_code=400, detail="The inventory has a header row but no data rows below it.")
 
     column_mapping: dict = {}
-    if mapping:
+    if fields:
+        try:
+            by_field = json.loads(fields)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.") from exc
+        clean, problems = check_template_mapping(columns, by_field)
+        if problems:
+            raise HTTPException(status_code=400, detail=" ".join(problems))
+        column_mapping = {"fields": clean}
+    elif mapping:
         try:
             by_column = json.loads(mapping)
         except ValueError as exc:
@@ -214,13 +227,23 @@ def apply_mapping(
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")
 
-    if payload.host_id_column not in inv.detected_columns:
-        raise HTTPException(
-            status_code=400, detail="host_id_column is not one of the detected columns"
-        )
-
     where = {k: (inv.column_mapping or {}).get(k) for k in ("sheet", "header_row")}
-    inv.column_mapping = {**payload.model_dump(), **{k: v for k, v in where.items() if v and not getattr(payload, k)}}
+    where = {k: v for k, v in where.items() if v and not getattr(payload, k)}
+    if payload.fields is not None:
+        # Field-first: {template field: column}; only those columns are imported.
+        from app.ingestion.import_mapping import check_template_mapping
+
+        clean, problems = check_template_mapping(inv.detected_columns, payload.fields)
+        if problems:
+            raise HTTPException(status_code=400, detail=" ".join(problems))
+        located = {k: getattr(payload, k) for k in ("sheet", "header_row") if getattr(payload, k)}
+        inv.column_mapping = {"fields": clean, **located, **where}
+    else:
+        if payload.host_id_column not in inv.detected_columns:
+            raise HTTPException(
+                status_code=400, detail="host_id_column is not one of the detected columns"
+            )
+        inv.column_mapping = {**payload.model_dump(exclude={"fields"}), **where}
     inv.status = "matching"
     # Clear any records from a prior mapping attempt so re-applying is idempotent.
     db.query(InventoryRecord).filter(
