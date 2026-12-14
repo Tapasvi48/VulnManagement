@@ -12,7 +12,7 @@ import uuid
 from datetime import date, datetime
 
 from sqlalchemy import Date, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
-from sqlalchemy.dialects.postgresql import ARRAY, UUID
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.db.base import Base
@@ -82,6 +82,9 @@ class RemediationCaseTicket(Base):
         UUID(as_uuid=True), ForeignKey("remediation_case.id", ondelete="CASCADE"), index=True)
     ticket_id: Mapped[uuid.UUID] = mapped_column(
         UUID(as_uuid=True), ForeignKey("ticket.id", ondelete="CASCADE"), index=True)
+    # Who the ticket is for: a partner organization ("Ericsson (OEM)") or "internal" (nodes no
+    # partner maintains, assigned to the LOB owner). Null for a ticket raised by hand.
+    party: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
 
 
 class RemediationCaseAdvisory(Base):
@@ -106,3 +109,36 @@ class RemediationCaseEvent(Base):
     detail: Mapped[str] = mapped_column(Text)
     actor: Mapped[str] = mapped_column(String(64), default="user")
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class TargetedScan(Base):
+    """A Tenable scan launched for one vulnerability, a CVE list or an advisory, in one LOB
+    (app/ingestion/tenable_scan.py). Results come back through the ordinary Tenable pull.
+
+    status: launched (the scanner accepted it) | failed (it refused; message says why) |
+    not_sent (PUBLIC_INTEL_OFFLINE: recorded, nothing sent)."""
+
+    __tablename__ = "targeted_scan"
+    __table_args__ = (Index("ix_targeted_scan_cve_ids", "cve_ids", postgresql_using="gin"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    source: Mapped[str] = mapped_column(String(16))  # tenable_io | tenable_sc
+    lob: Mapped[str] = mapped_column(String(128), index=True)
+    status: Mapped[str] = mapped_column(String(16), default="requested", server_default="requested", index=True)
+    cve_ids: Mapped[list[str]] = mapped_column(ARRAY(String), default=list, server_default="{}")
+    advisory_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("advisory.id", ondelete="SET NULL"), nullable=True, index=True)
+    vulnerability_group_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("vulnerability_group.id", ondelete="SET NULL"), nullable=True, index=True)
+    case_id: Mapped[uuid.UUID | None] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("remediation_case.id", ondelete="SET NULL"), nullable=True, index=True)
+    # affected: hosts a scan already found it on | product: hosts running the matched product
+    target_basis: Mapped[str] = mapped_column(String(16), default="affected", server_default="affected")
+    target_count: Mapped[int] = mapped_column(Integer, default=0, server_default="0")
+    targets: Mapped[list] = mapped_column(JSONB, default=list, server_default="[]")
+    remote_scan_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    remote_ref: Mapped[str | None] = mapped_column(String(128), nullable=True)
+    message: Mapped[str | None] = mapped_column(Text, nullable=True)
+    requested_by: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    requested_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+    launched_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

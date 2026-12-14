@@ -5,9 +5,9 @@
 import { createSlice, uid } from "./store";
 import { DAY, NOW, daysAgo, daysFromNow } from "./rng";
 import {
-  assetsSlice, casesSlice, sessionSlice, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
+  assetsSlice, casesSlice, lobsSlice, sessionSlice, assetParty, partyLabel, INTERNAL_PARTY, ticketsSlice, vulnsSlice, workflowsSlice, notificationsSlice, logActivity, personName,
   type AppNotification, type CaseStatus, type ClosureReason, type RemediationCase, type Severity, type SolutionStatus,
-  type Ticket, type TicketEvent, type TicketStatus, type VulnResolution, type Vulnerability,
+  type Ticket, type TicketEvent, type TicketStatus, type VulnResolution, type Vulnerability, type Finding,
 } from "./core";
 import { mappingFor } from "./settings";
 import type { SlaPolicy } from "./governance";
@@ -19,7 +19,7 @@ import { liveCaseFields, liveCaseStatus } from "../live/cases";
 
 export const ME = "tapasvi@telecomsec.io";
 export const TICKET_STATUSES: TicketStatus[] = ["To Do", "In Progress", "Waiting on vendor", "In Review", "Done"];
-export const PARTNER_ORGS = ["Ericsson (OEM)", "Nokia (OEM)", "Accenture (MSP)"];
+export { PARTNER_ORGS } from "./core";
 
 /* ============================== notifications ============================== */
 export function notify(title: string, body: string, link?: string, tone: AppNotification["tone"] = "info") {
@@ -93,7 +93,7 @@ export function createTicket(n: NewTicket): Ticket {
     void liveCreateTicket(n).then(({ ticket }) => ticketsSlice.set((l) => l.filter((x) => x.id !== t.id || x === ticket)), (e) => { ticketsSlice.set((l) => l.filter((x) => x.id !== t.id)); reportLiveError("Ticket not created", e); });
     return t;
   }
-  if (c) { patchCase(c.id, { ticketId: t.id, status: c.status === "resolved" ? "open" : c.status }); addCaseEvent(c.id, `created ticket ${t.id} in ${workflowName(t.workflowId)}`); }
+  if (c) { patchCase(c.id, { status: c.status === "resolved" ? "open" : c.status }); addCaseEvent(c.id, `created ticket ${t.id} in ${workflowName(t.workflowId)}`); }
   const vset = new Set(vulnIds);
   vulnsSlice.set((l) => l.map((v) => (vset.has(v.id) ? { ...v, ticketIds: [...new Set([...v.ticketIds, t.id])], status: v.status === "resolved" ? v.status : "in_progress" } : v)));
   notify(`${t.id} created`, `${t.title}${t.assignee ? ` · assigned to ${personName(t.assignee)}` : ""}`, `/remediation/tickets/${t.id}`, "info");
@@ -122,27 +122,17 @@ export function moveTicket(id: string, status: TicketStatus, resolution?: string
     const map = mappingFor(t.workflowId).resolutions.find((r) => r.jira === resolution);
     if (map) {
       patchVulns(t.vulnIds, (v) => ({ ...v, status: map.status, resolution: map.status === "resolved" ? map.resolution : undefined, solutionStatus: map.status === "resolved" ? "resolved" : v.solutionStatus }));
-      if (c) {
-        if (map.status === "resolved") {
-          patchCase(c.id, { status: "resolved", closureReason: (map.resolution && RESOLUTION_TO_CLOSURE[map.resolution]) ?? "patched" });
-          addCaseEvent(c.id, `resolved by ${t.id} (${resolution})`, actor);
-        } else {
-          patchCase(c.id, { status: "awaiting_verification" });
-          addCaseEvent(c.id, `moved to awaiting verification: ${t.id} closed as ${resolution}, waiting for a rescan`, actor);
-        }
-      }
       summary = `${t.id} done · ${t.vulnIds.length} vulnerabilit${t.vulnIds.length === 1 ? "y" : "ies"} ${map.status === "resolved" ? "resolved" : "set to in progress until rescan"}`;
     }
     notify(`${t.id} is done`, `${t.title} closed as ${resolution ?? "Done"}`, `/remediation/tickets/${t.id}`, "low");
   } else {
     if (t.status === "Done") {
       patchVulns(t.vulnIds, (v) => ({ ...v, status: "in_progress", resolution: undefined, solutionStatus: v.solutionStatus === "resolved" ? "solution_available" : v.solutionStatus }));
-      if (c && c.status !== "open") { patchCase(c.id, { status: "open", closureReason: undefined }); addCaseEvent(c.id, `reopened because ${t.id} moved back to ${status}`, actor); }
     } else if (status === "In Progress") {
       patchVulns(t.vulnIds, (v) => (v.status === "open" ? { ...v, status: "in_progress" } : v));
     }
-    if (status === "In Review" && c && c.status === "open") { patchCase(c.id, { status: "awaiting_verification" }); addCaseEvent(c.id, `${t.id} is in review; case awaiting verification`, actor); }
   }
+  if (c) rollupCase(c.id, t.id, actor);
   logActivity(`moved ${t.id} to ${status}${resolution ? ` (${resolution})` : ""}`, actor, `/remediation/tickets/${t.id}`);
   return summary;
 }
@@ -163,9 +153,9 @@ export function setCaseStatus(caseId: string, status: CaseStatus, reason?: Closu
     // Live: a rescan closes the vulnerabilities; closing the case does not.
     if (!c.liveId) patchVulns(c.vulnIds, (v) => ({ ...v, status: "resolved", resolution: res, solutionStatus: "resolved" }));
     addCaseEvent(caseId, `closed the case as ${reason ? reason.replace(/_/g, " ") : "resolved"}${note ? ` — “${note}”` : ""}`);
-    // keep the linked ticket in step: Done with the mapped Jira resolution
-    const t = c.ticketId ? ticketsSlice.get().find((x) => x.id === c.ticketId) : undefined;
-    if (t && t.status !== "Done") {
+    // keep the case's tickets in step: Done with the mapped Jira resolution
+    for (const t of caseTickets(c.id)) {
+      if (t.status === "Done") continue;
       const jira = mappingFor(t.workflowId).closureReasons.find((m) => m.reason === reason)?.jira ?? "Done";
       patchTicket(t.id, (x) => addTicketEvent({ ...x, status: "Done", resolution: jira }, `moved to Done (${jira}) because ${c.id} was closed`));
     }
@@ -173,10 +163,10 @@ export function setCaseStatus(caseId: string, status: CaseStatus, reason?: Closu
     logActivity(`closed ${c.id} (${reason ?? "resolved"})`, ME, `/remediation/cases/${c.id}`);
   } else if (status === "open") {
     patchCase(caseId, { status, closureReason: undefined });
-    if (!c.liveId) patchVulns(c.vulnIds, (v) => (v.status === "resolved" ? { ...v, status: c.ticketId ? "in_progress" : "open", resolution: undefined, solutionStatus: "solution_available" } : v));
+    const tickets = caseTickets(c.id);
+    if (!c.liveId) patchVulns(c.vulnIds, (v) => (v.status === "resolved" ? { ...v, status: tickets.length ? "in_progress" : "open", resolution: undefined, solutionStatus: "solution_available" } : v));
     addCaseEvent(caseId, note ? `reopened the case — “${note}”` : "reopened the case");
-    const t = c.ticketId ? ticketsSlice.get().find((x) => x.id === c.ticketId) : undefined;
-    if (t && t.status === "Done") patchTicket(t.id, (x) => addTicketEvent({ ...x, status: "To Do", resolution: undefined }, `reopened because ${c.id} was reopened`));
+    for (const t of tickets) if (t.status === "Done") patchTicket(t.id, (x) => addTicketEvent({ ...x, status: "To Do", resolution: undefined }, `reopened because ${c.id} was reopened`));
     logActivity(`reopened ${c.id}`, ME, `/remediation/cases/${c.id}`);
   } else {
     patchCase(caseId, { status });
@@ -184,6 +174,52 @@ export function setCaseStatus(caseId: string, status: CaseStatus, reason?: Closu
     logActivity(`set ${c.id} to awaiting verification`, ME, `/remediation/cases/${c.id}`);
   }
 }
+/** The case's tickets: one per responsible party (OEM / MSP / internal) per LOB once split, plus any raised by hand. */
+export function caseTickets(caseId: string, tickets: Ticket[] = ticketsSlice.get()): Ticket[] {
+  return tickets.filter((t) => t.caseId === caseId);
+}
+
+/**
+ * The case's status follows its tickets: all done and closed as fixed -> resolved; all done or in
+ * review -> awaiting verification (rescan); a ticket active again -> open. Mirrors the backend's
+ * rollup (app/remediation/cases.rollup).
+ */
+export function rollupCase(caseId: string, cause?: string, actor = ME) {
+  const c = casesSlice.get().find((x) => x.id === caseId);
+  const tickets = caseTickets(caseId);
+  if (!c || !tickets.length) return;
+  const resolvedBy = (t: Ticket) => mappingFor(t.workflowId).resolutions.find((r) => r.jira === t.resolution);
+  const allDone = tickets.every((t) => t.status === "Done");
+  const allReview = tickets.every((t) => t.status === "Done" || t.status === "In Review");
+  const why = cause ? ` (${cause})` : "";
+  if (allDone && tickets.every((t) => resolvedBy(t)?.status === "resolved")) {
+    if (c.status === "resolved") return;
+    const first = resolvedBy(tickets[0]);
+    patchCase(caseId, { status: "resolved", closureReason: (first?.resolution && RESOLUTION_TO_CLOSURE[first.resolution]) ?? "patched" });
+    addCaseEvent(caseId, `resolved: all ${tickets.length} ticket${tickets.length === 1 ? "" : "s"} done${why}`, actor);
+  } else if (allReview) {
+    if (c.status === "awaiting_verification") return;
+    patchCase(caseId, { status: "awaiting_verification", closureReason: undefined });
+    addCaseEvent(caseId, `awaiting verification: every ticket is done or in review, waiting for a rescan${why}`, actor);
+  } else if (c.status !== "open") {
+    patchCase(caseId, { status: "open", closureReason: undefined });
+    addCaseEvent(caseId, `reopened: a ticket is active again${why}`, actor);
+  }
+}
+
+/** Fixed / total vulnerability x asset pairs of a ticket (backend counts in live mode, findings in demo). */
+export function ticketProgress(t: Ticket, findings: Finding[]): { fixed: number; total: number } {
+  if (t.total != null) return { fixed: t.fixed ?? 0, total: t.total };
+  const vs = new Set(t.vulnIds), as = new Set(t.assetIds);
+  let fixed = 0, total = 0;
+  for (const f of findings) {
+    if (!vs.has(f.vulnId) || !as.has(f.assetId)) continue;
+    total++;
+    if (f.state === "fixed" || t.status === "Done") fixed++;
+  }
+  return { fixed, total };
+}
+
 export function updateCase(caseId: string, changes: Partial<RemediationCase>, text: string) {
   const before = casesSlice.get().find((x) => x.id === caseId);
   if (isLive() && before?.liveId) void liveCaseFields(before, changes);
@@ -353,36 +389,6 @@ export interface VendorUpdate {
 export interface TicketAttachment { id: string; ticketId: string; name: string; size: number; type?: string; by: string; at: string }
 export interface PartnerProgress { progress: number; updatedAt: string; by: string; eta?: string; note?: string }
 
-const PARTNER_OEM: Record<string, string> = { Ericsson: "Ericsson (OEM)", Nokia: "Nokia (OEM)" };
-/**
- * Partner tickets for the demo: open internal tickets whose assets are mostly one OEM's nodes are
- * shared with that OEM, and some enterprise IT tickets with the MSP. Runs once per browser.
- */
-const partnerSeedSlice = createSlice<boolean>("rmPartnerSeedV2", () => false);
-function seedPartnerTickets() {
-  try {
-    if (partnerSeedSlice.get()) return;
-    const assets = new Map(assetsSlice.get().map((a) => [a.id, a]));
-    const counts: Record<string, number> = {};
-    ticketsSlice.get().forEach((t) => { if (t.organization) counts[t.organization] = (counts[t.organization] ?? 0) + 1; });
-    let changed = false;
-    const next = ticketsSlice.get().map((t, i) => {
-      if (t.organization || t.status === "Done") return t;
-      const oems: Record<string, number> = {};
-      t.assetIds.forEach((id) => { const o = assets.get(id)?.oem; if (o) oems[o] = (oems[o] ?? 0) + 1; });
-      const top = Object.entries(oems).sort((a, b) => b[1] - a[1])[0]?.[0];
-      let org = top ? PARTNER_OEM[top] : undefined;
-      if (!org && (/IT|Enterprise|Cloud/i.test(t.lob)) && i % 2 === 0) org = "Accenture (MSP)";
-      if (!org || (counts[org] ?? 0) >= 6) return t;
-      counts[org] = (counts[org] ?? 0) + 1;
-      changed = true;
-      return { ...t, organization: org, events: [...t.events, { id: uid("e"), at: t.createdAt, actor: ME, text: `shared with ${org} in the partner portal` }] };
-    });
-    if (changed) ticketsSlice.set(next);
-    partnerSeedSlice.set(true);
-  } catch { /* storage unavailable: keep the seed as is */ }
-}
-seedPartnerTickets();
 
 export const partnerProgressSlice = createSlice<Record<string, PartnerProgress>>("rmPartnerProgress", () => {
   const out: Record<string, PartnerProgress> = {};
@@ -580,3 +586,92 @@ export function dueLabel(iso?: string) {
   return d < 0 ? `${-d}d overdue` : d === 0 ? "Due today" : `in ${d}d`;
 }
 export const NOW_MS = NOW;
+
+/* ============================== split a case into tickets per responsible party ============================== */
+export interface SplitEntry {
+  /** Partner organization (OEM / MSP), or "internal" for the nodes nobody else maintains. */
+  party: string;
+  lob: string;
+  assetIds: string[];
+  vulnIds: string[];
+  /** Vulnerability x asset pairs in scope / not yet on the party's open ticket. */
+  pairs: number;
+  newPairs: number;
+  newVulns: number;
+  action: "create" | "add" | "none";
+  /** The party's open ticket for this case and LOB, when there is one. */
+  ticket?: Ticket;
+  assignee?: string;
+}
+
+const ACTIVE_STATUSES: TicketStatus[] = ["To Do", "In Progress", "Waiting on vendor", "In Review"];
+
+/**
+ * Demo preview of the split (live mode asks GET /api/cases/{id}/split-tickets): the case's open
+ * vulnerability x asset pairs grouped by responsible party (asset support organization, else the
+ * OEM's partner, else internal) and LOB. A re-run only adds pairs no open ticket of that party has.
+ */
+export function planSplit(c: RemediationCase): SplitEntry[] {
+  const vulns = vulnsSlice.get().filter((v) => c.vulnIds.includes(v.id) && v.status !== "resolved");
+  const assets = new Map(assetsSlice.get().map((a) => [a.id, a]));
+  const caseTix = caseTickets(c.id).filter((t) => ACTIVE_STATUSES.includes(t.status));
+  const groups = new Map<string, SplitEntry & { pairKeys: Set<string>; newKeys: Set<string>; newVulnSet: Set<string> }>();
+  for (const v of vulns) {
+    for (const aid of v.assetIds) {
+      const a = assets.get(aid);
+      if (!a) continue;
+      const party = assetParty(a);
+      const key = `${party}|${a.lob}`;
+      let g = groups.get(key);
+      if (!g) {
+        const ticket = caseTix.find((t) => (t.party ?? (t.organization || INTERNAL_PARTY)) === party && t.lob === a.lob);
+        g = { party, lob: a.lob, assetIds: [], vulnIds: [], pairs: 0, newPairs: 0, newVulns: 0, action: "none", ticket, pairKeys: new Set(), newKeys: new Set(), newVulnSet: new Set(),
+          assignee: party === INTERNAL_PARTY ? lobsSlice.get().find((l) => l.name === a.lob)?.owner ?? c.owner : undefined };
+        groups.set(key, g);
+      }
+      if (!g.assetIds.includes(aid)) g.assetIds.push(aid);
+      if (!g.vulnIds.includes(v.id)) g.vulnIds.push(v.id);
+      g.pairKeys.add(`${v.id}|${aid}`);
+      const covered = !!g.ticket && g.ticket.vulnIds.includes(v.id) && g.ticket.assetIds.includes(aid);
+      if (!covered) { g.newKeys.add(`${v.id}|${aid}`); if (!g.ticket?.vulnIds.includes(v.id)) g.newVulnSet.add(v.id); }
+    }
+  }
+  return [...groups.values()].map(({ pairKeys, newKeys, newVulnSet, ...g }): SplitEntry => ({
+    ...g, pairs: pairKeys.size, newPairs: newKeys.size, newVulns: newVulnSet.size,
+    action: newKeys.size === 0 ? "none" : g.ticket ? "add" : "create",
+  })).sort((a, b) => Number(a.party === INTERNAL_PARTY) - Number(b.party === INTERNAL_PARTY) || a.party.localeCompare(b.party) || a.lob.localeCompare(b.lob));
+}
+
+/** Demo split: create the missing party tickets and add new pairs to the open ones. */
+export function applySplit(c: RemediationCase, entries: SplitEntry[]): { created: Ticket[]; updated: Ticket[] } {
+  const created: Ticket[] = [], updated: Ticket[] = [];
+  const assets = new Map(assetsSlice.get().map((a) => [a.id, a]));
+  for (const e of entries) {
+    if (e.action === "none") continue;
+    const label = partyLabel(e.party);
+    if (e.action === "create") {
+      const list = e.assetIds.map((id) => assets.get(id)?.displayName ?? id);
+      const t = createTicket({
+        workflowId: e.lob === "Enterprise IT" ? "wf-snow" : e.lob === "Billing & BSS" ? "wf-bss" : "wf-uvm",
+        title: `${c.id} · ${label}: ${c.title}`,
+        descriptionHtml: `<p><strong>${label} (${e.lob}): nodes in scope (${list.length})</strong></p><ul>${list.slice(0, 60).map((n) => `<li><p>${n}</p></li>`).join("")}</ul><p><strong>Remediation</strong></p><ol>${c.steps.map((s) => `<li><p>${s}</p></li>`).join("")}</ol>`,
+        caseId: c.id, vulnIds: e.vulnIds, assetIds: e.assetIds, lob: e.lob, dueDate: c.dueDate,
+        organization: e.party === INTERNAL_PARTY ? undefined : e.party, assignee: e.assignee,
+      });
+      patchTicket(t.id, (x) => ({ ...x, party: e.party, events: [...x.events, ...(e.party !== INTERNAL_PARTY ? [{ id: uid("e"), at: x.createdAt, actor: "system", text: `shared with ${e.party} in the partner portal` }] : [])] }));
+      created.push(t);
+    } else if (e.ticket) {
+      const t0 = e.ticket;
+      patchTicket(t0.id, (x) => addTicketEvent({ ...x, vulnIds: [...new Set([...x.vulnIds, ...e.vulnIds])], assetIds: [...new Set([...x.assetIds, ...e.assetIds])] },
+        `added ${e.newPairs} new vulnerability x node pair${e.newPairs === 1 ? "" : "s"} from ${c.id}`));
+      patchVulns(e.vulnIds, (v) => ({ ...v, ticketIds: [...new Set([...v.ticketIds, t0.id])] }));
+      updated.push(t0);
+    }
+  }
+  if (created.length || updated.length) {
+    addCaseEvent(c.id, `split into tickets per responsible party: ${created.length} created${updated.length ? `, ${updated.length} updated` : ""} (${[...new Set(entries.filter((e) => e.action !== "none").map((e) => partyLabel(e.party)))].join(", ")})`);
+    if (c.status === "resolved") patchCase(c.id, { status: "open", closureReason: undefined });
+    logActivity(`split ${c.id} into ${created.length} vendor / internal tickets`, ME, `/remediation/cases/${c.id}`);
+  }
+  return { created, updated };
+}

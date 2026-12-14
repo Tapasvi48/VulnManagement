@@ -1,6 +1,7 @@
 """Advisory source settings (app_setting "advisory_sources") and the GitHub token (write-only).
 
-Every source has `enabled` and `interval_hours`; the rest is per source. Every URL is checked
+Every source has `enabled` and `interval_hours` (default 24: one sync a day, run by the intel
+scheduler loop next to the daily KEV / EPSS / NVD refresh); the rest is per source. Every URL is checked
 with net_guard.validate_outbound_url (https only, no user:password@, no fragment) before it is
 stored, and a CSAF provider is only ever read inside its configured `base_urls`.
 """
@@ -46,7 +47,7 @@ DEFAULTS: dict = {
     },
     "osv": {
         "enabled": True,
-        "interval_hours": 12.0,
+        "interval_hours": 24.0,
         "api_base": "https://api.osv.dev",
         "export_base": "https://osv-vulnerabilities.storage.googleapis.com",
         # Ecosystems whose modified_id.csv is followed (new / changed advisories since the
@@ -73,7 +74,7 @@ DEFAULTS: dict = {
     },
     "ghsa": {
         "enabled": True,
-        "interval_hours": 12.0,
+        "interval_hours": 24.0,
         "api_base": "https://api.github.com",
         "initial_days": 30,
         "max_pages": 10,
@@ -89,7 +90,7 @@ DEFAULTS: dict = {
     },
     "rss": {
         "enabled": True,
-        "interval_hours": 6.0,
+        "interval_hours": 24.0,
         # [{name, url, vendor}] - OEM PSIRT pages that publish RSS or Atom.
         "feeds": [],
     },

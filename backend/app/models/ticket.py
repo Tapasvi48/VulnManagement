@@ -80,3 +80,19 @@ class TicketEvent(Base):
     detail: Mapped[str] = mapped_column(Text)
     actor: Mapped[str] = mapped_column(String(64), default="user")
     at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), index=True)
+
+
+class TicketHost(Base):
+    """The (vulnerability, host) pairs a ticket covers (migration 0050). A case split into
+    vendor tickets gives each party only the nodes it owns. A ticket without rows covers every
+    open host of its vulnerabilities, as tickets always did."""
+
+    __tablename__ = "ticket_host"
+    __table_args__ = (UniqueConstraint("ticket_id", "vulnerability_group_id", "host_asset_id", name="uq_ticket_host"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
+    ticket_id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), ForeignKey("ticket.id", ondelete="CASCADE"), index=True)
+    vulnerability_group_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("vulnerability_group.id", ondelete="CASCADE"), index=True)
+    host_asset_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("host_asset.id", ondelete="CASCADE"), index=True)

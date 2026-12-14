@@ -3,7 +3,8 @@
  * RemediationCase (id = the backend's CASE-0001 ref, liveId = its uuid). The console keeps three
  * case states; the backend's in progress reads as open and closed as resolved.
  */
-import { casesSlice, ouForLob, vulnsSlice, type CasePriority, type CaseStatus, type ClosureReason, type RemediationCase } from "../data/core";
+import { casesSlice, ouForLob, ticketsSlice, vulnsSlice, type CasePriority, type CaseStatus, type ClosureReason, type RemediationCase } from "../data/core";
+import { consoleOrg } from "./map";
 import { caseEventsSlice } from "../data/remediation";
 import * as api from "./api";
 import { reportLiveError } from "./writes";
@@ -42,7 +43,6 @@ export function mapCase(c: api.ApiCase | api.ApiCaseDetail, prev?: RemediationCa
     closureReason: c.closure_reason ? CLOSURE_FROM_API[c.closure_reason] : undefined,
     ou: ouForLob(c.lob ?? undefined),
     owner: c.owner ?? undefined,
-    ticketId: Array.isArray(d.ticket_items) && d.ticket_items[0] ? d.ticket_items[0].ref : prev?.ticketId,
     createdAt: created,
     dueDate: c.due_date ? new Date(`${c.due_date}T12:00:00Z`).toISOString() : created,
     steps: prev?.steps ?? [],
@@ -53,6 +53,25 @@ export function mapCase(c: api.ApiCase | api.ApiCaseDetail, prev?: RemediationCa
     advisoryIds: Array.isArray(d.advisory_items) ? d.advisory_items.map((a) => a.id) : prev?.advisoryIds,
   };
 }
+
+/** The case's tickets as the case detail reports them: link each to the case, with its party and progress. */
+function linkTickets(d: api.ApiCaseDetail) {
+  if (!Array.isArray(d.ticket_items)) return;
+  const byRef = new Map(d.ticket_items.map((t) => [t.ref, t]));
+  ticketsSlice.set((l) => {
+    let changed = false;
+    const next = l.map((t) => {
+      const it = byRef.get(t.id);
+      if (!it) return t;
+      changed = true;
+      return { ...t, caseId: d.ref, party: it.party ? (it.party === "internal" ? "internal" : consoleOrg(it.party)) : t.party,
+        organization: it.organization !== undefined ? consoleOrg(it.organization) : t.organization, fixed: it.fixed ?? t.fixed, total: it.total ?? t.total };
+    });
+    return changed ? next : l;
+  });
+}
+/** Targeted scans requested for each case (live), keyed by case ref. */
+export const caseScans = new Map<string, api.ApiTargetedScan[]>();
 
 function eventsOf(d: api.ApiCaseDetail) {
   return d.events.map((e, i) => ({ id: `${d.id}-${i}`, at: e.at ?? d.created_at ?? new Date().toISOString(), actor: e.actor || "system", text: e.detail }));
@@ -67,6 +86,7 @@ export async function loadCases(): Promise<number> {
   const got = new Map(details.filter((d): d is api.ApiCaseDetail => !!d).map((d) => [d.id, d]));
   casesSlice.set((l) => l.map((c) => { const d = c.liveId ? got.get(c.liveId) : undefined; return d ? mapCase(d, c) : c; }));
   caseEventsSlice.set((m) => { const next = { ...m }; for (const d of got.values()) next[d.ref] = eventsOf(d); return next; });
+  for (const d of got.values()) { linkTickets(d); caseScans.set(d.ref, d.scans ?? []); }
   return list.length;
 }
 
@@ -83,6 +103,24 @@ async function reread(c: RemediationCase) {
   const d = await api.cases.detail(c.liveId);
   casesSlice.set((l) => l.map((x) => (x.liveId === d.id ? mapCase(d, x) : x)));
   caseEventsSlice.set((m) => ({ ...m, [d.ref]: eventsOf(d) }));
+  linkTickets(d);
+  caseScans.set(d.ref, d.scans ?? []);
+}
+
+/** Re-read a case after a change made elsewhere (split into tickets, scan requested). */
+export async function refreshLiveCase(c: RemediationCase) { await reread(c); }
+
+/** Split the case into tickets per responsible party; the new tickets are loaded into the ticket list. */
+export async function liveSplitCase(c: RemediationCase, parties?: string[]) {
+  if (!c.liveId) throw new Error("not a live case");
+  const out = await api.cases.split(c.liveId, parties ? { parties } : {});
+  const { loadTickets } = await import("./sync");
+  await loadTickets().catch(() => undefined);
+  casesSlice.set((l) => l.map((x) => (x.liveId === out.case.id ? mapCase(out.case, x) : x)));
+  caseEventsSlice.set((m) => ({ ...m, [out.case.ref]: eventsOf(out.case) }));
+  linkTickets(out.case);
+  caseScans.set(out.case.ref, out.case.scans ?? []);
+  return out;
 }
 
 export async function liveCaseStatus(c: RemediationCase, status: CaseStatus, reason?: ClosureReason, note?: string) {

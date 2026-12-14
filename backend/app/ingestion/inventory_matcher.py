@@ -33,6 +33,24 @@ _HOST_FIELD_ATTR = {
 # Template field_keys that map to first-class HostAsset columns rather than custom_fields.
 _HOST_COLUMN_FIELDS = {"node_type", "owner"}
 
+# Inventory field keys that fill the asset's OEM and its maintaining partner organization
+# (the party a case's vendor ticket goes to - app/remediation/ownership.py). The default
+# inventory template already has "Hardware Make/OEM" and "MSP"; oem / support_org are the
+# column names themselves. The value is also kept in custom_fields under its own key.
+OEM_FIELD_KEYS = ("oem", "hardware_make_oem")
+SUPPORT_ORG_FIELD_KEYS = ("support_org", "msp")
+
+# Mapping targets that are asset columns (shown first by GET /api/inventory/target-fields).
+ASSET_TARGET_FIELDS = [
+    {"key": "node_type", "label": "Node type", "column": "node_type"},
+    {"key": "owner", "label": "Owner", "column": "owner"},
+    {"key": "criticality", "label": "Asset criticality", "column": "criticality"},
+    {"key": "internet_exposed", "label": "Internet exposed", "column": "internet_exposed"},
+    {"key": "edr_installed", "label": "EDR installed", "column": "edr_installed"},
+    {"key": "oem", "label": "OEM / vendor of the asset", "column": "oem"},
+    {"key": "support_org", "label": "Support organization (OEM / MSP partner)", "column": "support_org"},
+]
+
 
 def _build_host_index(db: Session, host_attr: str, lob_name: str | None = None) -> dict[str, list[HostAsset]]:
     """Hosts by identifier. With a LOB, only that LOB's hosts (and unassigned ones): the same
@@ -90,8 +108,9 @@ def parse_flag(value) -> bool | None:
 
 
 def _apply_fields(host: HostAsset, mapped: dict[str, str], lob_name: str) -> None:
-    """node_type / owner / criticality / internet_exposed / edr_installed are asset columns
-    (scoring reads them); every other mapped field is kept in custom_fields."""
+    """node_type / owner / criticality / internet_exposed / edr_installed / oem / support_org
+    are asset columns (scoring and the case split read them); every other mapped field is kept
+    in custom_fields."""
     custom = dict(host.custom_fields or {})
     for field_key, value in mapped.items():
         if value in (None, ""):
@@ -104,6 +123,12 @@ def _apply_fields(host: HostAsset, mapped: dict[str, str], lob_name: str) -> Non
             label = _CRITICALITY_WORDS.get(str(value).strip().lower())
             if label is not None:
                 host.criticality = label
+            custom[field_key] = value
+        elif field_key in OEM_FIELD_KEYS:
+            host.oem = str(value).strip()[:255] or host.oem
+            custom[field_key] = value
+        elif field_key in SUPPORT_ORG_FIELD_KEYS:
+            host.support_org = str(value).strip()[:255] or host.support_org
             custom[field_key] = value
         elif field_key in ("internet_exposed", "edr_installed"):
             flag = parse_flag(value)

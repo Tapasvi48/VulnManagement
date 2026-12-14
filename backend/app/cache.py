@@ -504,6 +504,8 @@ _BODY_RULES: list[tuple[re.Pattern, float, tuple[str, ...]]] = [
     (re.compile(r"^/api/lobs/[^/]+$"), 300, ()),
     (re.compile(r"^/api/advisories$"), 300, ("after",)),  # first page
     (re.compile(r"^/api/cases$"), 120, ("after",)),  # first page
+    (re.compile(r"^/api/cases/by-vendor$"), 120, ()),
+    (re.compile(r"^/api/intel/new$"), 300, ("after",)),  # first page
 ]
 # Big read endpoints that get an ETag (and 304 on If-None-Match) without caching the body.
 _ETAG_RULES: list[tuple[re.Pattern, float]] = [

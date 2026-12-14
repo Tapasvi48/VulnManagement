@@ -386,6 +386,9 @@ async def require_sign_in(request: Request, call_next):
 
 from app.db import lob_scope as _lob_scope  # noqa: E402,F401 - registers the per-user LOB scope criteria
 
+# Targeted Tenable scans first: /api/scans/targeted must not be read as /api/scans/{scan_id}.
+from app.api.routes import targeted_scans as _targeted_scan_routes  # noqa: E402
+app.include_router(_targeted_scan_routes.router)
 app.include_router(scans.router)
 app.include_router(findings.router)
 app.include_router(templates.router)

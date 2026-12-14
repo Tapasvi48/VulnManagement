@@ -93,7 +93,8 @@ cve, severity, source, matched yes/no, exploited, since, search) and keyset pagi
 
 How a case is created:
 
-* **Suggested** (console, demo data): grouped from the estate by product.
+* Cases are made by people, never generated one per product. A case is one problem (for
+  example a PHP CVE across the estate).
 * **Manual**, `POST /api/cases`, from (a) selected vulnerabilities (the vulnerability list's
   bulk bar), (b) CVE ids + product / vendor / LOB for a CVE no scan has found yet (e.g. a new
   PHP CVE): the CVEs go on the case's **watch list**, or (c) an advisory (its CVEs, product and
@@ -105,6 +106,50 @@ A case (`CASE-0001`) has status open / in progress / awaiting verification / res
 closed (closing needs a reason), priority, LOB, owner, due date (default from the SLA policy),
 vulnerabilities, tickets (`POST /api/cases/{id}/tickets` reuses the ticket workflow),
 advisories and an event history. LOB scope works like tickets.
+
+**Vendor tickets.** A case holds many tickets: one per responsible party (OEM / MSP) for the
+nodes it maintains, plus an internal ticket (assigned to the LOB owner) for nodes with no
+vendor; one ticket per party **per LOB**, so LOB segregation holds.
+
+* Responsible party per asset: `host_asset.oem` / `host_asset.support_org`, filled by the
+  inventory mapping (target fields `oem` / `hardware_make_oem`, `support_org` / `msp`;
+  `GET /api/inventory/target-fields`), shown in the host APIs (`oem`, `support_org`,
+  `responsible_party`). Order: `support_org`, then the ownership rules
+  (`GET/PUT /api/cases/ownership-rules`: field `oem` (contains), `node_type` or `lob` (equal),
+  case-insensitive, optional per-rule LOB), else internal.
+* `GET /api/cases/{id}/split-tickets` previews (party, LOB, assets, vulnerabilities, pairs,
+  create / add / none); `POST` creates the tickets (`organization` = the party, so the partner
+  portal shows them to that vendor only) limited to their exact vulnerability x host pairs
+  (`ticket_host`). Re-running is idempotent: only new pairs are added, to the party's open
+  ticket. Optional `external_system` pushes each new ticket.
+* A split ticket counts, verifies and reopens on its own pairs only; the portal lists only the
+  vendor's nodes.
+* Case status rolls up from its tickets: all done and verified -> resolved; all done ->
+  awaiting verification; any reopened -> in progress. Closed cases are left alone.
+* Vendor buckets: `GET /api/cases/by-vendor` (every case in which a party holds a ticket, with
+  open / overdue counts and fixed X / Y per ticket; `include_internal`, `include_closed`).
+
+**Targeted Tenable scan** (`app/ingestion/tenable_scan.py`, `/api/scans/targeted`): off by
+default (`PUT /api/scans/targeted/settings`: `enabled`, `default_source`, `max_targets`, and
+per LOB a Tenable.io scan id, a Tenable.sc scan id, or a Tenable.sc policy + repository id).
+`POST /api/scans/targeted` (vulnerability, case, advisory or CVE ids + product, LOB) targets
+the hosts with the CVE open; with none, the LOB's hosts running the product; with none either,
+422 and nothing is sent. Tenable.io: `POST /scans/{id}/launch {"alt_targets": [...]}`.
+Tenable.sc: the configured scan's `ipList` is set and it is launched, or an on-demand policy
+scan is created with `ipList`. Each launch is a `targeted_scan` row (`GET /api/scans/targeted`,
+`/{id}`) and an event on the vulnerability and the case. `PUBLIC_INTEL_OFFLINE=1`: recorded as
+`not_sent`, nothing is sent. Tested with httpx MockTransport (`test_targeted_scans.py`).
+
+**New this week** (`GET /api/intel/new?days=7`, cached, keyset `after`): CVEs that NVD
+published, CISA added to KEV, an advisory announced, or a scan first found in the window,
+kept only when the estate has them (scan) or runs the product (vendor:product, never IP). Each
+item: sources, severity / CVSS / EPSS / KEV, affected hosts by LOB, its case and last targeted
+scan. Filters: source, lob, confirmed, kev, severity, has_case, search. Advisory sources and the
+intel refresh run daily (24 h) by default; `sync` in the answer gives the schedule.
+
+Migration `0050_vendor_tickets_targeted_scans`: `host_asset.oem` / `support_org`,
+`ticket_host`, `remediation_case_ticket.party`, `cve_enrichment.nvd_published`,
+`targeted_scan`.
 
 **Timing, 50,000 open CVEs, all feeds mocked** (`scripts/bench_intel_feeds.py`, own throwaway
 DB, rate-limit sleeps not counted):

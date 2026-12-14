@@ -165,6 +165,7 @@ def _apply(row: CveEnrichment, raw: dict | None) -> None:
     row.fetched_at = datetime.now(timezone.utc)
     if raw:
         row.nvd_last_modified = _nvd_time(raw.get("lastModified"))
+        row.nvd_published = _nvd_time(raw.get("published")) or row.nvd_published
         status = str(raw.get("vulnStatus") or "").strip()
         row.vuln_status = status[:32] or None
 

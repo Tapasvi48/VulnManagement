@@ -141,7 +141,8 @@ export const scans = {
 
 /* ------------------------------------------------------------------ tickets */
 export type ApiTicketStatus = "open" | "in_progress" | "waiting_vendor" | "resolved" | "verified";
-export type ApiTicket = TicketSummary & { external_system?: string | null; external_url?: string | null; external_status?: string | null; external_synced_at?: string | null; external_error?: string; /** Partner organization it is shared with (newer backends; older ones share by assignee). */ organization?: string | null };
+export type ApiTicket = TicketSummary & { external_system?: string | null; external_url?: string | null; external_status?: string | null; external_synced_at?: string | null; external_error?: string; /** Partner organization it is shared with (newer backends; older ones share by assignee). */ organization?: string | null;
+  /** The case it belongs to and its responsible party there (newer backends). */ case_ref?: string | null; party?: string | null };
 /** What a two-way sync did: aligned (both agree), pushed (ours sent), pulled (theirs applied) or unchanged. */
 export interface SyncResult { outcome: string; changed: boolean; from: string; to: string; external_status: string | null }
 export type ApiTicketPriority = "critical" | "high" | "medium" | "low";
@@ -335,7 +336,9 @@ export interface ApiCase {
 export interface ApiCaseDetail extends ApiCase {
   vulnerability_items: { id: string; vulnerability_name: string; lob: string | null; cves: string[]; risk_score: number | null;
     priority_bucket: string | null; solution_status: string; open_hosts: number; added_by: string }[];
-  ticket_items: { id: string; ref: string; title: string; status: string }[];
+  ticket_items: { id: string; ref: string; title: string; status: string; organization?: string | null; party?: string | null; lob?: string | null;
+    due_date?: string | null; overdue?: boolean; vulnerabilities_open?: number; hosts_open?: number; fixed?: number; total?: number }[];
+  scans?: ApiTargetedScan[];
   advisory_items: { id: string; source: string; source_id: string; title: string; severity: string | null }[];
   events: { kind: string; detail: string; actor: string | null; at: string | null }[];
 }
@@ -366,4 +369,60 @@ export const cases = {
   removeVulnerability: (id: string, groupId: string) => call<{ removed: number }>("DELETE", `/api/cases/${id}/vulnerabilities/${groupId}`),
   createTicket: (id: string, p: { title?: string; assignee?: string | null; due_date?: string | null; notes?: string | null } = {}) =>
     call<ApiTicket & { case_ref: string }>("POST", `/api/cases/${id}/tickets`, { body: p }),
+  /** Preview of the case split into one ticket per responsible party (OEM / MSP / internal) per LOB. */
+  splitPreview: (id: string) => get<ApiSplitPlan>(`/api/cases/${id}/split-tickets`),
+  split: (id: string, p: { parties?: string[]; external_system?: "jira" | "servicenow" | null } = {}) =>
+    call<{ created: { id: string; ref: string; party: string; lob: string | null }[]; updated: { id: string; ref: string; party: string; added_pairs: number }[];
+      external_errors: Record<string, string>; case: ApiCaseDetail }>("POST", `/api/cases/${id}/split-tickets`, { body: p }),
+  byVendor: (q: { include_internal?: boolean; include_closed?: boolean } = {}) => get<{ items: ApiVendorBucket[]; total: number }>("/api/cases/by-vendor", q),
+  ownershipRules: () => get<{ rules: ApiOwnershipRule[] }>("/api/cases/ownership-rules"),
+  setOwnershipRules: (rules: ApiOwnershipRule[]) => call<{ rules: ApiOwnershipRule[] }>("PUT", "/api/cases/ownership-rules", { body: { rules } }),
+};
+export interface ApiSplitParty {
+  party: string; kind: "vendor" | "internal"; lob: string | null; organization: string | null; assignee: string | null;
+  assets: number; vulnerabilities: number; pairs: number; new_pairs: number; new_vulnerabilities: number;
+  action: "create" | "add" | "none"; ticket: { id: string; ref: string; status: string } | null;
+}
+export interface ApiSplitPlan { parties: ApiSplitParty[]; to_create: number; to_update: number }
+export interface ApiOwnershipRule { field: "oem" | "node_type" | "lob"; value: string; organization: string; lob?: string | null }
+export interface ApiVendorBucket {
+  organization: string; kind: "vendor" | "internal"; cases: number; open_tickets: number; overdue: number; vulnerabilities_open: number; hosts_open: number;
+  items: { case: { id: string; ref: string; title: string; status: string; status_label: string; priority: string | null; lob: string | null; product: string | null };
+    ticket: { id: string; ref: string; status: string; status_label: string; lob: string | null; due_date: string | null; overdue: boolean;
+      vulnerabilities_open: number; hosts_open: number; fixed: number; total: number } }[];
+}
+
+/* ------------------------------------------------------------------ new this week, targeted scans */
+export interface ApiNewItem {
+  key: string; cve: string | null; title: string; sources: ("nvd" | "kev" | "advisory" | "scan")[]; at: string;
+  severity: string | null; cvss: number | null; epss: number | null; kev: boolean; products: string[];
+  affected: { total: number; by_lob: Record<string, number>; basis: "scan" | "product" | "none" }; confirmed: boolean;
+  vulnerability_ids: string[]; lobs: string[]; advisories: { id: string; source: string; title: string; vendor: string | null }[];
+  case: { id: string; ref: string; title: string; status: string } | null; scan: ApiTargetedScan | null; last_seen_at: string | null;
+}
+export interface ApiNewPage {
+  days: number; counts: Record<string, number>; items: ApiNewItem[]; next_cursor: string | null;
+  sync: { offline: boolean; intel_interval_hours: number; intel_next_run_at: string | null; intel_last_success_at: string | null; advisory_intervals: Record<string, number> };
+}
+export interface ApiTargetedScan {
+  id: string; source: "tenable_io" | "tenable_sc"; lob: string | null; status: "launched" | "failed" | "not_sent" | string; cve_ids: string[];
+  advisory_id: string | null; vulnerability_group_id: string | null; case_id: string | null; target_basis: "affected" | "product";
+  target_count: number; targets: string[]; remote_scan_id: string | null; remote_ref: string | null; message: string | null;
+  requested_by: string | null; requested_at: string | null; launched_at: string | null;
+}
+export interface TargetedScanSettings {
+  enabled: boolean; default_source: "tenable_io" | "tenable_sc"; max_targets: number;
+  lobs: { lob: string; tenable_io_scan_id?: string | null; tenable_sc_scan_id?: string | null; tenable_sc_policy_id?: string | null; tenable_sc_repository_id?: string | null }[];
+}
+export const inbox = {
+  list: (q: { days?: number; source?: string; lob?: string; confirmed?: "yes" | "no"; kev?: "yes"; severity?: string; has_case?: "yes" | "no"; search?: string; after?: string; limit?: number } = {}) =>
+    get<ApiNewPage>("/api/intel/new", { limit: 200, ...q }),
+};
+export const targetedScans = {
+  settings: () => get<TargetedScanSettings>("/api/scans/targeted/settings"),
+  saveSettings: (p: Partial<TargetedScanSettings>) => call<TargetedScanSettings>("PUT", "/api/scans/targeted/settings", { body: p }),
+  launch: (p: { lob?: string | null; source?: string | null; cve_ids?: string[]; advisory_id?: string | null; vulnerability_group_id?: string | null; case_id?: string | null; product?: string | null; vendor?: string | null }) =>
+    call<ApiTargetedScan>("POST", "/api/scans/targeted", { body: p, timeoutSec: 60 }),
+  list: (q: { lob?: string; status?: string; case_id?: string; vulnerability_group_id?: string; advisory_id?: string; cve?: string; limit?: number } = {}) =>
+    get<{ items: ApiTargetedScan[] }>("/api/scans/targeted", q),
 };

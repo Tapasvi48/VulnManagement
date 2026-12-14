@@ -13,6 +13,7 @@ from app.schemas.hosts import HostDetailOut, HostListResponse, HostScanOut, Host
 from app.schemas.vulnerability_groups import VulnerabilityGroupOut
 from app.settings_store import get_criticality_rules, get_telecom_profile
 from app.vulnerability_groups.queries import get_severity_counts_by_host
+from app.remediation.ownership import get_rules as ownership_rules
 
 router = APIRouter(prefix="/api/hosts", tags=["hosts"])
 
@@ -28,6 +29,8 @@ def _host_columns():
         "lob": HostAsset.lob,
         "node_type": HostAsset.node_type,
         "owner": HostAsset.owner,
+        "oem": HostAsset.oem,
+        "support_org": HostAsset.support_org,
         "criticality": HostAsset.criticality,
         "operating_system": HostAsset.operating_system,
         "scanner_uuid": HostAsset.scanner_uuid,
@@ -143,7 +146,8 @@ def list_hosts(
     loaded = {h.id: h for h in db.query(HostAsset).filter(HostAsset.id.in_(page_ids))} if page_ids else {}
     counts_by_host = get_severity_counts_by_host(db, page_ids)
 
-    items = [_summary(loaded[i], counts_by_host.get(i, []), crit[i]) for i in page_ids if i in loaded]
+    rules = ownership_rules(db)
+    items = [_summary(loaded[i], counts_by_host.get(i, []), crit[i], rules) for i in page_ids if i in loaded]
     return HostListResponse(total=total, items=items)
 
 
@@ -269,7 +273,7 @@ def update_host(
                 + ", ".join(CRITICALITY_RANK),
             )
     regroup = "node_type" in data and (data["node_type"] or None) != host.node_type
-    for key in ("criticality", "owner", "internet_exposed", "edr_installed", "node_type"):
+    for key in ("criticality", "owner", "internet_exposed", "edr_installed", "node_type", "oem", "support_org"):
         if key in data:
             value = data[key]
             setattr(host, key, value.strip() or None if isinstance(value, str) else value)
@@ -278,7 +282,7 @@ def update_host(
     db.refresh(host)
     _rescore_host(db, host, regroup=regroup)
 
-    return _summary(host, get_severity_counts_by_host(db, [host.id]).get(host.id, []), _criticality(db, host))
+    return _summary(host, get_severity_counts_by_host(db, [host.id]).get(host.id, []), _criticality(db, host), ownership_rules(db))
 
 
 def _criticality(db: Session, host: HostAsset):
@@ -316,8 +320,13 @@ def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:
         db.rollback()
 
 
-def _summary(h: HostAsset, severity_counts: list, crit=None) -> HostSummaryOut:
+def _summary(h: HostAsset, severity_counts: list, crit=None, rules: list | None = None) -> HostSummaryOut:
+    from app.remediation.ownership import party_for
+
     return HostSummaryOut(
+        oem=h.oem,
+        support_org=h.support_org,
+        responsible_party=party_for(h, rules or []),
         id=h.id,
         host_ip=h.host_ip,
         host_fqdn=h.host_fqdn,
@@ -360,7 +369,7 @@ def get_host(host_id: uuid.UUID, db: Session = Depends(get_db)) -> HostDetailOut
         severity_counts[g.max_severity] = severity_counts.get(g.max_severity, 0) + 1
 
     groups.sort(key=lambda g: -(g.risk_score or -1))
-    summary = _summary(host, [CountBucket(key=k, count=v) for k, v in severity_counts.items()], _criticality(db, host))
+    summary = _summary(host, [CountBucket(key=k, count=v) for k, v in severity_counts.items()], _criticality(db, host), ownership_rules(db))
     return HostDetailOut(
         **summary.model_dump(),
         vulnerability_groups=[VulnerabilityGroupOut.model_validate(g) for g in groups],

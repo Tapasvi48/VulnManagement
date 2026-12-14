@@ -49,8 +49,25 @@ class TicketUpdate(BaseModel):
     organization: str | None = None
 
 
-def _summary(db: Session, t: Ticket, counts: dict | None = None) -> dict:
+def _case_links(db: Session, ticket_ids: list) -> dict:
+    """ticket id -> (case ref, party) for tickets that belong to a case (split per party or raised
+    from it). A case the caller cannot see is left out."""
+    from app.models.remediation_case import RemediationCase, RemediationCaseTicket
+
+    if not ticket_ids:
+        return {}
+    rows = (db.query(RemediationCaseTicket.ticket_id, RemediationCase.number, RemediationCaseTicket.party)
+            .join(RemediationCase, RemediationCase.id == RemediationCaseTicket.case_id)
+            .filter(RemediationCaseTicket.ticket_id.in_(ticket_ids)).order_by(RemediationCase.number).all())
+    out: dict = {}
+    for tid, number, party in rows:
+        out.setdefault(tid, (f"CASE-{number:04d}", party))
+    return out
+
+
+def _summary(db: Session, t: Ticket, counts: dict | None = None, links: dict | None = None) -> dict:
     total, open_, hosts = (counts or {}).get(t.id, (0, 0, 0))
+    case_ref, party = (links if links is not None else _case_links(db, [t.id])).get(t.id, (None, None))
     overdue = bool(t.due_date and t.status not in ("resolved", "verified") and t.due_date < date.today())
     return {
         "id": str(t.id), "ref": t.ref, "title": t.title, "status": t.status,
@@ -62,6 +79,7 @@ def _summary(db: Session, t: Ticket, counts: dict | None = None) -> dict:
         "external_status": t.external_status,
         "external_synced_at": t.external_synced_at.isoformat() if t.external_synced_at else None,
         "vulnerabilities": total, "vulnerabilities_open": open_, "hosts_open": hosts,
+        "case_ref": case_ref, "party": party,
         "created_at": t.created_at.isoformat() if t.created_at else None,
         "updated_at": t.updated_at.isoformat() if t.updated_at else None,
         "resolved_at": t.resolved_at.isoformat() if t.resolved_at else None,
@@ -79,7 +97,11 @@ def _counts(db: Session, ticket_ids: list) -> dict:
         .join(VulnerabilityGroup, VulnerabilityGroup.id == TicketVulnerability.vulnerability_group_id)
         .filter(TicketVulnerability.ticket_id.in_(ticket_ids)).group_by(TicketVulnerability.ticket_id).all()
     )
-    return {r[0]: (r[1], r[2], int(r[3] or 0)) for r in rows}
+    out = {r[0]: (r[1], r[2], int(r[3] or 0)) for r in rows}
+    # A ticket split from a case by party covers only its own nodes.
+    for tid, (vulns_open, hosts_open) in svc.scoped_counts(db, list(out)).items():
+        out[tid] = (out[tid][0], vulns_open, hosts_open)
+    return out
 
 
 @router.get("")
@@ -107,13 +129,14 @@ def list_tickets(status: str = "", assignee: str = "", search: str = "", lob: st
     rows = (query.order_by(Ticket.status.in_(("resolved", "verified")), Ticket.due_date.asc().nullslast(),
                            Ticket.number.desc()).offset(offset).limit(max(1, min(500, limit))).all())
     counts = _counts(db, [t.id for t in rows])
+    links = _case_links(db, [t.id for t in rows])
     assignees = sorted(a for (a,) in db.query(Ticket.assignee).distinct().all() if a)
     return {
         "total": total,
         "counts": {s: by_status.get(s, 0) for s in TICKET_STATUSES} | {
             "active": sum(by_status.get(s, 0) for s in ("open", "in_progress", "waiting_vendor"))},
         "assignees": assignees,
-        "items": [_summary(db, t, counts) for t in rows],
+        "items": [_summary(db, t, counts, links) for t in rows],
     }
 
 

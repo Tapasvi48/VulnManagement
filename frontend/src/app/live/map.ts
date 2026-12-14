@@ -274,6 +274,10 @@ export function mapTicket(t: ApiTicket | ApiTicketDetail, prev?: Ticket): Ticket
     // Newer backends store the partner organization; older ones shared a ticket by making the organization its assignee.
     organization: "organization" in t ? consoleOrg(t.organization) : prev?.organization ?? (t.assignee && !t.assignee.includes("@") && PARTNER_ORGS.some((x) => orgName(x).toLowerCase() === t.assignee!.toLowerCase()) ? consoleOrg(t.assignee) : undefined),
     reporter: prev?.reporter ?? "system",
+    caseId: t.case_ref ?? prev?.caseId,
+    party: t.party ? (t.party === "internal" ? "internal" : consoleOrg(t.party)) : prev?.party,
+    fixed: prev?.fixed,
+    total: prev?.total,
     vulnIds: Array.isArray(d.vulnerability_items) ? d.vulnerability_items.map((v) => v.id) : prev?.vulnIds ?? [],
     assetIds: prev?.assetIds ?? [],
     lob: t.lob ?? "",

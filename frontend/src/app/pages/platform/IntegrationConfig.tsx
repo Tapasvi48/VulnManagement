@@ -332,11 +332,13 @@ function JiraForm() {
   const a = useFormActions("jira", st, "Jira");
   const nav = useNavigate();
   const cases = casesSlice.use();
+  const allTickets = ticketsSlice.use();
+  const casesWithTickets = useMemo(() => new Set(allTickets.map((t) => t.caseId).filter(Boolean)), [allTickets]);
   const assetMap = useAssetMap();
   const set = (p: Partial<JiraConfig>) => setD({ ...d, ...p });
   const rank = (p: CasePriority) => CASE_PRIORITIES.length - CASE_PRIORITIES.indexOf(p);
   const qualifying = cases.filter((c) => c.status !== "resolved" && rank(c.priority) >= rank(d.autoCreateMin));
-  const withTicket = qualifying.filter((c) => c.ticketId).length;
+  const withTicket = qualifying.filter((c) => casesWithTickets.has(c.id)).length;
   const sample = [...cases].filter((c) => c.status !== "resolved").sort((x, y) => rank(y.priority) - rank(x.priority) || y.riskReduction - x.riskReduction)[0];
   const sampleAsset = sample ? assetMap.get(sample.assetIds[0]) : undefined;
   const comp = d.componentsFrom === "fixed" ? d.componentsFixed || "—" : d.componentsFrom === "lob" ? sampleAsset?.lob ?? "—" : sampleAsset?.nodeType ?? "—";

@@ -40,6 +40,12 @@ class HostSummaryOut(BaseModel):
     # None = unknown (scored as not exposed / no EDR).
     internet_exposed: bool | None = None
     edr_installed: bool | None = None
+    # OEM of the asset and the partner organization (OEM / MSP) that maintains it; the
+    # responsible party is that organization, else the ownership rules, else "internal"
+    # (app/remediation/ownership.py).
+    oem: str | None = None
+    support_org: str | None = None
+    responsible_party: str | None = None
 
 
 class HostListResponse(BaseModel):
@@ -55,6 +61,8 @@ class HostUpdate(BaseModel):
     owner: str | None = None
     internet_exposed: bool | None = None
     edr_installed: bool | None = None
+    oem: str | None = None
+    support_org: str | None = None
 
 
 class HostDetailOut(HostSummaryOut):

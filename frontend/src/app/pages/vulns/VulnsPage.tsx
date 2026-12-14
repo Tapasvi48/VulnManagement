@@ -5,7 +5,7 @@
 import { useCallback, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
-  assetsSlice, casesSlice, findingsSlice, lobsSlice, riskSlice, useScoredVulns, useAssetMap, riskPct,
+  assetsSlice, casesSlice, findingsSlice, ticketsSlice, lobsSlice, riskSlice, useScoredVulns, useAssetMap, riskPct,
   ago, compact, personName, PEOPLE, SOURCES, SEV_ORDER, STATUS_LABEL, CASE_STATUS_LABEL, RESOLUTION_LABEL,
   type Asset, type Finding, type Lob, type RemediationCase, type ScoredVuln, type Severity, type VulnStatus,
 } from "../../data/core";
@@ -82,6 +82,13 @@ export function VulnsPage() {
   const scored = useScoredVulns();
   const findings = findingsSlice.use();
   const cases = casesSlice.use();
+  const allTickets = ticketsSlice.use();
+  /** Each case's ticket ids (one per responsible party per LOB once split). */
+  const caseTicketIds = useMemo(() => {
+    const m = new Map<string, string[]>();
+    for (const t of allTickets) if (t.caseId) m.set(t.caseId, [...(m.get(t.caseId) ?? []), t.id]);
+    return (id: string) => m.get(id) ?? [];
+  }, [allTickets]);
   const lobs = lobsSlice.use();
   const cfg = riskSlice.use();
   const assetMap = useAssetMap();
@@ -193,7 +200,7 @@ export function VulnsPage() {
     if (tab !== "remediation") return [];
     const q = f.search.toLowerCase();
     return cases.filter((c) => {
-      if (q && !`${c.title} ${c.product} ${c.id} ${c.ticketId ?? ""}`.toLowerCase().includes(q)) return false;
+      if (q && !`${c.title} ${c.product} ${c.id} ${caseTicketIds(c.id).join(" ")}`.toLowerCase().includes(q)) return false;
       if (f.priority.length && !f.priority.includes(c.priority)) return false;
       if (f.caseStatus.length ? !f.caseStatus.includes(c.status) : c.status === "resolved") return false;
       if (f.owner.length && !f.owner.includes(c.owner ?? "__none")) return false;
@@ -284,16 +291,16 @@ export function VulnsPage() {
     { key: "owner", header: "Owner", render: (c) => <Person email={c.owner} />, sort: (c) => personName(c.owner), width: 160 },
     { key: "status", header: "Status", render: (c) => <span className={cx("badge", c.status === "resolved" ? "tone-low" : c.status === "awaiting_verification" ? "tone-violet" : "tone-info")}>{CASE_STATUS_LABEL[c.status]}</span>, sort: (c) => c.status, width: 170 },
     { key: "due", header: "Due", render: (c) => { const over = c.status !== "resolved" && new Date(c.dueDate).getTime() < Date.now(); return <span className={over ? "" : "muted"} style={over ? { color: "var(--crit)", fontWeight: 600 } : undefined}>{over ? `Overdue ${ago(c.dueDate).replace(" ago", "")}` : ago(c.dueDate)}</span>; }, sort: (c) => new Date(c.dueDate).getTime(), width: 130 },
-    { key: "ticket", header: "Ticket", render: (c) => c.ticketId
-        ? <button className="link mono small" onClick={(e) => { e.stopPropagation(); nav(`/remediation/tickets/${c.ticketId}`); }}>{c.ticketId}</button>
+    { key: "ticket", header: "Tickets", render: (c) => { const ids = caseTicketIds(c.id); return ids.length
+        ? <button className="link small" onClick={(e) => { e.stopPropagation(); nav(`/remediation/cases/${c.id}`); }} title={ids.join(", ")}>{ids.length} ticket{ids.length === 1 ? "" : "s"}</button>
         : c.status === "resolved" ? <span className="faint">—</span>
-        : <button className="btn sm" onClick={(e) => { e.stopPropagation(); setTicket({ caseId: c.id, vulnIds: c.vulnIds, assetIds: c.assetIds, title: c.title }); }}><Icon name="ticket" size={13} />Create ticket</button>,
-      sort: (c) => c.ticketId ?? "~", width: 140 },
+        : <button className="btn sm" onClick={(e) => { e.stopPropagation(); nav(`/remediation/cases/${c.id}?split=1`); }}><Icon name="ticket" size={13} />Split into tickets</button>; },
+      sort: (c) => caseTicketIds(c.id).length, width: 150 },
   ];
 
   /* ---------- CSV ---------- */
   const csvRows = (): Record<string, unknown>[] => {
-    if (tab === "remediation") return caseRows.map((c) => ({ id: c.id, title: c.title, priority: c.priority, vulnerabilities: c.vulnIds.length, assets: c.assetIds.length, risk_reduction: c.riskReduction, owner: c.owner ?? "", status: CASE_STATUS_LABEL[c.status], ticket: c.ticketId ?? "", due: c.dueDate.slice(0, 10) }));
+    if (tab === "remediation") return caseRows.map((c) => ({ id: c.id, title: c.title, priority: c.priority, vulnerabilities: c.vulnIds.length, assets: c.assetIds.length, risk_reduction: c.riskReduction, owner: c.owner ?? "", status: CASE_STATUS_LABEL[c.status], tickets: caseTicketIds(c.id).join(" "), due: c.dueDate.slice(0, 10) }));
     const vrow = (v: ScoredVuln) => ({ cve: v.cve, title: v.title, cvss: v.cvss, severity: v.severity, risk: riskPct(v.score.risk), epss: v.epss, kev: v.kev ? "yes" : "no", status: v.status === "resolved" && v.resolution ? `Resolved (${RESOLUTION_LABEL[v.resolution]})` : STATUS_LABEL[v.status], assignee: v.assignee ?? "", lob: v.lob, remediation: v.caseId ? caseById.get(v.caseId)?.title ?? "" : "" });
     if (tab === "vulnerabilities") {
       const rows = selected.length ? findingRows.filter((r) => selected.includes(r.id)) : findingRows;
@@ -371,7 +378,7 @@ export function VulnsPage() {
           meta={<>{stats.critPrio.toLocaleString()} prioritized · {stats.critNoPlan.toLocaleString()} without a plan</>}
           onClick={() => applyKpi("vulnerabilities", { severity: ["Critical"], status: UNRESOLVED })} />
         <Kpi value={activeCases.length.toLocaleString()} label="Active remediation cases" icon="folderOpen" tone="low"
-          meta={<>{activeCases.filter((c) => !c.ticketId).length} without a ticket · {activeCases.filter((c) => new Date(c.dueDate).getTime() < Date.now()).length} overdue</>}
+          meta={<>{activeCases.filter((c) => !caseTicketIds(c.id).length).length} without a ticket · {activeCases.filter((c) => new Date(c.dueDate).getTime() < Date.now()).length} overdue</>}
           onClick={() => applyKpi("remediation", { caseStatus: ["open", "awaiting_verification"] })} />
       </div>
 
@@ -501,7 +508,6 @@ export function VulnsPage() {
         defaultTitle={ticket?.title ?? (ticket?.vulnIds && ticket.vulnIds.length === 1 ? `Remediate ${vulnById.get(ticket.vulnIds[0])?.cve}` : ticket?.vulnIds ? `Remediate ${ticket.vulnIds.length} vulnerabilities` : undefined)}
         onCreated={(t) => {
           if (ticket?.vulnIds) linkTicket(t.id, ticket.vulnIds);
-          if (ticket?.caseId) casesSlice.set((l) => l.map((c) => (c.id === ticket.caseId && !c.ticketId ? { ...c, ticketId: t.id } : c)));
           completeStep("ticket"); toast(`Ticket ${t.id} created`, "ticket"); setSelected([]);
         }} />
     </div>

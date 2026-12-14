@@ -26,7 +26,7 @@ export function parseCves(text: string): { cves: string[]; invalid: string[] } {
   return { cves, invalid };
 }
 
-export function caseOrigin(c: RemediationCase): CaseOrigin { return c.origin ?? "suggested"; }
+export function caseOrigin(c: RemediationCase): CaseOrigin { return c.origin ?? "manual"; }
 
 /** Watched CVEs that no vulnerability on the case carries yet. */
 export function unseenWatch(c: RemediationCase, byId: Map<string, Vulnerability>): string[] {

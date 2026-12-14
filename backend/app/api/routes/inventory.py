@@ -140,6 +140,26 @@ def list_unmatched_scan_hosts(
     return items
 
 
+@router.get("/inventory/target-fields")
+def target_fields(db: Session = Depends(get_db)) -> dict:
+    """What an inventory column can be mapped to: the asset columns (node type, owner,
+    criticality, exposure, EDR, OEM and the support organization that maintains the asset)
+    and the template's custom fields. Ownership rules for assets without a support
+    organization: GET/PUT /api/cases/ownership-rules."""
+    from app.ingestion.inventory_matcher import ASSET_TARGET_FIELDS, OEM_FIELD_KEYS, SUPPORT_ORG_FIELD_KEYS
+    from app.models.template import VulnFieldDefinition
+
+    asset_keys = {f["key"] for f in ASSET_TARGET_FIELDS}
+    custom = [
+        {"key": f.field_key, "label": f.label,
+         "column": "oem" if f.field_key in OEM_FIELD_KEYS else "support_org" if f.field_key in SUPPORT_ORG_FIELD_KEYS else None}
+        for f in db.query(VulnFieldDefinition).filter(VulnFieldDefinition.source == "inventory")
+        .order_by(VulnFieldDefinition.sort_order.asc()).all()
+        if f.field_key not in asset_keys
+    ]
+    return {"asset_fields": ASSET_TARGET_FIELDS, "template_fields": custom}
+
+
 @router.post("/inventory/{inventory_id}/apply-mapping", response_model=InventoryImportOut)
 def apply_mapping(
     inventory_id: uuid.UUID,

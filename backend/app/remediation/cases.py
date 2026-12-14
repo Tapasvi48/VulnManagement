@@ -357,3 +357,234 @@ def counts_for(db: Session, case_ids: list) -> dict:
                    .filter(RemediationCaseTicket.case_id.in_(case_ids)).group_by(RemediationCaseTicket.case_id)):
         out.setdefault(cid, {"vulnerabilities": 0, "open": 0, "hosts": 0, "risk": None})["tickets"] = n
     return out
+
+
+# --- vendor tickets: one case, one ticket per responsible party -----------------------------
+#
+# A case is one problem (a PHP CVE across the estate). Its fix is split by who must do the
+# work: one ticket per partner organization (OEM / MSP) for the nodes it maintains, and one
+# internal ticket for the nodes no partner maintains, assigned to the LOB owner. Tickets are
+# also per LOB (LOB segregation: a scoped user sees and splits only their LOB's work), so a
+# vendor with nodes in two LOBs holds two tickets on the case. Each ticket covers exactly its
+# (vulnerability, host) pairs (ticket_host), so a vendor sees only its own nodes in the portal.
+
+ACTIVE_TICKET = ("open", "in_progress", "waiting_vendor")
+DONE_TICKET = ("resolved", "verified")
+
+
+def _open_pairs(db: Session, case: RemediationCase):
+    """(group, host) for every open pair of the case's open vulnerabilities. LOB scope applies
+    to every table here, so a scoped user only gets their LOBs' pairs."""
+    from app.models.host_asset import HostAsset
+    from app.models.host_scan import VulnHostState
+
+    groups = [g for g in linked_groups(db, case) if g.solution_status != RESOLVED]
+    if not groups:
+        return []
+    by_key = {g.group_key: g for g in groups}
+    rows = (db.query(VulnHostState.group_key, HostAsset)
+            .join(HostAsset, HostAsset.id == VulnHostState.host_asset_id)
+            .filter(VulnHostState.group_key.in_(list(by_key)), VulnHostState.status == "open").all())
+    return [(by_key[k], h) for k, h in rows if k in by_key]
+
+
+def _party_tickets(db: Session, case: RemediationCase) -> dict:
+    """(party, lob) -> the case's open ticket for that party, with the pairs it covers."""
+    from app.models.ticket import Ticket, TicketHost
+
+    rows = (db.query(RemediationCaseTicket.party, Ticket)
+            .join(Ticket, Ticket.id == RemediationCaseTicket.ticket_id)
+            .filter(RemediationCaseTicket.case_id == case.id, RemediationCaseTicket.party.isnot(None),
+                    Ticket.status.in_(ACTIVE_TICKET)).all())
+    out: dict = {}
+    for party, ticket in rows:
+        pairs = {(g, h) for g, h in db.query(TicketHost.vulnerability_group_id, TicketHost.host_asset_id)
+                 .filter(TicketHost.ticket_id == ticket.id)}
+        out.setdefault((party, ticket.lob), (ticket, pairs))
+    return out
+
+
+def _lob_owners(db: Session) -> dict:
+    from app.models.line_of_business import LineOfBusiness
+
+    return {name: owner for name, owner in db.query(LineOfBusiness.name, LineOfBusiness.owner_email)}
+
+
+def split_plan(db: Session, case: RemediationCase) -> list[dict]:
+    """What "Split into vendor tickets" would do, per (party, LOB): assets, vulnerabilities,
+    pairs not on a ticket yet, and whether it creates a ticket or adds to the open one."""
+    from app.remediation.ownership import INTERNAL, get_rules, party_for
+
+    rules = get_rules(db)
+    existing = _party_tickets(db, case)
+    owners = _lob_owners(db)
+    plan: dict = {}
+    for group, host in _open_pairs(db, case):
+        party = party_for(host, rules)
+        key = (party, group.lob)
+        entry = plan.setdefault(key, {"party": party, "kind": "internal" if party == INTERNAL else "vendor",
+                                      "lob": group.lob, "pairs": set(), "groups": {}, "hosts": set()})
+        entry["pairs"].add((group.id, host.id))
+        entry["groups"][group.id] = group
+        entry["hosts"].add(host.id)
+    out = []
+    for key, entry in sorted(plan.items(), key=lambda kv: (kv[0][0] == INTERNAL, kv[0][0].lower(), kv[0][1] or "")):
+        ticket, covered = existing.get(key, (None, set()))
+        new_pairs = entry["pairs"] - covered
+        new_groups = {g for g, _ in new_pairs}
+        assignee = (owners.get(entry["lob"]) or case.owner) if entry["kind"] == "internal" else entry["party"]
+        out.append({
+            "party": entry["party"], "kind": entry["kind"], "lob": entry["lob"],
+            "organization": None if entry["kind"] == "internal" else entry["party"], "assignee": assignee,
+            "assets": len(entry["hosts"]), "vulnerabilities": len(entry["groups"]), "pairs": len(entry["pairs"]),
+            "new_pairs": len(new_pairs), "new_vulnerabilities": len(new_groups),
+            "action": "create" if ticket is None else ("add" if new_pairs else "none"),
+            "ticket": {"id": str(ticket.id), "ref": ticket.ref, "status": ticket.status} if ticket is not None else None,
+            "_pairs": entry["pairs"], "_new": new_pairs, "_groups": entry["groups"], "_ticket": ticket,
+        })
+    return out
+
+
+def public_plan(plan: list[dict]) -> list[dict]:
+    return [{k: v for k, v in p.items() if not k.startswith("_")} for p in plan]
+
+
+def split_tickets(db: Session, case: RemediationCase, *, external_system: str | None = None,
+                  parties: list[str] | None = None) -> dict:
+    """Create the vendor / internal tickets the plan names (idempotent: a party that already
+    holds an open ticket on the case gets only the pairs it does not cover yet)."""
+    from app.models.ticket import TicketHost, TicketVulnerability
+    from app.remediation import ticketing
+
+    if case.status == "closed":
+        raise CaseError("The case is closed")
+    plan = split_plan(db, case)
+    if not plan:
+        raise CaseError("The case has no open vulnerability on any host yet - nothing to split")
+    wanted = {p.lower() for p in parties} if parties else None
+    created, updated = [], []
+    for entry in plan:
+        if wanted is not None and entry["party"].lower() not in wanted:
+            continue
+        if entry["action"] == "none":
+            continue
+        label = "Internal" if entry["kind"] == "internal" else entry["party"]
+        if entry["action"] == "create":
+            group_ids = list(entry["_groups"])
+            ticket = ticketing.create(
+                db, group_ids, f"{case.ref} · {label}: {case.title}"[:300], entry["assignee"], case.due_date,
+                case.description, None, entry["organization"], commit=False)
+            for gid, hid in sorted(entry["_pairs"], key=str):
+                db.add(TicketHost(ticket_id=ticket.id, vulnerability_group_id=gid, host_asset_id=hid))
+            db.add(RemediationCaseTicket(case_id=case.id, ticket_id=ticket.id, party=entry["party"]))
+            ticketing.event(db, ticket, "created",
+                            f"Split from {case.ref} for {label}: {entry['assets']} asset{'s' if entry['assets'] != 1 else ''}, "
+                            f"{entry['vulnerabilities']} vulnerabilit{'y' if entry['vulnerabilities'] == 1 else 'ies'}")
+            created.append((entry, ticket))
+        else:
+            ticket = entry["_ticket"]
+            have = {r[0] for r in db.query(TicketVulnerability.vulnerability_group_id)
+                    .filter(TicketVulnerability.ticket_id == ticket.id)}
+            new_groups = sorted({g for g, _ in entry["_new"]} - have, key=str)
+            for gid in new_groups:
+                db.add(TicketVulnerability(ticket_id=ticket.id, vulnerability_group_id=gid))
+            for gid, hid in sorted(entry["_new"], key=str):
+                db.add(TicketHost(ticket_id=ticket.id, vulnerability_group_id=gid, host_asset_id=hid))
+            hosts = len({h for _, h in entry["_new"]})
+            ticketing.event(db, ticket, "linked",
+                            f"{case.ref} re-split: added {len(new_groups)} vulnerabilit{'y' if len(new_groups) == 1 else 'ies'} "
+                            f"on {hosts} asset{'s' if hosts != 1 else ''}")
+            db.flush()
+            ticket.priority = ticketing.worst_priority(ticketing.linked_groups(db, ticket)) or ticket.priority
+            updated.append((entry, ticket))
+    if created or updated:
+        parts = [f"{t.ref} ({'Internal' if e['kind'] == 'internal' else e['party']}, {e['lob']})" for e, t in created]
+        if parts:
+            event(db, case, "ticket", f"Split into {len(created)} ticket{'s' if len(created) != 1 else ''}: {', '.join(parts)}")
+        if updated:
+            event(db, case, "ticket", "Added new vulnerabilities to " + ", ".join(t.ref for _, t in updated))
+        if case.status == "open":
+            set_status(db, case, "in_progress", comment="split into vendor tickets")
+    db.commit()
+    external_errors = {}
+    if external_system and created:
+        from app.remediation import external_tickets as ext
+
+        for _, ticket in created:
+            try:
+                ext.push_ticket(db, ticket, external_system)
+            except ext.ExternalTicketError as exc:
+                db.rollback()
+                external_errors[ticket.ref] = str(exc)
+    return {
+        "created": [{"id": str(t.id), "ref": t.ref, "party": e["party"], "lob": e["lob"]} for e, t in created],
+        "updated": [{"id": str(t.id), "ref": t.ref, "party": e["party"], "lob": e["lob"],
+                     "added_pairs": len(e["_new"])} for e, t in updated],
+        "external_errors": external_errors,
+    }
+
+
+def ticket_progress(db: Session, ticket_ids: list) -> dict:
+    """ticket id -> (fixed, total): pairs no longer open for a ticket split by host, else its
+    vulnerabilities that are resolved. Counted from scan data, never typed in."""
+    from app.models.host_scan import VulnHostState
+    from app.models.ticket import TicketHost, TicketVulnerability
+
+    if not ticket_ids:
+        return {}
+    out: dict = {}
+    rows = (db.query(TicketHost.ticket_id, func.count(TicketHost.id),
+                     func.count(TicketHost.id).filter(func.coalesce(VulnHostState.status, "fixed") != "open"))
+            .join(VulnerabilityGroup, VulnerabilityGroup.id == TicketHost.vulnerability_group_id)
+            .outerjoin(VulnHostState, (VulnHostState.group_key == VulnerabilityGroup.group_key)
+                       & (VulnHostState.host_asset_id == TicketHost.host_asset_id))
+            .filter(TicketHost.ticket_id.in_(ticket_ids)).group_by(TicketHost.ticket_id).all())
+    for tid, total, fixed in rows:
+        out[tid] = (int(fixed), int(total))
+    rest = [t for t in ticket_ids if t not in out]
+    if rest:
+        for tid, total, fixed in (
+                db.query(TicketVulnerability.ticket_id, func.count(VulnerabilityGroup.id),
+                         func.count(VulnerabilityGroup.id).filter(VulnerabilityGroup.solution_status == RESOLVED))
+                .join(VulnerabilityGroup, VulnerabilityGroup.id == TicketVulnerability.vulnerability_group_id)
+                .filter(TicketVulnerability.ticket_id.in_(rest)).group_by(TicketVulnerability.ticket_id)):
+            out[tid] = (int(fixed), int(total))
+    return out
+
+
+def cases_of_ticket(db: Session, ticket) -> list[RemediationCase]:
+    db.flush()
+    return (db.query(RemediationCase).join(RemediationCaseTicket, RemediationCaseTicket.case_id == RemediationCase.id)
+            .filter(RemediationCaseTicket.ticket_id == ticket.id).all())
+
+
+def rollup(db: Session, case: RemediationCase, actor: str = "system") -> str | None:
+    """Case status from its tickets: every ticket done -> awaiting verification, or resolved
+    once a rescan verified every one; a ticket back at work reopens a waiting / resolved case.
+    A closed case (closed by hand with a reason) is left alone. Returns the new status."""
+    from app.models.ticket import Ticket
+
+    if case.status == "closed":
+        return None
+    db.flush()  # the ticket status just set (sessions here do not autoflush)
+    statuses = [s for (s,) in db.query(Ticket.status).join(RemediationCaseTicket, RemediationCaseTicket.ticket_id == Ticket.id)
+                .filter(RemediationCaseTicket.case_id == case.id)]
+    if not statuses:
+        return None
+    target = None
+    if all(s in DONE_TICKET for s in statuses):
+        target = "resolved" if all(s == "verified" for s in statuses) else "awaiting_verification"
+        comment = ("every ticket verified by rescan" if target == "resolved"
+                   else f"all {len(statuses)} ticket{'s' if len(statuses) != 1 else ''} done; waiting for a rescan")
+    elif case.status in ("awaiting_verification", "resolved") or (case.status == "open" and any(s != "open" for s in statuses)):
+        target = "in_progress"
+        comment = "a ticket is open again" if case.status != "open" else "work started on a ticket"
+    if target and target != case.status:
+        set_status(db, case, target, "patched" if target == "resolved" else None, comment=comment, actor=actor)
+        return target
+    return None
+
+
+def rollup_for_ticket(db: Session, ticket, actor: str = "system") -> None:
+    for case in cases_of_ticket(db, ticket):
+        rollup(db, case, actor)

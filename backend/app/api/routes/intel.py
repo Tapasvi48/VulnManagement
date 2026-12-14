@@ -10,11 +10,17 @@ GET  /api/intel/new-cves/status open CVEs still without intel (pending), the las
 POST /api/intel/new-cves        admin only: look up EPSS / NVD now for open CVEs still without
                                 intel (also runs after every import and on the integrations tick).
 GET  /api/intel/epss/{cve}/history  stored EPSS points of one CVE (trend).
+GET  /api/intel/new             "new this week": CVEs newly published (NVD), added to KEV or named
+                                by a new advisory that affect the estate (by CVE, or by vendor /
+                                product of the scanned software), plus vulnerabilities a scan found
+                                for the first time - app/prioritization/new_vulns.py. Filters: days
+                                (7), source, lob, confirmed, kev, severity, has_case, search;
+                                keyset paging (after = next_cursor). First page cached.
 
 See app/prioritization/intel_refresh.py for what a refresh does.
 """
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -144,3 +150,26 @@ def epss_history(cve_id: str, days: int | None = None, db: Session = Depends(get
         },
         "history": epss_client.history(db, cve, days=days if days and days > 0 else None),
     }
+
+
+@router.get("/new")
+def new_vulnerabilities(days: int = Query(default=7, ge=1, le=90), source: str = "", lob: str = "",
+                        confirmed: str = "", kev: str = "", severity: str = "", has_case: str = "",
+                        search: str = "", after: str | None = None, limit: int = Query(default=100, ge=1, le=500),
+                        db: Session = Depends(get_db)) -> dict:
+    from app.advisories.config import get_config as advisory_config
+    from app.prioritization import new_vulns
+
+    items = new_vulns.collect(db, days)
+    out = new_vulns.page(items, source=source, lob=lob, confirmed=confirmed, kev=kev, severity=severity,
+                         has_case=has_case, search=search, after=after, limit=limit)
+    status = intel_refresh.status(db)
+    sources = advisory_config(db)
+    out["days"] = days
+    out["sync"] = {
+        "offline": status.get("offline"), "intel_interval_hours": status.get("interval_hours"),
+        "intel_next_run_at": status.get("next_run_at"),
+        "intel_last_success_at": max((f.get("last_success_at") or "" for f in status.get("feeds") or []), default="") or None,
+        "advisory_intervals": {k: v.get("interval_hours") for k, v in sources.items() if v.get("enabled")},
+    }
+    return out

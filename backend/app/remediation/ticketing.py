@@ -36,7 +36,7 @@ def worst_priority(groups: list[VulnerabilityGroup]) -> str | None:
 
 def create(db: Session, group_ids: list, title: str, assignee: str | None = None,
            due_date: date | None = None, notes: str | None = None, external_ref: str | None = None,
-           organization: str | None = None) -> Ticket:
+           organization: str | None = None, commit: bool = True) -> Ticket:
     groups = db.query(VulnerabilityGroup).filter(VulnerabilityGroup.id.in_(group_ids)).all()
     if not groups:
         raise ValueError("No vulnerabilities to put on the ticket")
@@ -60,7 +60,10 @@ def create(db: Session, group_ids: list, title: str, assignee: str | None = None
         if ticket.assignee and not g.assignee:
             g.assignee = ticket.assignee
     event(db, ticket, "created", f"Raised for {len(groups)} vulnerabilit{'y' if len(groups) == 1 else 'ies'}")
-    db.commit()
+    if commit:
+        db.commit()
+    else:
+        db.flush()
     return ticket
 
 
@@ -99,19 +102,78 @@ def set_status(db: Session, ticket: Ticket, status: str, comment: str | None = N
         for g in linked_groups(db, ticket):
             if g.solution_status not in (RESOLVED, "solution_available"):
                 deadlines.set_status(db, g, "solution_available", actor=actor, reason=f"{ticket.ref} in progress")
+    # The case the ticket belongs to follows its tickets (app/remediation/cases.py::rollup).
+    from app.remediation.cases import rollup_for_ticket
+
+    rollup_for_ticket(db, ticket)
+
+
+def open_pairs_by_ticket(db: Session, ticket_ids: list) -> dict:
+    """For tickets split by host (ticket_host rows): ticket id -> number of its (vulnerability,
+    host) pairs still open. Tickets without host rows are absent."""
+    from app.models.host_scan import VulnHostState
+    from app.models.ticket import TicketHost
+
+    if not ticket_ids:
+        return {}
+    rows = (db.query(TicketHost.ticket_id, func.count(TicketHost.id).filter(VulnHostState.status == "open"))
+            .join(VulnerabilityGroup, VulnerabilityGroup.id == TicketHost.vulnerability_group_id)
+            .outerjoin(VulnHostState, (VulnHostState.group_key == VulnerabilityGroup.group_key)
+                       & (VulnHostState.host_asset_id == TicketHost.host_asset_id))
+            .filter(TicketHost.ticket_id.in_(list(ticket_ids))).group_by(TicketHost.ticket_id).all())
+    return {tid: int(n or 0) for tid, n in rows}
+
+
+def scoped_counts(db: Session, ticket_ids: list) -> dict:
+    """For tickets split by host: ticket id -> (open vulnerabilities, open hosts) on its own
+    nodes only."""
+    from app.models.host_scan import VulnHostState
+    from app.models.ticket import TicketHost
+
+    if not ticket_ids:
+        return {}
+    is_open = VulnHostState.status == "open"
+    rows = (db.query(TicketHost.ticket_id,
+                     func.count(func.distinct(TicketHost.vulnerability_group_id)).filter(is_open),
+                     func.count(func.distinct(TicketHost.host_asset_id)).filter(is_open))
+            .join(VulnerabilityGroup, VulnerabilityGroup.id == TicketHost.vulnerability_group_id)
+            .outerjoin(VulnHostState, (VulnHostState.group_key == VulnerabilityGroup.group_key)
+                       & (VulnHostState.host_asset_id == TicketHost.host_asset_id))
+            .filter(TicketHost.ticket_id.in_(list(ticket_ids))).group_by(TicketHost.ticket_id).all())
+    return {tid: (int(v or 0), int(h or 0)) for tid, v, h in rows}
 
 
 def refresh_verification(db: Session) -> int:
     """Rescan truth: a ticket whose vulnerabilities are all closed is Verified; a Verified or
-    Resolved ticket whose vulnerability a rescan found again goes back to In progress."""
+    Resolved ticket whose vulnerability a rescan found again goes back to In progress. A
+    ticket split by host (a vendor's ticket on a case) looks only at its own nodes: it is
+    Verified once none of its (vulnerability, host) pairs is open, whatever other parties'
+    nodes still show."""
     changed = 0
-    for ticket in db.query(Ticket).filter(Ticket.status != "verified").all():
+    pending = db.query(Ticket).filter(Ticket.status != "verified").all()
+    scoped = open_pairs_by_ticket(db, [t.id for t in pending])
+    for ticket in pending:
+        if ticket.id in scoped:
+            if scoped[ticket.id] == 0:
+                set_status(db, ticket, "verified", actor="system",
+                           comment="no node on it is still open (confirmed by rescan)")
+                changed += 1
+            continue
         groups = linked_groups(db, ticket)
         if groups and all(g.solution_status == RESOLVED for g in groups):
             set_status(db, ticket, "verified", actor="system",
                        comment="every vulnerability on it is closed (confirmed by rescan or closed by hand)")
             changed += 1
-    for ticket in db.query(Ticket).filter(Ticket.status == "verified").all():
+    verified = db.query(Ticket).filter(Ticket.status == "verified").all()
+    scoped = open_pairs_by_ticket(db, [t.id for t in verified])
+    for ticket in verified:
+        if ticket.id in scoped:
+            if scoped[ticket.id]:
+                set_status(db, ticket, "in_progress", actor="system",
+                           comment=f"a rescan found {scoped[ticket.id]} of its node(s) still vulnerable")
+                event(db, ticket, "reopened", "Reopened by rescan", "system")
+                changed += 1
+            continue
         reopened = [g for g in linked_groups(db, ticket) if g.solution_status != RESOLVED]
         if reopened:
             set_status(db, ticket, "in_progress", actor="system",

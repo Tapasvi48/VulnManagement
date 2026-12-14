@@ -410,3 +410,16 @@ Test status when this was written: the default command (`pytest -q` on `vuln_pla
 passes on the live tree, 495 tests. With another `TEST_DATABASE_URL` only the known
 `test_harness.py::test_engine_is_the_test_database` name check fails. The same holds on a clean
 `HEAD` copy with only these files applied.
+
+### Cases split into vendor tickets, daily intel inbox, targeted Tenable scans (0050)
+
+* No case is generated per product any more (console demo data included); cases are manual.
+* `GET/PUT /api/cases/ownership-rules`, `GET/POST /api/cases/{id}/split-tickets`,
+  `GET /api/cases/by-vendor`; case detail `ticket_items` carry `party`, `organization`, `lob`,
+  `due_date`, `overdue`, `fixed` / `total`; case detail also has `scans`.
+* Hosts: `oem`, `support_org` (PATCH-able, inventory-mapped) and `responsible_party`.
+* `GET /api/intel/new` (inbox), `GET/PUT /api/scans/targeted/settings`,
+  `POST/GET /api/scans/targeted`, `GET /api/scans/targeted/{id}`.
+* Advisory sources default to every 24 h (OSV, GHSA, RSS were shorter).
+* Tests: `tests/test_vendor_tickets.py`, `tests/test_targeted_scans.py`.
+* Details in `integrations-checklist.md`, "Remediation cases".

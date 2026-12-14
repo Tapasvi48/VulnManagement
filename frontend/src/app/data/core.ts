@@ -110,6 +110,8 @@ export interface Asset {
   environment: "prod" | "uat" | "dev";
   nodeType?: string;
   oem?: string;
+  /** The MSP / partner that maintains the node (inventory field support_org); undefined = OEM rule or internal. */
+  supportOrg?: string;
   /** EDR agent on the device (CrowdStrike Falcon, SentinelOne, Defender). Identities leave it undefined. */
   edrInstalled?: boolean;
   edrProduct?: string;
@@ -145,11 +147,11 @@ export interface RemediationCase {
   closureReason?: ClosureReason;
   ou: string;
   owner?: string;
-  ticketId?: string;
   createdAt: string;
   dueDate: string;
   steps: string[];
-  /** How the case came to be: suggested (grouped from the estate, the demo seed), manual, or from a vendor advisory. */
+  /** How the case came to be: created by hand, or from a vendor advisory. A case holds many tickets
+   *  (one per responsible party: OEM / MSP, or internal); they link back with Ticket.caseId. */
   origin?: CaseOrigin;
   /** CVE ids the case watches: a later scan that finds one on the case's product / LOB links it. */
   watchCves?: string[];
@@ -160,8 +162,8 @@ export interface RemediationCase {
   /** Backend id (live mode); `id` is the backend's CASE-0001 ref. */
   liveId?: string;
 }
-export type CaseOrigin = "suggested" | "manual" | "advisory";
-export const CASE_ORIGIN_LABEL: Record<CaseOrigin, string> = { suggested: "Suggested", manual: "Manual", advisory: "Advisory" };
+export type CaseOrigin = "manual" | "advisory";
+export const CASE_ORIGIN_LABEL: Record<CaseOrigin, string> = { manual: "Manual", advisory: "Advisory" };
 
 export type TicketStatus = "To Do" | "In Progress" | "Waiting on vendor" | "In Review" | "Done";
 export interface TicketComment { id: string; author: string; at: string; body: string }
@@ -181,6 +183,11 @@ export interface Ticket {
   assetIds: string[];
   lob: string;
   organization?: string;   // OEM / MSP partner the ticket is assigned to
+  /** Responsible party when the ticket came from splitting a case: the organization, or "internal". */
+  party?: string;
+  /** Vulnerability x asset pairs fixed / in scope (from the backend, or computed from findings in demo mode). */
+  fixed?: number;
+  total?: number;
   createdAt: string;
   updatedAt: string;
   dueDate?: string;
@@ -391,6 +398,18 @@ export function ouForLob(name: string | undefined): string {
   const lob = LOBS_SEED.find((l) => l.name === name);
   return (lob && LOB_OU[lob.id]) ?? "";
 }
+/** Partner organizations (OEM / MSP) that work tickets in the partner portal. */
+export const PARTNER_ORGS = ["Ericsson (OEM)", "Nokia (OEM)", "Accenture (MSP)"];
+/** Asset OEM -> the partner organization that maintains its nodes (demo ownership rules). */
+export const PARTNER_OEM: Record<string, string> = { Ericsson: "Ericsson (OEM)", Nokia: "Nokia (OEM)" };
+export const INTERNAL_PARTY = "internal";
+/** Who fixes this node: its support organization, else the OEM's partner organization, else internal (the LOB owner). */
+export function assetParty(a: Pick<Asset, "supportOrg" | "oem">): string {
+  if (a.supportOrg) return a.supportOrg;
+  const oem = Object.keys(PARTNER_OEM).find((k) => (a.oem ?? "").toLowerCase().includes(k.toLowerCase()));
+  return oem ? PARTNER_OEM[oem] : INTERNAL_PARTY;
+}
+export const partyLabel = (p: string | undefined) => (!p || p === INTERNAL_PARTY ? "Internal" : p);
 const LOB_OU: Record<string, string> = { "lob-core": "ou-packet-core", "lob-ran": "ou-ran-eng", "lob-it": "ou-workplace", "lob-cloud": "ou-platform", "lob-bss": "ou-bss-apps", "lob-cm": "ou-trading" };
 
 /* ============================== generation ============================== */
@@ -415,6 +434,7 @@ function enrichDevices(r: () => number, out: Asset[]) {
     const g = generic[lobId(a.lob)];
     if (!a.nodeType && g) a.nodeType = pick(r, g.nodeType);
     if (!a.oem && g) a.oem = pick(r, g.oem);
+    if (a.lob === "Enterprise IT") a.supportOrg = "Accenture (MSP)"; // workplace IT is run by the MSP
     const srcs = a.sources as string[];
     const edr = srcs.includes("CrowdStrike") ? "CrowdStrike Falcon" : srcs.includes("SentinelOne") ? "SentinelOne" : chance(r, 0.35) ? "Microsoft Defender" : undefined;
     a.edrInstalled = !!edr; a.edrProduct = edr;
@@ -569,65 +589,179 @@ function genWorld(): World {
     addVuln(cve, g[0], g[1], g[2], cvss, +(cvss * 0.6).toFixed(1), +(r() * (cvss > 7 ? 0.2 : 0.05)).toFixed(3), false, g[4], g[5], int(r, 1, 18));
   }
 
-  // remediation cases: one per product that has open, prioritized-looking vulns
-  const byProduct = new Map<string, Vulnerability[]>();
-  for (const v of vulns) if (v.status !== "resolved") { const k = `${v.vendor}|${v.product}`; byProduct.set(k, [...(byProduct.get(k) ?? []), v]); }
-  const cases: RemediationCase[] = [];
-  let cn = 1000;
-  for (const [key, list] of byProduct) {
-    const maxCvss = Math.max(...list.map((v) => v.cvss));
-    if (maxCvss < 6.5 && chance(r, 0.6)) continue;
-    cn++;
-    const [, product] = key.split("|");
-    const assetIds = [...new Set(list.flatMap((v) => v.assetIds))];
-    const lob = list[0].lob;
-    const ouId = LOB_OU[LOBS_SEED.find((l) => l.name === lob)!.id];
-    const status: CaseStatus = chance(r, 0.15) ? "awaiting_verification" : chance(r, 0.1) ? "resolved" : "open";
-    const cves = list.filter((v) => v.cve.startsWith("CVE")).map((v) => v.cve);
-    const c: RemediationCase = {
-      id: `CASE-${cn}`,
-      title: `${list[0].fix.split(/ to | and |;/)[0].replace(/^Apply/, "Patch").replace(/^Upgrade/, "Upgrade")} ${cves.length > 1 ? `(${cves.slice(0, 2).join(" + ")})` : cves[0] ? `(${cves[0]})` : ""}`.trim(),
-      product, vulnIds: list.map((v) => v.id), assetIds,
-      priority: maxCvss >= 9.5 ? "Critical" : maxCvss >= 8.5 ? "High" : maxCvss >= 6 ? "Medium" : "Low",
-      riskReduction: Math.round(assetIds.length * maxCvss * (list.some((v) => v.kev) ? 1.6 : 1) * 10) / 10,
-      status, closureReason: status === "resolved" ? pick(r, ["patched", "compensating_control", "accepted_risk"] as const) : undefined,
-      ou: ouId, owner: OU_SEED.find((o) => o.id === ouId)?.ownerEmail,
-      createdAt: daysAgo(int(r, 2, 90)), dueDate: daysFromNow(int(r, -10, 45)),
-      steps: [list[0].fix, `Validate the fix on one ${lob} host in UAT`, `Roll out to the ${assetIds.length} affected assets`, "Rescan to confirm the vulnerability is closed"],
+  // remediation cases: made by people (no case is generated per product). A case is one problem across the
+  // estate; it holds one ticket per responsible party (OEM / MSP) per LOB, plus an internal ticket for the
+  // nodes nobody else maintains. The seed below retargets a few vulnerabilities so each case covers
+  // realistic nodes, with a separate generator so the rest of the demo data stays the same.
+  const cr = mulberry32(4242);
+  const lobName = (id: string) => LOBS_SEED.find((l) => l.id === id)!.name;
+  const devicesOf = (lobId: string, f: (a: Asset) => boolean = () => true) => devices.filter((d) => d.lob === lobName(lobId) && f(d));
+  const takeFrom = (lobId: string, n: number, f?: (a: Asset) => boolean) => sample(cr, devicesOf(lobId, f), n);
+  const isOem = (name: string) => (a: Asset) => (a.oem ?? "").toLowerCase().includes(name.toLowerCase());
+  const extraVuln = (cve: string, title: string, vendor: string, product: string, cvss: number, epss: number, kev: boolean, cwe: string, fix: string): Vulnerability => {
+    vn++;
+    const v: Vulnerability = {
+      id: `uv-${String(vn).padStart(4, "0")}`, cve, title, vendor, product, cvss, impact: +(cvss * 0.6).toFixed(1), epss, kev, cwe, fix,
+      description: `${title}. ${vendor} ${product} is affected; see the vendor's security advisory for the affected releases.`,
+      exploitMaturity: kev ? "Weaponized" : epss > 0.3 ? "PoC" : "Unproven", severity: sevFromCvss(cvss), sources: [], assetIds: [], findingsCount: 0,
+      firstSeen: daysAgo(int(cr, 3, 12)), lastSeen: daysAgo(cr()), status: "open", solutionStatus: "solution_available", ticketIds: [], lob: "", tags: ["vendor-advisory"],
     };
+    vulns.push(v);
+    return v;
+  };
+  /** Point a vulnerability at exactly these assets (findings rebuilt to match). */
+  const retarget = (v: Vulnerability, targets: Asset[]) => {
+    for (let i = findings.length - 1; i >= 0; i--) if (findings[i].vulnId === v.id) findings.splice(i, 1);
+    const srcs = new Set<Source>();
+    for (const a of targets) {
+      const s = pick(cr, a.sources as Source[]) ?? ("Tenable.sc" as Source);
+      srcs.add(s); fn++;
+      findings.push({ id: `fd-${fn}`, vulnId: v.id, assetId: a.id, source: s, pluginId: String(int(cr, 10000, 210000)), detectedAt: daysAgo(int(cr, 1, 20)), state: "open" });
+    }
+    v.assetIds = targets.map((a) => a.id); v.sources = [...srcs]; v.findingsCount = targets.length;
+    v.lob = targets[0]?.lob ?? v.lob; v.status = "open"; v.resolution = undefined; v.solutionStatus = "solution_available";
+  };
+  const byCve = (cve: string) => vulns.find((v) => v.cve === cve)!;
+  // Nodes maintained by a partner. Juniper edge routers: a few Core and Cloud devices become Junos PE / edge routers.
+  const junosCore = takeFrom("lob-core", 3, (a) => !a.oem || a.oem === "Cisco");
+  const junosCloud = takeFrom("lob-cloud", 2);
+  junosCore.forEach((a) => { a.oem = "Juniper"; a.nodeType = "PE router"; });
+  junosCloud.forEach((a) => { a.oem = "Juniper"; a.nodeType = "Edge router"; a.supportOrg = "Accenture (MSP)"; });
+
+  const php = byCve("CVE-2024-4577");
+  retarget(php, [...takeFrom("lob-core", 3, isOem("Ericsson")), ...takeFrom("lob-core", 2, isOem("Nokia")), ...takeFrom("lob-it", 3), ...takeFrom("lob-bss", 2, (a) => !isOem("Ericsson")(a))]);
+  const ssh = byCve("CVE-2024-6387");
+  retarget(ssh, [...takeFrom("lob-ran", 3, isOem("Ericsson")), ...takeFrom("lob-ran", 3, isOem("Nokia")), ...takeFrom("lob-cloud", 3, (a) => !a.supportOrg)]);
+  const iosxe = byCve("CVE-2023-20198");
+  retarget(iosxe, [...takeFrom("lob-core", 3, isOem("Cisco")), ...takeFrom("lob-cm", 2, isOem("Cisco"))]);
+  const eriRan = extraVuln("ERICSSON-PSIRT-2025-017", "Ericsson RAN Compute baseband management interface privilege escalation", "Ericsson", "RAN Compute", 8.8, 0.041, false, "CWE-269", "Install the RAN Compute software correction package from the advisory");
+  const nokRan = extraVuln("NOKIA-PSA-2025-0233", "Nokia AirScale gNB web management authentication bypass", "Nokia", "AirScale", 9.1, 0.026, false, "CWE-287", "Upgrade AirScale SW to the fixed release named in the advisory");
+  retarget(eriRan, takeFrom("lob-ran", 4, isOem("Ericsson")));
+  retarget(nokRan, takeFrom("lob-ran", 3, isOem("Nokia")));
+  const log4j = byCve("CVE-2021-44228");
+  retarget(log4j, [...takeFrom("lob-bss", 3, isOem("Ericsson")), ...takeFrom("lob-cloud", 3, (a) => !a.supportOrg), ...takeFrom("lob-it", 2)]);
+  const junos = extraVuln("CVE-2024-21591", "Juniper Junos OS J-Web out-of-bounds write", "Juniper Networks", "Junos OS", 9.8, 0.061, false, "CWE-787", "Upgrade Junos OS to a fixed release or disable J-Web");
+  retarget(junos, [...junosCore, ...junosCloud]);
+
+  interface CaseSeed { title: string; vulns: Vulnerability[]; product: string; vendor: string; origin: CaseOrigin; description: string; age: number; due: number;
+    /** Ticket status per party (first match wins; default In Progress). */ progress: Record<string, TicketStatus> }
+  const seeds: CaseSeed[] = [
+    { title: "PHP-CGI argument injection across the estate (CVE-2024-4577)", vulns: [php], product: "PHP", vendor: "PHP Group", origin: "manual", age: 9, due: 12,
+      description: "PHP-CGI argument injection is exploited in the wild. Ericsson and Nokia patch their OAM web GUIs, Accenture the workplace servers, BSS patches its own hosts.",
+      progress: { "Ericsson (OEM)": "Waiting on vendor", "Nokia (OEM)": "In Progress", "Accenture (MSP)": "In Review", internal: "To Do" } },
+    { title: "OpenSSH regreSSHion on RAN OSS and cloud hosts (CVE-2024-6387)", vulns: [ssh], product: "OpenSSH", vendor: "OpenBSD", origin: "manual", age: 21, due: 4,
+      description: "Signal handler race in sshd. The RAN OEMs ship OpenSSH in their OSS images; Platform SRE upgrades the cloud hosts.",
+      progress: { "Ericsson (OEM)": "In Progress", "Nokia (OEM)": "Waiting on vendor", internal: "Done" } },
+    { title: "Cisco IOS XE web UI advisory (CVE-2023-20198)", vulns: [iosxe], product: "IOS XE", vendor: "Cisco", origin: "advisory", age: 30, due: -3,
+      description: "Cisco PSIRT advisory: privilege escalation through the IOS XE web UI. Upgrade and disable the HTTP server on every affected router.",
+      progress: { "Core Network": "In Progress", "Capital Markets": "To Do" } },
+    { title: "Ericsson and Nokia RAN security advisories (December)", vulns: [eriRan, nokRan], product: "RAN", vendor: "Ericsson, Nokia", origin: "advisory", age: 4, due: 26,
+      description: "Two OEM advisories for RAN management interfaces. Each OEM delivers and installs its correction package on its own nodes.",
+      progress: { "Ericsson (OEM)": "To Do", "Nokia (OEM)": "In Progress" } },
+    { title: "Log4Shell remnants in BSS and cloud workloads (CVE-2021-44228)", vulns: [log4j], product: "Log4j", vendor: "Apache", origin: "manual", age: 75, due: -20,
+      description: "Old Log4j 2 jars found by the last scans. Ericsson patches the charging nodes it maintains; the cloud and IT hosts are patched in house and by Accenture.",
+      progress: { "Ericsson (OEM)": "Done", "Accenture (MSP)": "Done", internal: "Done" } },
+    { title: "Juniper Junos J-Web advisory on edge routers (CVE-2024-21591)", vulns: [junos], product: "Junos OS", vendor: "Juniper Networks", origin: "advisory", age: 12, due: 9,
+      description: "Juniper advisory for J-Web. Network engineering upgrades the core PE routers; Accenture runs the cloud edge routers.",
+      progress: { "Accenture (MSP)": "Done", internal: "In Review" } },
+  ];
+  const cases: RemediationCase[] = [];
+  const tickets: Ticket[] = [];
+  let cn = 1000, tn = 120;
+  const assetById = new Map(assets.map((a) => [a.id, a]));
+  for (const s of seeds) {
+    cn++;
+    const id = `CASE-${cn}`;
+    const assetIds = [...new Set(s.vulns.flatMap((v) => v.assetIds))];
+    const maxCvss = Math.max(...s.vulns.map((v) => v.cvss));
+    const lobs = [...new Set(assetIds.map((a) => assetById.get(a)!.lob))];
+    const ouId = ouForLob(lobs[0]);
+    const created = daysAgo(s.age);
+    const c: RemediationCase = {
+      id, title: s.title, product: s.product, vendor: s.vendor, vulnIds: s.vulns.map((v) => v.id), assetIds, origin: s.origin, description: s.description,
+      priority: maxCvss >= 9.5 ? "Critical" : maxCvss >= 8.5 ? "High" : maxCvss >= 6 ? "Medium" : "Low",
+      riskReduction: Math.round(assetIds.length * maxCvss * (s.vulns.some((v) => v.kev) ? 1.6 : 1) * 10) / 10,
+      status: "open", ou: ouId, owner: OU_SEED.find((o) => o.id === ouId)?.ownerEmail ?? "tapasvi@telecomsec.io",
+      lob: lobs.length === 1 ? lobs[0] : undefined, watchCves: s.vulns.filter((v) => v.cve.startsWith("CVE-")).map((v) => v.cve),
+      createdAt: created, dueDate: daysFromNow(s.due),
+      steps: [s.vulns[0].fix, "Each responsible party validates the fix on one node in its lab or UAT", `Roll out to the ${assetIds.length} affected nodes`, "Rescan to confirm the vulnerability is closed"],
+    };
+    // one ticket per (party, LOB)
+    const groups = new Map<string, { party: string; lob: string; assets: Asset[] }>();
+    for (const aid of assetIds) {
+      const a = assetById.get(aid)!;
+      const party = assetParty(a);
+      const key = `${party}|${a.lob}`;
+      if (!groups.has(key)) groups.set(key, { party, lob: a.lob, assets: [] });
+      groups.get(key)!.assets.push(a);
+    }
+    let allDone = true;
+    for (const g of groups.values()) {
+      tn++;
+      const tAssets = g.assets.map((a) => a.id);
+      const tVulns = s.vulns.filter((v) => v.assetIds.some((x) => tAssets.includes(x))).map((v) => v.id);
+      const st: TicketStatus = s.progress[g.party] ?? s.progress[g.lob] ?? "In Progress";
+      if (st !== "Done") allDone = false;
+      const label = g.party === INTERNAL_PARTY ? "Internal" : g.party;
+      const lobOwner = LOBS_SEED.find((l) => l.name === g.lob)?.owner;
+      const vendor = g.party !== INTERNAL_PARTY;
+      const tCreated = daysAgo(Math.max(0.5, s.age - 1));
+      const t: Ticket = {
+        id: `VMT-${tn}`, title: `${id} · ${label}: ${s.title}${groups.size > 2 && !vendor ? ` (${g.lob})` : ""}`,
+        descriptionHtml: `<p><strong>${label}${vendor ? "" : ` (${g.lob})`}: nodes in scope (${g.assets.length})</strong></p><ul>${g.assets.map((a) => `<li><p>${a.displayName}${a.oem ? ` · ${a.oem}` : ""}</p></li>`).join("")}</ul><p><strong>Remediation</strong></p><ol>${c.steps.map((x) => `<li><p>${x}</p></li>`).join("")}</ol>`,
+        workflowId: g.lob === "Enterprise IT" ? "wf-snow" : g.lob === "Billing & BSS" ? "wf-bss" : "wf-uvm", status: st, resolution: st === "Done" ? "Fixed" : undefined,
+        priority: c.priority === "Critical" ? "Highest" : (c.priority as Ticket["priority"]), assignee: vendor ? undefined : lobOwner, reporter: "tapasvi@telecomsec.io",
+        caseId: id, vulnIds: tVulns, assetIds: tAssets, lob: g.lob, organization: vendor ? g.party : undefined, party: g.party,
+        createdAt: tCreated, updatedAt: daysAgo(Math.max(0.2, s.age / 4)), dueDate: c.dueDate,
+        comments: vendor && st !== "To Do" ? [{ id: uid("c"), author: g.party, at: daysAgo(Math.max(0.3, s.age / 3)), body: st === "Waiting on vendor" ? "Fix is in the next correction package; lab validation is booked." : st === "Done" ? "Rolled out in the agreed change window." : "Patch released; install guide attached to the advisory." }] : [],
+        events: [
+          { id: uid("e"), at: tCreated, actor: "tapasvi@telecomsec.io", text: `created by splitting ${id} into tickets per responsible party` },
+          ...(vendor ? [{ id: uid("e"), at: tCreated, actor: "system", text: `shared with ${g.party} in the partner portal` }] : lobOwner ? [{ id: uid("e"), at: tCreated, actor: "system", text: `assigned to ${personName(lobOwner)}` }] : []),
+          ...(st !== "To Do" ? [{ id: uid("e"), at: daysAgo(Math.max(0.2, s.age / 3)), actor: vendor ? g.party : lobOwner ?? "system", text: `moved to ${st}` }] : []),
+        ],
+      };
+      // what the party has fixed so far
+      const fixedShare = st === "Done" || st === "In Review" ? 1 : st === "In Progress" ? 0.4 : st === "Waiting on vendor" ? 0.2 : 0;
+      const pairs = findings.filter((f) => tVulns.includes(f.vulnId) && tAssets.includes(f.assetId));
+      pairs.slice(0, Math.round(pairs.length * fixedShare)).forEach((f) => { f.state = "fixed"; });
+      tickets.push(t);
+      s.vulns.forEach((v) => { if (tVulns.includes(v.id)) v.ticketIds.push(t.id); });
+    }
+    if (allDone) { c.status = "resolved"; c.closureReason = "patched"; }
+    else if ([...groups.values()].every((g) => ["Done", "In Review"].includes(s.progress[g.party] ?? s.progress[g.lob] ?? ""))) c.status = "awaiting_verification";
+    s.vulns.forEach((v) => {
+      v.caseId = id;
+      v.status = c.status === "resolved" ? "resolved" : "in_progress";
+      if (c.status === "resolved") { v.resolution = "patched"; v.solutionStatus = "resolved"; }
+    });
     cases.push(c);
-    list.forEach((v) => { v.caseId = c.id; });
   }
   cases.sort((a, b) => b.riskReduction - a.riskReduction);
 
-  // tickets for a share of cases
-  const tickets: Ticket[] = [];
-  let tn = 120;
+  // A few tickets raised straight from a vulnerability, without a case.
   const statuses: TicketStatus[] = ["To Do", "In Progress", "In Progress", "Waiting on vendor", "In Review", "Done"];
-  for (const c of cases.slice(0, 26)) {
+  const loose = vulns.filter((v) => !v.caseId && v.status !== "resolved").sort((a, b) => b.cvss - a.cvss || a.id.localeCompare(b.id)).slice(0, 10);
+  for (const v of loose) {
     tn++;
-    const st = c.status === "resolved" ? "Done" : c.status === "awaiting_verification" ? "In Review" : pick(r, statuses.slice(0, 5));
-    const assignee = chance(r, 0.8) ? pick(r, PEOPLE)[1] : undefined;
-    const created = daysAgo(int(r, 1, 60));
-    const affected = c.assetIds.map((id) => assets.find((a) => a.id === id)!.displayName);
+    const st = pick(cr, statuses);
+    const assignee = pick(cr, PEOPLE)[1];
+    const created = daysAgo(int(cr, 1, 60));
+    const affected = v.assetIds.map((id) => assetById.get(id)!.displayName);
     const t: Ticket = {
-      id: `VMT-${tn}`, title: `${c.title} — ${c.product.toLowerCase().replace(/\s+/g, "-")}`,
-      descriptionHtml: `<p><strong>Affected assets (${affected.length})</strong></p><ul>${affected.slice(0, 40).map((a) => `<li><p>${a}</p></li>`).join("")}</ul><p><strong>Remediation</strong></p><ol>${c.steps.map((s) => `<li><p>${s}</p></li>`).join("")}</ol>`,
-      workflowId: pick(r, ["wf-uvm", "wf-uvm", "wf-snow", "wf-bss"]), status: st, resolution: st === "Done" ? pick(r, ["Fixed", "Patched", "Mitigated"]) : undefined,
-      priority: c.priority === "Critical" ? "Highest" : (c.priority as Ticket["priority"]), assignee, reporter: "tapasvi@telecomsec.io", caseId: c.id,
-      vulnIds: c.vulnIds, assetIds: c.assetIds, lob: assets.find((a) => a.id === c.assetIds[0])?.lob ?? "Core Network",
-      organization: chance(r, 0.25) ? pick(r, ["Ericsson (OEM)", "Nokia (OEM)", "Accenture (MSP)"]) : undefined,
-      createdAt: created, updatedAt: daysAgo(int(r, 0, 5)), dueDate: c.dueDate,
-      comments: chance(r, 0.6) ? [{ id: uid("c"), author: assignee ?? "priya.nair@telecomsec.io", at: daysAgo(int(r, 0, 4)), body: pick(r, ["Patch staged in UAT, rollout planned for the next change window.", "Vendor confirmed the hotfix; waiting on the build.", "Two hosts are decommissioned, removing them from scope.", "Change request CHG-4471 approved."]) }] : [],
-      events: [
-        { id: uid("e"), at: created, actor: "tapasvi@telecomsec.io", text: "created the ticket from the remediation case" },
-        ...(assignee ? [{ id: uid("e"), at: created, actor: "system", text: `assigned to ${personName(assignee)}` }] : []),
-        ...(st !== "To Do" ? [{ id: uid("e"), at: daysAgo(int(r, 0, 10)), actor: assignee ?? "system", text: `moved to ${st}` }] : []),
+      id: `VMT-${tn}`, title: `${v.fix.split(/ to | and |;/)[0]} (${v.cve})`,
+      descriptionHtml: `<p><strong>Affected assets (${affected.length})</strong></p><ul>${affected.slice(0, 40).map((a) => `<li><p>${a}</p></li>`).join("")}</ul><p><strong>Remediation</strong></p><p>${v.fix}</p>`,
+      workflowId: pick(cr, ["wf-uvm", "wf-uvm", "wf-snow", "wf-bss"]), status: st, resolution: st === "Done" ? "Patched" : undefined,
+      priority: v.severity === "Critical" ? "Highest" : v.severity === "High" ? "High" : "Medium", assignee, reporter: "tapasvi@telecomsec.io",
+      vulnIds: [v.id], assetIds: v.assetIds, lob: v.lob, createdAt: created, updatedAt: daysAgo(int(cr, 0, 5)), dueDate: daysFromNow(int(cr, -5, 40)),
+      comments: [], events: [
+        { id: uid("e"), at: created, actor: "tapasvi@telecomsec.io", text: `created the ticket for ${v.cve}` },
+        { id: uid("e"), at: created, actor: "system", text: `assigned to ${personName(assignee)}` },
+        ...(st !== "To Do" ? [{ id: uid("e"), at: daysAgo(int(cr, 0, 10)), actor: assignee, text: `moved to ${st}` }] : []),
       ],
     };
     tickets.push(t);
-    c.ticketId = t.id;
-    c.vulnIds.forEach((id) => vulns.find((v) => v.id === id)!.ticketIds.push(t.id));
+    v.ticketIds.push(t.id);
+    v.status = "in_progress";
   }
 
   const ous: OrgUnit[] = OU_SEED.map((o) => ({
@@ -641,6 +775,15 @@ let world: World | undefined;
 const W = () => (world ??= genWorld());
 
 /* ============================== slices ============================== */
+// Demo seed v3: cases are manual and split into tickets per responsible party. Browsers that kept the
+// previous seed (one generated case per product, one ticket per case) start the remediation data over.
+try {
+  const KEY = "tsuvm.v2.demoSeed";
+  if (window.localStorage.getItem(KEY) !== "3") {
+    for (const k of ["vulns", "cases", "tickets", "rmCaseEvents", "rmCaseSteps", "rmPartnerSeedV2", "rmPartnerProgress", "rmVendorUpdates", "rmAttachments"]) window.localStorage.removeItem(`tsuvm.v2.${k}`);
+    window.localStorage.setItem(KEY, "3");
+  }
+} catch { /* no storage (SSR, private mode) */ }
 export const assetsSlice = createSlice<Asset[]>("assets", () => W().assets, { persist: false });
 export const findingsSlice = createSlice<Finding[]>("findings", () => W().findings, { persist: false });
 export const vulnsSlice = createSlice<Vulnerability[]>("vulns", () => W().vulns);

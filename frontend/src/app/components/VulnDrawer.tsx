@@ -72,7 +72,7 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
           {kase ? (
             <button className="vx-case" style={{ textAlign: "left" }} onClick={() => { onClose(); navigateTo(`/remediation/cases/${kase.id}`); }}>
               <div className="row" style={{ gap: 8 }}><Icon name="folderOpen" size={14} /><span className="strong grow ellipsis">{kase.title}</span><SeverityBadge severity={kase.priority} /></div>
-              <div className="small muted">{CASE_STATUS_LABEL[kase.status]} · due {ago(kase.dueDate)}{kase.ticketId ? ` · ${kase.ticketId}` : ""}</div>
+              <div className="small muted">{CASE_STATUS_LABEL[kase.status]} · due {ago(kase.dueDate)}{v.ticketIds.length ? ` · ${v.ticketIds.length} ticket${v.ticketIds.length === 1 ? "" : "s"}` : ""}</div>
             </button>
           ) : <div className="muted small">Not part of a remediation plan.</div>}
         </section>

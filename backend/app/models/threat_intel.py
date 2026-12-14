@@ -144,6 +144,8 @@ class CveEnrichment(Base):
     # Awaiting Analysis, Rejected, ...). A Rejected CVE keeps its row, flagged, so it is not
     # re-requested and the console can say why it has no score.
     nvd_last_modified: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # NVD's "published" (migration 0050): what "new this week" counts from.
+    nvd_published: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True, index=True)
     vuln_status: Mapped[str | None] = mapped_column(String(32), nullable=True)
 
 

@@ -12,6 +12,12 @@ PATCH  /api/cases/{id}                  status (+ closure_reason), owner, due_da
 POST   /api/cases/{id}/vulnerabilities  {ids} add; DELETE /api/cases/{id}/vulnerabilities/{gid} remove.
 POST   /api/cases/{id}/tickets          raise a ticket for the case's open vulnerabilities.
 POST   /api/cases/{id}/advisories       {ids} link advisories.
+GET    /api/cases/{id}/split-tickets    preview: one row per responsible party (vendor OEM / MSP
+                                        organization, or internal) and LOB - assets, vulnerabilities,
+                                        create / add / nothing.
+POST   /api/cases/{id}/split-tickets    {parties?, external_system?} create those tickets (idempotent).
+GET    /api/cases/by-vendor             vendor buckets: per organization, its cases and tickets.
+GET/PUT /api/cases/ownership-rules      node type / OEM / LOB -> organization fallback rules.
 DELETE /api/cases/{id}                  admin only.
 LOB scope: like tickets - a scoped user sees and opens cases of their LOBs only.
 """
@@ -78,6 +84,16 @@ class CaseUpdate(BaseModel):
 
 class IdsIn(BaseModel):
     ids: list[uuid.UUID]
+
+
+class SplitIn(BaseModel):
+    # Only these parties (organization names or "internal"); all when omitted.
+    parties: list[str] | None = None
+    external_system: str | None = None
+
+
+class OwnershipRulesIn(BaseModel):
+    rules: list[dict]
 
 
 class CaseTicketIn(BaseModel):
@@ -156,6 +172,90 @@ def list_cases(status: str = "", priority: str = "", lob: str = "", owner: str =
     }
 
 
+@router.get("/ownership-rules")
+def get_ownership_rules(db: Session = Depends(get_db)) -> dict:
+    from app.remediation import ownership
+
+    return {"rules": ownership.get_rules(db), "fields": list(ownership.RULE_FIELDS)}
+
+
+@router.put("/ownership-rules")
+def put_ownership_rules(payload: OwnershipRulesIn, db: Session = Depends(get_db)) -> dict:
+    from app import auth
+    from app.remediation import ownership
+
+    user = auth.current_user.get()
+    if user is not None and user.role not in ("admin", "analyst"):
+        raise HTTPException(status_code=403, detail="Only an admin or analyst can change ownership rules")
+    try:
+        rules = ownership.set_rules(db, payload.rules)
+    except ownership.OwnershipError as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    db.commit()
+    return {"rules": rules, "fields": list(ownership.RULE_FIELDS)}
+
+
+@router.get("/by-vendor")
+def by_vendor(include_internal: bool = False, include_closed: bool = False, db: Session = Depends(get_db)) -> dict:
+    """Vendor buckets. One entry per partner organization holding a ticket on a case (and
+    "internal" when asked): counts of cases, open tickets, overdue tickets and open
+    vulnerabilities on its tickets, and each case with that vendor's ticket status, due date
+    and progress (fixed / total, from scan data). LOB scope applies like the case list."""
+    from app.remediation.ownership import INTERNAL
+
+    party = func.coalesce(RemediationCaseTicket.party, Ticket.organization)
+    q = (db.query(party.label("party"), Ticket, RemediationCase)
+         .join(Ticket, Ticket.id == RemediationCaseTicket.ticket_id)
+         .join(RemediationCase, RemediationCase.id == RemediationCaseTicket.case_id)
+         .filter(party.isnot(None)))
+    if not include_internal:
+        q = q.filter(party != INTERNAL)
+    if not include_closed:
+        q = q.filter(RemediationCase.status.in_(ACTIVE))
+    rows = q.all()
+    ticket_ids = [t.id for _, t, _ in rows]
+    counts = _ticket_counts(db, ticket_ids)
+    progress = svc.ticket_progress(db, ticket_ids)
+    today = date.today()
+    buckets: dict = {}
+    for name, ticket, case in rows:
+        b = buckets.setdefault(name, {"organization": name, "kind": "internal" if name == INTERNAL else "vendor",
+                                      "cases": set(), "open_tickets": 0, "overdue": 0, "vulnerabilities_open": 0,
+                                      "hosts_open": 0, "items": []})
+        active = ticket.status in svc.ACTIVE_TICKET
+        overdue = bool(active and ticket.due_date and ticket.due_date < today)
+        _, vulns_open, hosts_open = counts.get(ticket.id, (0, 0, 0))
+        fixed, total = progress.get(ticket.id, (0, 0))
+        b["cases"].add(case.id)
+        b["open_tickets"] += int(active)
+        b["overdue"] += int(overdue)
+        if active:
+            b["vulnerabilities_open"] += vulns_open
+            b["hosts_open"] += hosts_open
+        b["items"].append({
+            "case": {"id": str(case.id), "ref": case.ref, "title": case.title, "status": case.status,
+                     "status_label": CASE_STATUS_LABELS.get(case.status, case.status), "priority": case.priority,
+                     "lob": case.lob, "product": case.product},
+            "ticket": {"id": str(ticket.id), "ref": ticket.ref, "status": ticket.status,
+                       "status_label": TICKET_STATUS_LABELS.get(ticket.status, ticket.status), "lob": ticket.lob,
+                       "due_date": ticket.due_date.isoformat() if ticket.due_date else None, "overdue": overdue,
+                       "vulnerabilities_open": vulns_open, "hosts_open": hosts_open, "fixed": fixed, "total": total},
+        })
+    items = []
+    for b in buckets.values():
+        b["items"].sort(key=lambda i: (i["ticket"]["status"] in svc.DONE_TICKET, i["ticket"]["due_date"] or "9999"))
+        items.append({**b, "cases": len(b["cases"])})
+    items.sort(key=lambda b: (b["kind"] == "internal", -b["open_tickets"], b["organization"].lower()))
+    return {"items": items, "total": len(items)}
+
+
+def _ticket_counts(db: Session, ticket_ids: list) -> dict:
+    from app.api.routes.tickets import _counts
+
+    return _counts(db, ticket_ids)
+
+
 @router.post("", status_code=201)
 def create_case(payload: CaseCreate, db: Session = Depends(get_db)) -> dict:
     try:
@@ -201,9 +301,22 @@ def get_case(case_id: str, db: Session = Depends(get_db)) -> dict:
     ]
     tickets = (db.query(Ticket).join(RemediationCaseTicket, RemediationCaseTicket.ticket_id == Ticket.id)
                .filter(RemediationCaseTicket.case_id == case.id).order_by(Ticket.number.desc()).all())
+    parties = dict(db.query(RemediationCaseTicket.ticket_id, RemediationCaseTicket.party)
+                   .filter(RemediationCaseTicket.case_id == case.id).all())
+    ids = [t.id for t in tickets]
+    counts = _ticket_counts(db, ids)
+    progress = svc.ticket_progress(db, ids)
+    today = date.today()
     out["ticket_items"] = [{"id": str(t.id), "ref": t.ref, "title": t.title, "status": t.status,
                             "status_label": TICKET_STATUS_LABELS.get(t.status, t.status), "assignee": t.assignee,
+                            "organization": t.organization, "party": parties.get(t.id) or t.organization,
+                            "lob": t.lob, "due_date": t.due_date.isoformat() if t.due_date else None,
+                            "overdue": bool(t.due_date and t.status in svc.ACTIVE_TICKET and t.due_date < today),
+                            "vulnerabilities_open": counts.get(t.id, (0, 0, 0))[1],
+                            "hosts_open": counts.get(t.id, (0, 0, 0))[2],
+                            "fixed": progress.get(t.id, (0, 0))[0], "total": progress.get(t.id, (0, 0))[1],
                             "external_ref": t.external_ref, "external_url": t.external_url} for t in tickets]
+    out["scans"] = _scans_for(db, case=case)
     advisories = (db.query(Advisory).join(RemediationCaseAdvisory, RemediationCaseAdvisory.advisory_id == Advisory.id)
                   .filter(RemediationCaseAdvisory.case_id == case.id).all())
     out["advisory_items"] = [{"id": str(a.id), "source": a.source, "source_id": a.source_id, "vendor": a.vendor,
@@ -348,3 +461,37 @@ def link_advisories(case_id: str, payload: IdsIn, db: Session = Depends(get_db))
         added += 1
     db.commit()
     return {"added": added}
+
+
+def _scans_for(db: Session, case: RemediationCase) -> list[dict]:
+    from app.ingestion.tenable_scan import scan_summary
+    from app.models.remediation_case import TargetedScan
+
+    rows = (db.query(TargetedScan).filter(TargetedScan.case_id == case.id)
+            .order_by(TargetedScan.requested_at.desc()).limit(20).all())
+    return [scan_summary(s) for s in rows]
+
+
+@router.get("/{case_id}/split-tickets")
+def split_preview(case_id: str, db: Session = Depends(get_db)) -> dict:
+    case = _get(db, case_id)
+    plan = svc.public_plan(svc.split_plan(db, case))
+    return {"case_ref": case.ref, "parties": plan,
+            "to_create": sum(1 for p in plan if p["action"] == "create"),
+            "to_update": sum(1 for p in plan if p["action"] == "add")}
+
+
+@router.post("/{case_id}/split-tickets")
+def split_tickets(case_id: str, payload: SplitIn | None = None, db: Session = Depends(get_db)) -> dict:
+    from app.remediation import external_tickets as ext
+
+    payload = payload or SplitIn()
+    case = _get(db, case_id)
+    if payload.external_system and payload.external_system not in ext.SYSTEMS:
+        raise HTTPException(status_code=400, detail=f"Unknown external system: {payload.external_system}")
+    try:
+        result = svc.split_tickets(db, case, external_system=payload.external_system, parties=payload.parties)
+    except (svc.CaseError, ValueError) as exc:
+        db.rollback()
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+    return {**result, "case": get_case(str(case.id), db)}

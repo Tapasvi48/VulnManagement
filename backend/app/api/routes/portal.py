@@ -11,7 +11,7 @@ from sqlalchemy.orm import Session
 
 from app import auth
 from app.api.deps import get_db
-from app.api.routes.tickets import _counts, _summary, get_ticket
+from app.api.routes.tickets import _case_links, _counts, _summary, get_ticket
 from app.models.solution_status import SOLUTION_STATUS_VALUES
 from app.models.ticket import Ticket, TicketVulnerability
 from app.models.vulnerability_group import VulnerabilityGroup
@@ -53,7 +53,8 @@ def my_tickets(status: str = "", db: Session = Depends(get_db)) -> dict:
     q = base.filter(Ticket.status == status) if status else base
     rows = q.order_by(Ticket.status.in_(("resolved", "verified")), Ticket.due_date.asc().nullslast()).limit(500).all()
     counts = _counts(db, [t.id for t in rows])
-    return {"organization": _org(), "counts": by, "items": [_summary(db, t, counts) for t in rows]}
+    links = _case_links(db, [t.id for t in rows])
+    return {"organization": _org(), "counts": by, "items": [_summary(db, t, counts, links) for t in rows]}
 
 
 @router.get("/tickets/{ticket_id}")
@@ -63,12 +64,19 @@ def my_ticket(ticket_id: uuid.UUID, db: Session = Depends(get_db)) -> dict:
     # Hosts behind each vulnerability, so the vendor knows exactly where to fix.
     from app.models.host_asset import HostAsset
     from app.models.host_scan import VulnHostState
+    from app.models.ticket import TicketHost
 
+    # A ticket split from a case by party lists only the nodes that party maintains.
+    split = db.query(TicketHost.id).filter(TicketHost.ticket_id == ticket_id).first() is not None
     for item in out["vulnerability_items"]:
         g = db.get(VulnerabilityGroup, uuid.UUID(item["id"]))
-        hosts = (db.query(HostAsset.host_ip, HostAsset.host_fqdn)
-                 .join(VulnHostState, VulnHostState.host_asset_id == HostAsset.id)
-                 .filter(VulnHostState.group_key == g.group_key, VulnHostState.status == "open").limit(200).all())
+        q = (db.query(HostAsset.host_ip, HostAsset.host_fqdn)
+             .join(VulnHostState, VulnHostState.host_asset_id == HostAsset.id)
+             .filter(VulnHostState.group_key == g.group_key, VulnHostState.status == "open"))
+        if split:
+            q = q.join(TicketHost, (TicketHost.host_asset_id == HostAsset.id)
+                       & (TicketHost.vulnerability_group_id == g.id) & (TicketHost.ticket_id == ticket_id))
+        hosts = q.limit(200).all()
         item["hosts"] = [h.host_fqdn or h.host_ip for h in hosts]
         item["cves"] = list(g.cve_list or [])
     return out

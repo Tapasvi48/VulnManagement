@@ -32,6 +32,12 @@ class HostAsset(Base):
     node_type: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     lob: Mapped[str | None] = mapped_column(String(128), nullable=True, index=True)
     owner: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    # Who makes the equipment / software (inventory "Hardware Make/OEM"), and the partner
+    # organization (OEM or MSP) that maintains the asset (inventory "MSP" / support_org, else
+    # the ownership rules - app/remediation/ownership.py). support_org names the partner
+    # organization a split case ticket is assigned to (migration 0050).
+    oem: Mapped[str | None] = mapped_column(String(255), nullable=True)
+    support_org: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
 
     # Analyst-assigned asset criticality (critical/high/medium/low/info). Unlike the node
     # type criticality weights this is a per-asset fact, set on the inventory hosts table.
