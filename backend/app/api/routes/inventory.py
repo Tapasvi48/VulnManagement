@@ -35,9 +35,23 @@ _MAX_DB_BYTES = 128 * 1024 * 1024
 
 def _stored_copy(inv: InventoryImport) -> bytes | None:
     """The bytes kept in the database at upload, read through the deferred column."""
+    from sqlalchemy.exc import DBAPIError
+    from sqlalchemy.orm.exc import DetachedInstanceError
+
     try:
         return inv.content
-    except Exception:  # noqa: BLE001 - a detached instance or a row from before migration 0054
+    except DetachedInstanceError:  # its session is gone; the caller still owns a path to try
+        return None
+    except DBAPIError as exc:
+        # A database behind migration 0054 has no content column: say so instead of claiming the
+        # row has no stored copy, which sends the user to re-upload a file that would be fine.
+        raise HTTPException(
+            status_code=503,
+            detail="The database schema is behind the code (the stored copy of an inventory "
+                   "cannot be read). Run `alembic upgrade head`, or restart the backend so it does, "
+                   "then try again.",
+        ) from exc
+    except Exception:  # noqa: BLE001 - a row from before migration 0054 has no value at all
         return None
 
 
@@ -437,7 +451,8 @@ def apply_mapping(
         raise HTTPException(
             status_code=410,
             detail="The uploaded file is no longer on the server and there is no stored copy to restore. "
-                   "Upload it again; your column mapping is kept.",
+                   "Send the file again on this import (Re-upload this file), which keeps the "
+                   "column mapping; or delete it and upload it as new.",
         )
 
     where = {k: (inv.column_mapping or {}).get(k) for k in ("sheet", "header_row")}
@@ -488,7 +503,8 @@ def resume_inventory(
         raise HTTPException(
             status_code=410,
             detail="The uploaded file is no longer on disk and there is no stored copy to restore. "
-                   "Upload it again; your column mapping is kept.",
+                   "Send the file again on this import (Re-upload this file), which keeps the "
+                   "column mapping; or delete it and upload it as new.",
         )
     inv.status = "matching"
     inv.error_message = None

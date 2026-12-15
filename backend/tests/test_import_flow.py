@@ -529,3 +529,28 @@ def test_template_profile_round_trip_and_auto_apply(client, env):
                         data={"kind": "inventory"}).json()
     assert other["inventory"]["profile"] is None and other["inventory"]["template_mapping"] == {
         "node_name": "Hostname", "oem": "Vendor"}
+
+
+def test_apply_mapping_on_a_database_missing_the_copy_column_is_503(client, db, env, tmp_path, monkeypatch):
+    """A database behind migration 0054 must not be reported as "no stored copy" (which sends
+    the user to re-upload a file that is fine); it names the missing migration instead."""
+    from sqlalchemy.exc import ProgrammingError
+
+    from app.models.inventory_import import InventoryImport
+
+    lob = env["lob"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))})
+    inv_id = r.json()["id"]
+    (tmp_path / f"inventory_{inv_id}.csv").unlink()  # a file lost to a restart; only the copy could help
+
+    real = InventoryImport.content
+
+    def behind(self):
+        raise ProgrammingError("SELECT ... content", {}, Exception('column "content" does not exist'))
+
+    monkeypatch.setattr(InventoryImport, "content", property(behind))
+    resp = client.post(f"/api/inventory/{inv_id}/apply-mapping", json={"fields": TEMPLATE_FIELDS})
+    assert resp.status_code == 503
+    assert "alembic upgrade head" in resp.json()["detail"]
+    monkeypatch.undo()
+    assert isinstance(real, object)
