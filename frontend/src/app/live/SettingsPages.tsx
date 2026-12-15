@@ -4,8 +4,8 @@
  * node types / telecom criticality, the Jira status mapping, users). The demo keeps the
  * console's in-browser settings pages; these replace them when a backend is connected.
  */
-import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Badge, Field, Modal, PageHeader, Select, Toggle } from "../ui/kit";
+import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { Badge, Field, Modal, PageHeader, Seg, Select, Toggle } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { useToast, cx } from "../ui/kit";
 import { liveDataSlice, loadControls, loadTelecom, loadUsers } from "./sync";
@@ -284,6 +284,7 @@ export function LiveNodeTypesPage() {
   const [rules, setRules] = useState<Record<string, number | null>>({});
   const [fieldRules, setFieldRules] = useState<Record<string, Record<string, number | null>>>({});
   const [q, setQ] = useState("");
+  const [picked, setPicked] = useState<string | null>(null);
   const toast = useToast();
   useEffect(() => { if (t) { setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); setRules({}); setFieldRules({}); } }, [t]);
   const inv = useMemo(() => (t?.inventory ?? []).filter((r) => !q || r.value.toLowerCase().includes(q.toLowerCase()) || (r.entry_name ?? "").toLowerCase().includes(q.toLowerCase())), [t, q]);
@@ -309,22 +310,28 @@ export function LiveNodeTypesPage() {
           {t.factors.map((f) => <Num key={f.key} label={f.label} help={`${f.help} (default ${f.default_weight})`} value={weights[f.key] ?? f.weight} min={0} step={0.05} onChange={(n) => setWeights({ ...weights, [f.key]: n })} disabled={!admin} />)}
         </div>
       </Panel>
-      <Panel title="Node types in the inventory" sub="Each node type matches a telecom catalog entry (or none). An override sets its criticality directly."
+      <Panel title="Node types in the inventory" sub="Click a node type to rate it on customer impact, PII data and exposure. Its level (1 to 10) follows from those answers, and saving rescores its assets."
         actions={<input className="input sm" placeholder="Filter node types" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 200 }} />}>
         <table className="lv-table">
-          <thead><tr><th>Node type</th><th>Hosts</th><th>Catalog match</th><th>Catalog</th><th style={{ width: 110 }}>Override</th><th>Effective</th></tr></thead>
+          <thead><tr><th>Node type</th><th>Hosts</th><th>Rated as</th><th>Level from ratings</th><th style={{ width: 110 }}>Fixed level</th><th>Effective</th></tr></thead>
           <tbody>{inv.map((r) => {
             const o = r.value in rules ? rules[r.value] : r.rule_weight;
+            const open = picked === r.value;
             return (
-              <tr key={r.value}>
-                <td><b>{r.value}</b></td>
-                <td>{r.host_count}</td>
-                <td className="small">{r.entry_name ?? <span className="faint">No match</span>}{r.match !== "none" && <span className="faint xs"> · {r.match}</span>}</td>
-                <td>{r.catalog_criticality ?? "—"}</td>
-                <td><input className="input sm" type="number" min={1} max={10} value={o ?? ""} placeholder="—" disabled={!admin} aria-label={`Override for ${r.value}`}
-                  onChange={(e) => setRules({ ...rules, [r.value]: clamp(e.target.value) })} /></td>
-                <td><b>{r.value in rules && rules[r.value] !== null ? rules[r.value] : r.effective_criticality}</b>/10</td>
-              </tr>
+              <Fragment key={r.value}>
+                <tr className={cx("lv-click", open && "selected")} onClick={() => setPicked(open ? null : r.value)} style={{ cursor: "pointer" }}>
+                  <td><Icon name={open ? "chevronDown" : "chevronRight"} size={13} /> <b>{r.value}</b></td>
+                  <td>{r.host_count}</td>
+                  <td className="small">{r.rated ? <Badge tone="accent">Your ratings</Badge> : r.entry_name ?? <span className="faint">Not rated</span>}{!r.rated && r.match !== "none" && <span className="faint xs"> · catalog</span>}</td>
+                  <td>{r.catalog_criticality ?? "—"}</td>
+                  <td onClick={(e) => e.stopPropagation()}><input className="input sm" type="number" min={1} max={10} value={o ?? ""} placeholder="—" disabled={!admin} aria-label={`Fixed level for ${r.value}`}
+                    onChange={(e) => setRules({ ...rules, [r.value]: clamp(e.target.value) })} /></td>
+                  <td><b>{r.value in rules && rules[r.value] !== null ? rules[r.value] : r.effective_criticality}</b>/10</td>
+                </tr>
+                {open && <tr><td colSpan={6} style={{ background: "var(--surface-2, transparent)" }}>
+                  <NodeTypeRater row={r} profile={t} admin={admin} onDone={() => setPicked(null)} />
+                </td></tr>}
+              </Fragment>
             );
           })}
           {inv.length === 0 && <tr><td colSpan={6} className="faint small">{q ? "No node type matches the filter." : "No node types yet. Upload an inventory with a Node type column, or set the node type on an asset."}</td></tr>}
@@ -368,6 +375,74 @@ export function LiveNodeTypesPage() {
           ))}</tbody>
         </table>
       </Panel>
+    </div>
+  );
+}
+
+/* =================================================================== node type rating */
+/** The questions an admin answers to rate a node type, in plain words, mapped to the catalog's
+ * 1-5 factors. The first three are the ones that usually decide a node's level. */
+const RATE_QUESTIONS: { key: string; q: string; opts: [string, string, string] }[] = [
+  { key: "service_impact", q: "Impact on customers if it fails or is compromised", opts: ["Few users", "A region or one service", "Network-wide"] },
+  { key: "data_sensitivity", q: "PII or subscriber data on it", opts: ["None", "Some (usage, location)", "A lot (identities, keys, billing)"] },
+  { key: "exposure", q: "Reachable from outside", opts: ["Internal only", "Partners or radio side", "Internet or roaming"] },
+];
+const MORE_QUESTIONS: typeof RATE_QUESTIONS = [
+  { key: "control_reach", q: "Control over other nodes", opts: ["Only itself", "A group of nodes", "Much of the network"] },
+  { key: "regulatory", q: "Regulatory weight", opts: ["None specific", "Quality or retention rules", "Lawful intercept, emergency, auth"] },
+];
+const FACTOR_ORDER = ["service_impact", "data_sensitivity", "exposure", "control_reach", "regulatory"];
+const toChoice = (r: number | undefined) => ((r ?? 3) <= 2 ? "1" : (r ?? 3) >= 4 ? "5" : "3");
+
+/** Same formula as the backend (telecom_catalog.criticality_from_factors). */
+function levelFrom(factors: Record<string, number>, weights: Record<string, number>, peakShare: number) {
+  const total = FACTOR_ORDER.reduce((a, k) => a + (weights[k] ?? 0), 0);
+  if (total <= 0) return 5;
+  const sc = (k: string) => (Math.max(1, Math.min(5, factors[k] ?? 3)) - 1) / 4;
+  const avg = FACTOR_ORDER.reduce((a, k) => a + (weights[k] ?? 0) * sc(k), 0) / total;
+  const peak = Math.max(...FACTOR_ORDER.filter((k) => (weights[k] ?? 0) > 0).map(sc));
+  return Math.max(1, Math.min(10, Math.round(1 + 9 * ((1 - peakShare) * avg + peakShare * peak))));
+}
+
+function NodeTypeRater({ row, profile, admin, onDone }: { row: api.TelecomProfile["inventory"][number]; profile: api.TelecomProfile; admin: boolean; onDone: () => void }) {
+  const [f, setF] = useState<Record<string, number>>(() => Object.fromEntries(FACTOR_ORDER.map((k) => [k, row.factors?.[k] ?? 3])));
+  const [more, setMore] = useState(false);
+  const { busy, run } = useSaver();
+  const toast = useToast();
+  const weights = Object.fromEntries(profile.factors.map((x) => [x.key, x.weight]));
+  const level = levelFrom(f, weights, profile.peak_share);
+  const save = (factors: Record<string, number> | null) => void run("rate", async () => {
+    const saved = await liveSaveTelecom({ node_type_factors: { [row.value]: factors } });
+    const r = saved.rescore;
+    if (r) toast(r.background ? `Rescoring ${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets in the background` : `${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets rescored`);
+    void reloadVulnData();
+    onDone();
+  }, factors ? `${row.value} rated ${level}/10` : `${row.value} back to the catalog rating`);
+  const q = (x: (typeof RATE_QUESTIONS)[number]) => (
+    <div key={x.key} className="row" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
+      <span className="small" style={{ minWidth: 300 }}>{x.q}</span>
+      <Seg size="sm" value={toChoice(f[x.key])} onChange={(v) => admin && setF({ ...f, [x.key]: Number(v) })}
+        options={x.opts.map((label, i) => ({ value: String(1 + i * 2), label }))} />
+    </div>
+  );
+  return (
+    <div className="col" style={{ gap: 10, padding: "8px 4px" }}>
+      <div className="row" style={{ gap: 10, alignItems: "baseline" }}>
+        <b>How critical is {row.value}?</b>
+        <span className="faint small">{row.rated ? "Using your ratings." : row.entry_name ? `Starts from the catalog entry ${row.entry_name}.` : "No catalog entry matches it, so it starts at medium."}</span>
+      </div>
+      {RATE_QUESTIONS.map(q)}
+      {more && MORE_QUESTIONS.map(q)}
+      <button type="button" className="btn sm ghost" style={{ alignSelf: "start" }} onClick={() => setMore(!more)}>{more ? "Fewer questions" : "Two more questions (control, regulatory)"}</button>
+      <div className="row" style={{ gap: 10, alignItems: "center" }}>
+        <span>Level <b style={{ fontSize: 18 }}>{level}</b>/10</span>
+        {row.rule_weight != null && <span className="faint small">Saving clears the fixed level {row.rule_weight} so these ratings apply.</span>}
+        {admin && <>
+          <button className="btn primary sm" disabled={!!busy} onClick={() => save(f)}>{busy ? "Saving…" : `Save for ${row.host_count.toLocaleString()} asset${row.host_count === 1 ? "" : "s"}`}</button>
+          {row.rated && <button className="btn sm" disabled={!!busy} onClick={() => save(null)}>Use catalog rating</button>}
+        </>}
+        <button className="btn sm ghost" onClick={onDone}>Close</button>
+      </div>
     </div>
   );
 }

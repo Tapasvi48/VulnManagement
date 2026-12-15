@@ -266,6 +266,8 @@ def _telecom_profile_out(db: Session) -> TelecomProfileOut:
                     TelecomSuggestion(id=e.id, name=e.name, criticality=e.criticality)
                     for e in (catalog.suggest(value) if not found else [])
                 ],
+                factors=found.factors if found else None,
+                rated=bool(found and found.id.startswith(NODE_TYPE_ENTRY_PREFIX)),
             )
         )
         row = TelecomMatchedValue(
@@ -344,6 +346,49 @@ def _field_rule_rows(db: Session, rules: dict, rules_norm: dict) -> list[FieldRu
     return out
 
 
+# A node type rated directly on the Node types page is stored as a custom catalog entry with
+# this id prefix, mapped to exactly that inventory value.
+NODE_TYPE_ENTRY_PREFIX = "custom_nt_"
+
+
+def _rate_node_types(current: dict, patch: dict) -> dict:
+    """Turns {node type: {factor: 1-5} | None} into custom entries and mappings. Factors not
+    given keep the rating the catalog has for that node type (or 3), so an admin can set only
+    the two or three that matter to them."""
+    from app.prioritization.telecom_catalog import FACTOR_KEYS, clamp_rating, mapping_key, slugify
+
+    custom = [dict(c) for c in current.get("custom_entries") or []]
+    mappings = dict(current.get("mappings") or {})
+    base = TelecomCatalog({
+        **current,
+        "custom_entries": [c for c in custom if not c["id"].startswith(NODE_TYPE_ENTRY_PREFIX)],
+        "mappings": {k: v for k, v in mappings.items() if not v.startswith(NODE_TYPE_ENTRY_PREFIX)},
+    })
+    for value, ratings in patch.items():
+        value = " ".join(str(value).split())
+        if not mapping_key(value):
+            continue
+        entry_id = f"{NODE_TYPE_ENTRY_PREFIX}{slugify(value)}"
+        custom = [c for c in custom if c["id"] != entry_id]
+        if mappings.get(mapping_key(value)) == entry_id:
+            mappings.pop(mapping_key(value))
+        if ratings is None:
+            continue
+        unknown = set(ratings) - set(FACTOR_KEYS)
+        if unknown:
+            raise HTTPException(status_code=400, detail=f"Unknown factor {sorted(unknown)[0]!r}")
+        found = base.match(value)
+        factors = {k: (found.factors[k] if found else 3) for k in FACTOR_KEYS}
+        factors.update({k: clamp_rating(v) for k, v in ratings.items()})
+        custom.append({
+            "id": entry_id, "name": value, "domain": found.domain if found else "Custom",
+            "aliases": [value], "factors": factors,
+            "rationale": f"Rated on the Node types page{f' (catalog: {found.name})' if found else ''}.",
+        })
+        mappings[mapping_key(value)] = entry_id
+    return {"custom_entries": custom, "mappings": mappings}
+
+
 @router.get("/telecom-criticality", response_model=TelecomProfileOut)
 def get_telecom_criticality(db: Session = Depends(get_db)) -> TelecomProfileOut:
     """The telecom node catalog as it applies to this estate: the method's factor weights,
@@ -365,13 +410,19 @@ def update_telecom_criticality(
     mapping_patch = submitted.pop("mappings", None)
     rule_patch = submitted.pop("node_type_rules", None)
     field_patch = submitted.pop("field_rules", None) or {}
+    rated_patch = submitted.pop("node_type_factors", None) or {}
+    if rated_patch:
+        submitted.update(_rate_node_types(current, rated_patch))
+        # Rating a node type is how its level is set now, so an old fixed level for it,
+        # which would win over the ratings, is cleared unless this save sets one.
+        rule_patch = {**{v: None for v, r in rated_patch.items() if r is not None}, **(rule_patch or {})}
     if rule_patch:
         field_patch = {**field_patch, "node_type": {**field_patch.get("node_type", {}), **rule_patch}}
     merged = {**current, **{k: v for k, v in submitted.items() if v is not None}}
     if mapping_patch:
         from app.prioritization.telecom_catalog import mapping_key
 
-        mappings = dict(current["mappings"])
+        mappings = dict(merged["mappings"])
         for value, entry_id in mapping_patch.items():
             if entry_id:
                 mappings[value] = entry_id

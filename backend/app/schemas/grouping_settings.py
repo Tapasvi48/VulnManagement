@@ -131,6 +131,10 @@ class TelecomInventoryRow(BaseModel):
     # What it scores today, after precedence.
     effective_criticality: int
     suggestions: list[TelecomSuggestion] = []
+    # The 1-5 ratings behind the catalog level (the matched entry's, or the ones set for
+    # this node type on the Node types page), and whether they were set for it there.
+    factors: dict[str, int] | None = None
+    rated: bool = False
 
 
 class TelecomProfileOut(BaseModel):
@@ -173,6 +177,9 @@ class TelecomProfileUpdate(BaseModel):
     field_rules: dict[str, dict[str, int | None]] | None = None
     custom_entries: list[TelecomCustomEntryIn] | None = None
     factor_overrides: dict[str, dict[str, int]] | None = None
+    # {inventory node type: {factor key: 1-5}} - rates that node type directly (customer
+    # impact, PII data, exposure ...); null goes back to the catalog's ratings.
+    node_type_factors: dict[str, dict[str, int] | None] | None = None
 
 
 class TelecomResolveOut(BaseModel):

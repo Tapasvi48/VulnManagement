@@ -1969,6 +1969,9 @@ export interface TelecomInventoryRow {
   rule_weight: number | null;
   effective_criticality: number;
   suggestions: { id: string; name: string; criticality: number }[];
+  /** The 1-5 ratings behind the catalog level, and whether they were set for this node type. */
+  factors?: Record<string, number> | null;
+  rated?: boolean;
 }
 
 export interface TelecomProfile {
@@ -2008,6 +2011,8 @@ export interface TelecomProfileUpdate {
   field_rules?: Record<string, Record<string, number | null>>;
   custom_entries?: TelecomCustomEntry[];
   factor_overrides?: Record<string, Record<string, number>>;
+  /** {node type: {factor key: 1-5}}; null goes back to the catalog's ratings. */
+  node_type_factors?: Record<string, Record<string, number> | null>;
 }
 
 export interface TelecomResolve {

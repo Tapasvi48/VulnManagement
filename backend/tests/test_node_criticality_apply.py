@@ -100,3 +100,46 @@ def test_node_criticality_rules_endpoint_rescores_too(client, db, env):  # noqa:
     assert r.status_code == 200, r.text
     assert r.json()["rescore"]["hosts"] == 2
     assert _node_crit(db, "SSL Certificate")["router"]["value"] == 8
+
+
+def test_rating_a_node_type_on_its_factors_sets_its_level(client, db, env):  # noqa: F811
+    """Click a node type, rate customer impact, PII data and exposure: the catalog level
+    comes from those ratings (the rest keep the catalog's), an old fixed level for it is
+    cleared, its assets are rescored, and clearing the ratings goes back to the catalog."""
+    lob = env
+    _scan(client, lob, "scan.csv", [_row(i, p) for i in range(4) for p in PLUGINS[:2]])
+    db.expire_all()
+    hosts = sorted(db.query(HostAsset), key=lambda h: h.netbios_name)
+    for h in hosts[:2]:
+        h.node_type = "Billing Mediation"
+    for h in hosts[2:]:
+        h.node_type = "Lab Server XYZ"
+    db.commit()
+    prio.prioritize_dedup_keys(db, regroup_lob(db, lob.id), max_workers=1)
+    client.put("/api/settings/telecom-criticality", json={"node_type_rules": {"Lab Server XYZ": 4}})
+
+    low = {"service_impact": 1, "data_sensitivity": 1, "exposure": 1, "control_reach": 1, "regulatory": 1}
+    r = client.put("/api/settings/telecom-criticality", json={"node_type_factors": {"Lab Server XYZ": low}})
+    assert r.status_code == 200, r.text
+    lab = next(row for row in r.json()["inventory"] if row["value"] == "Lab Server XYZ")
+    assert lab["rated"] and lab["factors"] == low and lab["rule_weight"] is None
+    assert lab["effective_criticality"] == 1 and r.json()["rescore"]["hosts"] == 2
+    assert _node_crit(db, "SSL Certificate")["Lab Server XYZ"]["value"] == 1
+
+    # Only three factors given: customer impact and PII data high, the rest from the catalog.
+    r = client.put("/api/settings/telecom-criticality", json={"node_type_factors": {
+        "Lab Server XYZ": {"service_impact": 5, "data_sensitivity": 5, "exposure": 4}}})
+    lab = next(row for row in r.json()["inventory"] if row["value"] == "Lab Server XYZ")
+    base = TelecomCatalog({}).match("Lab Server XYZ")
+    rest = {k: (base.factors[k] if base else 3) for k in ("control_reach", "regulatory")}
+    assert lab["factors"] == {"service_impact": 5, "data_sensitivity": 5, "exposure": 4, **rest}
+    assert lab["effective_criticality"] >= 8
+    assert _node_crit(db, "SSL Certificate")["Lab Server XYZ"]["value"] == lab["effective_criticality"]
+
+    # Back to the catalog: the ratings and their mapping go, the level goes back to default.
+    r = client.put("/api/settings/telecom-criticality", json={"node_type_factors": {"Lab Server XYZ": None}})
+    lab = next(row for row in r.json()["inventory"] if row["value"] == "Lab Server XYZ")
+    assert not lab["rated"] and lab["match"] in ("none", "auto")
+    assert not any(c["id"].startswith("custom_nt_") for c in get_telecom_profile(db)["custom_entries"])
+    assert client.put("/api/settings/telecom-criticality",
+                      json={"node_type_factors": {"Lab Server XYZ": {"colour": 3}}}).status_code == 400
