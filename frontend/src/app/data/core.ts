@@ -65,6 +65,8 @@ export interface LiveVulnInfo {
   exploitSources: string[];
   groupKey: string;
   cves: string[];
+  /** Every distinct inventory value the vulnerability's hosts carry, by template field (domain_name, msp, oem, node_name, custom fields...). */
+  fieldValues?: Record<string, string[]>;
   /** Host ids are loaded from the detail endpoint; false until then. */
   hostsLoaded: boolean;
   /** The analyst's own tags (the backend keeps system tags such as KEV apart); undefined on older backends. */

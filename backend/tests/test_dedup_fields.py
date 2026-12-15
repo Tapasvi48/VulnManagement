@@ -44,3 +44,14 @@ def test_template_os_version_populates_custom_fields_for_dedup():
     assert host.software_version == "8.1"
     assert host.custom_fields["os_version"] == "8.1"
     assert _key(["os_version"], host.custom_fields) == "cve-2024-0001|8.1"
+
+
+def test_template_domain_name_populates_custom_fields_for_dedup():
+    from app.settings_store import TEMPLATE_DEDUP_FIELDS
+
+    assert "domain_name" in TEMPLATE_DEDUP_FIELDS
+    host = HostAsset(id=uuid.uuid4(), host_key="lob|ne2", lob="LOB", identifiers={}, scan_count=0)
+    apply_template_fields(host, {"domain_name": "core.example.net", "ip": "10.0.0.1"}, "LOB")
+    assert host.custom_fields["domain_name"] == "core.example.net"
+    assert "ip" not in host.custom_fields
+    assert _key(["domain_name", "node_type"], host.custom_fields, node_type="MME") == "cve-2024-0001|core.example.net|mme"

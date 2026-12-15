@@ -360,7 +360,11 @@ def apply_template_fields(host: HostAsset, values: dict[str, str], lob_name: str
             custom["os_version"] = value
         elif key == "node_name":
             custom["node_name"] = value
-        elif key not in ("ip", "domain_name"):
+        elif key == "domain_name":
+            # The host column (host_fqdn) is set by the matcher; kept here too so a dedup key
+            # on the domain resolves and the vulnerability tables can show it.
+            custom["domain_name"] = value
+        elif key != "ip":
             # A custom template field (Template fields page): kept under its own key, so it
             # can be a dedup field and a criticality rule value.
             custom[key] = value

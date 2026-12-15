@@ -80,7 +80,7 @@ DEFAULT_DEDUP_FIELDS = ["node_type", "oem_vendor"]
 BUILTIN_DEDUP_FIELDS = {"node_type", "oem_vendor", "software_product"}
 # Inventory template fields that inventory uploads write to host custom_fields
 # (app/ingestion/inventory_matcher.apply_template_fields), so they can be dedup segments too.
-TEMPLATE_DEDUP_FIELDS = {"oem", "msp", "os_version", "node_name"}
+TEMPLATE_DEDUP_FIELDS = {"oem", "msp", "os_version", "node_name", "domain_name"}
 
 
 # Read on every scoring run and many API requests; cached per settings version (app/cache.py).

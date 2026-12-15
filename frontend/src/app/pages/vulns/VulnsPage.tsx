@@ -2,7 +2,7 @@
  * /vulnerabilities — KPIs, the funnel + Sankey, and four tabs (raw findings, unified,
  * prioritized, remediation plans) with filters, bulk actions and the VulnDrawer.
  */
-import { useCallback, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { useLocation, useNavigate } from "react-router-dom";
 import {
   assetsSlice, casesSlice, findingsSlice, ticketsSlice, lobsSlice, riskSlice, useScoredVulns, useAssetMap, riskPct,
@@ -101,6 +101,21 @@ export function VulnsPage() {
   const [drawer, setDrawer] = useState<string | null>(null);
   const [sankeyOpen, setSankeyOpen] = useLocalState("vx.sankeyOpen", true);
   const [hiddenCols, setHiddenCols] = useLocalState<string[]>("vx.hiddenCols.v2", []);
+  // Inventory field columns (grouping fields and template fields): explicit on/off choices;
+  // a field with no choice shows when the vulnerabilities are grouped by it.
+  const [fieldCols, setFieldCols] = useLocalState<Record<string, boolean>>("vx.fieldCols.v1", {});
+  const [dedupFields, setDedupFields] = useState<string[]>([]);
+  const [fieldDefs, setFieldDefs] = useState<{ key: string; label: string }[]>([]);
+  useEffect(() => {
+    if (!isLive()) return;
+    let alive = true;
+    liveApi.dedup.get().then((d) => { if (alive) setDedupFields(d); }).catch(() => {});
+    liveApi.templates.list().then((defs) => {
+      if (!alive) return;
+      setFieldDefs(defs.filter((d) => d.source === "inventory" || !d.is_system).map((d) => ({ key: d.field_key, label: d.label })));
+    }).catch(() => {});
+    return () => { alive = false; };
+  }, []);
   const [statusOpen, setStatusOpen] = useState(false);
   const [ticket, setTicket] = useState<{ vulnIds?: string[]; assetIds?: string[]; caseId?: string; title?: string } | null>(null);
   const [excOpen, setExcOpen] = useState(false);
@@ -276,9 +291,46 @@ export function VulnsPage() {
     ...common((v: ScoredVuln) => v).slice(1),
     ...tail((v: ScoredVuln) => v, (v: ScoredVuln) => v.firstSeen),
   ];
-  const OPTIONAL = ["epss", "kev", "lob", "assets", "asset", "oem", "nodeType"];
+  /* Inventory field columns: the grouping (dedup) fields first, then every other inventory
+     template field. Values come from the vulnerability's hosts (backend custom_field_values). */
+  const FIELD_LABELS: Record<string, string> = {
+    domain_name: "Domain name", msp: "MSP", oem: "OEM (inventory)", os_version: "OS / software version",
+    node_name: "Node name", node_type: "Node type", oem_vendor: "Vendor", software_product: "Product", owner: "Owner",
+  };
+  const fieldCatalog = useMemo(() => {
+    const seen = new Map<string, string>();
+    const add = (k: string, label?: string) => { if (k && k !== "ip" && !seen.has(k)) seen.set(k, label || FIELD_LABELS[k] || k.replace(/_/g, " ")); };
+    for (const k of dedupFields) add(k, fieldDefs.find((d) => d.key === k)?.label);
+    for (const k of ["domain_name", "node_name", "msp", "os_version"]) add(k, fieldDefs.find((d) => d.key === k)?.label);
+    for (const d of fieldDefs) add(d.key, d.label);
+    return [...seen.entries()].map(([key, label]) => ({ key, label, grouped: dedupFields.includes(key) }));
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dedupFields, fieldDefs]);
+  const groupedBy = new Set(dedupFields);
+  const fieldCol = (key: string, label: string): Column<ScoredVuln> => {
+    if (key === "oem_vendor") return { key: "gf:oem_vendor", header: label, render: (v) => multi(v.vendor ? [v.vendor] : [], true), sort: (v) => v.vendor || "~", width: 130 };
+    if (key === "software_product") return { key: "gf:software_product", header: label, render: (v) => multi(v.product ? [v.product] : []), sort: (v) => v.product || "~", width: 150 };
+    const vals = (v: ScoredVuln) => v.live?.fieldValues?.[key];
+    return {
+      key: `gf:${key}`, header: label,
+      render: (v) => multi(vals(v), key === "oem" || key === "msp"),
+      sort: (v) => vals(v)?.[0] ?? "~", width: key === "domain_name" ? 200 : 150,
+    };
+  };
+  // node_type is already the Node type column; the rest become their own columns.
+  const fieldCols_ = fieldCatalog.filter((c) => c.key !== "node_type").map((c) => fieldCol(c.key, c.label));
+  vulnCols.splice(2, 0, ...fieldCols_);
+  const OPTIONAL = ["epss", "kev", "lob", "assets", "asset", "oem", "nodeType", ...fieldCols_.map((c) => c.key)];
   const DEFAULT_HIDDEN = ["epss", "kev", "lob", "oem"];
-  const isHidden = (k: string) => (hiddenCols.length ? hiddenCols.includes(k) : DEFAULT_HIDDEN.includes(k));
+  const isHidden = (k: string) => {
+    if (k.startsWith("gf:")) {
+      const f = k.slice(3);
+      return k in fieldCols ? !fieldCols[k] : !groupedBy.has(f);
+    }
+    // Grouped by node type: its column stays on unless switched off.
+    if (k === "nodeType" && groupedBy.has("node_type") && !hiddenCols.includes(k)) return false;
+    return hiddenCols.length ? hiddenCols.includes(k) : DEFAULT_HIDDEN.includes(k);
+  };
   const withHidden = <T,>(cols: Column<T>[]) => cols.map((c) => ({ ...c, hidden: c.key !== "title" && isHidden(c.key) }));
   const allColDefs = tab === "vulnerabilities" ? findingCols : vulnCols;
 
@@ -447,18 +499,21 @@ export function VulnsPage() {
           <div className="spacer" />
           <span className="muted small">{rowsShown.toLocaleString()} {tab === "remediation" ? `plans${f.caseStatus.length ? "" : " · resolved hidden"}` : tab === "vulnerabilities" ? "findings" : "vulnerabilities"}</span>
           {tab !== "remediation" && (
-            <Popover align="right" width={220} trigger={({ toggle }) => <button className="btn" onClick={toggle}><Icon name="columns" size={15} />Columns</button>}>
+            <Popover align="right" width={260} trigger={({ toggle }) => <button className="btn" onClick={toggle}><Icon name="columns" size={15} />Columns</button>}>
               {allColDefs.filter((c) => c.key !== "title").map((c) => {
                 const on = !isHidden(c.key);
                 return (
                   <button key={c.key} className="menu-item" onClick={() => {
+                    if (c.key.startsWith("gf:")) { setFieldCols({ ...fieldCols, [c.key]: !on }); return; }
                     const base = hiddenCols.length ? hiddenCols : DEFAULT_HIDDEN;
                     const next = on ? [...base, c.key] : base.filter((k) => k !== c.key);
                     setHiddenCols(next.length ? next : ["__none"]);
                   }}>
                     <input type="checkbox" className="checkbox" readOnly checked={on} tabIndex={-1} />
                     <span className="grow">{c.header}</span>
-                    {OPTIONAL.includes(c.key) && <span className="faint xs">extra</span>}
+                    {(c.key.startsWith("gf:") ? groupedBy.has(c.key.slice(3)) : c.key === "nodeType" && groupedBy.has("node_type"))
+                      ? <span className="faint xs">grouped by</span>
+                      : OPTIONAL.includes(c.key) && <span className="faint xs">extra</span>}
                   </button>
                 );
               })}

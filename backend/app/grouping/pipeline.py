@@ -435,13 +435,22 @@ def group_scan_findings(
     touched_dedup_keys: set[str] = set()
     only = bindparam("only_hosts", list(host_ids), type_=ARRAY(PG_UUID(as_uuid=True))) if host_ids is not None else None
     # The scan's hosts, once (a host carries ~50 findings; its columns were re-read per row).
-    host_q = db.query(HostAsset.id, HostAsset.node_type, HostAsset.lob, HostAsset.owner, HostAsset.custom_fields)
+    host_q = db.query(HostAsset.id, HostAsset.node_type, HostAsset.lob, HostAsset.owner, HostAsset.custom_fields,
+                      HostAsset.host_fqdn)
     if only is not None:
         host_q = host_q.filter(HostAsset.id == any_(only))
     else:
         host_q = host_q.filter(
             HostAsset.id.in_(select(RawFinding.host_asset_id).where(RawFinding.scan_import_id == scan_import_id)))
-    hosts = {r[0]: r[1:] for r in host_q}
+    # The domain name is a host column (host_fqdn), not a custom field; when it is a dedup
+    # field it is read like one, so grouping by domain works for hosts imported earlier too.
+    by_domain = "domain_name" in dedup_fields
+    hosts = {}
+    for r in host_q:
+        custom = r[4]
+        if by_domain and r[5] and not (custom or {}).get("domain_name"):
+            custom = {**(custom or {}), "domain_name": r[5]}
+        hosts[r[0]] = (r[1], r[2], r[3], custom)
 
     linked = select(VGI.id).where(VGI.normalized_finding_id == NormalizedFinding.id).exists()
     stmt = (

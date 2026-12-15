@@ -126,6 +126,7 @@ export function mapVuln(g: (UniqueVulnerability | UniqueVulnerabilityDetail) & L
       nodeType: g.node_type, owner: g.owner, hostCount: g.host_count, solutionStatus: g.solution_status,
       breakdown: keepPrev ? prev!.live!.breakdown : bdIn, exploitSources: g.exploit_sources ?? [],
       groupKey: g.group_key, cves: g.cve_list ?? [],
+      fieldValues: (g as { custom_field_values?: Record<string, string[]> }).custom_field_values ?? prev?.live?.fieldValues ?? {},
       // The detail (occurrences, description) stays valid until a scan touches the vulnerability.
       hostsLoaded: hostsLoaded || (!!prev?.live?.hostsLoaded && prev.lastSeen === g.last_seen_at && prev.live.hostCount === g.host_count && (keepPrev || Array.isArray(bdIn.contributions))),
       exception: exceptionOf(g, prev),
