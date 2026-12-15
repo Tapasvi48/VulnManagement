@@ -319,3 +319,15 @@
 .if-keys { display: flex; flex-direction: column; gap: 10px; }
 .if-key { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line); }
 @media (max-width: 860px) { .if-halves { grid-template-columns: 1fr; } }
+
+/* Sync all prioritization sources */
+.if-sync-head { display: flex; align-items: center; gap: 16px; flex-wrap: wrap; }
+.if-sync-counts { display: inline-flex; gap: 10px; font-size: 12px; color: var(--ink-3); }
+.if-sync-counts .ok { color: var(--low); font-weight: 600; }
+.if-sync-counts .warn { color: var(--med); font-weight: 600; }
+.if-sync-counts .bad { color: var(--crit); font-weight: 600; }
+.if-sync-table { margin-top: 12px; }
+.if-sync-table tr.if-sync-failed td:first-child { box-shadow: inset 3px 0 0 var(--crit); }
+.if-sync-table tr.if-sync-warning td:first-child { box-shadow: inset 3px 0 0 var(--med); }
+.if-sync-table tr.if-sync-success td:first-child { box-shadow: inset 3px 0 0 var(--low); }
+.if-sync-table tr.if-sync-running td { background: var(--accent-soft); }

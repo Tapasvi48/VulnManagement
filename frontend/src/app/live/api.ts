@@ -486,7 +486,22 @@ export const intel = {
     callDetail<{ nvd_key?: ApiKeyStatus | null; vulncheck_key: ApiKeyStatus; greynoise_key: ApiKeyStatus }>("PUT", "/api/exploit-intel/settings", p),
   /** Hours between scheduled refreshes (0 = off); stored with the exploit-intel feed settings. */
   setInterval: (hours: number) => call<{ intel_refresh_interval_hours: number }>("PUT", "/api/exploit-intel/settings", { body: { intel_refresh_interval_hours: hours } }),
+  /** Admin only. Every prioritization source in one run; 409 while one runs. */
+  syncAll: () => call<SyncAllState>("POST", "/api/intel/sync-all"),
+  syncAllStatus: () => get<SyncAllState>("/api/intel/sync-all/status"),
 };
+
+export type SyncSourceStatus = "pending" | "running" | "success" | "warning" | "failed" | "skipped";
+export interface SyncAllSource { key: string; label: string; description: string; status: SyncSourceStatus; message: string | null; items: number | null; finished_at: string | null }
+export interface SyncAllState {
+  status: "never" | "running" | "complete" | "partial" | "failed";
+  started_at?: string | null;
+  finished_at?: string | null;
+  phase?: string | null;
+  error?: string | null;
+  counts?: Partial<Record<"success" | "warning" | "failed" | "skipped", number>>;
+  sources: SyncAllSource[];
+}
 
 /* ------------------------------------------------------------------ new CVEs without intel */
 export interface NewCveStatus {
@@ -501,6 +516,7 @@ export interface NewCveStatus {
   last_warning: string | null;
   last_cves: number;
   last_cves_changed: number;
+  last_note?: string | null;
 }
 export const newCves = {
   status: () => get<NewCveStatus>("/api/intel/new-cves/status"),

@@ -91,6 +91,7 @@ const COVERAGE: [RegExp, Cover][] = [
   [/^\/configure\/node-types/, { live: ["telecom", "assets"] }],
   // The page loads and polls GET /api/intel/status itself and shows its own load state.
   [/^\/configure\/intel-feeds/, { live: [] }],
+  [/^\/configure\/advisory-sources/, { live: [] }],
 ];
 export function coverageOf(path: string): Cover { return COVERAGE.find(([re]) => re.test(path))?.[1] ?? { local: "This screen" }; }
 

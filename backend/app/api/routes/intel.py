@@ -135,6 +135,29 @@ def enrich_new_cves(background_tasks: BackgroundTasks, db: Session = Depends(get
     return {"pending_cves": pending, "started": started}
 
 
+@router.post("/sync-all", status_code=202)
+def sync_all(db: Session = Depends(get_db)) -> dict:
+    """Every prioritization source in one run: CrowdStrike hosts and ExPRT, KEV, EPSS, NVD,
+    exploit sources, the new-CVE lookup and the rescore. Poll /sync-all/status for the
+    result of each."""
+    from app import auth
+
+    user = auth.current_user.get()
+    if user is not None and user.role != "admin":
+        raise HTTPException(status_code=403, detail="Only an admin can sync the threat-intel sources")
+    state = intel_refresh.start_sync_all(SessionLocal)
+    if state is None:
+        raise HTTPException(status_code=409, detail="Sync all is already running")
+    return state
+
+
+@router.get("/sync-all/status")
+def sync_all_status(db: Session = Depends(get_db)) -> dict:
+    return intel_refresh.sync_all_state(db) or {"status": "never", "sources": [
+        {"key": k, "label": l, "description": d, "status": "pending", "message": None, "items": None,
+         "finished_at": None} for k, l, d in intel_refresh.SYNC_ALL_SOURCES]}
+
+
 @router.get("/new-cves/status")
 def new_cves_status(db: Session = Depends(get_db)) -> dict:
     return intel_refresh.new_cve_status(db)

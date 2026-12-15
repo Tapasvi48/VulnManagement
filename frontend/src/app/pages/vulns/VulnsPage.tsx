@@ -75,6 +75,18 @@ function parseParams(search: string, lobs: Lob[]): { tab?: Tab; filters: Filters
 
 function cap(s: string) { return s ? s[0].toUpperCase() + s.slice(1).toLowerCase() : s; }
 
+/** Risk severity: the band the risk score lands in (the backend's priority bucket in live mode,
+ *  else the default thresholds 80 / 60 / 35), shown beside the scanner's own severity. */
+function riskSeverityOf(v: ScoredVuln): Severity {
+  const b = v.live?.bucket?.toLowerCase();
+  if (b === "critical") return "Critical";
+  if (b === "high") return "High";
+  if (b === "medium") return "Medium";
+  if (b === "low") return "Low";
+  const r = riskPct(v.score.risk);
+  return r >= 80 ? "Critical" : r >= 60 ? "High" : r >= 35 ? "Medium" : "Low";
+}
+
 export function VulnsPage() {
   const toast = useToast();
   const nav = useNavigate();
@@ -259,6 +271,7 @@ export function VulnsPage() {
     { key: "cve", header: "CVE", render: (r) => <span className="mono small">{get(r).cve}</span>, sort: (r) => get(r).cve, width: 150 },
     { key: "cvss", header: "CVSS", render: (r) => <CvssPill score={get(r).cvss} />, sort: (r) => get(r).cvss, width: 80 },
     { key: "severity", header: "Severity", render: (r) => <SeverityBadge severity={get(r).severity} />, sort: (r) => SEV_ORDER[get(r).severity as Severity], width: 100 },
+    { key: "riskSeverity", header: "Risk severity", render: (r) => <span title={`Severity ${get(r).severity}, risk ${riskSeverityOf(get(r))} (${riskPct(get(r).score.risk)}/100)`}><SeverityBadge severity={riskSeverityOf(get(r))} /></span>, sort: (r) => SEV_ORDER[riskSeverityOf(get(r))], width: 110 },
     { key: "risk", header: "Risk /100", render: (r) => <RiskMeter value={get(r).score.risk} width={52} />, sort: (r) => get(r).score.risk, width: 120 },
     { key: "epss", header: "EPSS", render: (r) => <span className="mono small">{(get(r).epss * 100).toFixed(1)}%</span>, sort: (r) => get(r).epss, width: 80 },
     { key: "kev", header: "KEV", render: (r) => (get(r).kev ? <Badge tone="pink">KEV</Badge> : <span className="faint">—</span>), sort: (r) => (get(r).kev ? 1 : 0), width: 70 },

@@ -160,7 +160,7 @@ export function NewThisWeekPage() {
       <PageHeader title="New this week" crumbs={[{ label: "Vulnerabilities", to: "/vulnerabilities" }, { label: "New" }]}
         actions={<>
           <Seg size="sm" value={days} onChange={setDays} options={DAYS.map((d) => ({ value: d, label: `${d} days` }))} />
-          <button className="btn" onClick={() => nav("/configure/intel-feeds")}><Icon name="database" size={15} /> Intel feeds</button>
+          <button className="btn" onClick={() => nav("/configure/advisory-sources")}><Icon name="database" size={15} /> Advisory sources</button>
           <button className="btn primary" onClick={() => setCaseFor({ vulnIds: [], prefill: {} })}><Icon name="plus" size={15} /> New case</button>
         </>} />
       <div className="muted small row" style={{ gap: 6, marginTop: -8 }}><Icon name="clock" size={13} /> {syncLine}</div>

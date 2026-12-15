@@ -288,12 +288,16 @@ def _refresh_nvd(db: Session, cves: set[str]) -> set[str]:
         db.commit()
         return set()
     warnings = []
+    # Work the per-run budget leaves for the next run is progress, not a problem: it goes in
+    # details["note"] (shown as information), never in the warning that marks a run "partial".
+    notes = []
     if not sync.complete:
         warnings.append(f"change feed stopped early ({sync.pages} page(s) read"
                         + (f"; {sync.errors[-1]}" if sync.errors else "") + "); the next run resumes from the watermark")
     if catalog is not None and catalog.next_index is not None:
-        warnings.append(f"NVD catalog backfill at record {catalog.next_index:,} of {catalog.total:,}"
-                        + (f" ({catalog.errors[-1]})" if catalog.errors else "") + "; the next run goes on from there")
+        text = (f"NVD catalog backfill at record {catalog.next_index:,} of {catalog.total:,}"
+                + (f" ({catalog.errors[-1]})" if catalog.errors else "") + "; the next run goes on from there")
+        (warnings if catalog.errors else notes).append(text)
     if result.throttled:
         warnings.append(f"NVD throttled the backfill after {result.fetched} request(s); "
                         f"{result.skipped} CVE(s) left for the next run ({result.errors[-1]})")
@@ -301,7 +305,9 @@ def _refresh_nvd(db: Session, cves: set[str]) -> set[str]:
         warnings.append(f"{len(result.errors)} CVE(s) failed: {result.errors[-1]}"
                         + (f"; {result.skipped} CVE(s) left for the next run" if result.skipped else ""))
     elif result.skipped:
-        warnings.append(f"{result.skipped} CVE(s) still without CVSS are left for the next run (NVD rate limit)")
+        notes.append(f"{result.skipped} CVE(s) still without CVSS wait for the next run (per-run NVD budget)")
+    if notes:
+        details["note"] = "; ".join(notes)
     feed_status.record(db, FEED_ID, started=started, warning="; ".join(warnings) or None,
                        item_count=sync.updated + result.fetched + (catalog.written if catalog else 0),
                        cves_changed=len(changed),
@@ -572,7 +578,238 @@ def new_cve_status(db: Session) -> dict:
         "last_cves": row.item_count if row else 0,
         "last_cves_changed": row.cves_changed if row else 0,
         "last_details": (row.details or {}) if row else {},
+        "last_note": ((row.details or {}).get("note") if row else None),
+        "sync_all": sync_all_state(db),
     }
+
+
+# ---------------------------------------------------------------------------
+# Sync all: every prioritization source in one run, one result row per source
+# ---------------------------------------------------------------------------
+
+SYNC_ALL_KEY = "intel_sync_all"
+_sync_all_lock = threading.Lock()
+# A manual "Sync all" keeps looking up new CVEs pass after pass until none are left, NVD
+# throttles, or this many passes ran (each pass is the per-run NVD budget).
+SYNC_ALL_MAX_PASSES = 20
+
+SYNC_ALL_SOURCES = (
+    ("crowdstrike_hosts", "CrowdStrike hosts", "Sensor status, last seen and policy for each asset"),
+    ("crowdstrike_cves", "CrowdStrike ExPRT", "ExPRT rating, exploit status and actors for scan CVEs"),
+    ("cisa_kev", "CISA KEV", "Known exploited vulnerabilities"),
+    ("epss", "EPSS", "Exploit prediction score"),
+    ("nvd", "NVD", "CVSS and CVE details"),
+    ("exploit_refs", "Public exploits", "ExploitDB, Metasploit and nuclei"),
+    ("vulncheck_kev", "VulnCheck KEV", "VulnCheck known exploited list (API token)"),
+    ("new_cves", "New CVE lookup", "EPSS and NVD for CVEs a scan just brought in"),
+    ("rescore", "Rescore", "Open vulnerabilities whose intel changed"),
+)
+
+
+def sync_all_state(db: Session) -> dict | None:
+    from app.settings_store import get_setting_json
+
+    value = get_setting_json(db, SYNC_ALL_KEY)
+    if not value:
+        return None
+    state = dict(value)
+    if state.get("status") == "running" and not _sync_all_lock.locked():
+        # The process that ran it is gone (restart): report it as stopped, not running forever.
+        state["status"] = "failed"
+        state["error"] = "Stopped before it finished (the backend restarted)"
+    return state
+
+
+def _save_sync_all(db: Session, state: dict) -> None:
+    from app.settings_store import set_setting
+
+    set_setting(db, SYNC_ALL_KEY, state)
+
+
+def _source_rows(started_at: str) -> list[dict]:
+    return [{"key": key, "label": label, "description": desc, "status": "pending",
+             "message": None, "items": None, "finished_at": None} for key, label, desc in SYNC_ALL_SOURCES]
+
+
+def is_sync_all_running() -> bool:
+    return _sync_all_lock.locked()
+
+
+def start_sync_all(session_factory: Callable[[], Session]) -> dict | None:
+    """Starts Sync all on a background thread. None when one is already running."""
+    if not _sync_all_lock.acquire(blocking=False):
+        return None
+    db = session_factory()
+    try:
+        started = _now().isoformat()
+        state = {"status": "running", "started_at": started, "finished_at": None,
+                 "phase": "Starting", "sources": _source_rows(started), "error": None}
+        _save_sync_all(db, state)
+    finally:
+        db.close()
+
+    def run() -> None:
+        db2 = session_factory()
+        try:
+            run_sync_all(db2, session_factory, state)
+        except Exception as exc:  # noqa: BLE001 - recorded on the state
+            logger.exception("Sync all crashed")
+            db2.rollback()
+            state.update(status="failed", error=feed_status.describe_error(exc), finished_at=_now().isoformat())
+            _save_sync_all(db2, state)
+        finally:
+            db2.close()
+            _sync_all_lock.release()
+
+    threading.Thread(target=run, name="intel-sync-all", daemon=True).start()
+    return state
+
+
+def _feed_row_result(db: Session, feed: str, since: datetime) -> tuple[str, str | None, int | None]:
+    """(status, message, items) of one public feed after the refresh ran."""
+    row = db.get(IntelFeedStatus, feed)
+    if row is None or row.last_attempt_at is None or row.last_attempt_at < since:
+        if feed == "vulncheck_kev":
+            return "skipped", "No VulnCheck API token saved", None
+        return "skipped", "Not run this time", None
+    failed = row.last_success_at is None or row.last_success_at < row.last_attempt_at
+    note = (row.details or {}).get("note") if isinstance(row.details, dict) else None
+    if failed:
+        return "failed", row.last_error or "Failed", row.item_count
+    if row.last_error:
+        return "warning", row.last_error, row.item_count
+    return "success", note, row.item_count
+
+
+def run_sync_all(db: Session, session_factory: Callable[[], Session] | None, state: dict) -> dict:
+    """CrowdStrike (hosts, then ExPRT), then KEV / EPSS / NVD / exploit sources with a rescore,
+    then the new-CVE lookup pass after pass. Every source gets a result row; one failing never
+    stops the others. Results are cached in the usual tables; this state is what the console
+    shows."""
+    sources = {row["key"]: row for row in state["sources"]}
+
+    def put(key: str, status_: str, message: str | None = None, items: int | None = None) -> None:
+        row = sources[key]
+        row.update(status=status_, message=(message or None) and str(message)[:400], items=items,
+                   finished_at=_now().isoformat() if status_ not in ("pending", "running") else None)
+        _save_sync_all(db, state)
+
+    def phase(text: str, *keys: str) -> None:
+        state["phase"] = text
+        for key in keys:
+            sources[key]["status"] = "running"
+        _save_sync_all(db, state)
+
+    # 1. CrowdStrike ------------------------------------------------------------------
+    from app.settings_store import get_secret
+
+    configured = bool(get_secret(db, "crowdstrike_client_id") and get_secret(db, "crowdstrike_client_secret"))
+    if not configured:
+        put("crowdstrike_hosts", "skipped", "CrowdStrike is not connected")
+        put("crowdstrike_cves", "skipped", "CrowdStrike is not connected")
+    else:
+        from app.ingestion import crowdstrike_spotlight as spotlight
+        from app.prioritization import crowdstrike_client as cs
+
+        phase("CrowdStrike sensor hosts", "crowdstrike_hosts")
+        try:
+            hosts = spotlight.refresh_coverage(db) or {}
+            if hosts.get("status") == "failed":
+                put("crowdstrike_hosts", "failed", hosts.get("error"))
+            else:
+                put("crowdstrike_hosts", "success",
+                    f"{hosts.get('sensor_hosts') or 0:,} sensor hosts, {hosts.get('assets_with_sensor') or 0:,} assets have a sensor",
+                    hosts.get("sensor_hosts"))
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            put("crowdstrike_hosts", "failed", feed_status.describe_error(exc))
+        phase("CrowdStrike ExPRT lookup", "crowdstrike_cves")
+        try:
+            result = cs.sync(db) or {}
+            if result.get("status") == "failed":
+                put("crowdstrike_cves", "failed", result.get("error"))
+            else:
+                notes = result.get("notes") or []
+                put("crowdstrike_cves", "warning" if notes else "success",
+                    "; ".join(str(n) for n in notes[:2]) if notes else
+                    f"{result.get('looked_up', 0):,} CVEs looked up, {result.get('cves_written', 0):,} rated",
+                    result.get("cves_written"))
+        except Exception as exc:  # noqa: BLE001
+            db.rollback()
+            put("crowdstrike_cves", "failed", feed_status.describe_error(exc))
+
+    # 2. Public feeds and rescore ------------------------------------------------------
+    public = ("cisa_kev", "epss", "nvd", "exploit_refs", "vulncheck_kev")
+    if net_guard.offline():
+        for key in public + ("new_cves",):
+            put(key, "skipped", "Public threat intel is turned off on this installation")
+        put("rescore", "skipped", "Nothing changed")
+    else:
+        since = _now()
+        phase("KEV, EPSS, NVD and exploit sources", *public)
+        refresh = run_intel_refresh(db, session_factory, trigger="sync_all")
+        if refresh.get("status") == "skipped" and refresh.get("reason") == "already running":
+            for key in public:
+                put(key, "skipped", "A refresh was already running; its results show in the table below")
+        else:
+            for key in public:
+                st, msg, items = _feed_row_result(db, key, since)
+                if refresh.get("status") == "failed" and st == "skipped":
+                    st, msg = "failed", refresh.get("error")
+                put(key, st, msg, items)
+        rescored = int(refresh.get("vulns_rescored") or 0)
+
+        phase("New CVE lookup", "new_cves")
+        passes, looked, left, throttled, error, new_changed = 0, 0, 0, False, None, 0
+        if _new_cve_lock.acquire(timeout=600):
+            try:
+                while passes < SYNC_ALL_MAX_PASSES:
+                    pending = cves_without_intel(db)
+                    if not pending:
+                        left = 0
+                        break
+                    passes += 1
+                    out = enrich_new_cves(db, pending, session_factory=session_factory)
+                    if out.get("status") == "failed":
+                        error = out.get("error")
+                        break
+                    looked += int(out.get("cves") or 0)
+                    left = int(out.get("nvd_left") or 0)
+                    new_changed += int(out.get("cves_changed") or 0)
+                    if out.get("nvd_throttled"):
+                        throttled = True
+                        break
+                    if not left or not out.get("nvd_fetched"):
+                        break
+            finally:
+                _new_cve_lock.release()
+        else:
+            error = "Another lookup was busy for 10 minutes"
+        if error:
+            put("new_cves", "failed", error, looked)
+        elif throttled:
+            put("new_cves", "warning", f"NVD throttled the lookup; {left:,} CVE(s) wait for the next pass", looked)
+        elif left:
+            put("new_cves", "success", f"{looked:,} CVE(s) looked up; {left:,} wait for the next pass", looked)
+        else:
+            put("new_cves", "success",
+                f"{looked:,} CVE(s) looked up" if looked else "Every open CVE already has its intel", looked)
+        parts = []
+        if rescored:
+            parts.append(f"{rescored:,} open vulnerabilit{'y' if rescored == 1 else 'ies'} rescored")
+        if new_changed:
+            parts.append(f"{new_changed:,} new CVE(s) scored with their intel")
+        put("rescore", "success", "; ".join(parts) or "No score needed to change", rescored or None)
+
+    rows = state["sources"]
+    failed = sum(1 for r in rows if r["status"] == "failed")
+    state.update(status="failed" if failed == len([r for r in rows if r["status"] != "skipped"]) and failed
+                 else ("partial" if failed or any(r["status"] == "warning" for r in rows) else "complete"),
+                 phase="Done", finished_at=_now().isoformat(),
+                 counts={s: sum(1 for r in rows if r["status"] == s)
+                         for s in ("success", "warning", "failed", "skipped")})
+    _save_sync_all(db, state)
+    return state
 
 
 def enrich_new_cves(
@@ -625,8 +862,10 @@ def enrich_new_cves(
                                              label="Scoring new CVEs with their threat intel", enrich=False)
         summary["dedup_keys_rescored"] = keys
         warning = None
-        if nvd.throttled or nvd.skipped:
-            warning = f"{nvd.skipped} CVE(s) left for the next pass (NVD rate limit)"
+        if nvd.throttled:
+            warning = f"NVD throttled the lookup; {nvd.skipped} CVE(s) left for the next pass"
+        elif nvd.skipped:
+            summary["note"] = f"{nvd.skipped} CVE(s) wait for the next pass (per-run NVD budget)"
         feed_status.record(db, NEW_CVES_FEED, started=started, item_count=len(wanted),
                            cves_changed=len(changed), warning=warning, details=summary)
         db.commit()
