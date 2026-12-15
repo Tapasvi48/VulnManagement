@@ -84,8 +84,7 @@ def _nessus_preview(fmt: str) -> dict:
 def _read_table(fmt: str, kind: str, sheet: str | None, header_row: int | None, *, path: str | None = None,
                 content: bytes | None = None, count_all: bool = False) -> dict:
     """Header, first rows and the row count of a CSV / Excel file (blocking - run it off the
-    event loop). From a stored file only the first rows are read; the count comes from the
-    sheet's dimension or a byte scan, never from parsing every row."""
+    event loop). Count inventory records directly because workbook dimensions can be stale."""
     known = (lambda c: is_known_header(c) or is_inventory_header(c)) if kind == "auto" else (
         is_known_header if kind == "scan" else is_inventory_header)
     try:
@@ -93,7 +92,10 @@ def _read_table(fmt: str, kind: str, sheet: str | None, header_row: int | None, 
     except TabularError as exc:
         raise HTTPException(status_code=400, detail=f"Could not read the file: {exc}") from exc
     try:
-        return table_preview(table, limit=5, count_all=count_all)
+        inventory = kind == "inventory" or (
+            kind == "auto" and import_mapping.guess_kind(guess_mapping(table.columns)) == "inventory"
+        )
+        return table_preview(table, limit=5, count_all=count_all or bool(path and inventory))
     except HTTPException:
         raise
     except Exception as exc:  # noqa: BLE001 - a broken row deep in the file

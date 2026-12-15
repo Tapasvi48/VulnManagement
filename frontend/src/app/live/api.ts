@@ -212,7 +212,7 @@ export interface ImportProfile { mapping?: Record<string, string>; fields?: Reco
 export interface InventoryImportRecord {
   id: string; lob_id: string; filename: string; file_format: string; status: string; detected_columns: string[];
   column_mapping: { host_id_column?: string; host_id_field?: string; field_map?: Record<string, string>; fields?: Record<string, string>; sheet?: string; header_row?: number };
-  row_count: number; matched_count: number; unmatched_count: number; error_message: string | null; uploaded_at: string; sample_rows?: Record<string, string>[];
+  row_count: number; matched_count: number; unmatched_count: number; error_message: string | null; uploaded_at: string; sheets?: string[]; file_missing?: boolean; sample_rows?: Record<string, string>[];
   /** Newer backends: the job's stage (queued, reading, matching, regrouping, scoring, done, failed), percent and rows. */
   progress?: InventoryProgress | null; started_at?: string | null; finished_at?: string | null;
 }
@@ -282,7 +282,9 @@ export const imports = {
 export const inventory = {
   list: (lobId: string) => get<InventoryImportRecord[]>(`/api/lobs/${lobId}/inventory`),
   /** `sample: false` (polling) skips re-reading the file for its first rows. */
-  get: (id: string, sample = true) => get<InventoryImportRecord>(`/api/inventory/${id}`, sample ? undefined : { sample: false }),
+  get: (id: string, sample = true, sheet?: string) => call<InventoryImportRecord>("GET", `/api/inventory/${id}`, {
+    query: sample ? { sheet } : { sample: false }, timeoutSec: sheet ? 300 : 30,
+  }),
   /** Apply an inventory again with its stored mapping (after a failure or an interrupted job). */
   resume: (id: string) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/resume`),
   /** With `opts.fields` ({template field: column}) the inventory is matched at once; without, it waits for apply-mapping. */
@@ -293,7 +295,7 @@ export const inventory = {
     return upload<InventoryImportRecord>(`/api/lobs/${lobId}/inventory/upload`, form, onProgress);
   },
   /** `{fields}` = {template field: column} (the seven inventory fields), or the older host identifier shape. */
-  applyMapping: (id: string, m: { fields: Record<string, string> } | { host_id_column: string; host_id_field: string; field_map: Record<string, string> }) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/apply-mapping`, m),
+  applyMapping: (id: string, m: { fields: Record<string, string>; sheet?: string; header_row?: number } | { host_id_column: string; host_id_field: string; field_map: Record<string, string> }) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/apply-mapping`, m),
   /** Send the file again for an import whose stored copy is gone; the row and its mapping are kept. */
   replaceFile: (id: string, file: File, onProgress?: (sent: number, total: number) => void) => {
     const form = new FormData();
@@ -465,7 +467,9 @@ export const newCves = {
 /* ------------------------------------------------------------------ certificate trust (TLS-inspecting proxies) */
 export interface TlsTrust { os_trust_store: boolean; extra_certificates: string[]; skipped_files: string[]; strict_x509: boolean }
 export interface PublicSsl { verify: boolean; trust?: TlsTrust }
-export const publicSsl = { get: () => get<PublicSsl>("/api/system/public-ssl") };
+export const publicSsl = { get: () => get<PublicSsl>("/api/system/public-ssl"),
+  set: (verify: boolean) => call<PublicSsl>("PUT", "/api/system/public-ssl", { body: { verify } }),
+};
 
 /* ------------------------------------------------------------------ connectivity diagnostics (app/connectivity.py) */
 export interface ConnStep { step: "dns" | "tcp" | "proxy_dns" | "proxy_tcp" | "proxy_connect" | "tls" | "http" | string; ok: boolean; ms: number; detail: string; status?: number;

@@ -31,6 +31,8 @@ class InventoryImportOut(BaseModel):
 
 
 class InventoryUploadOut(InventoryImportOut):
+    sheets: list[str] = []
+    file_missing: bool = False
     sample_rows: list[dict] = []
 
 

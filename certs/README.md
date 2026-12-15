@@ -3,7 +3,14 @@
 Behind Zscaler, every HTTPS site (CISA KEV, FIRST EPSS, NVD, GitHub, CrowdStrike…) is re-signed
 with the proxy's own root certificate. Python does not read your laptop's certificate store by
 itself, so the feed syncs fail with `CERTIFICATE_VERIFY_FAILED`. The backend fixes this for every
-outbound call. Certificates are always verified; nothing switches checking off.
+outbound call. Certificate verification is on by default.
+
+An admin can enable **Settings → Threat intel feeds → Certificate trust → Allow untrusted
+certificates for anonymous public feeds**. Run the connection check again and refresh the feeds.
+This setting keeps HTTPS but allows a proxy to change the returned data undetected. It covers
+anonymous GET requests to the configured list of public feed hosts. Downloads with API keys
+and integrations still need a trusted certificate. Once the proxy root is installed, clear
+the checkbox and retry.
 
 ## Option 1: use the laptop's own certificate store (simplest)
 

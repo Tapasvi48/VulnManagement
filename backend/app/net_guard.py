@@ -21,7 +21,7 @@ logger = logging.getLogger(__name__)
 
 _PUBLIC_SUFFIXES = (
     "github.com", "githubusercontent.com", "gitlab.com", "cisa.gov", "first.org",
-    "nist.gov", "circl.lu", "sploitus.com", "attackerkb.com", "greynoise.io",
+    "epss.cyentia.com", "nist.gov", "circl.lu", "sploitus.com", "attackerkb.com", "greynoise.io",
     "vulncheck.com", "projectdiscovery.io", "trickest.com", "exploit-db.com",
     # Vendor advisory sources (app/advisories): keyless, public documents only.
     "osv.dev", "osv-vulnerabilities.storage.googleapis.com", "api.msrc.microsoft.com",
@@ -121,6 +121,23 @@ def offline() -> bool:
     return os.environ.get("PUBLIC_INTEL_OFFLINE", "").strip().lower() in ("1", "true", "yes")
 
 
+def public_exception(request: httpx.Request) -> bool:
+    """Apply the admin exception only to anonymous reads from known feed hosts."""
+    if _verify_public or request.method != "GET" or request.url.scheme != "https":
+        return False
+    if request.url.host not in {
+        "www.cisa.gov", "api.first.org", "epss.cyentia.com", "services.nvd.nist.gov",
+        "cve.circl.lu", "gitlab.com", "raw.githubusercontent.com",
+    }:
+        return False
+    safe_headers = {"host", "user-agent", "accept", "accept-encoding", "connection",
+                    "if-none-match", "if-modified-since", "cache-control", "range"}
+    safe_params = {"cve", "cveid", "startindex", "resultsperpage", "lastmodstartdate",
+                   "lastmodenddate", "pubstartdate", "pubenddate", "limit", "offset", "date"}
+    return (not request.url.userinfo and set(request.headers) <= safe_headers
+            and all(key.lower() in safe_params for key in request.url.params))
+
+
 def _guarded(self, request: httpx.Request) -> httpx.Response:
     host = request.url.host
     if not _public(host):
@@ -135,7 +152,7 @@ def _guarded(self, request: httpx.Request) -> httpx.Response:
             f"{host} skipped: unreachable from this network ({FAILURES_TO_TRIP} failed attempts, last "
             f"{'certificate not trusted' if st.get('last_error') == CERT_HINT else st.get('last_error') or 'connection error'}; retry after {until} - or run the connectivity test)",
             request=request)
-    transport = self if _verify_public or _insecure_transport is None else _insecure_for(request)
+    transport = _insecure_for(request) if public_exception(request) else self
     try:
         response = _original(transport, request)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ProxyError) as exc:

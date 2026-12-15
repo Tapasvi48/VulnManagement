@@ -6,13 +6,9 @@ certificate chain the server presented - so a Zscaler-issued certificate is visi
 HTTP status. A failure is put in plain words ("DNS failed", "Blocked by proxy (403)",
 "Certificate not trusted: issued by Zscaler Root CA ...", "Timed out", "Offline mode on").
 
-What it never does:
-  * switch HTTPS off or certificate checks off for the real request: the TLS step and the HTTP
-    step use the same verifying context as the feeds (net_guard.ssl_context()). Only when that
-    check fails, a second handshake reads the chain the server presented so the issuer can be
-    named; it sends no request and is closed at once.
-  * send credentials: integrations are only checked for reachability (an HTTP 401 means the
-    server answered). The integration's own "Test connection" checks the login.
+The TLS step always verifies the certificate. When the admin allows anonymous public
+downloads through an untrusted proxy, report that exception separately from trust.
+Integration checks send no credentials.
 
 A test first forgets the host-down short-circuit for that host (net_guard.reset), so it always
 really tries; "Reset and retry all" forgets it for every host.
@@ -451,9 +447,18 @@ def probe(url: str, *, timeout: float = DEFAULT_TIMEOUT, ctx: ssl.SSLContext | N
         sock = _tunnel(host, port, proxy, timeout, steps)
         if proxy:
             steps.insert(0, {"step": "dns", "ok": True, "ms": 0, "detail": f"{host} is resolved by the proxy"})
-        tls = _tls(host, port, proxy, timeout, steps, ctx, sock)
-        out["certificate"] = {"trusted": True, "chain": tls["chain"]}
+        try:
+            tls = _tls(host, port, proxy, timeout, steps, ctx, sock)
+            out["certificate"] = {"trusted": True, "chain": tls["chain"]}
+        except _StepFailed as exc:
+            if not (is_public and isinstance(exc.__cause__, ssl.SSLCertVerificationError)
+                    and net_guard.public_exception(httpx.Request("GET", url))):
+                raise
+            out["certificate"] = {"trusted": False, "chain": steps[-1].get("chain", [])}
+            steps[-1]["detail"] += ". Continuing under the anonymous feed exception."
         ok, reason = _http(url, timeout, steps, ctx)
+        if ok and not out["certificate"]["trusted"]:
+            reason += " Certificate untrusted. Anonymous feed exception enabled."
         out["ok"], out["reason"] = ok, reason
         if not ok:
             out["failed_step"] = "http"

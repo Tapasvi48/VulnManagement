@@ -670,6 +670,20 @@ class _Progress:
 
 
 @unscoped_fn
+def restore_inventory_file(path: Path, content: bytes) -> None:
+    """Publish a complete file atomically so concurrent readers never see a partial copy."""
+    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            temp.write_bytes(content)
+            temp.replace(path)
+        finally:
+            temp.unlink(missing_ok=True)
+    except OSError:
+        logger.warning("Cannot restore %s on disk, using the database copy", path)
+
+
 def run_inventory_match(
     inventory_import_id: uuid.UUID, session_factory: Callable[[], Session]
 ) -> None:
@@ -745,16 +759,11 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     # when there is no copy either fail with the recovery step (not "could not be opened: ...
     # [Errno 2]"). Rows from before migration 0054 have no copy.
     path = Path(inv.storage_path)
-    stored = None if path.exists() else inv.content
+    stored = None if path.is_file() else inv.content
     if stored is not None:
-        try:
-            path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_bytes(stored)
-            logger.warning("inventory %s: restored %s from the database copy", inv.id, path)
-        except OSError:
-            logger.exception("inventory %s: could not restore %s from the database copy", inv.id, path)
+        restore_inventory_file(path, stored)
 
-    if path.exists():
+    if path.is_file():
         table = open_table(str(path), fmt=inv.file_format, sheet=mapping.get("sheet") or None,
                            header_row=mapping.get("header_row") or None, known=is_inventory_header)
     elif stored is not None:
@@ -767,7 +776,7 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
             "Upload it again; the column mapping is kept."
         )
     try:
-        total = table.count_rows() or inv.row_count or 0
+        total = inv.row_count or table.count_rows() or 0
         # A re-run (apply-mapping again, resume) starts from a clean slate of its own records.
         db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
         progress.update("matching", 0, total, rows_total=total)

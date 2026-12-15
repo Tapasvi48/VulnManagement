@@ -377,11 +377,13 @@ def set_public_ssl(payload: dict, db: Session = Depends(get_db)) -> dict:
     from app import net_guard
     from app.settings_store import set_setting
 
+    _admin_only("change public feed certificate checks")
     verify = bool(payload.get("verify", True))
     set_setting(db, net_guard.PUBLIC_SSL_VERIFY_KEY, verify)
     net_guard.set_public_verify(verify)
     # A source marked unreachable because of the certificate should be retried at once.
-    net_guard._state.clear()
+    from app import connectivity
+    connectivity.reset_all()
     return {"verify": verify}
 
 

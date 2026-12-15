@@ -117,6 +117,7 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
   const toast = useToast();
   const [data, setData] = useState<ConnOverview | null>(() => (live ? null : demoConnectivity()));
   const [err, setErr] = useState<string | null>(null);
+  const [savingTrust, setSavingTrust] = useState(false);
   const [testing, setTesting] = useState<Set<string>>(new Set());
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [syncing, setSyncing] = useState<string | null>(null);
@@ -127,6 +128,15 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
     try { setData(await api.connectivity.overview()); setErr(null); } catch (e) { setErr(msg(e)); }
   }, [live]);
   useEffect(() => { void load(); }, [load]);
+
+  const changeTrust = async (verify: boolean) => {
+    setSavingTrust(true);
+    try {
+      await api.publicSsl.set(verify);
+      await load();
+      toast("Feed settings saved. Run the connection check again.", "checkCircle");
+    } catch (e) { toast(msg(e), "alert"); } finally { setSavingTrust(false); }
+  };
 
   const apply = (results: ConnResult[]) => setData((d) => d && ({
     ...d, sources: d.sources.map((s) => { const r = results.find((x) => x.id === s.id); return r ? { ...s, last_test: r, guard: null } : s; }),
@@ -209,7 +219,12 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
                 <span className="small">OS certificate store: {t?.os_trust_store ? "used (picks up the Zscaler root IT installed)" : "not used - pip install truststore and restart"}</span>
                 <span className="small">Extra root certificates: {t?.extra_certificates.length ? t.extra_certificates.join(", ") : "none (certs/ folder)"}</span>
                 {!!t?.skipped_files.length && <span className="small" style={{ color: "var(--crit)" }}>Not certificates, skipped: {t.skipped_files.join(", ")}</span>}
-                {!data.verify && <span className="small" style={{ color: "var(--high)" }}>Certificate checks for public feeds are off. Trust the proxy root and switch them back on.</span>}
+                {live && admin && <label className="small">
+                  <input type="checkbox" checked={!data.verify} disabled={savingTrust || anyTesting}
+                    onChange={(e) => void changeTrust(!e.target.checked)} /> Allow untrusted certificates for anonymous public feeds
+                </label>}
+                <span className="muted small">Applies to CISA, FIRST, NVD, CIRCL, GitLab and raw GitHub downloads. Requests with API keys still require a trusted certificate.</span>
+                {!data.verify && <span className="small" style={{ color: "var(--high)" }}>These downloads use HTTPS without verifying the source. A proxy could alter feed data.</span>}
               </div>
             </div>
             <div style={{ overflowX: "auto" }}>

@@ -346,6 +346,10 @@ def _open_openpyxl(source, *, sheet, header_row, known) -> Table:
     else:
         candidates = list(wb.worksheets)
 
+    # Exporters sometimes leave a short used range even when the XML has many more rows.
+    # Let the read-only iterator reach the end of the actual sheet.
+    for candidate in candidates:
+        candidate.reset_dimensions()
     chosen = _choose_sheet(
         candidates,
         lambda ws: [[_cell(c) for c in row] for row in ws.iter_rows(values_only=True, max_row=HEADER_SCAN_ROWS)],

@@ -9,7 +9,7 @@ from app.api.deps import get_db
 from app.db.lob_scope import get_scoped
 from app.config import settings
 from app.db.session import SessionLocal
-from app.ingestion.inventory_matcher import run_inventory_match
+from app.ingestion.inventory_matcher import restore_inventory_file, run_inventory_match
 from app.models.finding import RawFinding
 from app.models.host_asset import HostAsset
 from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES, InventoryImport, InventoryRecord
@@ -51,51 +51,48 @@ def _stored_copy(inv: InventoryImport) -> bytes | None:
                    "cannot be read). Run `alembic upgrade head`, or restart the backend so it does, "
                    "then try again.",
         ) from exc
-    except Exception:  # noqa: BLE001 - a row from before migration 0054 has no value at all
-        return None
 
 
 def _restore_stored_file(inv: InventoryImport) -> bool:
     """Make sure the file the job streams is on disk, rewriting it from the stored copy when a
     restart removed it. False when there is no file and no stored copy (ask for a re-upload)."""
     path = Path(inv.storage_path)
-    if path.exists():
+    if path.is_file():
         return True
     content = _stored_copy(inv)
     if content is None:
         return False
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_bytes(content)
-    except OSError:
-        return False
+    restore_inventory_file(path, content)
+    # A read-only volume is OK. Both preview and matching can read the database copy.
     return True
 
 
-
-def _read_inventory_head(path: str, file_format: str, sheet: str | None, header_row: int | None) -> dict:
-    """Columns, the first rows and the row count of a stored inventory - read from the top of
-    the file; the rows themselves are read by the job (blocking: run it off the event loop)."""
+def _read_inventory_head(path: str | None, file_format: str, sheet: str | None, header_row: int | None,
+                         *, content: bytes | None = None, sample_only: bool = False) -> dict:
+    """Stream the selected table, keeping only the preview rows in memory."""
     from app.ingestion.inventory_parser import is_inventory_header
     from app.ingestion.tabular import TabularError, open_table
 
     try:
-        table = open_table(path, fmt=file_format, sheet=sheet, header_row=header_row, known=is_inventory_header)
+        table = open_table(path, content=content, fmt=file_format, sheet=sheet, header_row=header_row,
+                           known=is_inventory_header)
     except TabularError as exc:
         if str(exc) == "The file is empty.":
             return {"columns": [], "sample": [], "total": 0, "sheet": None, "header_row": None}
         raise
     try:
         sample = []
-        for _number, row in table.records():
-            sample.append(row)
-            if len(sample) >= _SAMPLE_ROWS:
+        total = 0
+        for _number, cells in table.rows:
+            if not any(c.strip() for c in cells):
+                continue
+            total += 1
+            if len(sample) < _SAMPLE_ROWS:
+                sample.append({c: cells[i] if i < len(cells) else "" for i, c in enumerate(table.columns)})
+            if sample_only and total >= _SAMPLE_ROWS:
                 break
-        total = table.count_rows()
-        if total is None or (total == 0 and sample):
-            total = len(sample)
         return {"columns": table.columns, "sample": sample, "total": total, "sheet": table.sheet,
-                "header_row": table.header_row}
+                "header_row": table.header_row, "sheets": table.sheets}
     finally:
         table.close()
 
@@ -173,8 +170,7 @@ async def upload_inventory(
             storage_path.unlink(missing_ok=True)
 
     try:
-        # Off the event loop, and only the top of the file: the header, five rows and the row
-        # count. The rows are read once, by the job.
+        # Count actual data rows off the event loop. Workbook dimensions can be stale.
         head = await run_in_threadpool(_read_inventory_head, str(source), file_format, sheet or None, header_row or None)
     except TabularError as exc:
         _drop_unstaged()
@@ -228,7 +224,7 @@ async def upload_inventory(
         stored = None
 
     total = head["total"]
-    where = {k: v for k, v in (("sheet", sheet or None), ("header_row", header_row or None)) if v}
+    where = {k: v for k, v in (("sheet", head["sheet"]), ("header_row", head["header_row"])) if v}
     inv = InventoryImport(
         id=inv_id,
         lob_id=lob_id,
@@ -249,6 +245,7 @@ async def upload_inventory(
         background_tasks.add_task(run_inventory_match, inv.id, SessionLocal)
 
     out = InventoryUploadOut.model_validate(inv)
+    out.sheets = head["sheets"]
     out.sample_rows = sample
     return out
 
@@ -282,7 +279,7 @@ async def replace_inventory_file(
     target = Path(settings.upload_dir) / f"inventory_{inv.id}{suffix}"
     target.parent.mkdir(parents=True, exist_ok=True)
     # Written beside the target and swapped in, so a bad file leaves the old one (if any) alone.
-    staging_path = target.with_name(f"{target.name}.part")
+    staging_path = target.with_name(f"{target.stem}.{uuid.uuid4().hex}.part{suffix}")
     written = 0
     try:
         with staging_path.open("wb") as out:
@@ -297,7 +294,9 @@ async def replace_inventory_file(
         raise HTTPException(status_code=400, detail="The file is empty.")
 
     try:
-        head = await run_in_threadpool(_read_inventory_head, str(staging_path), file_format, None, None)
+        previous = (inv.column_mapping or {}) if file_format == inv.file_format else {}
+        head = await run_in_threadpool(_read_inventory_head, str(staging_path), file_format,
+                                       previous.get("sheet"), previous.get("header_row"))
     except TabularError as exc:
         staging_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}") from exc
@@ -333,8 +332,10 @@ async def replace_inventory_file(
     # The old mapping may name columns the new file does not have; it stays for the screen to
     # review, and the import waits rather than running with it.
     cm = dict(inv.column_mapping or {})
-    cm.pop("sheet", None)
-    cm.pop("header_row", None)
+    for key in ("sheet", "header_row"):
+        cm.pop(key, None)
+        if head[key]:
+            cm[key] = head[key]
     inv.column_mapping = cm
     inv.status = "awaiting_mapping"
     inv.error_message = None
@@ -345,6 +346,7 @@ async def replace_inventory_file(
     db.refresh(inv)
 
     out = InventoryUploadOut.model_validate(inv)
+    out.sheets = head["sheets"]
     out.sample_rows = head["sample"]
     return out
 
@@ -434,6 +436,18 @@ def target_fields(db: Session = Depends(get_db)) -> dict:
     return {"asset_fields": ASSET_TARGET_FIELDS, "template_fields": custom}
 
 
+def _preview_saved(inv: InventoryImport, sheet: str | None, header_row: int | None, *, count: bool) -> dict:
+    path = inv.storage_path if Path(inv.storage_path).is_file() else None
+    try:
+        head = _read_inventory_head(path, inv.file_format, sheet, header_row,
+                                    content=None if path else inv.content, sample_only=not count)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Cannot preview inventory: {exc}") from exc
+    if not head["sample"]:
+        raise HTTPException(status_code=422, detail="No data rows found below the selected header.")
+    return head
+
+
 @router.post("/inventory/{inventory_id}/apply-mapping", response_model=InventoryImportOut)
 def apply_mapping(
     inventory_id: uuid.UUID,
@@ -444,6 +458,8 @@ def apply_mapping(
     inv = get_scoped(db, InventoryImport, inventory_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")
+    if inv.status in INVENTORY_ACTIVE_STATUSES:
+        raise HTTPException(status_code=409, detail="The inventory is being applied already.")
     # The job streams the stored file. If a restart removed it, rewrite it from the durable copy
     # kept in the database; only when there is no copy either (a row from before migration 0054)
     # ask for a re-upload, based on it failing in the background with a bare open error.
@@ -456,6 +472,15 @@ def apply_mapping(
         )
 
     where = {k: (inv.column_mapping or {}).get(k) for k in ("sheet", "header_row")}
+    if payload.sheet and payload.sheet != where["sheet"]:
+        where["header_row"] = None
+    if (payload.sheet and payload.sheet != where["sheet"]) or (
+            payload.header_row and payload.header_row != where["header_row"]):
+        head = _preview_saved(inv, payload.sheet or where["sheet"],
+                              payload.header_row or where["header_row"], count=True)
+        inv.detected_columns = head["columns"]
+        inv.row_count = head["total"]
+        where = {k: head[k] for k in ("sheet", "header_row")}
     where = {k: v for k, v in where.items() if v and not getattr(payload, k)}
     if payload.fields is not None:
         # Field-first: {template field: column}; only those columns are imported.
@@ -517,7 +542,8 @@ def resume_inventory(
 
 
 @router.get("/inventory/{inventory_id}", response_model=InventoryUploadOut)
-def get_inventory(inventory_id: uuid.UUID, sample: bool = True, db: Session = Depends(get_db)) -> InventoryUploadOut:
+def get_inventory(inventory_id: uuid.UUID, sample: bool = True, sheet: str | None = None,
+                  db: Session = Depends(get_db)) -> InventoryUploadOut:
     """The import plus a sample of its rows (`sample=false`: the import alone - what a progress
     poll needs; the sample re-reads the stored file).
 
@@ -533,14 +559,19 @@ def get_inventory(inventory_id: uuid.UUID, sample: bool = True, db: Session = De
     out = InventoryUploadOut.model_validate(inv)
     if not sample:
         return out
-    try:
-        cm = inv.column_mapping or {}
-        head = _read_inventory_head(inv.storage_path, inv.file_format, cm.get("sheet") or None,
-                                    cm.get("header_row") or None)
-        out.sample_rows = head["sample"]
-    except Exception:  # noqa: BLE001
-        # The file is gone or unreadable; the import's own metadata is still worth serving.
-        out.sample_rows = []
+    if not _restore_stored_file(inv):
+        out.file_missing = True
+        return out
+    cm = inv.column_mapping or {}
+    changed = bool(sheet and sheet != cm.get("sheet"))
+    head = _preview_saved(inv, sheet or cm.get("sheet"), None if changed else cm.get("header_row"),
+                          count=bool(sheet))
+    out.sheets = head["sheets"]
+    out.sample_rows = head["sample"]
+    out.detected_columns = head["columns"]
+    out.column_mapping = {**cm, "sheet": head["sheet"], "header_row": head["header_row"]}
+    if sheet:
+        out.row_count = head["total"]
     return out
 
 

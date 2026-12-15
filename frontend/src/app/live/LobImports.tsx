@@ -124,13 +124,26 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
     setBusy(true); setErr(""); setMsg("");
     try {
       const fields = Object.fromEntries(Object.entries(mapping).filter(([, c]) => c));
-      const r = await api.inventory.applyMapping(rec.id, { fields });
+      const r = await api.inventory.applyMapping(rec.id, { fields, sheet: rec.column_mapping?.sheet, header_row: rec.column_mapping?.header_row });
       trackInventory(r);
       setRec((x) => (x ? { ...x, status: r.status, column_mapping: r.column_mapping } : x));
       setMsg("Applying the mapping. The assets, vulnerabilities and scores of this line of business update when it finishes; a notification follows.");
-    } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
+    } catch (e) {
+      if (e instanceof api.LiveError && e.status === 410) setRec((x) => x && { ...x, file_missing: true });
+      setErr(errText(e));
+    } finally { setBusy(false); }
   };
 
+  const selectSheet = async (sheet: string) => {
+    if (!rec) return;
+    setFileBusy(true); setErr(""); setMsg("");
+    try {
+      const next = await api.inventory.get(rec.id, true, sheet);
+      setRec(next);
+      setMapping({ ...guessInventory(next.detected_columns), ...templateOf(next) });
+      setMsg("Review the selected sheet and apply the mapping to save it.");
+    } catch (e) { setErr(errText(e)); } finally { setFileBusy(false); }
+  };
   const replace = async (f: File) => {
     if (!rec) return;
     setFileBusy(true); setErr(""); setMsg("");
@@ -141,14 +154,14 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
       inv.reload();
     } catch (e) { setErr(errText(e)); } finally { setFileBusy(false); if (fileInput.current) fileInput.current.value = ""; }
   };
-  const lostFile = !!rec && (rec.status === "awaiting_mapping" || rec.status === "failed");
+  const lostFile = rec?.file_missing === true;
 
   if (inv.list && !inv.list.length) return <div className="card"><EmptyState icon="columns" title="No inventory uploads yet" body={`Upload a CSV or Excel inventory for ${lobName} on the Uploads view; its fields are mapped there, before the import. Come back here to change the mapping later.`} /></div>;
   return (
     <section className="card pad col" style={{ gap: 14 }}>
       <div className="row wrap" style={{ gap: 12 }}>
         <div className="grow" style={{ minWidth: 220 }}><h3 style={{ fontSize: 15 }}>Map inventory fields</h3><div className="muted small">Pick the column of the file for each template field. Other columns are not imported. A host needs a Node name, Domain name or IP; an IP alone matches only inside {lobName}.</div></div>
-        <select className="select sm as-select" style={{ width: 300, maxWidth: "100%" }} value={id} onChange={(e) => setId(e.target.value)} aria-label="Inventory upload">
+        <select className="select sm as-select" style={{ width: 300, maxWidth: "100%" }} value={id} onChange={(e) => setId(e.target.value)} aria-label="Inventory upload" disabled={fileBusy || busy}>
           {(inv.list ?? []).map((u) => <option key={u.id} value={u.id}>{u.filename} · {ago(u.uploaded_at)}</option>)}
         </select>
       </div>
@@ -158,12 +171,19 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
         <>
           {rec.status === "awaiting_mapping" && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="info" size={16} style={{ marginTop: 2 }} /><div className="small grow">This file has not been mapped yet, so its {rec.row_count} rows have not updated any asset.</div></div>}
           {rec.status === "failed" && rec.error_message && <div className="imp-error"><Icon name="alert" size={16} className="ico" /><div><b>The last attempt failed</b><span className="why">{rec.error_message}</span></div></div>}
-          {lostFile && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="upload" size={16} style={{ marginTop: 2 }} /><div className="small grow">Was this file uploaded before the server kept a copy in the database? Send the same file again here: the import and its mapping stay, and nothing else is re-created.<div style={{ marginTop: 6 }}><input ref={fileInput} type="file" accept=".csv,.xlsx" style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void replace(f); }} /><button className="btn sm" disabled={!canWrite || fileBusy} onClick={() => fileInput.current?.click()}><Icon name="upload" size={14} /> {fileBusy ? "Uploading…" : "Re-upload this file"}</button></div></div></div>}
+          {lostFile && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="upload" size={16} style={{ marginTop: 2 }} /><div className="small grow">The original file and its backup are missing. Upload the same file to keep this mapping.<div style={{ marginTop: 6 }}><input ref={fileInput} type="file" accept=".csv,.xlsx" style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void replace(f); }} /><button className="btn sm" disabled={!canWrite || fileBusy} onClick={() => fileInput.current?.click()}><Icon name="upload" size={14} /> {fileBusy ? "Uploading…" : "Re-upload this file"}</button></div></div></div>}
+          {!!rec.sheets && rec.sheets.length > 1 && <label className="small">Worksheet{" "}
+            <select className="select sm" value={rec.column_mapping?.sheet ?? ""} disabled={fileBusy || busy || /^(queued|matching)$/.test(rec.status)}
+              onChange={(e) => void selectSheet(e.target.value)}>
+              {rec.sheets.map((name) => <option key={name} value={name}>{name}</option>)}
+            </select>{fileBusy && " Reading worksheet…"}
+          </label>}
           <FieldMapper fields={INVENTORY_TEMPLATE} columns={columns} rows={rows} value={mapping} onChange={setMapping} requirements={req} disabled={!canWrite} title="Inventory template fields" />
+          {rec.column_mapping?.sheet && <span className="small muted">Sheet {rec.column_mapping.sheet} · {rec.row_count.toLocaleString()} data rows</span>}
           <FilePreview columns={columns} rows={rows} fields={INVENTORY_TEMPLATE} value={mapping} headerRow={rec.column_mapping?.header_row ?? null} totalRows={rec.row_count} />
           <div className="row wrap" style={{ gap: 8 }}>
             <span className="muted small grow">{rec.status === "complete" ? `Last applied: ${rec.matched_count} matched scanned hosts, ${rec.unmatched_count} not scanned yet.` : ""}{msg && <> {msg}</>}</span>
-            {canWrite && <button className="btn sm primary" disabled={busy || !req.every((r) => r.met) || /^(queued|matching)$/.test(rec.status)} title={!req.every((r) => r.met) ? req[0]!.message : undefined} onClick={() => void apply()}><Icon name="check" size={14} /> {/^(queued|matching)$/.test(rec.status) ? "Applying…" : "Apply mapping"}</button>}
+            {canWrite && <button className="btn sm primary" disabled={lostFile || fileBusy || busy || !req.every((r) => r.met) || /^(queued|matching)$/.test(rec.status)} title={!req.every((r) => r.met) ? req[0]!.message : undefined} onClick={() => void apply()}><Icon name="check" size={14} /> {/^(queued|matching)$/.test(rec.status) ? "Applying…" : "Apply mapping"}</button>}
           </div>
         </>
       )}
