@@ -467,7 +467,7 @@ export const newCves = {
 };
 
 /* ------------------------------------------------------------------ certificate trust (TLS-inspecting proxies) */
-export interface TlsTrust { os_trust_store: boolean; extra_certificates: string[]; skipped_files: string[]; strict_x509: boolean }
+export interface TlsTrust { os_trust_store: boolean; os_certificates?: number; extra_certificates: string[]; skipped_files: string[]; strict_x509: boolean }
 export interface PublicSsl { verify: boolean; trust?: TlsTrust }
 export const publicSsl = { get: () => get<PublicSsl>("/api/system/public-ssl"),
   set: (verify: boolean) => call<PublicSsl>("PUT", "/api/system/public-ssl", { body: { verify } }),
@@ -494,6 +494,12 @@ export const connectivity = {
   /** Admin only. One source, or every source when `source` is omitted. */
   test: (source?: string) => call<{ results: ConnResult[]; proxy: ProxySummary; trust: TlsTrust }>("POST", "/api/system/connectivity/test", { body: source ? { source } : {}, timeoutSec: 120 }),
   reset: () => call<ConnOverview>("POST", "/api/system/connectivity/reset"),
+  /** Trust one more root CA (Zscaler, VPN or company root); takes effect at once. */
+  addCertificate: (file: File) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return call<{ subject: string; file: string; certificates: number; trust: TlsTrust }>("POST", "/api/system/connectivity/certificates", { body: form });
+  },
 };
 
 /* ------------------------------------------------------------------ CrowdStrike Falcon (Spotlight / ExPRT) */

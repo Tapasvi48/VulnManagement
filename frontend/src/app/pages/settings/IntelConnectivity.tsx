@@ -118,6 +118,8 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
   const [data, setData] = useState<ConnOverview | null>(() => (live ? null : demoConnectivity()));
   const [err, setErr] = useState<string | null>(null);
   const [savingTrust, setSavingTrust] = useState(false);
+  const [addingCert, setAddingCert] = useState(false);
+  const certInput = useRef<HTMLInputElement>(null);
   const [testing, setTesting] = useState<Set<string>>(new Set());
   const [open, setOpen] = useState<Set<string>>(new Set());
   const [syncing, setSyncing] = useState<string | null>(null);
@@ -129,6 +131,15 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
   }, [live]);
   useEffect(() => { void load(); }, [load]);
 
+  const addCert = async (file: File) => {
+    setAddingCert(true);
+    try {
+      const r = await api.connectivity.addCertificate(file);
+      toast(`Now trusting ${r.subject || r.file}. Testing every source again`, "check");
+      await load();
+      void test();
+    } catch (e) { toast(msg(e), "alert"); } finally { setAddingCert(false); }
+  };
   const changeTrust = async (verify: boolean) => {
     setSavingTrust(true);
     try {
@@ -216,8 +227,13 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
               </div>
               <div className="col" style={{ gap: 3, minWidth: 220, flex: 1 }}>
                 <span className="small strong"><Icon name="lock" size={13} /> Certificate trust</span>
-                <span className="small">OS certificate store: {t?.os_trust_store ? "used (picks up the Zscaler root IT installed)" : "not used - pip install truststore and restart"}</span>
-                <span className="small">Extra root certificates: {t?.extra_certificates.length ? t.extra_certificates.join(", ") : "none (certs/ folder)"}</span>
+                <span className="small">OS certificate store: {t?.os_trust_store ? `used${t.os_certificates ? ` (${t.os_certificates} Windows roots read)` : ""}, so a Zscaler or VPN root that IT installed is trusted` : "not readable here (for example inside Docker): add the root below"}</span>
+                <span className="small">Extra root certificates: {t?.extra_certificates.length ? t.extra_certificates.join(", ") : "none"}</span>
+                {live && admin && <div className="row" style={{ gap: 8, alignItems: "center" }}>
+                  <input ref={certInput} type="file" accept=".cer,.crt,.pem,.der" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void addCert(f); }} />
+                  <button className="btn sm" disabled={addingCert || anyTesting} onClick={() => certInput.current?.click()}><Icon name="plus" size={13} /> {addingCert ? "Adding…" : "Add root certificate"}</button>
+                  <span className="muted small">On Windows: certmgr.msc, Trusted Root Certification Authorities, right-click the Zscaler or VPN root, All Tasks, Export as .cer. Works at once, no restart.</span>
+                </div>}
                 {!!t?.skipped_files.length && <span className="small" style={{ color: "var(--crit)" }}>Not certificates, skipped: {t.skipped_files.join(", ")}</span>}
                 {live && admin && <label className="small">
                   <input type="checkbox" checked={!data.verify} disabled={savingTrust || anyTesting}

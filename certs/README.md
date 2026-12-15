@@ -11,14 +11,18 @@ To require verification on every request, clear **Settings → Threat intel feed
 → Retry anonymous public feeds when the certificate issuer is unknown**. Saved admin choices
 override the startup default (`PUBLIC_SSL_VERIFY=1` for strict verification).
 
-## Option 1: use the laptop's own certificate store (simplest)
+## Option 1: use the laptop's own certificate store (automatic)
 
-Your IT team has already installed the Zscaler root in Windows or macOS. Install `truststore`
-(it is in `backend/requirements.txt`) and restart the backend:
+Your IT team has already installed the Zscaler root in Windows or macOS. A backend that runs
+directly on Windows reads the Windows ROOT and CA stores at start with Python's own `ssl`
+module, so nothing needs installing. `truststore` (in `backend/requirements.txt`) adds full
+OS verification on Windows and macOS on top.
 
-    pip install -r backend/requirements.txt
+## Option 1b: Add root certificate in the console (no restart)
 
-The backend then trusts everything your browser trusts.
+**Settings → Threat intel feeds → Connectivity → Add root certificate.** Pick the exported
+`.cer` (see below). It is checked, kept in `backend/certs/`, trusted at once, and every source
+is tested again. Use this when the backend runs in Docker, where it cannot see the Windows store.
 
 ## Option 2: put the Zscaler root certificate in this folder
 

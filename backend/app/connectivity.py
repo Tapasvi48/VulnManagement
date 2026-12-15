@@ -339,9 +339,9 @@ def _tls(host: str, port: int, proxy: str | None, timeout: float, steps: list, c
         who = f"issued by {root}" if root else "issued by an unknown authority"
         hint = (" (Zscaler is re-signing HTTPS)" if "zscaler" in root.lower() else
                 " (a TLS-inspecting proxy is likely re-signing HTTPS)" if root else "")
-        raise _StepFailed(f"Certificate not trusted: {who}{hint} - add the root (see certs/README.md) or "
-                          "install truststore (pip install truststore) so the backend uses the Windows / macOS "
-                          "certificate store, then restart.") from exc
+        raise _StepFailed(f"Certificate not trusted: {who}{hint}. Upload that root certificate with "
+                          "Add root certificate above (on Windows: certmgr.msc, Trusted Root Certification "
+                          "Authorities, export it as .cer). It takes effect at once.") from exc
     except (socket.timeout, TimeoutError) as exc:
         steps.append({"step": "tls", "ok": False, "ms": _ms(t0), "detail": "handshake timed out"})
         raise _StepFailed("Timed out during the TLS handshake.") from exc
@@ -394,7 +394,7 @@ def _http(url: str, timeout: float, steps: list, verify) -> tuple[bool, str]:
     except httpx.TransportError as exc:
         steps.append({"step": "http", "ok": False, "ms": _ms(t0), "detail": str(exc)[:200]})
         if net_guard.is_cert_error(exc):
-            return False, "Certificate not trusted - add the proxy's root (see certs/README.md) or install truststore."
+            return False, "Certificate not trusted - upload the proxy's root certificate with Add root certificate."
         if "offline" in str(exc).lower():
             return False, "Offline mode on (PUBLIC_INTEL_OFFLINE): public feeds are never contacted."
         return False, f"Request failed: {str(exc)[:160]}"

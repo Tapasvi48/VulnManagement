@@ -184,3 +184,45 @@ def test_cert_failure_on_a_public_feed_gives_the_fix(monkeypatch):
     row = next(r for r in net_guard.status() if r["host"] == "www.cisa.gov")
     assert "Zscaler" in row["last_error"] and "certs/README.md" in row["last_error"]
     net_guard._state.clear()
+
+
+def test_uploaded_root_is_trusted_at_once_by_clients_already_open(trust, https_url, pki, monkeypatch, tmp_path):
+    """Add root certificate on the connectivity panel: no restart, and a client created before
+    the upload trusts the new root too (they share one context). The file is kept."""
+    monkeypatch.setattr(net_guard, "_upload_dir", lambda: str(tmp_path / "uploaded"))
+    trust()
+    with httpx.Client(timeout=5) as client:
+        with pytest.raises(httpx.ConnectError):
+            client.get(https_url)
+        net_guard._state["www.cisa.gov"] = {"down_until": 9e12}
+        added = net_guard.add_root_certificate((pki / "ca.der").read_bytes(), "Zscaler Root CA.cer")
+        assert "Test Proxy Root CA" in added["subject"]
+        assert client.get(https_url).json() == {"ok": True}
+    assert not net_guard._state  # the "unreachable" marks are cleared so feeds retry now
+    saved = list((tmp_path / "uploaded").iterdir())
+    assert len(saved) == 1 and saved[0].name.startswith("uploaded-Zscaler-Root-CA-")
+    assert saved[0].name in net_guard.trust_info()["extra_certificates"]
+
+
+def test_upload_rejects_a_server_certificate_and_junk(trust, pki, monkeypatch, tmp_path):
+    monkeypatch.setattr(net_guard, "_upload_dir", lambda: str(tmp_path / "uploaded"))
+    trust()
+    with pytest.raises(ValueError):
+        net_guard.add_root_certificate(b"not a certificate", "x.cer")
+    with pytest.raises(ValueError, match="no CA certificate"):
+        net_guard.add_root_certificate((pki / "srv.pem").read_bytes(), "server.pem")
+    assert not (tmp_path / "uploaded").exists()
+
+
+def test_windows_store_roots_are_read_without_truststore(trust, https_url, pki, monkeypatch):
+    """On Windows the ROOT store is read with the standard library, so an IT-installed proxy
+    root works even where truststore is not installed."""
+    import sys
+
+    der = (pki / "ca.der").read_bytes()
+    monkeypatch.setattr(sys, "platform", "win32")
+    monkeypatch.setattr(ssl, "enum_certificates", lambda store: [(der, "x509_asn", True)] if store == "ROOT" else [], raising=False)
+    monkeypatch.setitem(sys.modules, "truststore", None)  # import fails
+    trust()
+    assert net_guard.trust_info()["os_certificates"] == 1
+    assert httpx.get(https_url, timeout=5).json() == {"ok": True}

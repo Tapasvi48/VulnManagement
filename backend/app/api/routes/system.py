@@ -13,7 +13,7 @@ and a stored queue would need its own invalidation rules to manage that.
 
 from datetime import datetime, timezone
 
-from fastapi import APIRouter, Depends
+from fastapi import APIRouter, Depends, File, UploadFile
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
@@ -445,6 +445,26 @@ def connectivity_test(payload: dict | None = None, db: Session = Depends(get_db)
     from app import net_guard
 
     return {"results": results, "proxy": conn.proxy_summary(), "trust": net_guard.trust_info()}
+
+
+@router.post("/connectivity/certificates")
+async def connectivity_add_certificate(file: UploadFile = File(...)) -> dict:
+    """Admin: trust one more root CA - the Zscaler, VPN or company root that re-signs HTTPS on
+    this network. Takes effect at once (no restart) and is kept in backend/certs. Every
+    certificate is still verified; this only adds an issuer."""
+    from fastapi import HTTPException
+
+    from app import net_guard
+
+    _admin_only("add a root certificate")
+    data = await file.read()
+    if not data or len(data) > 200_000:
+        raise HTTPException(status_code=400, detail="Upload one certificate file (.cer, .crt or .pem).")
+    try:
+        added = net_guard.add_root_certificate(data, file.filename or "")
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {**added, "trust": net_guard.trust_info()}
 
 
 @router.post("/connectivity/reset")

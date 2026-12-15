@@ -262,7 +262,7 @@ def install() -> None:
 #  4. without the X.509 strict flag (SSL_STRICT_X509=1 keeps it).
 
 _ssl_ctx = None
-_trust_info: dict = {"os_store": False, "extra_files": [], "strict_x509": True, "skipped": []}
+_trust_info: dict = {"os_store": False, "os_certificates": 0, "extra_files": [], "strict_x509": True, "skipped": []}
 
 
 def _env_on(name: str, default: bool) -> bool:
@@ -325,7 +325,8 @@ def build_ssl_context():
     import certifi
 
     global _trust_info
-    info = {"os_store": False, "extra_files": [], "strict_x509": _env_on("SSL_STRICT_X509", False), "skipped": []}
+    info = {"os_store": False, "os_certificates": 0, "extra_files": [],
+            "strict_x509": _env_on("SSL_STRICT_X509", False), "skipped": []}
     ctx = None
     if _env_on("SSL_USE_OS_TRUST_STORE", True):
         try:
@@ -341,6 +342,9 @@ def build_ssl_context():
             ctx = None
     if ctx is None:
         ctx = ssl.create_default_context(cafile=certifi.where())
+    if _env_on("SSL_USE_OS_TRUST_STORE", True):
+        info["os_certificates"] = _load_os_roots(ctx)
+        info["os_store"] = info["os_store"] or info["os_certificates"] > 0
     for path in _candidate_ca_files():
         pem = _pem_text(path)
         if not pem:
@@ -368,6 +372,93 @@ def build_ssl_context():
     return ctx
 
 
+def _load_os_roots(ctx) -> int:
+    """Adds the operating system's own trusted roots to `ctx` with the standard library alone,
+    so a Zscaler or VPN root that IT installed works even where truststore is missing. On
+    Windows that is the ROOT and CA stores (the ones the browser uses); elsewhere OpenSSL's
+    default locations (/etc/ssl/certs and the like). Returns how many certificates were read."""
+    import ssl
+    import sys
+
+    count = 0
+    if sys.platform == "win32":
+        server_auth = "1.3.6.1.5.5.7.3.1"
+        for store in ("ROOT", "CA"):
+            try:
+                found = ssl.enum_certificates(store)  # type: ignore[attr-defined]
+            except Exception:  # noqa: BLE001
+                continue
+            for der, encoding, trust in found:
+                if encoding != "x509_asn" or not (trust is True or server_auth in trust):
+                    continue
+                try:
+                    ctx.load_verify_locations(cadata=der)
+                    count += 1
+                except (ssl.SSLError, ValueError):
+                    continue
+        return count
+    try:
+        before = len(ctx.get_ca_certs())
+        ctx.load_default_certs(ssl.Purpose.SERVER_AUTH)
+        count = max(0, len(ctx.get_ca_certs()) - before)
+    except Exception:  # noqa: BLE001 - truststore contexts may not list or load them
+        pass
+    return count
+
+
+UPLOAD_DIR_NAME = "certs"
+
+
+def _upload_dir() -> str:
+    """backend/certs: read at start (see _candidate_ca_files) and writable in Docker too,
+    where the repository's certs/ is mounted read-only."""
+    import os
+
+    return os.path.realpath(os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", UPLOAD_DIR_NAME))
+
+
+def add_root_certificate(data: bytes, filename: str = "") -> dict:
+    """Trust one more root CA (an admin's upload of the company / Zscaler / VPN root), at once
+    and after a restart: it is checked, saved to backend/certs and loaded into the live
+    context every client shares, and the "unreachable" marks are cleared so feeds retry now.
+    Certificates are still verified; this only adds an issuer to trust."""
+    import hashlib
+    import os
+    import ssl
+
+    text = data.decode("utf-8", "ignore")
+    if "BEGIN CERTIFICATE" in text:
+        pem = text
+    else:
+        try:
+            pem = ssl.DER_cert_to_PEM_cert(data)
+        except Exception as exc:  # noqa: BLE001
+            raise ValueError("Not a certificate. Export it from Windows as .cer (DER or Base-64) or as .pem.") from exc
+    try:
+        probe_ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+        probe_ctx.load_verify_locations(cadata=pem)
+        certs = probe_ctx.get_ca_certs()
+    except (ssl.SSLError, ValueError) as exc:
+        raise ValueError(f"Not a readable certificate: {exc}") from exc
+    if not certs:
+        raise ValueError("The file holds no CA certificate (a server's own certificate cannot be used as a root).")
+    subject = ", ".join(f"{k}={v}" for rdn in certs[0].get("subject", ()) for k, v in rdn)
+    folder = _upload_dir()
+    os.makedirs(folder, exist_ok=True)
+    digest = hashlib.sha256(pem.encode()).hexdigest()[:12]
+    stem = "".join(c if c.isalnum() or c in "-_" else "-" for c in os.path.splitext(os.path.basename(filename))[0])[:40] or "root"
+    path = os.path.join(folder, f"uploaded-{stem}-{digest}.pem")
+    with open(path, "w") as out:
+        out.write(pem.strip() + "\n")
+    ctx = ssl_context()
+    ctx.load_verify_locations(cadata=pem)
+    if path not in _trust_info["extra_files"]:
+        _trust_info["extra_files"].append(path)
+    reset()
+    logger.info("Trusted an uploaded root certificate: %s", subject)
+    return {"subject": subject, "file": os.path.basename(path), "certificates": len(certs)}
+
+
 def ssl_context():
     global _ssl_ctx
     if _ssl_ctx is None:
@@ -382,6 +473,7 @@ def trust_info() -> dict:
     ssl_context()
     return {
         "os_trust_store": _trust_info["os_store"],
+        "os_certificates": _trust_info.get("os_certificates", 0),
         "extra_certificates": [os.path.basename(f) for f in _trust_info["extra_files"]],
         "skipped_files": [os.path.basename(f) for f in _trust_info["skipped"]],
         "strict_x509": _trust_info["strict_x509"],
@@ -449,8 +541,8 @@ def is_cert_error(exc: BaseException) -> bool:
 
 
 CERT_HINT = ("TLS certificate not trusted - a TLS-inspecting proxy such as Zscaler is likely "
-             "re-signing this site. Install `truststore` (pip install truststore) or put the "
-             "proxy's root CA in certs/ (see certs/README.md) and restart.")
+             "re-signing this site. Upload its root certificate with Add root certificate on the "
+             "connectivity panel (or put it in certs/, see certs/README.md).")
 
 
 # ---------------------------------------------------------------------------

@@ -156,7 +156,7 @@ def test_untrusted_proxy_root_is_named_and_verification_stays_on(pki, https_serv
     r = conn.probe(f"https://localhost:{https_server}/", ctx=_untrusting(), public=False)
     assert r["ok"] is False and r["failed_step"] == "tls"
     assert r["reason"].startswith("Certificate not trusted: issued by Zscaler Root CA (Zscaler is re-signing HTTPS)")
-    assert "certs/README.md" in r["reason"] and "truststore" in r["reason"]
+    assert "Add root certificate" in r["reason"] and "certmgr.msc" in r["reason"]
     assert r["certificate"]["trusted"] is False
     assert r["certificate"]["chain"][-1]["issuer_cn"] == "Zscaler Root CA"
     assert "http" not in _steps(r)  # no request was sent over an untrusted connection
