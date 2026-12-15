@@ -6,9 +6,9 @@
 import { createSlice } from "./store";
 import { daysAgo } from "./rng";
 
-export type AdvisorySource = "csaf" | "osv" | "ghsa" | "msrc" | "rss";
+export type AdvisorySource = "csaf" | "osv" | "ghsa" | "msrc" | "rss" | "crowdstrike";
 export const ADVISORY_SOURCE_LABEL: Record<AdvisorySource, string> = {
-  csaf: "CSAF", osv: "OSV.dev", ghsa: "GitHub", msrc: "Microsoft MSRC", rss: "PSIRT feed",
+  csaf: "CSAF", osv: "OSV.dev", ghsa: "GitHub", msrc: "Microsoft MSRC", rss: "PSIRT feed", crowdstrike: "CrowdStrike",
 };
 export type AdvisorySeverity = "critical" | "high" | "medium" | "low";
 export interface AdvisoryProduct { product: string; affected: string[]; fixed: string[] }

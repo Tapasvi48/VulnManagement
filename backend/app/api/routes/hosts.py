@@ -301,11 +301,20 @@ def _host_counts(db: Session, lob: str | None) -> dict:
     )
     if lob is not None:
         query = query.filter(HostAsset.lob == lob)
-    total, n_scanned, n_inv, n_vulns = (int(x or 0) for x in query.one())
-    by_lob_q = db.query(HostAsset.lob, func.count(HostAsset.id))
+    edr_yes = HostAsset.edr_installed.is_(True)
+    edr_cs = HostAsset.edr_details["source"].astext == "crowdstrike"
+    exposed = HostAsset.internet_exposed.is_(True)
+    query = query.add_columns(func.count(HostAsset.id).filter(edr_yes), func.count(HostAsset.id).filter(edr_cs),
+                              func.count(HostAsset.id).filter(exposed),
+                              func.count(HostAsset.id).filter(exposed, HostAsset.edr_installed.isnot(True)))
+    total, n_scanned, n_inv, n_vulns, n_edr, n_cs, n_exposed, n_exposed_no_edr = (int(x or 0) for x in query.one())
+    by_lob_q = db.query(HostAsset.lob, func.count(HostAsset.id), func.count(HostAsset.id).filter(edr_yes),
+                        func.count(HostAsset.id).filter(edr_cs), func.count(HostAsset.id).filter(exposed))
     if lob is not None:
         by_lob_q = by_lob_q.filter(HostAsset.lob == lob)
-    by_lob = sorted(({"lob": name, "count": int(n)} for name, n in by_lob_q.group_by(HostAsset.lob)),
+    by_lob = sorted(({"lob": name, "count": int(n), "edr": int(e or 0), "crowdstrike": int(c or 0),
+                      "no_edr": int(n) - int(e or 0), "internet_exposed": int(x or 0)}
+                     for name, n, e, c, x in by_lob_q.group_by(HostAsset.lob)),
                     key=lambda r: -r["count"])
     return {
         "total": total,
@@ -315,6 +324,12 @@ def _host_counts(db: Session, lob: str | None) -> dict:
         "not_in_inventory": total - n_inv,
         "with_vulns": n_vulns,
         "without_vulns": total - n_vulns,
+        # Real EDR figures for the whole estate (the browser holds only part of a large one).
+        "edr": n_edr,
+        "no_edr": total - n_edr,
+        "crowdstrike": n_cs,
+        "internet_exposed": n_exposed,
+        "exposed_no_edr": n_exposed_no_edr,
         "by_lob": by_lob,
     }
 

@@ -82,6 +82,9 @@ DEFAULTS = {
     "device_filter": "",       # optional FQL on devices, e.g. platform_name:'Linux'
     "max_rows": 500000,        # safety cap on detections per run
     "full_sync_days": 7,       # a full snapshot at least this often; incremental in between
+    # The sensor host status (online, last seen, containment, sensor version) cached on each
+    # asset. Refreshed this often whenever an API client is saved, even with ingestion off.
+    "hosts_interval_hours": 4,
 }
 _CHANGE_OVERLAP = timedelta(hours=1)
 _AID_BATCH = 50
@@ -99,7 +102,8 @@ def get_settings(db: Session) -> dict:
     cfg["enabled"] = bool(cfg["enabled"])
     cfg["default_lob_id"] = str(cfg["default_lob_id"] or "")
     cfg["device_filter"] = str(cfg["device_filter"] or "").strip()
-    for key, low, high in (("interval_hours", 1, 168), ("max_rows", 1000, 5_000_000), ("full_sync_days", 0, 90)):
+    for key, low, high in (("interval_hours", 1, 168), ("max_rows", 1000, 5_000_000), ("full_sync_days", 0, 90),
+                           ("hosts_interval_hours", 0, 168)):
         try:
             cfg[key] = max(low, min(high, int(cfg[key])))
         except (TypeError, ValueError):
@@ -507,6 +511,15 @@ def edr_details(device: dict, now: datetime | None = None, stale_days: int = 7) 
         "reduced_functionality": str(device.get("reduced_functionality_mode") or "").lower() == "yes",
         "prevention_policy": ((device.get("device_policies") or {}).get("prevention") or {}).get("policy_id"),
         "tags": list(device.get("tags") or [])[:20],
+        "machine_domain": device.get("machine_domain"),
+        "site_name": device.get("site_name"),
+        "ou": list(device.get("ou") or [])[:5] if isinstance(device.get("ou"), list) else device.get("ou"),
+        "manufacturer": device.get("system_manufacturer"),
+        "model": device.get("system_product_name"),
+        "kernel_version": device.get("kernel_version"),
+        "provision_status": device.get("provision_status"),
+        "filesystem_containment": device.get("filesystem_containment_status"),
+        "host_groups": len(device.get("groups") or []),
         "synced_at": now.isoformat(),
     }
 
@@ -750,3 +763,24 @@ def ingest_if_due(db: Session) -> dict | None:
         except ValueError:
             pass
     return ingest(db)
+
+
+def coverage_if_due(db: Session) -> dict | None:
+    """Scheduler hook: refreshes the cached sensor host status on every matched asset when an
+    API client is saved and hosts_interval_hours has passed (0 turns the schedule off).
+    Independent of the detection ingestion switch: host status is wanted even when findings
+    come only from Tenable."""
+    cfg = get_settings(db)
+    hours = cfg["hosts_interval_hours"]
+    if not hours:
+        return None
+    if not (get_secret(db, "crowdstrike_client_id") and get_secret(db, "crowdstrike_client_secret")):
+        return None
+    last = (get_coverage(db) or {}).get("finished_at")
+    if last:
+        try:
+            if (datetime.now(timezone.utc) - datetime.fromisoformat(last)).total_seconds() < hours * 3600:
+                return None
+        except ValueError:
+            pass
+    return refresh_coverage(db)

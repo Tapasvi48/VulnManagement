@@ -4,6 +4,7 @@
  * widgets read the shared exposure history (data/history.ts), so new/closed/backlog/MTTR agree with
  * the Vulnerabilities page. Risk is shown out of 100 everywhere.
  */
+import { liveDataSlice } from "../../live/sync";
 import { useMemo, type ReactNode } from "react";
 import {
   assetsSlice, casesSlice, findingsSlice, lobsSlice, ticketsSlice, riskSlice, useScoredVulns, portfolioRisk, personName, fmtDate, ago, riskPct,
@@ -33,6 +34,12 @@ export const GHOST_COLOR = "#94a3b8";
 const SEVS: Severity[] = ["Critical", "High", "Medium", "Low"];
 
 /* ============================== context ============================== */
+/** Live mode: the whole estate's host and EDR counts from the backend (the browser holds part of a large estate). */
+function srvHosts() {
+  const h = liveDataSlice.get().hostCounts;
+  return h && h.edr != null ? h : null;
+}
+
 export interface Ctx {
   f: DashFilters;
   range: ResolvedRange;
@@ -304,15 +311,19 @@ export const CATALOG: CatalogEntry[] = [
   },
   {
     id: "kpi-assets", title: "Devices in inventory", description: "Unified devices across every connected source.", category: "Assets", visual: "kpi", defaultSize: 1, link: "/assets/devices",
-    compute: (c) => ({ kind: "kpi", value: fmtN(c.devices.length), meta: `${pct(c.devices.filter((d) => d.managed === "Managed").length, c.devices.length)}% managed · ${pct(c.devices.filter(hasEdr).length, c.devices.length)}% with EDR`, icon: "server", tone: "accent" }),
+    compute: (c) => { const h = srvHosts(); return h
+      ? { kind: "kpi", value: fmtN(h.total), meta: `${pct(h.edr ?? 0, h.total)}% with EDR · ${fmtN(h.internet_exposed ?? 0)} internet-facing`, icon: "server", tone: "accent" }
+      : { kind: "kpi", value: fmtN(c.devices.length), meta: `${pct(c.devices.filter((d) => d.managed === "Managed").length, c.devices.length)}% managed · ${pct(c.devices.filter(hasEdr).length, c.devices.length)}% with EDR`, icon: "server", tone: "accent" }; },
   },
   {
     id: "kpi-unprotected", title: "Devices without EDR", description: "Devices with no EDR agent installed or reporting.", category: "Assets", visual: "kpi", defaultSize: 1, link: "/assets/devices",
-    compute: (c) => { const u = c.devices.filter((d) => !hasEdr(d)); return { kind: "kpi", value: fmtN(u.length), meta: `${u.filter((d) => d.public).length} of them internet-facing · ${100 - pct(u.length, c.devices.length)}% coverage`, icon: "shield", tone: "high" }; },
+    compute: (c) => { const h = srvHosts(); if (h) return { kind: "kpi", value: fmtN(h.no_edr ?? 0), meta: `${fmtN(h.exposed_no_edr ?? 0)} of them internet-facing · ${pct(h.edr ?? 0, h.total)}% coverage`, icon: "shield", tone: "high" };
+      const u = c.devices.filter((d) => !hasEdr(d)); return { kind: "kpi", value: fmtN(u.length), meta: `${u.filter((d) => d.public).length} of them internet-facing · ${100 - pct(u.length, c.devices.length)}% coverage`, icon: "shield", tone: "high" }; },
   },
   {
     id: "kpi-exposed-assets", title: "Internet-exposed devices", description: "Devices reachable from the internet.", category: "Assets", visual: "kpi", defaultSize: 1, link: "/assets/devices",
-    compute: (c) => { const e = c.devices.filter((d) => d.public); return { kind: "kpi", value: fmtN(e.length), meta: `${e.filter((d) => d.criticality >= 4).length} high-criticality · ${e.filter((d) => !hasEdr(d)).length} without EDR`, icon: "globe", tone: "pink" }; },
+    compute: (c) => { const h = srvHosts(); if (h) return { kind: "kpi", value: fmtN(h.internet_exposed ?? 0), meta: `${fmtN(h.exposed_no_edr ?? 0)} without EDR`, icon: "globe", tone: "pink" };
+      const e = c.devices.filter((d) => d.public); return { kind: "kpi", value: fmtN(e.length), meta: `${e.filter((d) => d.criticality >= 4).length} high-criticality · ${e.filter((d) => !hasEdr(d)).length} without EDR`, icon: "globe", tone: "pink" }; },
   },
   {
     id: "kpi-no-mfa", title: "Identities without MFA", description: "Human identities with no MFA factor enrolled.", category: "Identities", visual: "kpi", defaultSize: 1, link: "/assets/identities",

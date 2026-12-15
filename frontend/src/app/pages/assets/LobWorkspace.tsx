@@ -25,7 +25,7 @@ import { LobModal, LobTicketModal } from "./Lobs";
 import { exportCsv, exportMessage, SEVS, slaDays, summaryRow, ticketSeed, useLobStats, type LobStats } from "./lob/model";
 import { AssignOwnerModal, ExportMenu, HeatTable, LobMark, MixBar, RiskPill, SEV_VAR, StatCell } from "./lob/ui";
 import { LiveBadge, LocalOnly } from "../../live/ui";
-import { isLive, liveStatusSlice } from "../../live/sync";
+import { isLive, liveDataSlice, liveStatusSlice } from "../../live/sync";
 import { LiveLobMapping, LiveLobUploads } from "../../live/LobImports";
 import { ImportPanel } from "../../live/ImportPanel";
 import { FieldMapper, FilePreview, INVENTORY_TEMPLATE, guessInventory, inventoryRequirements, type FieldMapping } from "../../components/FieldMapper";
@@ -132,7 +132,7 @@ export function LobWorkspace() {
           <StatCell label="Prioritized" value={s.prioritized} onClick={() => setTab("vulnerabilities", { more: "prioritized" })} hint="Open, at or above the risk threshold" />
           <StatCell label="KEV" value={s.kev} onClick={() => setTab("vulnerabilities", { more: "kev" })} hint="On the CISA KEV list" />
           <StatCell label="SLA breached" value={s.overdue} tone={s.overdue ? "var(--crit)" : undefined} onClick={() => setTab("remediation")} hint={`${s.sla}% within SLA`} />
-          <StatCell label="EDR coverage" value={s.devices ? `${s.edrCoverage}%` : "—"} onClick={() => setTab("assets")} hint={`${s.devices} devices`} />
+          <StatCell label="EDR coverage" value={s.devices ? `${s.edrCoverage}%` : "—"} onClick={() => setTab("assets")} hint={`${s.devices.toLocaleString()} devices`} />
           <StatCell label="Assets" value={s.assets.toLocaleString()} onClick={() => setTab("assets")} />
         </div>
       </section>
@@ -272,12 +272,22 @@ function Overview({ s, stats, onTab }: { s: LobStats; stats: LobStats[]; onTab: 
   const sevData = SEVS.map((sev) => ({ sev, count: s.bySev[sev] }));
   const riskyAssets = useMemo(() => g.records.filter((r) => s.assetIds.has(r.id) && r._class === "UnifiedDevice" && Number(r.openVulnCount ?? 0) > 0)
     .sort((a, b) => Number(b.maxRisk ?? 0) - Number(a.maxRisk ?? 0) || Number(b.criticalVulnCount ?? 0) - Number(a.criticalVulnCount ?? 0)).slice(0, 8), [g, s.assetIds]);
+  const srvEdr = liveDataSlice.useSelect((d) => d.hostCounts?.by_lob.find((b) => (b.lob ?? "Unassigned") === s.lob.name) ?? null);
   const edr = useMemo(() => {
     const devs = assets.filter((a) => s.assetIds.has(a.id) && a.class === "UnifiedDevice");
+    if (srvEdr && srvEdr.edr != null) {
+      // Live: the whole LOB's split from the backend, not the part of it held in the browser.
+      const cs = srvEdr.crowdstrike ?? 0, other = Math.max(0, srvEdr.edr - cs);
+      const rows: [string, number][] = [];
+      if (cs) rows.push(["CrowdStrike", cs]);
+      if (other) rows.push(["Other EDR", other]);
+      if (srvEdr.no_edr) rows.push(["No EDR", srvEdr.no_edr]);
+      return { total: srvEdr.count, rows, missingCrit: devs.filter((a) => !a.edrInstalled && a.criticality >= 4).length };
+    }
     const m = new Map<string, number>();
     for (const a of devs) { const k = a.edrInstalled ? a.edrProduct ?? "Other EDR" : "No EDR"; m.set(k, (m.get(k) ?? 0) + 1); }
     return { total: devs.length, rows: [...m.entries()].sort((a, b) => (a[0] === "No EDR" ? 1 : 0) - (b[0] === "No EDR" ? 1 : 0) || b[1] - a[1]), missingCrit: devs.filter((a) => !a.edrInstalled && a.criticality >= 4).length };
-  }, [assets, s.assetIds]);
+  }, [assets, s.assetIds, srvEdr]);
   const rank = stats.slice().sort((a, b) => b.risk - a.risk || b.bySev.Critical - a.bySev.Critical).findIndex((x) => x.lob.id === s.lob.id) + 1;
   const pctResolved = s.vulns.length ? Math.round((s.resolved / s.vulns.length) * 100) : 0;
 
@@ -389,14 +399,14 @@ function Overview({ s, stats, onTab }: { s: LobStats; stats: LobStats[]; onTab: 
           </div>
         </section>
         <section className="card">
-          <div className="card-head"><div className="grow"><h3>EDR coverage</h3><div className="sub">{edr.total} devices · {s.edrCoverage}% run an EDR agent</div></div><Link className="btn sm ghost" to={`/assets/devices?lob=${encodeURIComponent(s.lob.name)}&edrInstalled=0`}>Devices without EDR</Link></div>
+          <div className="card-head"><div className="grow"><h3>EDR coverage</h3><div className="sub">{(s.edrDevices + s.noEdr).toLocaleString()} devices · {s.edrCoverage}% run an EDR agent</div></div><Link className="btn sm ghost" to={`/assets/devices?lob=${encodeURIComponent(s.lob.name)}&edrInstalled=0`}>Devices without EDR</Link></div>
           <div className="card-body col" style={{ gap: 10 }}>
             <Progress value={s.edrCoverage} color={s.edrCoverage >= 80 ? "var(--low)" : s.edrCoverage >= 50 ? "var(--med)" : "var(--crit)"} style={{ height: 10 }} />
             {edr.rows.map(([k, n]) => (
               <div key={k} className="row" style={{ gap: 10 }}>
                 <span className="small row" style={{ width: 190, gap: 6, minWidth: 0 }}>{k === "No EDR" ? <EdrPill installed={false} /> : <><BrandIcon name={k} size={16} /><span className="ellipsis" title={k}>{k}</span></>}</span>
                 <div className="grow"><Progress value={edr.total ? (n / edr.total) * 100 : 0} color={k === "No EDR" ? "var(--crit)" : "var(--low)"} /></div>
-                <span className="mono small" style={{ width: 34, textAlign: "right" }}>{n}</span>
+                <span className="mono small" style={{ width: 54, textAlign: "right" }}>{n.toLocaleString()}</span>
               </div>
             ))}
             {!edr.rows.length && <span className="faint small">No devices yet</span>}

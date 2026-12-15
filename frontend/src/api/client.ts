@@ -367,10 +367,24 @@ export interface VulnerabilityDetails {
     exploit_status: string | null;
     is_cisa_kev: boolean;
     actors: string[];
-    remediation: { title: string | null; action: string | null; link: string | null }[];
+    remediation: { title: string | null; action: string | null; link: string | null; vendor_url?: string | null }[];
     vendor_advisory: string[];
     base_score: number | null;
     synced_at: string | null;
+    severity?: string | null;
+    vector?: string | null;
+    references?: string[];
+    sensor_hosts?: number | null;
+    published_date?: string | null;
+    cisa_due_date?: string | null;
+    remediation_level?: string | null;
+    exploitability_score?: number | null;
+    impact_score?: number | null;
+    cwes?: string[];
+    types?: string[];
+    products?: string[];
+    spotlight_published?: string | null;
+    exploit_sources?: string[];
   }[];
 }
 

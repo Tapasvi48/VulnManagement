@@ -221,6 +221,25 @@ def parse_spotlight_row(resource: dict) -> dict | None:
             remediation.append(item)
 
     cisa = cve.get("cisa_info") or {}
+    products = []
+    for app in resource.get("apps") or []:
+        if isinstance(app, dict):
+            name = str(app.get("product_name_normalized") or app.get("product_name_version") or "").strip()
+            if name and name not in products:
+                products.append(name)
+    details = {
+        "cisa_due_date": (str(cisa.get("due_date") or "").strip()[:40] or None),
+        "remediation_level": (str(cve.get("remediation_level") or "").strip()[:16] or None),
+        "exploitability_score": _as_float(cve.get("exploitability_score")),
+        "impact_score": _as_float(cve.get("impact_score")),
+        "cwes": [str(c) for c in _as_list(cve.get("cwes"))][:10],
+        "types": [str(t) for t in _as_list(cve.get("types"))][:10],
+        "products": products[:20],
+        "spotlight_published": (str(cve.get("spotlight_published_date") or "").strip()[:40] or None),
+        "exprt_updated": (str(cve.get("exprt_updated_timestamp") or cve.get("exprt_rating_updated") or "").strip()[:40] or None),
+        "exploit_sources": [str(x) for x in _as_list(cve.get("exploit_sources") or cve.get("exploit_source"))][:10],
+    }
+    details = {k: v for k, v in details.items() if v not in (None, [], "")}
     return {
         "cve_id": cve_id,
         "exprt_rating": normalize_exprt(cve.get("exprt_rating")),
@@ -235,6 +254,7 @@ def parse_spotlight_row(resource: dict) -> dict | None:
         "references": [str(r) for r in _as_list(cve.get("references"))][:50],
         "vendor_advisory": [str(r) for r in _as_list(cve.get("vendor_advisory"))][:50],
         "published_date": (str(cve.get("published_date") or "").strip()[:40] or None),
+        "details": details,
         "source": "spotlight",
     }
 
@@ -300,6 +320,13 @@ def merge_rows(existing: dict | None, new: dict) -> dict:
             if item not in combined:
                 combined.append(item)
         merged[key] = combined
+    details = dict(merged.get("details") or {})
+    for key, value in (new.get("details") or {}).items():
+        if isinstance(value, list):
+            details[key] = list(dict.fromkeys([*(details.get(key) or []), *value]))[:20]
+        elif details.get(key) in (None, ""):
+            details[key] = value
+    merged["details"] = details
     return merged
 
 
@@ -392,7 +419,7 @@ def parse_csv_export(content: bytes | str) -> tuple[dict[str, dict], int]:
 _ROW_COLUMNS = (
     "exprt_rating", "exploit_status", "base_score", "severity", "vector", "is_cisa_kev",
     "actors", "description", "remediation", "references", "vendor_advisory",
-    "published_date", "sensor_host_count", "source",
+    "published_date", "sensor_host_count", "source", "details",
 )
 
 
@@ -413,6 +440,7 @@ def upsert_rows(db: Session, rows: dict[str, dict]) -> int:
         item["source"] = item.get("source") or "spotlight"
         for key in ("actors", "remediation", "references", "vendor_advisory"):
             item[key] = item.get(key) or []
+        item["details"] = item.get("details") or {}
     table = CrowdStrikeCve.__table__
     for start in range(0, len(payload), _UPSERT_BATCH):
         stmt = insert(table).values(payload[start:start + _UPSERT_BATCH])
@@ -421,6 +449,8 @@ def upsert_rows(db: Session, rows: dict[str, dict]) -> int:
         updates["synced_at"] = excluded.synced_at
         for keep in ("exprt_rating", "exploit_status", "base_score"):
             updates[keep] = _coalesce(getattr(excluded, keep), table.c[keep])
+        # Merge, never erase: an Intelligence or CSV row carries no Spotlight details.
+        updates["details"] = table.c.details.op("||")(excluded.details)
         db.execute(stmt.on_conflict_do_update(index_elements=[table.c.cve_id], set_=updates))
     db.commit()
     return len(payload)

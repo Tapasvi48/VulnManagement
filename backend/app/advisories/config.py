@@ -18,6 +18,7 @@ from app.models.app_setting import AppSetting
 from app.settings_store import get_setting_json, set_setting
 
 SETTINGS_KEY = "advisory_sources"
+MASTER_KEY = "advisory_sync_enabled"
 GITHUB_TOKEN_KEY = "advisory_github_token"
 
 DEFAULTS: dict = {
@@ -46,7 +47,9 @@ DEFAULTS: dict = {
         ],
     },
     "osv": {
-        "enabled": True,
+        # Off by default: OSV covers open-source packages, which a telecom estate scanned by
+        # Tenable rarely needs, and it is the source most often blocked by a TLS proxy.
+        "enabled": False,
         "interval_hours": 24.0,
         "api_base": "https://api.osv.dev",
         "export_base": "https://osv-vulnerabilities.storage.googleapis.com",
@@ -93,6 +96,12 @@ DEFAULTS: dict = {
         "interval_hours": 24.0,
         # [{name, url, vendor}] - OEM PSIRT pages that publish RSS or Atom.
         "feeds": [],
+    },
+    # Built from the CrowdStrike Spotlight data already synced (remediations and vendor
+    # advisory links per CVE) - no request leaves the backend.
+    "crowdstrike": {
+        "enabled": True,
+        "interval_hours": 6.0,
     },
 }
 SOURCE_KEYS = tuple(DEFAULTS)
@@ -241,3 +250,14 @@ def github_token_status(db: Session) -> dict:
     row = db.get(AppSetting, GITHUB_TOKEN_KEY)
     return {"configured": bool(token), "hint": f"…{token[-4:]}" if len(token) >= 8 else None,
             "source": "settings" if row is not None and row.value else ("env" if token else "none")}
+
+
+def master_enabled(db: Session) -> bool:
+    """The one switch for every advisory source: off, nothing syncs (on a schedule or by hand)
+    and the advisories already held stay as they are."""
+    value = get_setting_json(db, MASTER_KEY)
+    return True if value is None else bool(value.get("enabled", True) if isinstance(value, dict) else value)
+
+
+def set_master_enabled(db: Session, enabled: bool) -> None:
+    set_setting(db, MASTER_KEY, {"enabled": bool(enabled)})

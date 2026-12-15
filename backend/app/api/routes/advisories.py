@@ -7,7 +7,7 @@ GET  /api/advisories                 filters: vendor, product, cve, severity, so
 GET  /api/advisories/{id}            one advisory with its products, fixed versions and the
                                      vulnerabilities it is linked to (LOB scope applies).
 POST /api/advisories/sync            admin: sync every enabled source in the background.
-POST /api/advisories/sync/{source}   admin: one source (csaf, osv, ghsa, msrc, rss).
+POST /api/advisories/sync/{source}   admin: one source (csaf, osv, ghsa, msrc, rss, crowdstrike).
 GET  /api/advisories/sync/status     the job, polled.
 GET  /api/advisories/sources         per-source status (last success, error, watermark, counts).
 GET  /api/advisories/settings        per-source settings; the GitHub token is never returned.
@@ -169,12 +169,17 @@ class SyncIn(BaseModel):
 
 def _start(background: BackgroundTasks, db: Session, sources: list[str] | None) -> dict:
     _admin("sync the advisory sources")
-    if net_guard.offline():
-        raise HTTPException(status_code=409, detail="Public threat intel is offline on this installation (PUBLIC_INTEL_OFFLINE).")
+    if not adv_config.master_enabled(db):
+        raise HTTPException(status_code=409, detail="Vendor advisories are turned off. Turn them on to sync.")
     wanted = sources or adv_sync.enabled_sources(db)
     unknown = [s for s in wanted if s not in adv_sync.ADAPTERS]
     if unknown:
         raise HTTPException(status_code=404, detail=f"Unknown advisory source: {', '.join(unknown)}")
+    if net_guard.offline():
+        # Offline installations still build CrowdStrike's advisories from the local data.
+        wanted = [s for s in wanted if not adv_sync._needs_network(s)]
+        if not wanted:
+            raise HTTPException(status_code=409, detail="Public threat intel is offline on this installation (PUBLIC_INTEL_OFFLINE).")
     if not wanted:
         raise HTTPException(status_code=409, detail="No advisory source is enabled")
     if adv_sync.is_running(db):
@@ -212,12 +217,16 @@ class SettingsIn(BaseModel):
     ghsa: dict | None = None
     msrc: dict | None = None
     rss: dict | None = None
+    crowdstrike: dict | None = None
+    # The one switch for every advisory source.
+    master_enabled: bool | None = None
     # Write-only. "" clears the stored token.
     github_token: str | None = None
 
 
 def _settings_out(db: Session) -> dict:
-    return {**adv_config.get_config(db), "github_token": adv_config.github_token_status(db)}
+    return {**adv_config.get_config(db), "master_enabled": adv_config.master_enabled(db),
+            "github_token": adv_config.github_token_status(db)}
 
 
 @router.get("/settings")
@@ -230,6 +239,7 @@ def put_settings(payload: SettingsIn, db: Session = Depends(get_db)) -> dict:
     _admin("change the advisory sources")
     data = payload.model_dump(exclude_unset=True)
     token = data.pop("github_token", None)
+    master = data.pop("master_enabled", None)
     try:
         adv_config.set_config(db, {k: v for k, v in data.items() if v is not None})
     except (adv_config.ConfigError, ValueError, TypeError, KeyError) as exc:
@@ -237,6 +247,8 @@ def put_settings(payload: SettingsIn, db: Session = Depends(get_db)) -> dict:
         raise HTTPException(status_code=422, detail=str(exc) or "Invalid advisory settings") from exc
     if token is not None:
         adv_config.set_github_token(db, token)
+    if master is not None:
+        adv_config.set_master_enabled(db, master)
     db.commit()
     return _settings_out(db)
 

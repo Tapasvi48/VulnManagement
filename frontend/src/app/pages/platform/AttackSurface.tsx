@@ -1,3 +1,4 @@
+import { liveDataSlice } from "../../live/sync";
 import { useMemo, useRef, useState, type ReactNode } from "react";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { AreaChart, Area, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, ReferenceLine } from "recharts";
@@ -217,8 +218,11 @@ function EdrTab() {
   const scrollGap = () => setTimeout(() => gapRef.current?.scrollIntoView({ behavior: "smooth", block: "start" }), 30);
 
   const covered = devices.filter((a) => a.edrInstalled);
-  const pct = Math.round((covered.length / Math.max(1, devices.length)) * 1000) / 10;
   const noEdr = devices.filter((a) => !a.edrInstalled);
+  // Live: the whole estate's EDR counts from the backend (the browser holds part of a large estate).
+  const srv = liveDataSlice.useSelect((d) => (d.hostCounts?.edr != null ? d.hostCounts : null));
+  const nDevices = srv ? srv.total : devices.length, nCovered = srv ? srv.edr ?? 0 : covered.length, nNoEdr = srv ? srv.no_edr ?? 0 : noEdr.length;
+  const pct = Math.round((nCovered / Math.max(1, nDevices)) * 1000) / 10;
   const unmanaged = devices.filter((a) => a.managed === "Unmanaged");
   const exposedNoEdr = devices.filter((a) => a.public && !a.edrInstalled);
   const kvmNoEdr = devices.filter((a) => a.hostType === "KVM host" && !a.edrInstalled);
@@ -259,10 +263,10 @@ function EdrTab() {
   return (
     <>
       <div className="pf-kpi-row">
-        <Kpi value={`${pct}%`} label="EDR coverage" meta={`${covered.length} of ${devices.length} devices · ${delta >= 0 ? "+" : "−"}${Math.abs(delta)} pts in 12 months`} icon="shieldCheck" tone="low" onClick={() => nav(`/assets/devices?${qs({ protected: "Protected" })}`)} />
-        <Kpi value={noEdr.length} label="Devices without EDR" icon="shield" tone="crit" onClick={() => { setGap("noedr"); scrollGap(); }} />
+        <Kpi value={`${pct}%`} label="EDR coverage" meta={`${nCovered.toLocaleString()} of ${nDevices.toLocaleString()} devices · ${delta >= 0 ? "+" : "−"}${Math.abs(delta)} pts in 12 months`} icon="shieldCheck" tone="low" onClick={() => nav(`/assets/devices?${qs({ protected: "Protected" })}`)} />
+        <Kpi value={nNoEdr.toLocaleString()} label="Devices without EDR" icon="shield" tone="crit" onClick={() => { setGap("noedr"); scrollGap(); }} />
         <Kpi value={unmanaged.length} label="Unmanaged devices" icon="server" tone="high" onClick={() => { setGap("unmanaged"); scrollGap(); }} />
-        <Kpi value={exposedNoEdr.length} label="Internet-exposed, no EDR" icon="globe" tone="crit" onClick={() => { setGap("exposed"); scrollGap(); }} />
+        <Kpi value={(srv?.exposed_no_edr ?? exposedNoEdr.length).toLocaleString()} label="Internet-exposed, no EDR" icon="globe" tone="crit" onClick={() => { setGap("exposed"); scrollGap(); }} />
         <Kpi value={kvmNoEdr.length} label="KVM hosts without EDR" meta={`${devices.filter((a) => a.hypervisorId && kvmNoEdr.some((h) => h.id === a.hypervisorId)).length} VMs run on them`} icon="cpu" tone="med" onClick={() => { setGap("noedr"); setQ("KVM host"); scrollGap(); }} />
         <Kpi value={`${Math.round((encrypted / Math.max(1, devices.length)) * 100)}%`} label="Disk encryption" meta={`${devices.length - encrypted} devices not encrypted`} icon="lock" tone="info" onClick={() => nav(`/assets/devices?${qs({ encrypted: "0" })}`)} />
       </div>

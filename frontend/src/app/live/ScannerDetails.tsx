@@ -53,9 +53,12 @@ export function ScannerDetailsCard({ vulnId }: { vulnId: string }) {
   ];
   const shown = rows.filter(([, v]) => v !== undefined && v !== null && v !== "");
   const accepted = [...(x.accept_risk_comments ?? []).map((c) => ["Accepted risk", c] as const), ...(x.recast_risk_comments ?? []).map((c) => ["Recast risk", c] as const)];
+  const cs = x.crowdstrike ?? [];
   const outputs = (d.occurrences ?? []).filter((o) => o.plugin_output);
   const outShown = allOut ? outputs : outputs.slice(0, 5);
   return (
+    <>
+    {cs.length > 0 && <CrowdStrikeCard rows={cs} />}
     <Card title={<span className="row" style={{ gap: 8 }}><Icon name="binoculars" size={16} />Scanner details</span>} sub="From the scan export">
       {((x.exploit_frameworks ?? []).length > 0 || x.end_of_life) && (
         <div className="row wrap" style={{ gap: 6, marginBottom: 10 }}>
@@ -90,6 +93,66 @@ export function ScannerDetailsCard({ vulnId }: { vulnId: string }) {
           {outputs.length > 5 && <button className="link small" style={{ alignSelf: "flex-start" }} onClick={() => setAllOut(!allOut)}>{allOut ? "Show fewer hosts" : `Show all ${outputs.length} hosts`}</button>}
         </div>
       )}
+    </Card>
+    </>
+  );
+}
+
+type CsRow = NonNullable<UniqueVulnerabilityDetail["details"]>["crowdstrike"] extends (infer R)[] | undefined ? R : never;
+const EXPRT_TONE: Record<string, string> = { critical: "tone-crit", high: "tone-high", medium: "tone-med", low: "tone-low" };
+
+/** What CrowdStrike Spotlight says about each CVE: ExPRT, exploit status, KEV, actors, fixes and references. */
+function CrowdStrikeCard({ rows }: { rows: CsRow[] }) {
+  return (
+    <Card title={<span className="row" style={{ gap: 8 }}><Icon name="shieldCheck" size={16} />CrowdStrike Spotlight</span>} sub={`${rows.length} CVE${rows.length === 1 ? "" : "s"} rated by CrowdStrike`}>
+      <div className="col" style={{ gap: 14 }}>
+        {rows.map((r) => {
+          const kv: [string, ReactNode][] = [
+            ["Exploit status", r.exploit_status ?? undefined],
+            ["CVSS", r.base_score != null ? <span className="mono">{r.base_score.toFixed(1)}{r.severity ? ` · ${r.severity}` : ""}</span> : undefined],
+            ["Exploitability · impact", r.exploitability_score != null || r.impact_score != null ? <span className="mono">{r.exploitability_score ?? "-"} · {r.impact_score ?? "-"}</span> : undefined],
+            ["Vector", r.vector ? <span className="mono small" style={{ overflowWrap: "anywhere" }}>{r.vector}</span> : undefined],
+            ["Threat actors", r.actors.length ? r.actors.join(", ") : undefined],
+            ["Exploit sources", r.exploit_sources?.length ? r.exploit_sources.join(", ") : undefined],
+            ["CISA due date", r.cisa_due_date ? fmtDate(r.cisa_due_date) : undefined],
+            ["Fix available", r.remediation_level ?? undefined],
+            ["Weakness", r.cwes?.length ? r.cwes.join(", ") : undefined],
+            ["Type", r.types?.length ? r.types.join(", ") : undefined],
+            ["Products", r.products?.length ? <span className="small">{r.products.slice(0, 8).join(", ")}{r.products.length > 8 ? ` +${r.products.length - 8}` : ""}</span> : undefined],
+            ["Hosts in Falcon", r.sensor_hosts != null ? r.sensor_hosts.toLocaleString() : undefined],
+            ["Published", r.published_date ? fmtDate(r.published_date) : r.spotlight_published ? fmtDate(r.spotlight_published) : undefined],
+            ["Synced", r.synced_at ? fmtDate(r.synced_at) : undefined],
+          ];
+          const shown = kv.filter(([, v]) => v !== undefined && v !== null && v !== "");
+          const links = [...new Set([...(r.vendor_advisory ?? []), ...(r.references ?? [])])].filter((u) => /^https:\/\//.test(u)).slice(0, 6);
+          return (
+            <div key={r.cve_id} className="col" style={{ gap: 8 }}>
+              <div className="row wrap" style={{ gap: 6 }}>
+                <span className="mono strong">{r.cve_id}</span>
+                {r.exprt_rating && <span className={"badge " + (EXPRT_TONE[r.exprt_rating.toLowerCase()] ?? "")}>ExPRT {r.exprt_rating}</span>}
+                {r.is_cisa_kev && <span className="badge tone-crit">CISA KEV</span>}
+              </div>
+              {shown.length > 0 && <dl className="kv">{shown.map(([k, v]) => (<Fragment key={k}><dt className="small">{k}</dt><dd>{v}</dd></Fragment>))}</dl>}
+              {r.remediation.length > 0 && (
+                <div className="col" style={{ gap: 4 }}>
+                  <div className="section-label">How to fix</div>
+                  {r.remediation.map((m, i) => (
+                    <div key={i} className="small">
+                      <b>{m.title ?? "Remediation"}</b>{m.action ? <span> · {m.action}</span> : null}
+                      {[m.link, m.vendor_url].filter((u): u is string => !!u && /^https:\/\//.test(u)).slice(0, 1).map((u) => <a key={u} className="link" href={u} target="_blank" rel="noreferrer noopener" style={{ marginLeft: 6 }}>Vendor page <Icon name="external" size={11} /></a>)}
+                    </div>
+                  ))}
+                </div>
+              )}
+              {links.length > 0 && (
+                <div className="row wrap small" style={{ gap: 10 }}>
+                  {links.map((u) => { let h = u; try { h = new URL(u).hostname; } catch { /* keep */ } return <a key={u} className="link" href={u} target="_blank" rel="noreferrer noopener">{h} <Icon name="external" size={11} /></a>; })}
+                </div>
+              )}
+            </div>
+          );
+        })}
+      </div>
     </Card>
   );
 }

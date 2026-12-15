@@ -72,14 +72,26 @@ export function AdvisoriesPage() {
   const [source, setSource] = useState<string[]>([]);
   const [matched, setMatched] = useState<string[]>([]);
   const [openId, setOpenId] = useState<string | null>(null);
+  const [total, setTotal] = useState<number | null>(null);
 
   useEffect(() => {
     if (!live) return;
     let alive = true;
-    api.advisories.list().then((r) => {
-      if (!alive) return;
-      setLiveRows(r.items.map(fromApi)); setCursor(r.next_cursor); setLoadError(null);
-    }).catch((e) => { if (alive) setLoadError(msg(e)); });
+    // Every advisory, in keyset pages of 500, so the counts and filters cover the whole list.
+    void (async () => {
+      try {
+        let r = await api.advisories.list({ limit: 500 });
+        if (!alive) return;
+        let all = r.items.map(fromApi);
+        setLiveRows(all); setTotal(r.total); setCursor(r.next_cursor); setLoadError(null);
+        while (r.next_cursor && alive && all.length < 50000) {
+          r = await api.advisories.list({ limit: 500, after: r.next_cursor });
+          if (!alive) return;
+          all = [...all, ...r.items.map(fromApi)];
+          setLiveRows(all); setCursor(r.next_cursor);
+        }
+      } catch (e) { if (alive) setLoadError(msg(e)); }
+    })();
     return () => { alive = false; };
   }, [live]);
 
@@ -96,7 +108,7 @@ export function AdvisoriesPage() {
     if (!cursor) return;
     setLoadingMore(true);
     try {
-      const r = await api.advisories.list({ after: cursor });
+      const r = await api.advisories.list({ after: cursor, limit: 500 });
       setLiveRows((prev) => [...(prev ?? []), ...r.items.map(fromApi)]); setCursor(r.next_cursor);
     } catch (e) { toast(msg(e), "alert"); } finally { setLoadingMore(false); }
   };
@@ -163,7 +175,7 @@ export function AdvisoriesPage() {
       <DataTable rows={filtered} columns={cols} rowKey={(r) => r.id} onRowClick={(r) => setOpenId(r.id)}
         initialSort={{ key: "published", dir: "desc" }}
         empty={live && liveRows === null && !loadError ? <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading advisories…</span></div> : undefined}
-        footerExtra={live && cursor ? <button className="btn sm" disabled={loadingMore} onClick={() => void loadMore()}>{loadingMore ? "Loading…" : "Load more"}</button> : undefined}
+        footerExtra={live && cursor ? <span className="row small muted" style={{ gap: 8 }}><span className="lv-spin" />Loading all advisories: {(liveRows?.length ?? 0).toLocaleString()}{total != null ? ` of ${total.toLocaleString()}` : ""}<button className="btn ghost sm" disabled={loadingMore} onClick={() => void loadMore()}>Next page</button></span> : undefined}
         toolbar={<>
           <SearchInput value={q} onChange={setQ} placeholder="Search title, CVE, product…" style={{ width: 260 }} />
           <FilterChip label="Vendor" options={vendors} selected={vendor} onChange={setVendor} searchable />

@@ -1,5 +1,6 @@
 from datetime import date, datetime
 
+from sqlalchemy import text as sa_text
 from sqlalchemy import Boolean, Date, DateTime, Float, Index, Integer, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column
@@ -235,6 +236,10 @@ class CrowdStrikeCve(Base):
     references: Mapped[list] = mapped_column(JSONB, default=list)
     vendor_advisory: Mapped[list] = mapped_column(JSONB, default=list)
     published_date: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    # The rest of Spotlight's record for the CVE: cisa_due_date, remediation_level,
+    # exploitability_score, impact_score, cwes, types, products, spotlight_published,
+    # exprt_updated. Shown on the vulnerability; not used for the rating itself.
+    details: Mapped[dict] = mapped_column(JSONB, default=dict, server_default=sa_text("'{}'::jsonb"))
     # Sensor-managed hosts CrowdStrike sees this CVE on (0 when known only from intelligence).
     sensor_host_count: Mapped[int] = mapped_column(default=0)
     # spotlight | intel | import - where the row came from.

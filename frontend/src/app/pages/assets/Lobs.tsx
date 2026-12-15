@@ -49,7 +49,12 @@ export function LobsPage() {
       assets: sum((s) => s.assets), unassigned: assets.filter((a) => !names.has(a.lob)).length, open: openIds.size,
       critical: sum((s) => s.bySev.Critical), high: sum((s) => s.bySev.High), kev: sum((s) => s.kev), prioritized: sum((s) => s.prioritized),
       overdue: sum((s) => s.overdue), avgSla: stats.length ? Math.round(sum((s) => s.sla) / stats.length) : 100,
-      edr: devices.length ? Math.round((devices.filter((a) => a.edrInstalled).length / devices.length) * 100) : 0, noEdr: devices.filter((a) => !a.edrInstalled).length,
+      ...(() => {
+        // Whole-estate figures: the backend's counts in live mode, the loaded devices otherwise.
+        const withEdr = sum((s) => s.edrDevices), noEdr = sum((s) => s.noEdr);
+        const n = withEdr + noEdr || devices.length;
+        return { edr: n ? Math.round((withEdr / n) * 100) : 0, noEdr };
+      })(),
     };
   }, [stats, assets]);
 

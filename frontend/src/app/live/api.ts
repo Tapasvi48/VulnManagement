@@ -125,7 +125,8 @@ export type LiveHost = AssetSummary & {
 /** GET /api/hosts/counts: how the whole estate splits (every asset, not a page of it). */
 export interface HostCounts {
   total: number; scanned: number; not_scanned: number; in_inventory: number; not_in_inventory: number; with_vulns: number; without_vulns: number;
-  by_lob: { lob: string | null; count: number }[];
+  edr?: number; no_edr?: number; crowdstrike?: number; internet_exposed?: number; exposed_no_edr?: number;
+  by_lob: { lob: string | null; count: number; edr?: number; no_edr?: number; crowdstrike?: number; internet_exposed?: number }[];
 }
 /** Server-side paging of the asset list: filters, sort and an inventory column as `attr:<header>`. */
 export interface HostQuery {
@@ -472,11 +473,17 @@ export interface IntelStatus {
   job: IntelRefreshJob;
   feeds: IntelFeedStatus[];
 }
+export interface ApiKeyStatus { configured: boolean; hint?: string | null; source?: string | null }
 export const intel = {
   status: () => get<IntelStatus>("/api/intel/status"),
   /** Admin only. Starts a refresh in the background; 409 while one runs or when public intel is offline. */
   refresh: () => call<IntelRefreshJob>("POST", "/api/intel/refresh"),
   refreshStatus: () => get<IntelRefreshJob>("/api/intel/refresh/status"),
+  /** API keys for the prioritization feeds. The backend never returns a key, only whether one is
+   *  stored and its masked hint; a blank field keeps what is stored. */
+  keys: () => get<{ nvd_key?: ApiKeyStatus | null; vulncheck_key: ApiKeyStatus; greynoise_key: ApiKeyStatus }>("/api/exploit-intel/settings"),
+  setKeys: (p: { nvd_api_key?: string; vulncheck_api_key?: string; greynoise_api_key?: string; clear_nvd_api_key?: boolean; clear_vulncheck_api_key?: boolean; clear_greynoise_api_key?: boolean }) =>
+    callDetail<{ nvd_key?: ApiKeyStatus | null; vulncheck_key: ApiKeyStatus; greynoise_key: ApiKeyStatus }>("PUT", "/api/exploit-intel/settings", p),
   /** Hours between scheduled refreshes (0 = off); stored with the exploit-intel feed settings. */
   setInterval: (hours: number) => call<{ intel_refresh_interval_hours: number }>("PUT", "/api/exploit-intel/settings", { body: { intel_refresh_interval_hours: hours } }),
 };
@@ -582,15 +589,19 @@ export interface AdvisorySourceStatus {
   configured?: boolean;
   source: string; feed: string; label: string; enabled: boolean; interval_hours: number; last_attempt_at: string | null;
   last_success_at: string | null; last_error: string | null; ok: boolean; item_count: number; next_run_at: string | null;
+  needs_network?: boolean; advisories?: number;
 }
 export const advisories = {
-  settings: () => get<{ rss: { feeds: AdvisoryFeed[] } }>("/api/advisories/settings"),
-  updateSource: (source: string, values: { enabled: boolean; interval_hours: number; feeds?: AdvisoryFeed[] }) =>
+  settings: () => get<{ rss: { feeds: AdvisoryFeed[] }; master_enabled?: boolean; github_token?: ApiKeyStatus }>("/api/advisories/settings"),
+  /** Admin: the master switch, a source's settings or the GitHub token ("" clears it). */
+  putSettings: (body: { master_enabled?: boolean; github_token?: string } & Record<string, unknown>) =>
+    callDetail<{ master_enabled?: boolean; github_token?: ApiKeyStatus }>("PUT", "/api/advisories/settings", body),
+  updateSource: (source: string, values: { enabled: boolean; interval_hours?: number; feeds?: AdvisoryFeed[] }) =>
     callDetail<unknown>("PUT", "/api/advisories/settings", { [source]: values }),
   list: (q: { vendor?: string; product?: string; cve?: string; severity?: string; source?: string; matched?: "yes" | "no"; exploited?: "yes"; since?: string; search?: string; after?: string; limit?: number } = {}) =>
     get<AdvisoryList>("/api/advisories", { limit: 200, ...q }),
   detail: (id: string) => get<ApiAdvisoryDetail>(`/api/advisories/${id}`),
-  sources: () => get<{ offline: boolean; job: { status: string; phase?: string; error?: string | null } | null; sources: AdvisorySourceStatus[] }>("/api/advisories/sources"),
+  sources: () => get<{ offline: boolean; master_enabled?: boolean; job: { status: string; phase?: string; error?: string | null } | null; sources: AdvisorySourceStatus[]; github_token?: ApiKeyStatus }>("/api/advisories/sources"),
   /** Admin only. Runs every enabled source (or the given ones) in the background. */
   sync: (sources?: string[]) => call<unknown>("POST", "/api/advisories/sync", { body: sources ? { sources } : {} }),
 };

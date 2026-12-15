@@ -576,7 +576,8 @@ def test_routes_list_filters_detail_and_sync(db, client, http, monkeypatch):
     r = client.put("/api/advisories/settings", json={"github_token": "ghp_secret_value_abcd"}).json()
     assert r["github_token"]["hint"] == "…abcd" and "ghp_secret" not in json.dumps(r)
     monkeypatch.setenv("PUBLIC_INTEL_OFFLINE", "1")
-    assert client.post("/api/advisories/sync").status_code == 409
+    # Offline: the network sources are refused; CrowdStrike's local advisories still build.
+    assert client.post("/api/advisories/sync", json={"sources": ["rss"]}).status_code == 409
     monkeypatch.delenv("PUBLIC_INTEL_OFFLINE")
     assert client.post("/api/advisories/sync/nope").status_code == 404
 

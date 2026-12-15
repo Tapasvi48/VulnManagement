@@ -105,6 +105,8 @@ class CrowdStrikeIngestSettings(BaseModel):
     rules: list[dict] = []
     device_filter: str = ""
     max_rows: int = 500000
+    # How often the sensor host status is refreshed on each asset (0 = only on Sync now).
+    hosts_interval_hours: int = 4
 
 
 class CrowdStrikeIngestSettingsUpdate(BaseModel):
@@ -114,6 +116,7 @@ class CrowdStrikeIngestSettingsUpdate(BaseModel):
     rules: list[dict] | None = None
     device_filter: str | None = None
     max_rows: int | None = None
+    hosts_interval_hours: int | None = None
 
 
 class CrowdStrikeIngestOut(BaseModel):

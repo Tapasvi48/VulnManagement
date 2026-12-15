@@ -63,6 +63,9 @@ export interface LobStats {
   risk: number;
   /** % of devices with an EDR agent. */
   edrCoverage: number;
+  /** Devices with a working EDR agent, and without one (whole LOB in live mode). */
+  edrDevices: number;
+  noEdr: number;
   nodeTypes: [string, number][];
   oems: [string, number][];
   /** Open vulnerabilities above the prioritization threshold. */
@@ -102,6 +105,8 @@ export function useLobStats(): LobStats[] {
     const isLive = isLiveMode();
     const exposures = getExposures();
     const liveHosts = isLive && live.hostCounts ? new Map(live.hostCounts.by_lob.map((b) => [b.lob ?? "Unassigned", b.count])) : null;
+    // Live: EDR figures for the whole LOB come from the backend, never from the part of the estate held in the browser.
+    const liveEdr = isLive && live.hostCounts ? new Map(live.hostCounts.by_lob.filter((b) => b.edr != null).map((b) => [b.lob ?? "Unassigned", b])) : null;
     const from = new Date(NOW); from.setMonth(from.getMonth() - 11);
     return lobs.map((lob) => {
       const mine = assets.filter((a) => a.lob === lob.name);
@@ -135,7 +140,12 @@ export function useLobStats(): LobStats[] {
         lob, assetIds: ids, assets: Math.max(mine.length, liveHosts?.get(lob.name) ?? 0), devices: Math.max(devs.length, liveHosts?.get(lob.name) ?? 0), vulns, open, bySev, kev: open.filter((v) => v.kev).length,
         sla: open.length ? Math.round((within / open.length) * 100) : 100, overdue: open.length - within, dueSoon: soon,
         risk: topRisk.length ? riskPct(topRisk.reduce((s, x) => s + x, 0) / topRisk.length) : 0,
-        edrCoverage: devs.length ? Math.round((devs.filter((a) => a.edrInstalled).length / devs.length) * 100) : 0,
+        ...(() => {
+          const srv = liveEdr?.get(lob.name);
+          if (srv) return { edrCoverage: srv.count ? Math.round(((srv.edr ?? 0) / srv.count) * 100) : 0, edrDevices: srv.edr ?? 0, noEdr: srv.no_edr ?? srv.count - (srv.edr ?? 0) };
+          const withEdr = devs.filter((a) => a.edrInstalled).length;
+          return { edrCoverage: devs.length ? Math.round((withEdr / devs.length) * 100) : 0, edrDevices: withEdr, noEdr: devs.length - withEdr };
+        })(),
         nodeTypes: [...nt.entries()].sort((a, b) => b[1] - a[1]),
         oems: [...oem.entries()].sort((a, b) => b[1] - a[1]),
         prioritized: open.filter((v) => v.score.prioritized).length,
@@ -150,7 +160,7 @@ export function useLobStats(): LobStats[] {
         due,
       };
     });
-  }, [lobs, assets, scored, sla, overrides, tickets, live.deadlines]);
+  }, [lobs, assets, scored, sla, overrides, tickets, live.deadlines, live.hostCounts]);
 }
 
 /* ------------------------------------------------------------------ comparison matrix */

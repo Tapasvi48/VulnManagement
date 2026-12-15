@@ -8,10 +8,10 @@
  * with POST /api/intel/refresh (admins) and edits the schedule through the exploit-intel
  * settings API. Demo mode shows believable sample status and simulates a refresh.
  */
-import { useEffect, useRef, useState } from "react";
-import { Link } from "react-router-dom";
+import { useCallback, useEffect, useRef, useState } from "react";
+import { Link, useSearchParams } from "react-router-dom";
 import { Icon } from "../../ui/icons";
-import { Badge, Callout, Progress, useToast } from "../../ui/kit";
+import { Badge, Callout, Progress, Toggle, useToast } from "../../ui/kit";
 import { isLive } from "../../live/sync";
 import { useLiveSession, LiveBadge } from "../../live/ui";
 import * as api from "../../live/api";
@@ -231,7 +231,7 @@ function NewCveSync({ admin, now }: { admin: boolean; now: number }) {
  * daily by default, run by the same scheduler as the intel refresh. New advisories that touch the
  * estate show up in Vulnerabilities → New this week. Live: GET /api/advisories/sources.
  */
-const DEMO_ADV_SOURCES: [string, string, number][] = [["csaf", "CSAF providers (Cisco, Nokia, Red Hat, Siemens)", 5], ["osv", "OSV.dev", 3], ["ghsa", "GitHub advisories", 4], ["msrc", "Microsoft MSRC", 6], ["rss", "PSIRT RSS (Ericsson, Juniper, Fortinet)", 2]];
+const DEMO_ADV_SOURCES: [string, string, number][] = [["crowdstrike", "CrowdStrike Spotlight remediations", 1], ["csaf", "CSAF providers (Cisco, Nokia, Red Hat, Siemens)", 5], ["osv", "OSV.dev", 3], ["ghsa", "GitHub advisories", 4], ["msrc", "Microsoft MSRC", 6], ["rss", "PSIRT RSS (Ericsson, Juniper, Fortinet)", 2]];
 function AdvisoryEditor({ source, onClose, onSaved }: {
   source: api.AdvisorySourceStatus; onClose: () => void; onSaved: () => void;
 }) {
@@ -289,13 +289,34 @@ function AdvisoryEditor({ source, onClose, onSaved }: {
   );
 }
 
-function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
+const ADV_INFO: Record<string, { icon: string; text: string }> = {
+  crowdstrike: { icon: "shieldCheck", text: "Built from CrowdStrike Spotlight's remediations and vendor links. Needs no internet access." },
+  csaf: { icon: "file", text: "Cisco, Siemens and Red Hat CSAF feeds: affected products and fixed versions." },
+  msrc: { icon: "grid", text: "Microsoft's monthly security updates and the KBs that fix each CVE." },
+  rss: { icon: "activity", text: "Your OEM PSIRT pages that publish RSS or Atom (Ericsson, Nokia, Juniper and others)." },
+  ghsa: { icon: "code", text: "GitHub's reviewed advisories for open-source packages." },
+  osv: { icon: "database", text: "Open-source package advisories. Off by default; turn it on if you scan open-source libraries." },
+};
+const ADV_ORDER = ["crowdstrike", "csaf", "msrc", "rss", "ghsa", "osv"];
+
+/** A long transport error, shortened to what the user can act on. */
+export function shortFeedError(text: string): { line: string; cert: boolean } {
+  const cert = /certificate|CERTIFICATE_VERIFY|unknown authority|self.signed/i.test(text);
+  if (cert) return { line: "The certificate was not trusted: your proxy or VPN (Zscaler) re-signs this site. Add its root certificate under Connectivity, or turn this source off.", cert };
+  if (/cannot reach|unreachable|timed? ?out|ConnectError|Name or service/i.test(text)) return { line: "Could not reach the site from the backend. Run the connectivity test below to see where it stops.", cert };
+  return { line: text.length > 220 ? text.slice(0, 217) + "…" : text, cert };
+}
+
+export interface AdvisorySummary { master: boolean; on: number; total: number; failing: number; advisories: number; phase: string }
+
+function AdvisorySources({ admin, now, onSummary }: { admin: boolean; now: number; onSummary?: (s: AdvisorySummary) => void }) {
   const live = isLive();
   const toast = useToast();
   const [rows, setRows] = useState<api.AdvisorySourceStatus[] | null>(() => (live ? null : DEMO_ADV_SOURCES.map(([source, label, h]) => ({
-    source, feed: source, label, enabled: true, interval_hours: 24, last_attempt_at: new Date(now - h * HOUR).toISOString(), last_success_at: new Date(now - h * HOUR).toISOString(),
-    last_error: null, ok: true, item_count: 0, next_run_at: new Date(now + (24 - h) * HOUR).toISOString(),
+    source, feed: source, label, enabled: source !== "osv", interval_hours: 24, last_attempt_at: new Date(now - h * HOUR).toISOString(), last_success_at: new Date(now - h * HOUR).toISOString(),
+    last_error: null, ok: true, item_count: 0, next_run_at: new Date(now + (24 - h) * HOUR).toISOString(), advisories: h * 37,
   }))));
+  const [master, setMaster] = useState(true);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [phase, setPhase] = useState("");
@@ -303,6 +324,9 @@ function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
   const [editing, setEditing] = useState<api.AdvisorySourceStatus | null>(null);
   const [jobError, setJobError] = useState<string | null>(null);
   const [refresh, setRefresh] = useState(0);
+  const [toggling, setToggling] = useState<string | null>(null);
+  const [gh, setGh] = useState<api.ApiKeyStatus | null>(null);
+  const [ghDraft, setGhDraft] = useState("");
   useEffect(() => {
     if (!live) return;
     let alive = true;
@@ -315,8 +339,10 @@ function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
         const running = r.job?.status === "running";
         setRows(r.sources);
         setOffline(r.offline);
+        setMaster(r.master_enabled !== false);
+        setGh(r.github_token ?? null);
         setPhase(running ? r.job?.phase || "Syncing" : "");
-        setJobError(r.job?.error || null);
+        setJobError(r.job?.status === "failed" || r.job?.status === "complete" ? r.job?.error || null : null);
         setErr(null);
         if (running) delay = 5000;
       } catch (e) {
@@ -327,40 +353,155 @@ function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
     void poll();
     return () => { alive = false; window.clearTimeout(timer); };
   }, [live, refresh]);
+  const ordered = rows ? [...rows].sort((a, b) => ADV_ORDER.indexOf(a.source) - ADV_ORDER.indexOf(b.source)) : null;
+  useEffect(() => {
+    if (!rows || !onSummary) return;
+    onSummary({
+      master, on: rows.filter((r) => r.enabled).length, total: rows.length, phase,
+      failing: rows.filter((r) => r.enabled && r.last_attempt_at && !r.ok).length,
+      advisories: rows.reduce((n, r) => n + (r.advisories ?? 0), 0),
+    });
+  }, [rows, master, phase, onSummary]);
+
   const sync = async () => {
     if (!live) { toast("Demo data: advisories are seeded, nothing to sync", "info"); return; }
     setBusy(true);
     try { await api.advisories.sync(); setPhase("Queued"); setRefresh((x) => x + 1); toast("Advisory sync started", "refresh"); } catch (e) { toast(msg(e), "alert"); } finally { setBusy(false); }
   };
+  const flip = async (r: api.AdvisorySourceStatus, on: boolean) => {
+    if (!live) { setRows((l) => l?.map((x) => (x.source === r.source ? { ...x, enabled: on } : x)) ?? l); return; }
+    setToggling(r.source);
+    try {
+      await api.advisories.updateSource(r.source, { enabled: on });
+      setRows((l) => l?.map((x) => (x.source === r.source ? { ...x, enabled: on } : x)) ?? l);
+      toast(`${r.label} turned ${on ? "on" : "off"}`, "checkCircle");
+    } catch (e) { toast(msg(e), "alert"); } finally { setToggling(null); setRefresh((x) => x + 1); }
+  };
+  const flipMaster = async (on: boolean) => {
+    if (!live) { setMaster(on); return; }
+    setToggling("*");
+    try { await api.advisories.putSettings({ master_enabled: on }); setMaster(on); toast(on ? "Vendor advisories turned on" : "Vendor advisories turned off. Nothing syncs until you turn them on.", "checkCircle"); }
+    catch (e) { toast(msg(e), "alert"); } finally { setToggling(null); setRefresh((x) => x + 1); }
+  };
+  const saveGh = async (clear = false) => {
+    try { const r = await api.advisories.putSettings({ github_token: clear ? "" : ghDraft.trim() }); setGh(r.github_token ?? null); setGhDraft(""); toast(clear ? "GitHub token removed" : "GitHub token saved", "checkCircle"); }
+    catch (e) { toast(msg(e), "alert"); }
+  };
+  const total = rows?.reduce((n, r) => n + (r.advisories ?? 0), 0) ?? 0;
+
   return (
-    <Section title="Vendor advisories" icon="file"
-      sub={<>Each source syncs on its own schedule (daily by default). New advisories that touch the estate land in <Link className="link" to="/vulnerabilities/new">New this week</Link>, where you open a case or run a Tenable scan.</>}
-      right={admin ? <button className="btn sm" disabled={busy || !!phase || offline || !!editing || !rows?.some((r) => r.enabled && r.configured !== false)} onClick={() => void sync()}><Icon name="refresh" size={13} /> {busy ? "Starting…" : phase ? "Syncing…" : "Sync advisories"}</button> : undefined}>
-      {editing && <AdvisoryEditor key={editing.source} source={editing} onClose={() => setEditing(null)}
-        onSaved={() => { setEditing(null); setRefresh((x) => x + 1); toast("Advisory source saved", "checkCircle"); }} />}
-      {phase && <div role="status" className="small">Advisory sync · {phase}</div>}
-      {offline && <div className="small">Public feeds are offline. Showing cached advisories.</div>}
-      {jobError && <div role="alert" className="small" style={{ color: "var(--crit)" }}>{jobError}</div>}
-      {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the advisory sources: {err}</div>}
-      {!rows && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
-      {rows && (
-        <table className="lv-table">
-          <thead><tr><th>Source</th><th>Status</th><th>Schedule</th><th>Last sync</th><th>Next run</th>{live && admin && <th>Settings</th>}</tr></thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.source}>
-                <td><div className="strong">{r.label}</div>{r.last_error && <div className="small" style={{ color: r.ok ? undefined : "var(--crit)" }}>{r.last_error}</div>}</td>
-                <td>{!r.enabled ? <Badge>Off</Badge> : r.configured === false ? <Badge>Not configured</Badge> : !r.last_attempt_at ? <Badge>Never synced</Badge> : r.ok && r.last_error ? <Badge>Partial</Badge> : r.ok ? <Badge tone="low">OK</Badge> : <Badge tone="crit">Failed</Badge>}</td>
-                <td className="small">{!r.enabled || r.configured === false ? "—" : !r.interval_hours ? "Manual" : r.interval_hours === 24 ? "Daily" : `Every ${r.interval_hours} h`}</td>
-                <td className="small">{r.last_success_at ? relTime(r.last_success_at, now) : "never"}</td>
-                <td className="small">{r.enabled && r.next_run_at ? relTime(r.next_run_at, now) : "—"}</td>
-                {live && admin && <td><button className="btn sm" disabled={!!editing || busy || !!phase}
-                  onClick={() => setEditing(r)} aria-label={`Configure ${r.label}`}>Edit</button></td>}
-              </tr>
-            ))}
-          </tbody>
-        </table>
+    <div className="col" style={{ gap: 4 }}>
+      <Section title="Vendor advisories" icon="file"
+        sub={<>Fix guidance from vendors and CrowdStrike, matched to your estate by CVE and product. New advisories that touch the estate land in <Link className="link" to="/vulnerabilities/new">New this week</Link>. They never change a risk score on their own.</>}
+        right={<div className="row" style={{ gap: 10 }}>
+          {admin && <label className="row small" style={{ gap: 8 }}><Toggle on={master} label="Vendor advisories on" onChange={(v) => { if (toggling !== "*") void flipMaster(v); }} /><b>{master ? "On" : "Off"}</b></label>}
+          {admin && <button className="btn sm" disabled={!master || busy || !!phase || !!editing || !rows?.some((r) => r.enabled && r.configured !== false)} onClick={() => void sync()}><Icon name="refresh" size={13} /> {busy ? "Starting…" : phase ? "Syncing…" : "Sync now"}</button>}
+        </div>}>
+        <div className="if-adv-head">
+          <Link className="if-adv-count" to="/vulnerabilities/advisories"><b>{total.toLocaleString()}</b><span>advisories held · open the list</span><Icon name="chevronRight" size={14} /></Link>
+          {phase && <span role="status" className="row small" style={{ gap: 6 }}><span className="lv-spin" />Syncing · {phase}</span>}
+          {!master && <span className="small muted">Turned off: nothing syncs, on a schedule or by hand. The advisories already held stay.</span>}
+          {offline && <span className="small muted">Public feeds are offline on this installation; only CrowdStrike's advisories are built.</span>}
+        </div>
+        {editing && <AdvisoryEditor key={editing.source} source={editing} onClose={() => setEditing(null)}
+          onSaved={() => { setEditing(null); setRefresh((x) => x + 1); toast("Advisory source saved", "checkCircle"); }} />}
+        {jobError && <div role="alert" className="small" style={{ color: "var(--crit)" }}>Last sync: {shortFeedError(jobError).line}</div>}
+        {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the advisory sources: {err}</div>}
+        {!rows && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+        {ordered && (
+          <div className={"if-src-grid" + (master ? "" : " is-off")}>
+            {ordered.map((r) => {
+              const info = ADV_INFO[r.source] ?? { icon: "file", text: "" };
+              const failed = r.enabled && !!r.last_attempt_at && !r.ok;
+              const e = r.last_error ? shortFeedError(r.last_error) : null;
+              return (
+                <div key={r.source} className={"if-src" + (r.enabled ? "" : " off") + (failed ? " bad" : "")}>
+                  <div className="row" style={{ gap: 10, alignItems: "flex-start" }}>
+                    <span className="if-src-ico"><Icon name={info.icon} size={16} /></span>
+                    <div className="grow col" style={{ gap: 2, minWidth: 0 }}>
+                      <div className="row" style={{ gap: 6 }}><span className="strong">{r.label}</span>{r.needs_network === false && <Badge tone="low">Local</Badge>}</div>
+                      <div className="small muted">{info.text}</div>
+                    </div>
+                    {admin && live ? <Toggle on={r.enabled} label={`${r.label} on`} onChange={(v) => { if (!toggling) void flip(r, v); }} /> : !live ? <Toggle on={r.enabled} label={`${r.label} on`} onChange={(v) => void flip(r, v)} /> : null}
+                  </div>
+                  <div className="if-src-meta">
+                    {!r.enabled ? <Badge>Off</Badge> : r.configured === false ? <Badge>Needs setup</Badge> : !r.last_attempt_at ? <Badge>Not synced yet</Badge> : failed ? <Badge tone="crit">Failed</Badge> : r.last_error ? <Badge tone="med">Partial</Badge> : <Badge tone="low">OK</Badge>}
+                    <span><b>{(r.advisories ?? 0).toLocaleString()}</b> advisories</span>
+                    <span>{r.last_success_at ? `synced ${relTime(r.last_success_at, now)}` : "never synced"}</span>
+                    {r.enabled && r.configured !== false && <span>{!r.interval_hours ? "manual" : r.interval_hours === 24 ? "daily" : `every ${r.interval_hours} h`}</span>}
+                    {live && admin && <button className="btn ghost sm" style={{ marginLeft: "auto" }} disabled={!!editing || busy || !!phase} onClick={() => setEditing(r)} aria-label={`Configure ${r.label}`}><Icon name="settings" size={12} /> Settings</button>}
+                  </div>
+                  {e && r.enabled && <div className={"small " + (r.ok ? "muted" : "")} style={{ color: r.ok ? undefined : "var(--crit)" }}><Icon name={e.cert ? "lock" : "alert"} size={12} /> {e.line}</div>}
+                </div>
+              );
+            })}
+          </div>
+        )}
+      </Section>
+      {live && admin && (
+        <Section title="GitHub token" icon="key" sub="Optional. Raises GitHub's rate limit for the GitHub advisories source. Stored on the backend and never shown again.">
+          <div className="row wrap" style={{ gap: 8 }}>
+            <input className="input" type="password" autoComplete="off" placeholder={gh?.configured ? `Stored (${gh.hint ?? "hidden"}). Type to replace` : "Paste a GitHub token"} value={ghDraft} onChange={(e) => setGhDraft(e.target.value)} style={{ width: 320 }} aria-label="GitHub token" />
+            <button className="btn" disabled={!ghDraft.trim()} onClick={() => void saveGh()}>Save</button>
+            {gh?.configured && gh.source !== "env" && <button className="btn ghost" onClick={() => void saveGh(true)}>Remove</button>}
+          </div>
+        </Section>
       )}
+    </div>
+  );
+}
+
+/** API keys for the prioritization feeds: stored masked on the backend, never shown again. */
+function IntelKeys({ admin }: { admin: boolean }) {
+  const live = isLive();
+  const toast = useToast();
+  const [keys, setKeys] = useState<{ nvd_key?: api.ApiKeyStatus | null; vulncheck_key: api.ApiKeyStatus; greynoise_key: api.ApiKeyStatus } | null>(
+    () => (live ? null : { nvd_key: { configured: false }, vulncheck_key: { configured: false }, greynoise_key: { configured: false } }));
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [err, setErr] = useState<string | null>(null);
+  const [saving, setSaving] = useState<string | null>(null);
+  useEffect(() => {
+    if (!live) return;
+    let alive = true;
+    api.intel.keys().then((k) => { if (alive) setKeys(k); }).catch((e) => { if (alive) setErr(msg(e)); });
+    return () => { alive = false; };
+  }, [live]);
+  const ROWS: { id: "nvd" | "vulncheck" | "greynoise"; label: string; help: string }[] = [
+    { id: "nvd", label: "NVD API key", help: "Raises NVD's limit from 5 to 50 requests per 30 seconds, so CVSS for new CVEs arrives about ten times faster. Free from nvd.nist.gov." },
+    { id: "vulncheck", label: "VulnCheck API key", help: "Adds VulnCheck KEV: exploited CVEs that CISA's list does not have yet." },
+    { id: "greynoise", label: "GreyNoise API key", help: "Adds whether a CVE is being scanned for or exploited on the internet right now." },
+  ];
+  const save = async (id: string, clear = false) => {
+    if (!live) { toast("Demo data: keys are not stored", "info"); return; }
+    setSaving(id);
+    try {
+      const r = await api.intel.setKeys(clear ? { [`clear_${id}_api_key`]: true } : { [`${id}_api_key`]: (draft[id] ?? "").trim() });
+      setKeys(r); setDraft((d) => ({ ...d, [id]: "" }));
+      toast(clear ? "Key removed" : "Key saved. It is used from the next refresh.", "checkCircle");
+    } catch (e) { toast(msg(e), "alert"); } finally { setSaving(null); }
+  };
+  return (
+    <Section title="API keys" icon="key" sub="Optional keys for the prioritization feeds. Stored on the backend and never shown again; only the last characters are listed.">
+      {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the keys: {err}</div>}
+      <div className="if-keys">
+        {ROWS.map((r) => {
+          const st = keys ? (r.id === "nvd" ? keys.nvd_key : r.id === "vulncheck" ? keys.vulncheck_key : keys.greynoise_key) : null;
+          return (
+            <div key={r.id} className="if-key">
+              <div className="col" style={{ gap: 2, minWidth: 0 }}>
+                <div className="row" style={{ gap: 8 }}><span className="strong">{r.label}</span>{st?.configured ? <Badge tone="low">Stored{st.hint ? ` · ${st.hint}` : ""}{st.source === "env" ? " · from env" : ""}</Badge> : <Badge>Not set</Badge>}</div>
+                <div className="small muted">{r.help}</div>
+              </div>
+              {admin && <div className="row" style={{ gap: 8 }}>
+                <input className="input" type="password" autoComplete="off" aria-label={r.label} placeholder={st?.configured ? "Type to replace" : "Paste the key"}
+                  value={draft[r.id] ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [r.id]: e.target.value }))} style={{ width: 240 }} />
+                <button className="btn" disabled={saving === r.id || !(draft[r.id] ?? "").trim()} onClick={() => void save(r.id)}>{saving === r.id ? "Saving…" : "Save"}</button>
+                {st?.configured && st.source !== "env" && <button className="btn ghost" disabled={saving === r.id} onClick={() => void save(r.id, true)}>Remove</button>}
+              </div>}
+            </div>
+          );
+        })}
+      </div>
     </Section>
   );
 }
@@ -384,6 +525,11 @@ export function IntelFeedsPage() {
   const cancelDemo = useRef<(() => void) | null>(null);
   const [testReq, setTestReq] = useState<{ id: string; n: number } | null>(null);
   const testSource = (id: string) => setTestReq((r) => ({ id, n: (r?.n ?? 0) + 1 }));
+  const [params, setParams] = useSearchParams();
+  const half: "intel" | "advisories" = params.get("half") === "advisories" ? "advisories" : "intel";
+  const setHalf = (h: "intel" | "advisories") => setParams((p) => { const n = new URLSearchParams(p); if (h === "intel") n.delete("half"); else n.set("half", h); return n; }, { replace: true });
+  const [advSum, setAdvSum] = useState<AdvisorySummary | null>(null);
+  const onAdvSummary = useCallback((x: AdvisorySummary) => setAdvSum(x), []);
 
   // Live: poll the status - every 2 s while a refresh runs, every 30 s otherwise.
   useEffect(() => {
@@ -464,7 +610,7 @@ export function IntelFeedsPage() {
 
   return (
     <SettingsFrame id="intel-feeds" title={<span className="row" style={{ gap: 10 }}>Threat intel feeds <LiveBadge title="Read live from the backend" /></span>}
-      sub="CrowdStrike ExPRT when connected, then CISA KEV, FIRST EPSS, NVD CVSS, public exploit sources and vendor advisories. Feeds are pulled on a schedule; open vulnerabilities whose intel changed are rescored."
+      sub="Two groups: the intel that sets each risk score, and the vendor advisories that tell you how to fix it."
       actions={<>
         {!admin && <span className="muted small">Only an admin can start a refresh</span>}
         <button className="btn primary" disabled={!canRefresh} onClick={() => void refreshNow()}
@@ -485,7 +631,34 @@ export function IntelFeedsPage() {
         </Callout>
       )}
 
-      {status && job && (
+      {(status || loadError) && (
+        <div className="if-halves" role="tablist" aria-label="Feed groups">
+          <button role="tab" aria-selected={half === "intel"} className={"if-half" + (half === "intel" ? " on" : "")} onClick={() => setHalf("intel")}>
+            <span className="if-half-ico"><Icon name="target" size={18} /></span>
+            <span className="col" style={{ gap: 2, alignItems: "flex-start" }}>
+              <span className="if-half-t">Prioritization intel</span>
+              <span className="if-half-s">CrowdStrike ExPRT, CISA KEV, EPSS, NVD CVSS and exploit sources. These set the risk score.</span>
+              {status && <span className="if-half-m">
+                {(() => { const bad = status.feeds.filter((f) => !f.ok && f.last_attempt_at).length; return bad ? <Badge tone="crit">{bad} failing</Badge> : <Badge tone="low">{status.feeds.length} feeds OK</Badge>; })()}
+                <span>{running ? "Refreshing now" : job?.finished_at ? `refreshed ${relTime(job.finished_at, now)}` : "not refreshed yet"}</span>
+              </span>}
+            </span>
+          </button>
+          <button role="tab" aria-selected={half === "advisories"} className={"if-half" + (half === "advisories" ? " on" : "")} onClick={() => setHalf("advisories")}>
+            <span className="if-half-ico"><Icon name="file" size={18} /></span>
+            <span className="col" style={{ gap: 2, alignItems: "flex-start" }}>
+              <span className="if-half-t">Vendor advisories</span>
+              <span className="if-half-s">Fix guidance: affected products, fixed versions and patches. Never changes a score.</span>
+              {advSum && <span className="if-half-m">
+                {!advSum.master ? <Badge>Off</Badge> : advSum.failing ? <Badge tone="crit">{advSum.failing} failing</Badge> : <Badge tone="low">{advSum.on} of {advSum.total} on</Badge>}
+                <span>{advSum.advisories.toLocaleString()} advisories{advSum.phase ? " · syncing" : ""}</span>
+              </span>}
+            </span>
+          </button>
+        </div>
+      )}
+
+      {half === "intel" && status && job && (
         <Section title="Refresh" icon="activity"
           sub={status.interval_hours > 0
             ? <>Runs every {status.interval_hours} h{status.next_run_at && !status.offline ? <> · next run {relTime(status.next_run_at, now)} ({fmtTime(status.next_run_at)})</> : null}</>
@@ -510,12 +683,11 @@ export function IntelFeedsPage() {
         </Section>
       )}
 
-      {(status || loadError) && <CrowdStrikeCard admin={admin} />}
-      {(status || loadError) && <NewCveSync admin={admin} now={now} />}
-      {(status || loadError) && <AdvisorySources admin={admin} now={now} />}
-      {(status || loadError) && <ConnectivitySection admin={admin} request={testReq} />}
+      {half === "intel" && (status || loadError) && <CrowdStrikeCard admin={admin} />}
+      {half === "intel" && (status || loadError) && <IntelKeys admin={admin} />}
+      {(status || loadError) && <div style={{ display: half === "advisories" ? undefined : "none" }}><AdvisorySources admin={admin} now={now} onSummary={onAdvSummary} /></div>}
 
-      {status && (
+      {half === "intel" && status && (
         <Section title="Feeds" icon="database" sub="Each feed keeps its last good data when a pull fails; the error is shown here until the next successful pull.">
           <table className="lv-table">
             <thead>
@@ -539,7 +711,7 @@ export function IntelFeedsPage() {
                     <tr key={`${f.feed}-err`}>
                       <td colSpan={8} style={{ paddingTop: 0 }}>
                         <span className={f.ok ? "muted small" : "small"} style={{ color: f.ok ? undefined : "var(--crit)" }}>
-                          <Icon name={f.ok ? "info" : "alert"} size={13} /> {f.ok ? "Note" : "Error"}{f.last_attempt_at ? ` (${relTime(f.last_attempt_at, now)})` : ""}: {f.last_error}
+                          <Icon name={f.ok ? "info" : "alert"} size={13} /> {f.ok ? "Note" : "Error"}{f.last_attempt_at ? ` (${relTime(f.last_attempt_at, now)})` : ""}: {f.ok ? f.last_error : shortFeedError(f.last_error).line}
                         </span>
                         {!f.ok && (
                           <span className="small row wrap" style={{ gap: 8, marginTop: 2 }}>
@@ -557,9 +729,10 @@ export function IntelFeedsPage() {
         </Section>
       )}
 
-      {(status || loadError) && <PrioritizationInputs />}
+      {half === "intel" && (status || loadError) && <NewCveSync admin={admin} now={now} />}
+      {half === "intel" && (status || loadError) && <PrioritizationInputs />}
 
-      {status && (
+      {half === "intel" && status && (
         <Section title="Schedule" icon="clock" sub="Hours between scheduled refreshes (0 turns the schedule off). Also on the exploit-intel settings API as intel_refresh_interval_hours.">
           <div className="row wrap" style={{ gap: 10, alignItems: "center" }}>
             <input className="input" type="number" min={0} max={168} step={1} style={{ width: 120 }} value={interval} disabled={!admin || savingInterval}
@@ -569,6 +742,8 @@ export function IntelFeedsPage() {
           </div>
         </Section>
       )}
+
+      {(status || loadError) && <ConnectivitySection admin={admin} request={testReq} />}
     </SettingsFrame>
   );
 }

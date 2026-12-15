@@ -29,14 +29,18 @@ from sqlalchemy.orm import Session
 from app import net_guard
 from app.advisories import config as adv_config
 from app.advisories import store
-from app.advisories.sources import csaf, ghsa, msrc, osv, rss
+from app.advisories.sources import crowdstrike, csaf, ghsa, msrc, osv, rss
 from app.advisories.sources.base import SourceContext, SourceRun
 from app.prioritization import feed_status
 from app.settings_store import get_setting_json, set_setting
 
 logger = logging.getLogger(__name__)
 
-ADAPTERS = {"csaf": csaf, "osv": osv, "ghsa": ghsa, "msrc": msrc, "rss": rss}
+ADAPTERS = {"csaf": csaf, "osv": osv, "ghsa": ghsa, "msrc": msrc, "rss": rss, "crowdstrike": crowdstrike}
+
+
+def _needs_network(source: str) -> bool:
+    return getattr(ADAPTERS[source], "NEEDS_NETWORK", True)
 PROGRESS_KEY = "advisory_sync_progress"
 MAX_ENRICH = 500
 _lock = threading.Lock()
@@ -107,7 +111,7 @@ def run_source(db: Session, source: str, *, session_factory: Callable[[], Sessio
     """One run of one adapter. Never raises; returns a summary and records the status row."""
     module = ADAPTERS[source]
     started = _now()
-    if net_guard.offline():
+    if net_guard.offline() and _needs_network(source):
         return {"source": source, "status": "skipped", "reason": "offline"}
     cfg = adv_config.source_config(db, source)
     previous = feed_status.get(db, module.FEED_ID)
@@ -203,6 +207,8 @@ def _configured(source: str, config: dict) -> bool:
 
 
 def enabled_sources(db: Session) -> list[str]:
+    if not adv_config.master_enabled(db):
+        return []
     cfg = adv_config.get_config(db)
     return [s for s in ADAPTERS if cfg[s].get("enabled") and _configured(s, cfg[s])]
 
@@ -245,6 +251,8 @@ def run_job(session_factory: Callable[[], Session], sources: list[str] | None, t
 
 
 def due_sources(db: Session) -> list[str]:
+    if not adv_config.master_enabled(db):
+        return []
     cfg = adv_config.get_config(db)
     now = _now()
     due = []
@@ -262,9 +270,9 @@ def due_sources(db: Session) -> list[str]:
 
 def sync_if_due(db: Session, session_factory: Callable[[], Session] | None = None) -> dict | None:
     """Scheduler step (intel loop): each enabled source when its interval has passed."""
-    if net_guard.offline() or is_running(db):
+    if is_running(db):
         return None
-    due = due_sources(db)
+    due = [s for s in due_sources(db) if not (net_guard.offline() and _needs_network(s))]
     if not due:
         return None
     return sync_all(db, due, trigger="scheduled", session_factory=session_factory)
@@ -279,11 +287,13 @@ def status(db: Session) -> dict:
         details = (row.details or {}) if row is not None else {}
         nxt = None
         configured = _configured(source, sc)
-        if configured and sc.get("enabled") and float(sc.get("interval_hours") or 0) > 0 and not net_guard.offline():
+        if (configured and sc.get("enabled") and float(sc.get("interval_hours") or 0) > 0
+                and adv_config.master_enabled(db) and not (net_guard.offline() and _needs_network(source))):
             nxt = ((row.last_attempt_at + timedelta(hours=float(sc["interval_hours"])))
                    if row is not None and row.last_attempt_at else _now()).isoformat()
         sources.append({
             "source": source, "feed": module.FEED_ID, "label": module.LABEL, "configured": configured,
+            "needs_network": _needs_network(source),
             "enabled": bool(sc.get("enabled")), "interval_hours": float(sc.get("interval_hours") or 0),
             "last_attempt_at": row.last_attempt_at.isoformat() if row is not None and row.last_attempt_at else None,
             "last_success_at": row.last_success_at.isoformat() if row is not None and row.last_success_at else None,
@@ -296,5 +306,6 @@ def status(db: Session) -> dict:
             "last": details.get("last"),
             "advisories": db.execute(text("SELECT count(*) FROM advisory WHERE source = :s"), {"s": source}).scalar() or 0,
         })
-    return {"offline": net_guard.offline(), "job": get_progress(db), "sources": sources,
+    return {"offline": net_guard.offline(), "master_enabled": adv_config.master_enabled(db),
+            "job": get_progress(db), "sources": sources,
             "github_token": adv_config.github_token_status(db)}
