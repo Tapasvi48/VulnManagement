@@ -1384,7 +1384,8 @@ def score_dedup_key(
         | ({"cisa_kev"} if is_kev else set())
         | ({"vulncheck_kev"} if signals.in_vulncheck_kev else set())
         | ({"greynoise_active_exploitation"}
-           if any(i.active_exploitation and not getattr(i, "vendor_exploited", False) for i in intel.values())
+           if any(getattr(i, "greynoise_active", False) or (i.active_exploitation and not getattr(i, "vendor_exploited", False))
+                  for i in intel.values())
            else set())
         | ({"vendor_advisory_exploited"} if any(getattr(i, "vendor_exploited", False) for i in intel.values()) else set())
         | ({"crowdstrike_actively_used"} if signals.cs_actively_used else set())
@@ -2228,7 +2229,7 @@ def rescore_for_cves(
     brought new ratings for them, or a threat-intel refresh moved their KEV status / EPSS /
     CVSS (open_only=True: resolved vulnerabilities are left as they are). Returns how many
     dedup keys were rescored."""
-    wanted = {c.upper() for c in cve_ids}
+    wanted = {c.strip().upper() for c in cve_ids if c and c.strip()}
     if not wanted:
         return 0
     query = db.query(VulnerabilityGroup.dedup_key, VulnerabilityGroup.cve_list)
@@ -2238,11 +2239,13 @@ def rescore_for_cves(
         query = query.filter(VulnerabilityGroup.solution_status != RESOLVED)
     keys = {
         key for key, cves in query.all()
-        if any((c or "").upper() in wanted for c in (cves or []))
+        if any((c or "").strip().upper() in wanted for c in (cves or []))
     }
     if keys:
-        prioritize_dedup_keys(db, keys, session_factory=session_factory, label=label,
-                              enrich=enrich, open_only=open_only)
+        completed = prioritize_dedup_keys(db, keys, session_factory=session_factory, label=label,
+                                          enrich=enrich, open_only=open_only)
+        if completed is False:
+            raise RuntimeError("Rescoring was cancelled before all affected vulnerabilities were updated.")
     return len(keys)
 
 

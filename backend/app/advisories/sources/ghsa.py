@@ -71,22 +71,26 @@ def sync(ctx: SourceContext, token: str = "") -> SourceRun:
     if token:
         headers["Authorization"] = f"Bearer {token}"
     f = fetch.Fetcher(http=fetch.client(headers=headers), bases=[api + "/"])
-    params = {"type": "reviewed", "updated": f">={since.strftime('%Y-%m-%dT%H:%M:%SZ')}",
-              "sort": "updated", "direction": "asc", "per_page": 100}
+    params = {"type": "reviewed", "sort": "updated", "direction": "asc", "per_page": 100}
     ecosystems = cfg.get("ecosystems") or [None]
-    newest = since
+    checkpoints = dict(run.state.get("ecosystems") or {})
     product_map = cfg.get("product_map") or (ctx.db and _osv_map(ctx)) or []
     try:
         for eco in ecosystems:
+            key = eco or "*"
+            cursor = nz.parse_dt(checkpoints.get(key)) or since
+            newest = cursor
+            errors_before = len(run.errors)
             url = f"{api}/advisories"
             query = dict(params, **({"ecosystem": eco} if eco else {}))
+            query["updated"] = f">={cursor.strftime('%Y-%m-%dT%H:%M:%SZ')}"
             pages = 0
             while url and pages < int(cfg.get("max_pages", 10)):
                 pages += 1
                 resp = f.get(url, params=query) if query else f.get(url)
                 query = None  # the next link carries its own query
                 if resp.status_code == 404:
-                    break
+                    raise ValueError("GitHub advisory endpoint returned HTTP 404")
                 items = f.json(resp)
                 if not isinstance(items, list):
                     raise ValueError("advisories answer is not a list")
@@ -107,13 +111,18 @@ def sync(ctx: SourceContext, token: str = "") -> SourceRun:
                 if url and not fetch.within(url, [api + "/"]):
                     run.error("pagination", "next page outside the API base; stopped")
                     url = None
+            if len(run.errors) == errors_before:
+                checkpoints[key] = newest.isoformat()
     except Exception as exc:  # noqa: BLE001
         run.error("GitHub", exc)
     finally:
         run.requests = f.stats.requests
         f.http.close()
-    if not run.errors or run.documents:
-        run.state["watermark"] = newest.isoformat()
+    if checkpoints:
+        run.state["ecosystems"] = checkpoints
+        # A fast ecosystem must never advance the cursor for a slower or failed one.
+        run.state["watermark"] = min(nz.parse_dt(checkpoints.get(eco or "*")) or since
+                                     for eco in ecosystems).isoformat()
     run.watermark = run.state.get("watermark")
     return run
 

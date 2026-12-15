@@ -201,7 +201,7 @@ def test_epss_bulk_loads_everything_and_keeps_history_for_tracked_cves(db, feeds
     changed = intel_refresh._refresh_epss(db, tracked)
 
     assert db.query(EpssCache).count() == 3002  # the whole file, not just our CVEs
-    assert changed == {"CVE-2026-0002"}  # 0.05 -> 0.30 crosses EPSS_HIGH; 0.02 is new but low
+    assert changed == tracked  # New 2% crosses Medium and 5% -> 30% crosses High.
     assert db.get(EpssCache, "CVE-2026-0001").score_date == date(2026, 12, 12)
     assert {(h.cve_id, h.score) for h in db.query(EpssHistory).all()} == {("CVE-2026-0001", 0.02), ("CVE-2026-0002", 0.3)}
     bulk = _status(db, "epss_bulk")
@@ -228,7 +228,7 @@ def test_epss_bulk_failure_falls_back_to_the_api_and_a_truncated_file_is_rejecte
     feeds.on(EPSS_BULK_HOST, lambda r: httpx.Response(503))
     feeds.on(EPSS_HOST, epss_handler({"CVE-2026-0001": 0.5, "CVE-2026-0002": 0.01}))
     changed = intel_refresh._refresh_epss(db, tracked)
-    assert changed == {"CVE-2026-0001"} and len(feeds.to(EPSS_HOST)) == 1
+    assert changed == tracked and len(feeds.to(EPSS_HOST)) == 1
     assert "HTTP 503" in _status(db, "epss_bulk").last_error
     assert "bulk file failed" in _status(db, "epss").last_error  # a warning: the API worked
 

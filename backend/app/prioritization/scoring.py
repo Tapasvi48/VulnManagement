@@ -468,7 +468,7 @@ def public_rating(inp: ScoreInput) -> tuple[str, list[str]]:
     cvss = inp.cvss_v3
     exploited = [label for tier, label in (
         ("cisa_kev", "CISA KEV"), ("vulncheck_kev", "VulnCheck KEV"),
-        ("active_exploitation", "GreyNoise active exploitation"),
+        ("active_exploitation", "Active exploitation reported"),
         ("telecom_campaign", "telecom watchlist"), ("telecom_threat_actor", "telecom adversary"),
     ) if tier in ev]
     weaponized = bool({"weaponized_exploit", "scanner_framework"} & ev)

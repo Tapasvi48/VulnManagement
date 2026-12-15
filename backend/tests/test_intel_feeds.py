@@ -527,7 +527,7 @@ def test_refresh_rescores_exactly_the_open_vulnerabilities_whose_intel_moved(db,
 def test_epss_jump_and_threshold_crossing_trigger_a_rescore(db, feeds, estate):
     a, b, c = estate
     assert intel_refresh.epss_changed(0.01, 0.06) and intel_refresh.epss_changed(0.08, 0.11)  # crosses 0.10
-    assert not intel_refresh.epss_changed(0.11, 0.14) and not intel_refresh.epss_changed(None, 0.04)
+    assert not intel_refresh.epss_changed(0.11, 0.14) and intel_refresh.epss_changed(None, 0.04)
     assert intel_refresh.epss_changed(None, 0.12) and intel_refresh.epss_changed(0.3, 0.2)
     _feeds_answering(feeds, ["CVE-2021-44228"], {"CVE-2026-1001": 0.01, "CVE-2026-1002": 0.35})
     result = intel_refresh.run_intel_refresh(db)

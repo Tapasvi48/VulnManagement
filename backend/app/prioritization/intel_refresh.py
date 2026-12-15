@@ -19,7 +19,7 @@ follows what the feeds changed, not the size of the estate:
   4. Exploit sources - ExploitDB / Metasploit / nuclei by conditional GET and diff, VulnCheck
      KEV by its modified-since index between periodic full backups.
   5. Rescore only the open vulnerabilities carrying a CVE whose KEV status changed, whose EPSS
-     moved by >= EPSS_MIN_CHANGE or crossed scoring.EPSS_HIGH, whose NVD CVSS changed, or whose
+     moved by >= EPSS_MIN_CHANGE or crossed a public rating threshold, whose NVD CVSS changed, or whose
      exploit sources changed (pipeline.rescore_for_cves with open_only=True).
   6. Run the Teams watch at once, so a vulnerability that just became KEV-listed is announced
      now rather than at the next watch tick.
@@ -47,13 +47,13 @@ from app.models.solution_status import RESOLVED
 from app.models.threat_intel import CveEnrichment, EpssCache, ExploitRef, IntelFeedStatus, KevEntry
 from app.models.vulnerability_group import VulnerabilityGroup
 from app.prioritization import feed_status
-from app.prioritization.scoring import EPSS_HIGH
+from app.prioritization.scoring import EPSS_HIGH, EPSS_MEDIUM
 from app.settings_store import get_float_setting, get_setting_json, set_setting
 
 logger = logging.getLogger(__name__)
 
 PROGRESS_KEY = "intel_refresh_progress"
-# EPSS moves a little every day; only a move this large (or one across EPSS_HIGH) is worth a
+# EPSS moves a little every day; only a move this large (or one across a rating threshold) is worth a
 # rescore. Absolute, on the 0-1 probability scale.
 EPSS_MIN_CHANGE = 0.05
 FEEDS = (
@@ -76,11 +76,13 @@ def _now() -> datetime:
 
 def epss_changed(before: float | None, after: float | None) -> bool:
     """True when an EPSS move is worth a rescore: at least EPSS_MIN_CHANGE, or across the
-    EPSS_HIGH line in either direction. A CVE with no previous score counts from 0."""
+    Medium or High threshold in either direction. A CVE with no previous score counts from 0."""
     if after is None:
         return False
     old = before or 0.0
-    return abs(after - old) >= EPSS_MIN_CHANGE - 1e-9 or (old >= EPSS_HIGH) != (after >= EPSS_HIGH)
+    return abs(after - old) >= EPSS_MIN_CHANGE - 1e-9 or any(
+        (old >= threshold) != (after >= threshold) for threshold in (EPSS_MEDIUM, EPSS_HIGH)
+    )
 
 
 def _open_query(db: Session):
@@ -100,7 +102,7 @@ def _open_groups_with(db: Session, cves: set[str]) -> int:
         return 0
     return sum(
         1 for (cve_list,) in _open_query(db).with_entities(VulnerabilityGroup.cve_list).all()
-        if any((c or "").upper() in cves for c in (cve_list or []))
+        if any((c or "").strip().upper() in cves for c in (cve_list or []))
     )
 
 
@@ -611,7 +613,7 @@ def enrich_new_cves(
             db, need_nvd, max_fetch=max_nvd if max_nvd is not None else nvd_client.max_fetch_per_run(db),
         ) if need_nvd else nvd_client.NvdRefresh()
         kev = kev_client.get_kev_cve_set(db)
-        changed = set(epss) | {c for c, (_, new) in nvd.scores.items() if new is not None}
+        changed = set(epss) | {c for c, (_, new) in nvd.scores.items() if new is not None} | (set(wanted) & kev)
         summary.update(epss_asked=len(need_epss), epss_found=len(epss), nvd_asked=len(need_nvd),
                        nvd_fetched=nvd.fetched, nvd_left=nvd.skipped, nvd_throttled=nvd.throttled,
                        kev_listed=sum(1 for c in wanted if c in kev), cves_changed=len(changed))

@@ -86,8 +86,9 @@ def sync(ctx: SourceContext) -> SourceRun:
                 raise ValueError("feed not found (404)")
             else:
                 since = nz.parse_dt(state.get("watermark"))
-                records = [r for r in parse_feed(resp.content, feed)
-                           if since is None or r.updated is None or r.updated >= since]
+                # A PSIRT may correct an older item without changing its publication
+                # date. Conditional GET and the per-record hash already skip unchanged data.
+                records = parse_feed(resp.content, feed)
                 run.documents += len(records)
                 if records:
                     ctx.emit(records)

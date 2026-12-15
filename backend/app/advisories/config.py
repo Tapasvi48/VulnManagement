@@ -178,10 +178,16 @@ def _clean_source(source: str, values: dict) -> dict:
             out[key] = providers
         elif key == "feeds":
             feeds = []
+            names, urls = set(), set()
             for f in value:
                 name = str(f.get("name") or "").strip()[:128]
                 url = _url(str(f.get("url") or ""), f"{name or 'RSS'} feed URL")
-                feeds.append({"name": name or urlsplit(url).netloc, "url": url,
+                name = name or urlsplit(url).netloc
+                if name.casefold() in names or url in urls:
+                    raise ConfigError("Give each RSS or Atom feed a unique name and URL.")
+                names.add(name.casefold())
+                urls.add(url)
+                feeds.append({"name": name, "url": url,
                               "vendor": str(f.get("vendor") or "").strip()[:128] or None})
             out[key] = feeds
         elif key == "packages":

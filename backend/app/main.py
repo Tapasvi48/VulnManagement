@@ -81,7 +81,7 @@ def _fail_interrupted_jobs(db) -> None:
             logger.warning("Marked interrupted reprioritize-all run as failed")
 
         for key in ("tenable_sc_sync_state", "servicenow_sync_state", "crowdstrike_ingest_state",
-                    "intel_refresh_progress"):
+                    "intel_refresh_progress", "advisory_sync_progress"):
             row = db.get(AppSetting, key)
             if row is not None and row.value and row.value.get("status") == "running":
                 row.value = {**row.value, "status": "failed", "finished_at": now,

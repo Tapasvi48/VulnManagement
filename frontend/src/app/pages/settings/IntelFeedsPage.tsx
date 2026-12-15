@@ -232,6 +232,63 @@ function NewCveSync({ admin, now }: { admin: boolean; now: number }) {
  * estate show up in Vulnerabilities → New this week. Live: GET /api/advisories/sources.
  */
 const DEMO_ADV_SOURCES: [string, string, number][] = [["csaf", "CSAF providers (Cisco, Nokia, Red Hat, Siemens)", 5], ["osv", "OSV.dev", 3], ["ghsa", "GitHub advisories", 4], ["msrc", "Microsoft MSRC", 6], ["rss", "PSIRT RSS (Ericsson, Juniper, Fortinet)", 2]];
+function AdvisoryEditor({ source, onClose, onSaved }: {
+  source: api.AdvisorySourceStatus; onClose: () => void; onSaved: () => void;
+}) {
+  const [enabled, setEnabled] = useState(source.enabled);
+  const [hours, setHours] = useState(String(source.interval_hours));
+  const [feeds, setFeeds] = useState<api.AdvisoryFeed[] | null>(source.source === "rss" ? null : []);
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState("");
+  useEffect(() => {
+    if (source.source !== "rss") return;
+    let alive = true;
+    api.advisories.settings().then((s) => { if (alive) setFeeds(s.rss.feeds); })
+      .catch((e) => { if (alive) setError(msg(e)); });
+    return () => { alive = false; };
+  }, [source.source]);
+  const save = async () => {
+    if (!feeds || saving) return;
+    setSaving(true); setError("");
+    try {
+      await api.advisories.updateSource(source.source, {
+        enabled, interval_hours: Number(hours), ...(source.source === "rss" ? { feeds } : {}),
+      });
+      onSaved();
+    } catch (e) { setError(msg(e)); setSaving(false); }
+  };
+  return (
+    <form className="col" style={{ gap: 10, padding: 12 }} onSubmit={(e) => { e.preventDefault(); void save(); }}>
+      <strong>{source.label}</strong>
+      <div className="row wrap" style={{ gap: 12 }}>
+        <label><input type="checkbox" checked={enabled} onChange={(e) => setEnabled(e.target.checked)} /> Enabled</label>
+        <label>Sync every <input className="input sm" type="number" required min={0} max={720} step="any"
+          value={hours} style={{ width: 90 }} onChange={(e) => setHours(e.target.value)} /> hours</label>
+        <span className="small muted">Use 0 for manual sync only.</span>
+      </div>
+      {source.source === "rss" && feeds && <>
+        {feeds.map((feed, i) => (
+          <div className="row wrap" key={i} style={{ gap: 8 }}>
+            {(["name", "vendor", "url"] as const).map((field) => (
+              <input key={field} className="input sm" style={{ flex: field === "url" ? 3 : 1, minWidth: 130 }}
+                aria-label={`Feed ${i + 1} ${field}`} placeholder={field === "url" ? "https://…" : field === "name" ? "Feed name" : "Vendor"}
+                type={field === "url" ? "url" : "text"} required={field === "url"} value={feed[field] ?? ""}
+                onChange={(e) => setFeeds(feeds.map((f, j) => j === i ? { ...f, [field]: e.target.value } : f))} />
+            ))}
+            <button type="button" className="btn sm" onClick={() => setFeeds(feeds.filter((_, j) => j !== i))}>Remove</button>
+          </div>
+        ))}
+        <div><button type="button" className="btn sm" onClick={() => setFeeds([...feeds, { name: "", vendor: "", url: "" }])}>Add RSS or Atom feed</button></div>
+      </>}
+      {error && <div role="alert" className="small" style={{ color: "var(--crit)" }}>{error}</div>}
+      <div className="row" style={{ gap: 8 }}>
+        <button type="submit" className="btn sm primary" disabled={saving || !feeds}>{saving ? "Saving…" : "Save source"}</button>
+        <button type="button" className="btn sm" disabled={saving} onClick={onClose}>Cancel</button>
+      </div>
+    </form>
+  );
+}
+
 function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
   const live = isLive();
   const toast = useToast();
@@ -241,34 +298,64 @@ function AdvisorySources({ admin, now }: { admin: boolean; now: number }) {
   }))));
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [phase, setPhase] = useState("");
+  const [offline, setOffline] = useState(false);
+  const [editing, setEditing] = useState<api.AdvisorySourceStatus | null>(null);
+  const [jobError, setJobError] = useState<string | null>(null);
+  const [refresh, setRefresh] = useState(0);
   useEffect(() => {
     if (!live) return;
     let alive = true;
-    api.advisories.sources().then((r) => { if (alive) { setRows(r.sources); setErr(null); } }).catch((e) => { if (alive) setErr(msg(e)); });
-    return () => { alive = false; };
-  }, [live]);
+    let timer: number | undefined;
+    const poll = async () => {
+      let delay = 30000;
+      try {
+        const r = await api.advisories.sources();
+        if (!alive) return;
+        const running = r.job?.status === "running";
+        setRows(r.sources);
+        setOffline(r.offline);
+        setPhase(running ? r.job?.phase || "Syncing" : "");
+        setJobError(r.job?.error || null);
+        setErr(null);
+        if (running) delay = 5000;
+      } catch (e) {
+        if (alive) { setErr(msg(e)); setPhase(""); }
+      }
+      if (alive) timer = window.setTimeout(poll, delay);
+    };
+    void poll();
+    return () => { alive = false; window.clearTimeout(timer); };
+  }, [live, refresh]);
   const sync = async () => {
     if (!live) { toast("Demo data: advisories are seeded, nothing to sync", "info"); return; }
     setBusy(true);
-    try { await api.advisories.sync(); toast("Advisory sync started", "refresh"); } catch (e) { toast(msg(e), "alert"); } finally { setBusy(false); }
+    try { await api.advisories.sync(); setPhase("Queued"); setRefresh((x) => x + 1); toast("Advisory sync started", "refresh"); } catch (e) { toast(msg(e), "alert"); } finally { setBusy(false); }
   };
   return (
     <Section title="Vendor advisories" icon="file"
       sub={<>Each source syncs on its own schedule (daily by default). New advisories that touch the estate land in <Link className="link" to="/vulnerabilities/new">New this week</Link>, where you open a case or run a Tenable scan.</>}
-      right={admin ? <button className="btn sm" disabled={busy} onClick={() => void sync()}><Icon name="refresh" size={13} /> {busy ? "Starting…" : "Sync advisories"}</button> : undefined}>
+      right={admin ? <button className="btn sm" disabled={busy || !!phase || offline || !!editing || !rows?.some((r) => r.enabled && r.configured !== false)} onClick={() => void sync()}><Icon name="refresh" size={13} /> {busy ? "Starting…" : phase ? "Syncing…" : "Sync advisories"}</button> : undefined}>
+      {editing && <AdvisoryEditor key={editing.source} source={editing} onClose={() => setEditing(null)}
+        onSaved={() => { setEditing(null); setRefresh((x) => x + 1); toast("Advisory source saved", "checkCircle"); }} />}
+      {phase && <div role="status" className="small">Advisory sync · {phase}</div>}
+      {offline && <div className="small">Public feeds are offline. Showing cached advisories.</div>}
+      {jobError && <div role="alert" className="small" style={{ color: "var(--crit)" }}>{jobError}</div>}
       {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the advisory sources: {err}</div>}
       {!rows && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
       {rows && (
         <table className="lv-table">
-          <thead><tr><th>Source</th><th>Status</th><th>Schedule</th><th>Last sync</th><th>Next run</th></tr></thead>
+          <thead><tr><th>Source</th><th>Status</th><th>Schedule</th><th>Last sync</th><th>Next run</th>{live && admin && <th>Settings</th>}</tr></thead>
           <tbody>
             {rows.map((r) => (
               <tr key={r.source}>
                 <td><div className="strong">{r.label}</div>{r.last_error && <div className="small" style={{ color: r.ok ? undefined : "var(--crit)" }}>{r.last_error}</div>}</td>
-                <td>{!r.enabled ? <Badge>Off</Badge> : r.ok ? <Badge tone="low">OK</Badge> : <Badge tone="crit">Failed</Badge>}</td>
-                <td className="small">{!r.enabled || !r.interval_hours ? "—" : r.interval_hours === 24 ? "Daily" : `Every ${r.interval_hours} h`}</td>
+                <td>{!r.enabled ? <Badge>Off</Badge> : r.configured === false ? <Badge>Not configured</Badge> : !r.last_attempt_at ? <Badge>Never synced</Badge> : r.ok && r.last_error ? <Badge>Partial</Badge> : r.ok ? <Badge tone="low">OK</Badge> : <Badge tone="crit">Failed</Badge>}</td>
+                <td className="small">{!r.enabled || r.configured === false ? "—" : !r.interval_hours ? "Manual" : r.interval_hours === 24 ? "Daily" : `Every ${r.interval_hours} h`}</td>
                 <td className="small">{r.last_success_at ? relTime(r.last_success_at, now) : "never"}</td>
                 <td className="small">{r.enabled && r.next_run_at ? relTime(r.next_run_at, now) : "—"}</td>
+                {live && admin && <td><button className="btn sm" disabled={!!editing || busy || !!phase}
+                  onClick={() => setEditing(r)} aria-label={`Configure ${r.label}`}>Edit</button></td>}
               </tr>
             ))}
           </tbody>

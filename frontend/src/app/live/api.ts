@@ -525,15 +525,20 @@ export interface ApiAdvisoryDetail extends ApiAdvisory {
   cases: { id: string; ref: string; title: string; status: string }[];
 }
 export interface AdvisoryList { total: number; counts: Record<string, number>; vendors: string[]; sources: string[]; items: ApiAdvisory[]; next_cursor: string | null }
+export interface AdvisoryFeed { name: string; url: string; vendor: string | null }
 export interface AdvisorySourceStatus {
+  configured?: boolean;
   source: string; feed: string; label: string; enabled: boolean; interval_hours: number; last_attempt_at: string | null;
   last_success_at: string | null; last_error: string | null; ok: boolean; item_count: number; next_run_at: string | null;
 }
 export const advisories = {
+  settings: () => get<{ rss: { feeds: AdvisoryFeed[] } }>("/api/advisories/settings"),
+  updateSource: (source: string, values: { enabled: boolean; interval_hours: number; feeds?: AdvisoryFeed[] }) =>
+    callDetail<unknown>("PUT", "/api/advisories/settings", { [source]: values }),
   list: (q: { vendor?: string; product?: string; cve?: string; severity?: string; source?: string; matched?: "yes" | "no"; exploited?: "yes"; since?: string; search?: string; after?: string; limit?: number } = {}) =>
     get<AdvisoryList>("/api/advisories", { limit: 200, ...q }),
   detail: (id: string) => get<ApiAdvisoryDetail>(`/api/advisories/${id}`),
-  sources: () => get<{ offline: boolean; sources: AdvisorySourceStatus[] }>("/api/advisories/sources"),
+  sources: () => get<{ offline: boolean; job: { status: string; phase?: string; error?: string | null } | null; sources: AdvisorySourceStatus[] }>("/api/advisories/sources"),
   /** Admin only. Runs every enabled source (or the given ones) in the background. */
   sync: (sources?: string[]) => call<unknown>("POST", "/api/advisories/sync", { body: sources ? { sources } : {} }),
 };

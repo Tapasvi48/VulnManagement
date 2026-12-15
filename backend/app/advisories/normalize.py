@@ -11,6 +11,7 @@ import hashlib
 import json
 import re
 from datetime import datetime, timezone
+from functools import cmp_to_key
 
 CVE_RE = re.compile(r"\bCVE-\d{4}-\d{4,7}\b", re.IGNORECASE)
 CVE_STRICT = re.compile(r"^CVE-\d{4}-\d{4,}$")
@@ -204,22 +205,28 @@ def compare_versions(a: str, b: str) -> int:
     """-1 / 0 / 1. Numeric parts compare as numbers; a letter suffix sorts after the bare
     number ("17.9.4a" > "17.9.4"), pre-release words before ("1.0rc1" < "1.0")."""
     pa, pb = _parts(a), _parts(b)
-    pre = {"alpha", "a", "beta", "b", "rc", "pre", "dev", "preview"}
+    pre = {"alpha", "beta", "rc", "pre", "dev", "preview"}
+
+    def prerelease(parts, index):
+        token = parts[index]
+        return token in pre or (token in {"a", "b"} and index + 1 < len(parts)
+                                and isinstance(parts[index + 1], int))
+
     for i in range(max(len(pa), len(pb))):
         x = pa[i] if i < len(pa) else None
         y = pb[i] if i < len(pb) else None
         if x == y:
             continue
         if x is None:
-            return 1 if isinstance(y, str) and y in pre else -1
+            return 1 if prerelease(pb, i) else -1
         if y is None:
-            return -1 if isinstance(x, str) and x in pre else 1
+            return -1 if prerelease(pa, i) else 1
         if isinstance(x, int) and isinstance(y, int):
             return -1 if x < y else 1
         if isinstance(x, int):
-            return -1 if y not in pre else 1
+            return -1 if not prerelease(pb, i) else 1
         if isinstance(y, int):
-            return 1 if x not in pre else -1
+            return 1 if not prerelease(pa, i) else -1
         return -1 if x < y else 1
     return 0
 
@@ -265,7 +272,7 @@ def version_affected(version: str | None, affected: list[str], fixed: list[str])
         branch = [f for f in fixes if _parts(f)[0] == head]
         if branch:
             return any(compare_versions(version, f) < 0 for f in branch)
-        return compare_versions(version, min(fixes, key=lambda f: _parts(f))) < 0
+        return compare_versions(version, min(fixes, key=cmp_to_key(compare_versions))) < 0
     # Only explicit affected versions were listed and ours is not one of them.
     return not explicit and not any(_RANGE_OP.search(str(s)) for s in affected or [])
 

@@ -54,6 +54,11 @@ class UpsertResult:
     updated: list[uuid.UUID] = field(default_factory=list)
     unchanged: int = 0
     newly_exploited_cves: set[str] = field(default_factory=set)
+    removed_exploited_cves: set[str] = field(default_factory=set)
+
+    @property
+    def rescore_cves(self) -> set[str]:
+        return self.newly_exploited_cves | self.removed_exploited_cves
 
     @property
     def changed(self) -> list[uuid.UUID]:
@@ -64,6 +69,7 @@ class UpsertResult:
         self.updated += other.updated
         self.unchanged += other.unchanged
         self.newly_exploited_cves |= other.newly_exploited_cves
+        self.removed_exploited_cves |= other.removed_exploited_cves
 
 
 def _keys(rec: AdvisoryRecord) -> list[str]:
@@ -95,6 +101,8 @@ def upsert(db: Session, records: list[AdvisoryRecord]) -> UpsertResult:
     now = datetime.now(timezone.utc)
     for key, rec in by_key.items():
         digest = nz.record_hash(rec.raw)
+        if rec.source == "rss":
+            digest = nz.record_hash([rec.raw, rec.vendor, rec.feed])
         cves = [c for c in dict.fromkeys(nz.valid_cve(c) for c in rec.cves) if c][:1000]
         severity = nz.normalize_severity(rec.severity_text, rec.cvss)
         values = dict(
@@ -128,8 +136,10 @@ def upsert(db: Session, records: list[AdvisoryRecord]) -> UpsertResult:
         if row.raw_hash == digest:
             result.unchanged += 1
             continue
-        if values["exploited"] and not row.exploited:
-            result.newly_exploited_cves |= set(cves)
+        before = set(row.cves or []) if row.exploited else set()
+        after = set(cves) if values["exploited"] else set()
+        result.newly_exploited_cves.update(after - before)
+        result.removed_exploited_cves.update(before - after)
         for attr, value in values.items():
             setattr(row, attr, value)
         row.fetched_at = now
@@ -141,16 +151,20 @@ def upsert(db: Session, records: list[AdvisoryRecord]) -> UpsertResult:
 # --- estate match ----------------------------------------------------------------------------
 
 
-def estate_products(db: Session) -> dict[str, list[tuple[uuid.UUID | None, str | None]]]:
+def estate_products(db: Session, group_ids: list[uuid.UUID] | None = None) -> dict[str, list[tuple[uuid.UUID | None, str | None]]]:
     """vendor:product key -> [(vulnerability group id, software version)] for the scanned
     software of every vulnerability, plus inventory products of hosts (group id None)."""
     index: dict[str, list[tuple[uuid.UUID | None, str | None]]] = {}
+    scope = " AND id = ANY(:ids)" if group_ids is not None else ""
     rows = db.execute(text(
         "SELECT id, oem_vendor, software_product, software_version FROM vulnerability_group "
-        "WHERE software_product IS NOT NULL AND software_product <> ''")).all()
+        "WHERE software_product IS NOT NULL AND software_product <> ''" + scope),
+        {"ids": group_ids} if group_ids is not None else {}).all()
     for gid, vendor, product, version in rows:
         for key in nz.product_keys(vendor, product):
             index.setdefault(key, []).append((gid, version))
+    if group_ids is not None:
+        return index
     # Inventory: hosts whose imported fields name a vendor and product / software.
     host_rows = db.execute(text(
         "SELECT DISTINCT coalesce(custom_fields->>'oem_vendor', custom_fields->>'vendor', custom_fields->>'oem'), "
@@ -188,6 +202,8 @@ def link(db: Session, advisory_ids: list[uuid.UUID] | None = None,
             return {"cve": 0, "product": 0}
         where = "AND a.id = ANY(:ids)"
         params["ids"] = list(advisory_ids)
+        # A revision can remove a CVE, change a version range or change the match kind.
+        db.execute(text("DELETE FROM advisory_vulnerability WHERE advisory_id = ANY(:ids)"), params)
     by_cve = db.execute(text(
         "INSERT INTO advisory_vulnerability (id, advisory_id, vulnerability_group_id, match_kind, matched_at) "
         "SELECT gen_random_uuid(), a.id, g.id, 'cve', now() FROM advisory a "
@@ -196,6 +212,10 @@ def link(db: Session, advisory_ids: list[uuid.UUID] | None = None,
         "ON CONFLICT (advisory_id, vulnerability_group_id) DO NOTHING"), params).rowcount or 0
 
     index = index if index is not None else estate_products(db)
+    return {"cve": int(by_cve), "product": _link_products(db, index, advisory_ids)}
+
+
+def _link_products(db: Session, index: dict, advisory_ids: list[uuid.UUID] | None = None) -> int:
     by_product = 0
     if index:
         query = db.query(Advisory).filter(Advisory.product_keys.overlap(sorted(index)))
@@ -213,25 +233,28 @@ def link(db: Session, advisory_ids: list[uuid.UUID] | None = None,
                         have.add((adv.id, gid))
                         pairs.append((adv.id, gid))
         if pairs:
-            existing = {
-                (a, g) for a, g in db.query(AdvisoryVulnerability.advisory_id, AdvisoryVulnerability.vulnerability_group_id)
-                .filter(AdvisoryVulnerability.advisory_id.in_({a for a, _ in pairs}))
-            }
-            for a, g in pairs:
-                if (a, g) not in existing:
-                    db.add(AdvisoryVulnerability(advisory_id=a, vulnerability_group_id=g, match_kind="product"))
-                    by_product += 1
-            db.flush()
-    return {"cve": int(by_cve), "product": by_product}
+            # A CVE match already inserted for this pair takes precedence. Batch the
+            # inserts instead of loading all existing links for every matching vendor.
+            from sqlalchemy.dialects.postgresql import insert
+
+            for start in range(0, len(pairs), 1000):
+                rows = [{"id": uuid.uuid4(), "advisory_id": a, "vulnerability_group_id": g,
+                         "match_kind": "product"} for a, g in pairs[start:start + 1000]]
+                stmt = insert(AdvisoryVulnerability).values(rows).on_conflict_do_nothing(
+                    index_elements=["advisory_id", "vulnerability_group_id"])
+                by_product += len(db.execute(stmt.returning(AdvisoryVulnerability.id)).all())
+    return by_product
 
 
 def link_groups(db: Session, group_ids: list[uuid.UUID]) -> int:
-    """After an ingestion: link the vulnerabilities it created to the advisories already held
-    (by CVE). Cheap: the GIN index on advisory.cves does the work."""
+    """Rebuild both kinds of matches for the imported groups, preferring exact CVEs."""
     if not group_ids:
         return 0
-    return db.execute(text(
+    params = {"ids": list(group_ids)}
+    db.execute(text("DELETE FROM advisory_vulnerability WHERE vulnerability_group_id = ANY(:ids)"), params)
+    by_cve = db.execute(text(
         "INSERT INTO advisory_vulnerability (id, advisory_id, vulnerability_group_id, match_kind, matched_at) "
         "SELECT gen_random_uuid(), a.id, g.id, 'cve', now() FROM vulnerability_group g "
         "JOIN advisory a ON a.cves && g.cve_list WHERE g.id = ANY(:ids) AND cardinality(g.cve_list) > 0 "
-        "ON CONFLICT (advisory_id, vulnerability_group_id) DO NOTHING"), {"ids": list(group_ids)}).rowcount or 0
+        "ON CONFLICT (advisory_id, vulnerability_group_id) DO NOTHING"), params).rowcount or 0
+    return int(by_cve) + _link_products(db, estate_products(db, group_ids))

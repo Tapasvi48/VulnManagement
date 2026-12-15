@@ -6,7 +6,7 @@ run_source(db, source): one adapter run.
     worked, so a failed run never moves a watermark.
   * Records are upserted as they come (an unchanged record is not rewritten), then linked to
     the estate: by CVE, and by vendor/product of scanned software (never by IP).
-  * Effect on prioritisation (no weight changes): CVEs an advisory newly states as exploited
+  * Effect on prioritisation (no weight changes): CVEs for which a revision adds or removes exploitation evidence
     are rescored (the exploited flag feeds the existing active-exploitation evidence tier, see
     exploit_intel.get_exploit_intel); CVEs of advisories for products in the estate that have
     no EPSS / NVD data yet go through enrich_new_cves, so they are scored the moment a scan
@@ -16,8 +16,10 @@ sync_all / sync_if_due: every enabled source, each on its own interval (schedule
 
 from __future__ import annotations
 
+import copy
 import logging
 import threading
+import uuid
 from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
@@ -112,13 +114,22 @@ def run_source(db: Session, source: str, *, session_factory: Callable[[], Sessio
     state = dict((previous.details or {}).get("state") or {}) if previous is not None else {}
     totals = store.UpsertResult()
     estate = store.estate_products(db)
+    # Persist the remaining work in the same transaction as each imported batch.
+    # On retry the adapter may return 304 or only unchanged records.
+    pending_key = f"advisory_pending_{source}_state"
+    pending = get_setting_json(db, pending_key) or {}
+    pending_ids = {uuid.UUID(value) for value in pending.get("ids", [])}
+    pending_cves = set(pending.get("cves", []))
 
     def emit(records):
         result = store.upsert(db, records)
+        if result.changed:
+            pending_ids.update(result.changed)
+            pending_cves.update(result.rescore_cves)
+            set_setting(db, pending_key, {"ids": sorted(map(str, pending_ids)), "cves": sorted(pending_cves)})
         totals.merge(result)
-        db.commit()
 
-    ctx = SourceContext(db=db, config=cfg, state=state, emit=emit, estate=estate)
+    ctx = SourceContext(db=db, config=cfg, state=copy.deepcopy(state), emit=emit, estate=estate)
     try:
         run: SourceRun = module.sync(ctx, adv_config.github_token(db)) if source == "ghsa" else module.sync(ctx)
     except Exception as exc:  # noqa: BLE001 - recorded; the cached advisories stay
@@ -131,48 +142,69 @@ def run_source(db: Session, source: str, *, session_factory: Callable[[], Sessio
 
     links = {"cve": 0, "product": 0}
     enrich = None
+    rescored = 0
+    processing_error = None
     try:
-        links = store.link(db, totals.changed, index=estate)
+        links = store.link(db, list(pending_ids), index=estate)
         db.commit()
-        if totals.newly_exploited_cves:
+        if pending_cves:
             from app.prioritization import pipeline
 
-            pipeline.rescore_for_cves(db, totals.newly_exploited_cves, session_factory=session_factory,
-                                      open_only=True, label="Rescoring after a vendor advisory", enrich=False)
-        enrich = _enrich_estate_cves(db, totals.changed, set(estate), session_factory)
+            rescored = pipeline.rescore_for_cves(
+                db, pending_cves, session_factory=session_factory, open_only=True,
+                label="Rescoring after a vendor advisory", enrich=False,
+            )
+        enrich = _enrich_estate_cves(db, list(pending_ids), set(estate), session_factory)
+        if enrich and enrich.get("status") == "failed":
+            raise RuntimeError(enrich.get("error") or "Advisory enrichment failed")
+        if pending_ids or pending_cves:
+            set_setting(db, pending_key, {})
     except Exception as exc:  # noqa: BLE001
         db.rollback()
-        run.error("linking", exc)
+        run.error("linking or rescoring", exc)
+        processing_error = run.errors[-1]
 
-    failed_everything = bool(run.errors) and run.documents == 0 and not run.not_modified and not totals.changed
+    failed = processing_error is not None or (
+        bool(run.errors) and run.documents == 0 and not run.not_modified and not totals.changed
+    )
     summary = {
         "source": source, "documents": run.documents, "created": len(totals.created), "updated": len(totals.updated),
         "unchanged": totals.unchanged, "linked_by_cve": links["cve"], "linked_by_product": links["product"],
+        "removed_exploited_cves": sorted(totals.removed_exploited_cves)[:50],
+        "dedup_keys_rescored": rescored,
         "newly_exploited_cves": sorted(totals.newly_exploited_cves)[:50], "requests": run.requests,
         "not_modified": run.not_modified, "errors": run.errors[:20],
         "enriched_cves": (enrich or {}).get("cves", 0) if isinstance(enrich, dict) else 0,
     }
-    details = {"state": run.state if not failed_everything else state, "last": summary, **run.details}
-    if failed_everything:
-        feed_status.record(db, module.FEED_ID, started=started, error=run.errors[0], details=details)
+    details = {"state": run.state if not failed else state, "last": summary, **run.details}
+    if failed:
+        feed_status.record(db, module.FEED_ID, started=started, error=processing_error or run.errors[0], details=details)
         status = "failed"
     else:
         warning = (f"{len(run.errors)} problem(s): " + "; ".join(run.errors[:3])) if run.errors else None
         feed_status.record(db, module.FEED_ID, started=started, warning=warning, item_count=run.documents,
-                           cves_changed=len(totals.newly_exploited_cves), watermark=run.watermark, details=details)
+                           cves_changed=len(pending_cves), watermark=run.watermark, details=details)
         status = "complete"
     db.commit()
     logger.info("Advisory sync %s: %d read, %d new, %d changed, %d unchanged, links %s",
                 source, run.documents, len(totals.created), len(totals.updated), totals.unchanged, links)
     out = {"status": status, **summary}
-    if failed_everything:
-        out["error"] = run.errors[0]
+    if failed:
+        out["error"] = processing_error or run.errors[0]
     return out
+
+
+def _configured(source: str, config: dict) -> bool:
+    if source == "rss":
+        return bool(config.get("feeds"))
+    if source == "csaf":
+        return any(p.get("enabled") and p.get("metadata_url") for p in config.get("providers", []))
+    return True
 
 
 def enabled_sources(db: Session) -> list[str]:
     cfg = adv_config.get_config(db)
-    return [s for s in ADAPTERS if cfg[s].get("enabled")]
+    return [s for s in ADAPTERS if cfg[s].get("enabled") and _configured(s, cfg[s])]
 
 
 def sync_all(db: Session, sources: list[str] | None = None, *, trigger: str = "manual",
@@ -182,17 +214,18 @@ def sync_all(db: Session, sources: list[str] | None = None, *, trigger: str = "m
     try:
         wanted = sources or enabled_sources(db)
         progress = get_progress(db) or {}
-        if progress.get("status") != "running":
+        if progress.get("status") != "running" or trigger == "scheduled":
             start_job(db, wanted, trigger)
         results = {}
         for source in wanted:
             _set_progress(db, phase=f"{ADAPTERS[source].LABEL}")
             results[source] = run_source(db, source, session_factory=session_factory)
         failed = [s for s, r in results.items() if r.get("status") == "failed"]
-        _set_progress(db, status="failed" if failed and len(failed) == len(results) else "complete",
+        status = "failed" if failed and len(failed) == len(results) else "complete"
+        _set_progress(db, status=status,
                       phase="Done", finished_at=_now().isoformat(), summary=results,
                       error=("; ".join(f"{s}: {results[s].get('error')}" for s in failed) or None))
-        return {"status": "complete", "results": results}
+        return {"status": status, "results": results}
     except Exception as exc:  # noqa: BLE001
         logger.exception("Advisory sync failed")
         db.rollback()
@@ -218,7 +251,7 @@ def due_sources(db: Session) -> list[str]:
     for source, module in ADAPTERS.items():
         sc = cfg[source]
         hours = float(sc.get("interval_hours") or 0)
-        if not sc.get("enabled") or hours <= 0:
+        if not sc.get("enabled") or hours <= 0 or not _configured(source, sc):
             continue
         row = feed_status.get(db, module.FEED_ID)
         last = row.last_attempt_at if row is not None else None
@@ -245,11 +278,12 @@ def status(db: Session) -> dict:
         sc = cfg[source]
         details = (row.details or {}) if row is not None else {}
         nxt = None
-        if sc.get("enabled") and float(sc.get("interval_hours") or 0) > 0 and not net_guard.offline():
+        configured = _configured(source, sc)
+        if configured and sc.get("enabled") and float(sc.get("interval_hours") or 0) > 0 and not net_guard.offline():
             nxt = ((row.last_attempt_at + timedelta(hours=float(sc["interval_hours"])))
                    if row is not None and row.last_attempt_at else _now()).isoformat()
         sources.append({
-            "source": source, "feed": module.FEED_ID, "label": module.LABEL,
+            "source": source, "feed": module.FEED_ID, "label": module.LABEL, "configured": configured,
             "enabled": bool(sc.get("enabled")), "interval_hours": float(sc.get("interval_hours") or 0),
             "last_attempt_at": row.last_attempt_at.isoformat() if row is not None and row.last_attempt_at else None,
             "last_success_at": row.last_success_at.isoformat() if row is not None and row.last_success_at else None,

@@ -314,7 +314,7 @@ def run_ingestion(
 
 
 def _link_advisories_and_cases(db: Session, scan_import_id) -> None:
-    """After a scan: link its LOB's vulnerabilities to the vendor advisories held (by CVE) and
+    """After a scan: link its LOB's vulnerabilities to the vendor advisories held (by CVE or affected product) and
     to open remediation cases that watch one of their CVEs (app/remediation/cases.py). By LOB
     and CVE, never by IP. Each step on its own: a failure here never fails the scan."""
     from app.models.line_of_business import LineOfBusiness
@@ -330,7 +330,7 @@ def _link_advisories_and_cases(db: Session, scan_import_id) -> None:
     try:
         from app.advisories import store as advisory_store
 
-        q = db.query(VulnerabilityGroup.id).filter(func.cardinality(VulnerabilityGroup.cve_list) > 0)
+        q = db.query(VulnerabilityGroup.id)
         if lob:
             q = q.filter(VulnerabilityGroup.lob == lob)
         ids = [r[0] for r in q]
