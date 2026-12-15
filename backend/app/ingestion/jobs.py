@@ -159,6 +159,27 @@ class Progress:
         self.scan.heartbeat_at = datetime.now(timezone.utc)
 
 
+def write_progress_side(scan_id, extra: dict) -> None:
+    """Merges `extra` into a scan job's progress on its own short connection - for a stage
+    whose own transaction cannot commit midway (grouping). Cosmetic: errors are ignored."""
+    import json
+
+    from app.db.session import SessionLocal
+
+    s = SessionLocal()
+    try:
+        extra = {**extra, "updated_at": datetime.now(timezone.utc).isoformat()}
+        # Never wait on the import's own transaction (it would be waiting on us).
+        s.execute(text("SET LOCAL lock_timeout = '300ms'"))
+        s.execute(text("UPDATE scan_import SET progress = COALESCE(progress, '{}'::jsonb) || CAST(:p AS jsonb), "
+                       "heartbeat_at = now() WHERE id = :id"), {"p": json.dumps(extra), "id": scan_id})
+        s.commit()
+    except Exception:  # noqa: BLE001
+        s.rollback()
+    finally:
+        s.close()
+
+
 def check_cancel(db: Session, scan_id) -> None:
     """Raise JobCancelled if the job's cancel flag is set (one indexed read)."""
     flag = db.execute(text("SELECT cancel_requested FROM scan_import WHERE id = :id"), {"id": scan_id}).scalar()

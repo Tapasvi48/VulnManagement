@@ -492,8 +492,18 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
     db.commit()
     stages.mark("_status")
     content_changed: set[str] = set()
+
+    def _grouped(rows: int, vulns: int) -> None:
+        # Grouping runs in one transaction (a server-side cursor), so its progress is written
+        # on a separate connection: "Unifying: N of M findings, K vulnerabilities".
+        jobs.write_progress_side(scan_import_id, {
+            "grouped": rows, "vulnerabilities": vulns,
+            "percent": round(70.0 + 10.0 * min(1.0, rows / finding_count), 1) if finding_count else 72.0,
+        })
+
     touched_dedup_keys = group_scan_findings(
-        db, scan_import_id, changed=content_changed, on_batch=lambda: jobs.check_cancel(db, scan_import_id)
+        db, scan_import_id, changed=content_changed, on_batch=lambda: jobs.check_cancel(db, scan_import_id),
+        on_progress=_grouped,
     )
     stages.mark("grouping")
     if finding_count >= ANALYZE_AFTER_FINDINGS:

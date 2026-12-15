@@ -13,8 +13,8 @@ def _worst_context(**kw):
 
 
 def test_low_threat_never_reaches_high_on_the_worst_node():
-    # CrowdStrike rates it Low (CVSS 9.8 places it at the top of the Low band).
-    inp = _worst_context(cvss_v3=9.8, exprt_rating="LOW")
+    # CrowdStrike rates it Low (CVSS 9.8, an exploit and a high EPSS place it at the top of the Low band).
+    inp = _worst_context(cvss_v3=9.8, exprt_rating="LOW", cs_exploit_status=30, epss_percentile=0.99)
     assert threat_level(inp) == "LOW"
     capped, free = compute_score(inp), compute_score(inp, options={"score_caps_enabled": False})
     assert free.score >= 60  # the problem: context alone made it High

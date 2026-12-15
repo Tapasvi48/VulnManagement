@@ -34,7 +34,7 @@ SIGNAL_LABELS = {
 }
 
 SIGNAL_HELP = {
-    "threat": "CrowdStrike ExPRT rating, placed within its level by the CVE's CVSS; a public rating when CrowdStrike does not rate the CVE.",
+    "threat": "CrowdStrike ExPRT rating (a public rating from KEV, exploits, EPSS, CVSS and VPR when CrowdStrike does not rate the CVE), placed within its level by CVSS, exploit maturity and likelihood.",
     "node_criticality": "How important the affected node is, 1-10.",
     "blast_radius": "How many hosts have it open, log-scaled: 1 host scores nothing, the cap scores full.",
 }
@@ -222,10 +222,75 @@ EXPRT_BANDS = {
 }
 
 
-def in_band(rating: str, cvss: float | None) -> float:
+def in_band(rating: str, cvss: float | None, position: float | None = None) -> float:
+    """The threat value: the rating's band, at `position` (0..1) within it - by default the
+    CVSS alone (see threat_position for the full blend)."""
     lo, hi = EXPRT_BANDS[rating]
-    position = 0.5 if cvss is None else min(1.0, max(0.0, cvss / 10.0))
-    return round(lo + (hi - lo) * position, 4)
+    if position is None:
+        position = 0.5 if cvss is None else min(1.0, max(0.0, cvss / 10.0))
+    return round(lo + (hi - lo) * min(1.0, max(0.0, position)), 4)
+
+
+# Where a CVE sits inside its rating's band. The rating decides the band; these three decide
+# the place in it, the way Qualys TruRisk, Rapid7 Active Risk and Tenable VPR blend severity,
+# exploit maturity and likelihood: half CVSS, 30% exploit maturity, 20% likelihood (EPSS
+# percentile, or Tenable VPR when there is no EPSS). A missing CVSS counts as the middle.
+THREAT_POSITION_WEIGHTS = {"severity": 0.5, "exploit": 0.3, "likelihood": 0.2}
+
+RATING_RANK = {"LOW": 1, "MEDIUM": 2, "HIGH": 3, "CRITICAL": 4}
+
+# Known exploited (CISA / VulnCheck KEV, active exploitation, CrowdStrike "actively used",
+# a telecom campaign or adversary) - never below High, whichever source rated the CVE.
+KNOWN_EXPLOITED_FLOOR = "HIGH"
+
+_EXPLOITED_TIERS = {"cisa_kev", "vulncheck_kev", "active_exploitation", "telecom_campaign",
+                    "telecom_threat_actor", "cs_actively_used"}
+_WEAPONIZED_TIERS = {"weaponized_exploit", "scanner_framework", "cs_easily_accessible"}
+_POC_TIERS = {"public_poc", "scanner_exploit", "nvd_poc", "cs_exploit_available"}
+
+CS_EXPLOIT_LABELS = {90: "Actively used", 60: "Easily accessible", 30: "Available", 0: "Unproven"}
+
+
+def exploit_maturity(inp: "ScoreInput") -> tuple[float, str]:
+    """(0..1, label): exploited in the wild 1.0, weaponized 0.75, proof of concept 0.5, none 0."""
+    ev = set(inp.evidence)
+    status = inp.cs_exploit_status or 0
+    if ev & _EXPLOITED_TIERS or status >= 90:
+        return 1.0, "Exploited in the wild"
+    if ev & _WEAPONIZED_TIERS or status >= 60:
+        return 0.75, "Weaponized exploit"
+    if ev & _POC_TIERS or status >= 30:
+        return 0.5, "Proof of concept"
+    return 0.0, "No known exploit"
+
+
+def _likelihood(inp: "ScoreInput") -> tuple[float | None, str]:
+    if inp.epss_percentile is not None:
+        return min(1.0, max(0.0, inp.epss_percentile)), "EPSS percentile"
+    if inp.epss_score is not None:
+        return min(1.0, max(0.0, inp.epss_score)), "EPSS"
+    if inp.vpr_score is not None:
+        return min(1.0, max(0.0, inp.vpr_score / 10.0)), "Tenable VPR"
+    return None, ""
+
+
+def threat_position(inp: "ScoreInput", cvss: float | None) -> tuple[float, list[dict]]:
+    """(0..1 place within the band, the parts it is made of)."""
+    parts: list[dict] = []
+    sev = 0.5 if cvss is None else min(1.0, max(0.0, cvss / 10.0))
+    parts.append({"key": "severity", "label": "Severity (CVSS)", "weight": THREAT_POSITION_WEIGHTS["severity"],
+                  "score": round(sev, 3), "value": "unknown" if cvss is None else f"{cvss:.1f}"})
+    mat, mat_label = exploit_maturity(inp)
+    parts.append({"key": "exploit", "label": "Exploit maturity", "weight": THREAT_POSITION_WEIGHTS["exploit"],
+                  "score": mat, "value": mat_label})
+    lik, lik_label = _likelihood(inp)
+    if lik is not None:
+        parts.append({"key": "likelihood", "label": f"Likelihood ({lik_label})",
+                      "weight": THREAT_POSITION_WEIGHTS["likelihood"], "score": round(lik, 3),
+                      "value": f"{lik * 100:.0f}%" if lik_label != "Tenable VPR" else f"{inp.vpr_score:.1f}"})
+    total_w = sum(p["weight"] for p in parts)
+    position = sum(p["weight"] * p["score"] for p in parts) / total_w
+    return round(position, 4), parts
 
 # Evidenced-CVE count at which the cluster boost reaches its cap.
 _CLUSTER_FULL_AT = 9
@@ -316,6 +381,8 @@ class ScoreBreakdown:
     # when it lowered the score: {"limit", "level", "uncapped", "label"}; None otherwise.
     threat_level: str = "LOW"
     cap: dict | None = None
+    # threat_detail(): the rating, its rule, band, place in the band and the factors read.
+    threat_detail: dict = field(default_factory=dict)
 
 
 def normalize_weights(
@@ -490,26 +557,149 @@ def public_rating(inp: ScoreInput) -> tuple[str, list[str]]:
     if vpr is not None and vpr >= VPR_MEDIUM:
         facts.append(f"VPR {vpr:.1f}")
 
-    if exploited or (weaponized and (cvss or 0) >= CVSS_CRITICAL):
-        return "CRITICAL", facts
-    if (weaponized or (poc and (cvss or 0) >= CVSS_HIGH) or (epss or 0) >= EPSS_HIGH
-            or (cvss or 0) >= CVSS_CRITICAL or (vpr or 0) >= VPR_HIGH):
-        return "HIGH", facts
-    if (poc or (epss or 0) >= EPSS_MEDIUM or (cvss or 0) >= CVSS_HIGH or "telecom_weakness" in ev
-            or (vpr or 0) >= VPR_MEDIUM):
-        return "MEDIUM", facts
-    return "LOW", facts or ["no CVSS, EPSS or exploit data"]
+    level, _rule, _key = _public_rule(inp, exploited, weaponized, poc)
+    return level, (facts if level != "LOW" else facts or ["no CVSS, EPSS or exploit data"])
+
+
+def _public_rule(inp: ScoreInput, exploited: list[str], weaponized: bool, poc: bool) -> tuple[str, str, str]:
+    """(level, the first rule met in words, the factor key behind it) - PUBLIC_RATING_RULES."""
+    ev, epss, cvss, vpr = inp.evidence, inp.epss_score, inp.cvss_v3, inp.vpr_score
+    c = cvss or 0
+    if exploited:
+        return "CRITICAL", f"{exploited[0]} (known exploited)", "kev"
+    if weaponized and c >= CVSS_CRITICAL:
+        return "CRITICAL", f"weaponized exploit and CVSS {c:.1f}", "exploit"
+    if weaponized:
+        return "HIGH", "weaponized exploit", "exploit"
+    if poc and c >= CVSS_HIGH:
+        return "HIGH", f"exploit available and CVSS {c:.1f}", "exploit"
+    if (epss or 0) >= EPSS_HIGH:
+        return "HIGH", f"EPSS {epss * 100:.1f}% (10% or more)", "epss"
+    if c >= CVSS_CRITICAL:
+        return "HIGH", f"CVSS {c:.1f} (9.0 or more)", "cvss"
+    if (vpr or 0) >= VPR_HIGH:
+        return "HIGH", f"Tenable VPR {vpr:.1f} (9.0 or more)", "vpr"
+    if poc:
+        return "MEDIUM", "proof of concept or the scanner reports an exploit", "exploit"
+    if (epss or 0) >= EPSS_MEDIUM:
+        return "MEDIUM", f"EPSS {epss * 100:.1f}% (1% or more)", "epss"
+    if c >= CVSS_HIGH:
+        return "MEDIUM", f"CVSS {c:.1f} (7.0 or more)", "cvss"
+    if "telecom_weakness" in ev:
+        return "MEDIUM", "telecom weak-configuration pattern", "telecom"
+    if (vpr or 0) >= VPR_MEDIUM:
+        return "MEDIUM", f"Tenable VPR {vpr:.1f} (7.0 or more)", "vpr"
+    return "LOW", "no exploit, CVSS under 7.0 and EPSS under 1%", "cvss"
+
+
+def _public_inputs(inp: ScoreInput) -> tuple[list[str], bool, bool]:
+    ev = inp.evidence
+    exploited = [label for tier, label in (
+        ("cisa_kev", "CISA KEV"), ("vulncheck_kev", "VulnCheck KEV"),
+        ("active_exploitation", "Active exploitation reported"),
+        ("telecom_campaign", "telecom watchlist"), ("telecom_threat_actor", "telecom adversary"),
+    ) if tier in ev]
+    return (exploited, bool({"weaponized_exploit", "scanner_framework"} & ev),
+            bool({"public_poc", "nvd_poc", "scanner_exploit"} & ev))
+
+
+def rated_level(inp: ScoreInput) -> tuple[str, str, str, str]:
+    """(rating, source "crowdstrike" | "public", the rule in words, the deciding factor key).
+
+    CrowdStrike first: its ExPRT rating when it rates the CVE, raised to High when the CVE is
+    known exploited (KEV, actively used). Otherwise the public rating."""
+    rating = (inp.exprt_rating or "").strip().upper()
+    if rating in EXPRT_BANDS:
+        mat, _label = exploit_maturity(inp)
+        if mat >= 1.0 and RATING_RANK[rating] < RATING_RANK[KNOWN_EXPLOITED_FLOOR]:
+            return (KNOWN_EXPLOITED_FLOOR, "crowdstrike",
+                    f"CrowdStrike ExPRT {rating.capitalize()}, raised to High: known exploited", "kev")
+        return rating, "crowdstrike", f"CrowdStrike ExPRT {rating.capitalize()}", "exprt"
+    exploited, weaponized, poc = _public_inputs(inp)
+    level, rule, key = _public_rule(inp, exploited, weaponized, poc)
+    return level, "public", rule, key
 
 
 def threat(inp: ScoreInput, opts: dict, evidence_strength: float, tier_key: str | None) -> tuple[float, str, str]:
-    """(0..1, detail, source) for the threat signal - see module docstring."""
-    rating = (inp.exprt_rating or "").strip().upper()
-    if rating in EXPRT_BANDS:
-        cvss = inp.rating_cvss if inp.rating_cvss is not None else inp.cvss_v3
-        where = f" · CVSS {cvss:.1f}" if cvss is not None else ""
-        return in_band(rating, cvss), f"ExPRT {rating.capitalize()}{where} (CrowdStrike)", "crowdstrike"
-    rating, facts = public_rating(inp)
-    return in_band(rating, inp.cvss_v3), f"Public rating {rating.capitalize()} - {', '.join(facts[:4])}", "public"
+    """(0..1, detail, source) for the threat signal - see threat_detail."""
+    d = threat_detail(inp)
+    return d["value"], d["summary"], d["source"]
+
+
+def threat_detail(inp: ScoreInput) -> dict:
+    """The threat rating worked out step by step, for the score and for the UI:
+    the rating and the rule that set it, the band it gives, the place in the band (CVSS,
+    exploit maturity, likelihood), the value, and every factor read with where it came from."""
+    level, source, rule, rule_key = rated_level(inp)
+    cs_rated = source == "crowdstrike"
+    cvss = (inp.rating_cvss if inp.rating_cvss is not None else inp.cvss_v3) if cs_rated else inp.cvss_v3
+    position, parts = threat_position(inp, cvss)
+    value = in_band(level, cvss, position)
+    lo, hi = EXPRT_BANDS[level]
+    return {
+        "rating": level,
+        "source": source,
+        "rule": rule,
+        "band": [lo, hi],
+        "position": position,
+        "parts": parts,
+        "value": value,
+        "summary": (f"ExPRT {level.capitalize()}{f' · CVSS {cvss:.1f}' if cvss is not None else ''} (CrowdStrike)"
+                    + ("" if rule_key == "exprt" else f" - {rule}")) if cs_rated
+        else f"Public rating {level.capitalize()} - {rule}",
+        "factors": threat_factors(inp, rule_key, source),
+    }
+
+
+def threat_factors(inp: ScoreInput, rule_key: str, source: str) -> list[dict]:
+    """Every input the threat rating can read, in order of authority, each with its value,
+    where it came from, and what it did: "sets the rating", "raises the rating", "ranks it in
+    the band", or "not available"."""
+    ev = inp.evidence
+    out: list[dict] = []
+
+    def add(key: str, label: str, value: str | None, src: str, effect: str) -> None:
+        out.append({"key": key, "label": label, "value": value if value is not None else "-",
+                    "source": src, "effect": effect, "used": effect != "not available",
+                    "decides": key == rule_key})
+
+    exprt = (inp.exprt_rating or "").strip().upper()
+    add("exprt", "ExPRT rating", exprt.capitalize() if exprt in EXPRT_BANDS else None, "CrowdStrike",
+        ("sets the rating" if rule_key == "exprt" else "raised: known exploited") if exprt in EXPRT_BANDS
+        else ("not rated by CrowdStrike" if inp.cs_has_data else "not available"))
+    status = inp.cs_exploit_status
+    if status is not None:
+        label = next((v for k, v in sorted(CS_EXPLOIT_LABELS.items(), reverse=True) if status >= k), "Unproven")
+        add("cs_exploit", "Exploit status", label, "CrowdStrike", "ranks it in the band")
+    kev = [n for t, n in (("cisa_kev", "CISA KEV"), ("vulncheck_kev", "VulnCheck KEV"),
+                          ("active_exploitation", "Active exploitation")) if t in ev]
+    add("kev", "Known exploited (KEV)", ", ".join(kev) if kev else "No", "CISA / VulnCheck",
+        ("raises the rating" if source == "crowdstrike" else "sets the rating") if kev else "ranks it in the band")
+    exploit = ("Weaponized (Metasploit / ExploitDB)" if "weaponized_exploit" in ev
+               else "Exploit framework (scanner)" if "scanner_framework" in ev
+               else "Proof of concept" if ev & {"public_poc", "nvd_poc"}
+               else "Scanner says Exploit? = Yes" if "scanner_exploit" in ev else "None found")
+    add("exploit", "Public exploit", exploit, "Exploit-DB / Metasploit / scanner", "ranks it in the band")
+    if inp.epss_score is not None:
+        pct = f" ({inp.epss_percentile * 100:.0f}th percentile)" if inp.epss_percentile is not None else ""
+        add("epss", "EPSS", f"{inp.epss_score * 100:.1f}%{pct}", "FIRST", "ranks it in the band")
+    else:
+        add("epss", "EPSS", None, "FIRST", "not available")
+    cvss = inp.rating_cvss if (source == "crowdstrike" and inp.rating_cvss is not None) else inp.cvss_v3
+    if cvss is not None:
+        src = ("CrowdStrike" if source == "crowdstrike" and inp.rating_cvss is not None
+               else f"scanner severity {inp.cvss_from_severity}" if inp.cvss_from_severity else "NVD / scanner")
+        add("cvss", "CVSS", f"{cvss:.1f}", src, "ranks it in the band")
+    else:
+        add("cvss", "CVSS", None, "NVD / scanner", "not available")
+    if inp.vpr_score is not None:
+        add("vpr", "Tenable VPR", f"{inp.vpr_score:.1f}", "Tenable",
+            "ranks it in the band" if inp.epss_score is None and inp.epss_percentile is None else "floor on the public rating")
+    if ev & {"telecom_campaign", "telecom_threat_actor", "telecom_weakness"}:
+        names = [n for t, n in (("telecom_campaign", "telecom campaign"), ("telecom_threat_actor", "telecom adversary"),
+                                ("telecom_weakness", "telecom weak configuration")) if t in ev]
+        add("telecom", "Telecom intel", ", ".join(names), "Telecom watchlist / CrowdStrike", "raises the rating")
+    return out
 
 
 def threat_level(inp: ScoreInput) -> str:
@@ -518,10 +708,9 @@ def threat_level(inp: ScoreInput) -> str:
     CrowdStrike's ExPRT rating when it rates the CVE, otherwise the public rating. INFO is a
     public LOW that is informational: the scanner says Info / None, or there is nothing at all
     to rate (no CVSS, no EPSS, no exploit evidence)."""
-    rating = (inp.exprt_rating or "").strip().upper()
-    if rating in EXPRT_BANDS:
+    rating, source, _rule, _key = rated_level(inp)
+    if source == "crowdstrike":
         return rating
-    rating, _facts = public_rating(inp)
     if rating == "LOW":
         sev = (inp.scanner_severity or "").strip().lower()
         if sev in ("info", "informational", "none") or (
@@ -644,14 +833,15 @@ def compute_score(
         if inp.node_criticality is None
         else min(1.0, max(0.0, (inp.node_criticality - 1) / 9))
     )
-    threat_norm, threat_detail, threat_source = threat(inp, opts, evidence_strength, tier_key)
+    tdetail = threat_detail(inp)
+    threat_norm, threat_text, threat_source = tdetail["value"], tdetail["summary"], tdetail["source"]
 
     open_hosts = inp.open_host_count if inp.open_host_count is not None else inp.host_count
     blast_norm = _norm_host_count(open_hosts - 1, int(opts["host_count_cap"]) - 1) if open_hosts > 1 else 0.0
     normalized = {"threat": threat_norm, "node_criticality": criticality_norm, "blast_radius": blast_norm}
     details = {
         "blast_radius": f"{open_hosts} open host{'' if open_hosts == 1 else 's'} (full at {int(opts['host_count_cap'])})",
-        "threat": threat_detail,
+        "threat": threat_text,
         "node_criticality": (
             (f"{inp.node_criticality}/10" if inp.node_criticality is not None else "unrated")
             + (f" - {inp.node_criticality_reason}" if inp.node_criticality_reason else "")
@@ -739,6 +929,7 @@ def compute_score(
         sla_breached=sla_breached,
         threat_level=level,
         cap=cap,
+        threat_detail=tdetail,
     )
 
 

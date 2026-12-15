@@ -103,3 +103,74 @@ button.lv-kpi:not(:disabled):hover { border-color: var(--accent); }
 .imp-pop-go { color: var(--ink-4); margin-top: 3px; flex: none; }
 @media (max-width: 720px) { .imp-pill .lbl { display: none; } }
 @media (prefers-reduced-motion: reduce) { .imp-ring.spin { animation-duration: 3s; } }
+
+/* score calculation */
+.lv-calc { display: flex; flex-direction: column; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; }
+.lv-calc-row { display: grid; grid-template-columns: minmax(110px, 1fr) minmax(0, 1.6fr) auto 52px; gap: 10px; align-items: center; padding: 7px 12px; font-size: 12.5px; border-top: 1px solid var(--line); }
+.lv-calc-row:first-child { border-top: 0; }
+.lv-calc-row .nm { font-weight: 600; color: var(--ink); }
+.lv-calc-row .sub { color: var(--ink-3); min-width: 0; }
+.lv-calc-row .math { color: var(--ink-2); white-space: nowrap; font-size: 12px; }
+.lv-calc-row .pts { text-align: right; font-weight: 700; }
+.lv-calc-row.total { background: var(--surface-2); }
+.lv-calc-row.adj .nm { font-weight: 500; color: var(--ink-2); }
+.lv-calc-row.final { background: var(--surface-2); font-size: 13.5px; }
+.lv-calc-row.final .pts { font-size: 15px; }
+.lv-threat { display: flex; flex-direction: column; gap: 8px; }
+.lv-threat-head { display: flex; flex-wrap: wrap; gap: 4px; align-items: baseline; }
+.lv-chips { display: flex; flex-wrap: wrap; gap: 6px; }
+.lv-chip { display: inline-flex; gap: 6px; align-items: baseline; padding: 3px 9px; border-radius: 999px; background: var(--surface-2); border: 1px solid var(--line); font-size: 11.5px; }
+.lv-chip .k { color: var(--ink-3); }
+.lv-chip b { font-weight: 600; color: var(--ink); }
+.lv-chip.decides { border-color: var(--accent); background: color-mix(in srgb, var(--accent) 10%, var(--surface-1, transparent)); }
+.lv-chip.off { opacity: .55; }
+.compact .lv-calc-row { grid-template-columns: minmax(96px, 1fr) minmax(0, 1.3fr) auto 44px; padding: 6px 10px; }
+
+/* ---------------------------------------------------------------- Estate today */
+.et-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+@media (max-width: 1100px) { .et-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .et-grid { grid-template-columns: minmax(0, 1fr); } }
+.et-card { position: relative; display: flex; flex-direction: column; align-items: stretch; gap: 8px; padding: 14px 16px; border: 1px solid var(--line); border-radius: 14px;
+  background: linear-gradient(180deg, var(--surface-2) 0%, var(--surface) 70%); text-align: left; font: inherit; color: inherit; min-width: 0; transition: border-color .15s, box-shadow .15s, transform .15s; }
+button.et-card { cursor: pointer; }
+button.et-card:not(:disabled):hover { border-color: color-mix(in srgb, var(--accent) 45%, var(--line)); box-shadow: 0 6px 18px -10px rgba(0,0,0,.35); transform: translateY(-1px); }
+button.et-card:disabled { cursor: default; }
+.et-card.hero { grid-column: span 2; grid-row: span 1; }
+.et-card.wide { grid-column: span 2; }
+@media (max-width: 600px) { .et-card.hero, .et-card.wide { grid-column: auto; } }
+.et-top { display: flex; align-items: center; gap: 8px; }
+.et-ico { display: inline-grid; place-items: center; width: 28px; height: 28px; border-radius: 8px; flex: none; }
+.et-ico.crit { color: var(--crit); background: color-mix(in srgb, var(--crit) 14%, transparent); }
+.et-ico.high { color: var(--high); background: color-mix(in srgb, var(--high) 14%, transparent); }
+.et-ico.med { color: var(--med); background: color-mix(in srgb, var(--med) 16%, transparent); }
+.et-ico.low { color: var(--low); background: color-mix(in srgb, var(--low) 14%, transparent); }
+.et-ico.accent { color: var(--accent); background: color-mix(in srgb, var(--accent) 14%, transparent); }
+.et-ico.neutral { color: var(--ink-2); background: var(--surface-3); }
+.et-l { font-size: 12.5px; font-weight: 600; color: var(--ink-2); }
+.et-v { font: 700 28px/1.05 var(--mono, ui-monospace, monospace); letter-spacing: -.02em; color: var(--ink); }
+.et-v.sm { font-size: 24px; }
+.et-v small { font-size: 14px; color: var(--ink-3); font-weight: 500; }
+.et-m { font-size: 11.5px; color: var(--ink-3); }
+.et-pill { font-size: 11px; font-weight: 600; padding: 2px 8px; border-radius: 999px; background: var(--surface-3); color: var(--ink-2); }
+.et-bar { height: 6px; border-radius: 6px; background: var(--surface-3); overflow: hidden; }
+.et-bar span { display: block; height: 100%; border-radius: 6px; }
+.et-seg-wrap { display: flex; flex-direction: column; gap: 8px; }
+.et-seg { display: flex; height: 10px; border-radius: 6px; overflow: hidden; gap: 2px; background: var(--surface-3); }
+.et-seg span { display: block; height: 100%; min-width: 3px; }
+.et-legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 11.5px; color: var(--ink-3); }
+.et-legend span { display: inline-flex; align-items: center; gap: 5px; }
+.et-legend i { width: 8px; height: 8px; border-radius: 3px; display: inline-block; }
+.et-legend b { color: var(--ink); font-weight: 600; font-variant-numeric: tabular-nums; }
+.et-ring .trk { fill: none; stroke: var(--surface-3); stroke-width: 6; }
+.et-ring circle + circle { fill: none; stroke-width: 6; }
+.et-ring text { font: 700 12px var(--mono, ui-monospace, monospace); fill: var(--ink); }
+.et-sub { border: 1px solid var(--line); border-radius: 14px; padding: 12px 14px; min-width: 0; display: flex; flex-direction: column; gap: 8px; }
+.et-sub-h { display: flex; align-items: baseline; gap: 8px; }
+.et-lobs { display: flex; flex-direction: column; gap: 2px; max-height: 220px; overflow: auto; }
+.et-lob { display: grid; grid-template-columns: minmax(80px, 140px) minmax(0, 1fr) 48px 70px; align-items: center; gap: 10px; padding: 6px 6px; border: 0; border-radius: 8px; background: none; font: inherit; color: inherit; text-align: left; cursor: pointer; }
+.et-lob:hover { background: var(--surface-2); }
+.et-lob .nm { font-size: 12.5px; font-weight: 600; }
+.et-lob-bar { display: flex; height: 8px; border-radius: 5px; overflow: hidden; gap: 1px; }
+.et-lob-bar span { display: block; height: 100%; }
+.et-lob .num { text-align: right; font-size: 12.5px; font-weight: 600; }
+.et-lob .fixed { text-align: right; }

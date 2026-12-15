@@ -80,6 +80,13 @@ export const auth = {
 
 /* ------------------------------------------------------------------ vulnerabilities (unified groups) */
 export interface BulkResult { updated: number; changed: number }
+export interface ScoringProgress {
+  status: "idle" | "running" | "complete" | "cancelled" | "failed" | "interrupted";
+  label?: string; phase?: string; done?: number; total?: number; started_at?: string; updated_at?: string;
+  queue?: { running: boolean; queued: number };
+  reprioritize?: ReprioritizeStatus | null;
+}
+
 export const vulns = {
   list: (f: UniqueVulnerabilityFilters & { breakdown?: "full" } = {}, limit = 500, offset = 0) => get<{ total: number; items: (UniqueVulnerability & LiveRowExtras)[] }>("/api/vulnerabilities", { ...f, limit, offset }),
   /** Every row; `breakdown: "full"` asks for the complete score breakdown (contributions) on each row (newer backends). */
@@ -95,6 +102,9 @@ export const vulns = {
   exportCsv: (f: UniqueVulnerabilityFilters = {}) => call<string>("GET", "/api/vulnerabilities/export.csv", { query: { ...f } }),
   reprioritize: (lob?: string) => call<ReprioritizeStatus>("POST", "/api/vulnerabilities/reprioritize", { query: { lob } }),
   reprioritizeStatus: () => get<ReprioritizeStatus>("/api/vulnerabilities/reprioritize/status"),
+  stopPrioritization: () => call<void>("POST", "/api/vulnerabilities/reprioritize/stop"),
+  /** The latest background scoring run (upload, intel sync, rescore), with the queued intel lookups. */
+  scoringProgress: () => get<ScoringProgress>("/api/system/scoring-progress"),
   previewPriority: (id: string) => call<PriorityPreview>("POST", `/api/vulnerabilities/${id}/preview-priority`, { timeoutSec: 120 }),
   tracking: (id: string) => get<TrackingDetail>(`/api/vulnerabilities/${id}/tracking`),
   /** Add an analyst note to a vulnerability's activity (stored as a tracking event of kind "note"). */

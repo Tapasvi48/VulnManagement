@@ -317,6 +317,20 @@ def scoring_progress(db: Session = Depends(get_db)) -> dict:
         progress = {"status": "running", "label": "Rescoring all", "phase": "Scoring",
                     "done": reprio.get("done", 0), "total": reprio.get("total", 0),
                     "started_at": reprio.get("started_at")}
+    # A "running" record that has not moved for 10 minutes was cut off by a restart.
+    if progress.get("status") == "running" and progress.get("updated_at") and reprio.get("status") != "running":
+        from datetime import datetime, timezone
+
+        try:
+            age = (datetime.now(timezone.utc) - datetime.fromisoformat(progress["updated_at"])).total_seconds()
+            if age > 600:
+                progress["status"] = "interrupted"
+        except ValueError:
+            pass
+    from app.prioritization.pipeline import enrichment_queue
+
+    progress["queue"] = enrichment_queue()
+    progress["reprioritize"] = reprio or None
     return progress
 
 

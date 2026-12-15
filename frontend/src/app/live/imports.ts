@@ -26,7 +26,7 @@ export interface ImportJob {
   /** 0–100, real bytes sent. */
   uploadPct: number;
   stage?: string; percent?: number; rows?: number; rowsTotal?: number | null; findings?: number; skipped?: number | null;
-  scored?: number; toScore?: number; unique?: number | null; prioritized?: number | null; hosts?: number | null;
+  scored?: number; toScore?: number; grouped?: number; groupedVulns?: number; unique?: number | null; prioritized?: number | null; hosts?: number | null;
   inventoryStats?: api.InventoryProgress | null;
   matched?: number; unmatched?: number; status?: string; error?: string; note?: string;
   startedAt: string; finishedAt?: string;
@@ -52,7 +52,7 @@ export const SCAN_STAGES: { key: string; label: string }[] = [
   { key: "uploading", label: "Uploading" },
   { key: "parsing", label: "Reading the file" },
   { key: "inserting", label: "Matching hosts, writing findings" },
-  { key: "grouping", label: "Deduplicating into unique vulnerabilities" },
+  { key: "grouping", label: "Unifying findings into vulnerabilities" },
   { key: "lifecycle", label: "Updating open / fixed state" },
   { key: "scoring", label: "Scoring" },
   { key: "done", label: "Done" },
@@ -96,6 +96,10 @@ export function stageLabel(job: ImportJob): string {
   if (job.phase === "failed") return job.interrupted ? "Interrupted" : "Failed";
   if (job.stage === "queued") return "Waiting for another import of this line of business";
   if (job.stage === "uploaded" || job.stage === "pending") return "Starting";
+  if (job.kind === "scan" && job.stage === "grouping" && job.grouped != null && job.findings)
+    return `Unifying findings into vulnerabilities: ${Math.min(job.grouped, job.findings).toLocaleString()} of ${job.findings.toLocaleString()}${job.groupedVulns ? `, ${job.groupedVulns.toLocaleString()} vulnerabilities so far` : ""}`;
+  if (job.kind === "scan" && job.stage === "scoring" && job.toScore)
+    return `Prioritizing: ${Math.min(job.scored ?? 0, job.toScore).toLocaleString()} of ${job.toScore.toLocaleString()} vulnerabilities scored`;
   const list = job.kind === "scan" ? SCAN_STAGES : INVENTORY_STAGES;
   return list[stageIndex(job)]?.label ?? job.stage ?? "Working";
 }
@@ -269,6 +273,7 @@ function fromScan(s: api.LiveScanImport): Partial<ImportJob> {
   return {
     id: s.id, status: s.status, stage: p.stage ?? s.status, percent: p.percent ?? undefined, rows: p.rows ?? undefined, rowsTotal: p.rows_total ?? null,
     findings: p.findings ?? s.finding_count, skipped: p.skipped_rows ?? null, scored: p.scored, toScore: p.to_score,
+    grouped: (p as { grouped?: number }).grouped, groupedVulns: (p as { vulnerabilities?: number }).vulnerabilities,
     unique: s.groups_total, prioritized: s.groups_prioritized, hosts: s.host_count ?? null, note: s.status === "complete" ? s.error_message ?? undefined : undefined,
     stageSeconds: p.stage_seconds ?? undefined,
   };

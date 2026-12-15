@@ -1613,7 +1613,8 @@ def score_dedup_key(
         breakdown["exploit_sources"] = confirmed_sources
         breakdown["exploit_links"] = {k: v[:3] for k, v in exploit_links.items() if k != "nvd"}
         if scored.cve_risk_source == "crowdstrike":
-            rating, rating_facts = (cs.exprt_rating or "").upper(), ["CrowdStrike ExPRT"]
+            rating, rating_facts = scored.threat_detail.get("rating") or (cs.exprt_rating or "").upper(), [
+                scored.threat_detail.get("rule") or "CrowdStrike ExPRT"]
         else:
             rating, rating_facts = scoring.public_rating(scoring.ScoreInput(
                 epss_score=epss_score, cvss_v3=rating_cvss_input, cvss_from_severity=cvss_from_severity,
@@ -1652,6 +1653,7 @@ def score_dedup_key(
             "end_of_life": scanner_facts.end_of_life,
         }
         breakdown["base_score"] = scored.base_score
+        breakdown["threat"] = scored.threat_detail
         breakdown["adjustments"] = scored.adjustments
         breakdown["threat_level"] = scored.threat_level
         breakdown["cap"] = scored.cap
@@ -2334,25 +2336,47 @@ def rescore_hosts(db: Session, host_ids, label: str = "Rescoring after a critica
     return out
 
 _enrich_lock = threading.Lock()
+# Keys asked for while a run was going: several uploads in a row queue here and are looked
+# up together in one follow-up run, instead of one run per upload or being dropped.
+_enrich_pending: set[str] = set()
+_enrich_running = False
 
 
 def start_public_enrichment(dedup_keys: set[str], session_factory) -> None:
     """Background: per-CVE public PoC lookups for these vulnerabilities' CVEs, then a rescore
-    of those whose evidence changed. One run at a time; a no-op when every CVE is cached."""
+    of those whose evidence changed. One run at a time; keys that arrive meanwhile are merged
+    into one follow-up run. A no-op when every CVE is cached."""
+    global _enrich_running
     from app import net_guard
 
     if net_guard.offline():
         return  # PUBLIC_INTEL_OFFLINE: nothing to look up
-    if not _enrich_lock.acquire(blocking=False):
-        return  # a run is already going; the hourly unscored/rescore pass picks up the rest
+    with _enrich_lock:
+        _enrich_pending.update(dedup_keys)
+        if _enrich_running:
+            return  # the running worker takes these after its current batch
+        _enrich_running = True
+
     def run():
-        try:
-            enrich_public_intel(dedup_keys, session_factory)
-        except Exception:  # noqa: BLE001
-            logger.exception("Public intel enrichment failed")
-        finally:
-            _enrich_lock.release()
+        global _enrich_running
+        while True:
+            with _enrich_lock:
+                keys = set(_enrich_pending)
+                _enrich_pending.clear()
+                if not keys:
+                    _enrich_running = False
+                    return
+            try:
+                enrich_public_intel(keys, session_factory)
+            except Exception:  # noqa: BLE001
+                logger.exception("Public intel enrichment failed")
     threading.Thread(target=run, name="public-enrichment", daemon=True).start()
+
+
+def enrichment_queue() -> dict:
+    """{running, queued}: for the progress indicator."""
+    with _enrich_lock:
+        return {"running": _enrich_running, "queued": len(_enrich_pending)}
 
 
 def enrich_public_intel(dedup_keys: set[str], session_factory, chunk: int = 25, workers: int = 8) -> int:

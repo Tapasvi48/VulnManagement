@@ -17,6 +17,7 @@ import { onboardingSlice } from "./onboarding";
 import { LiveRouteBanner, useLiveSession } from "../live/ui";
 import { loadAll } from "../live/sync";
 import { ImportIndicator } from "../live/ImportIndicator";
+import { PrioritizeIndicator } from "../live/PrioritizeIndicator";
 
 import { RAIL, type RailItem } from "./rail";
 export { RAIL };
@@ -210,6 +211,7 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
           )}
           <div ref={setTopbar} className="row topbar-host" style={{ gap: 12 }} />
           <ImportIndicator />
+          <PrioritizeIndicator />
           <button className="btn sm pill topbar-search" onClick={() => setPalette(true)} title="Search (⌘K)" aria-label="Search" style={{ color: "var(--ink-3)" }}>
             <Icon name="search" size={14} /> <span className="lbl">Search</span> <span className="kbd">⌘K</span>
           </button>

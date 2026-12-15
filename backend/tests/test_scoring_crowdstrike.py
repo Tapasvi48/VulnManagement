@@ -53,11 +53,30 @@ def test_old_two_signal_weights_keep_their_balance():
 
 
 def test_exprt_alone_rates_the_cve():
-    r = _score(exprt_rating="MEDIUM", cs_exploit_status=90, cs_has_data=True)
+    r = _score(exprt_rating="MEDIUM", cs_exploit_status=30, cs_has_data=True)
     assert _band("MEDIUM")(_part(r, "threat").normalized) and r.cve_risk_source == "crowdstrike"
-    # Public facts are ignored while CrowdStrike rates the CVE.
-    a = _score(exprt_rating="LOW", cs_has_data=True, cvss_v3=10.0, epss_score=0.9, evidence={"cisa_kev"})
+    # Public CVSS and EPSS place it within CrowdStrike's level, never change the level.
+    a = _score(exprt_rating="LOW", cs_has_data=True, cvss_v3=10.0, epss_score=0.9)
     assert _band("LOW")(_part(a, "threat").normalized)
+
+
+def test_known_exploited_is_never_below_high():
+    for kw in ({"evidence": {"cisa_kev"}}, {"cs_exploit_status": 90}):
+        r = _score(exprt_rating="LOW", cs_has_data=True, **kw)
+        assert r.threat_detail["rating"] == "HIGH" and r.threat_level == "HIGH"
+        assert _band("HIGH")(_part(r, "threat").normalized)
+        assert "raised to High" in r.threat_detail["rule"]
+        assert any(f["decides"] and f["key"] == "kev" for f in r.threat_detail["factors"])
+
+
+def test_place_in_band_blends_cvss_exploit_and_likelihood():
+    plain = _score(exprt_rating="HIGH", cs_has_data=True, rating_cvss=8.0)
+    exploited = _score(exprt_rating="HIGH", cs_has_data=True, rating_cvss=8.0, cs_exploit_status=60)
+    likely = _score(exprt_rating="HIGH", cs_has_data=True, rating_cvss=8.0, cs_exploit_status=60, epss_percentile=0.99)
+    a, b, c = (_part(x, "threat").normalized for x in (plain, exploited, likely))
+    assert a < b < c and all(_band("HIGH")(x) for x in (a, b, c))
+    keys = [p["key"] for p in likely.threat_detail["parts"]]
+    assert keys == ["severity", "exploit", "likelihood"]
 
 
 @pytest.mark.parametrize(

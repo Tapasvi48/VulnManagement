@@ -398,6 +398,7 @@ GROUPING_BATCH = 20000
 
 def group_scan_findings(
     db: Session, scan_import_id: uuid.UUID, changed: set[str] | None = None, on_batch=None,
+    on_progress=None,
     host_ids: list | None = None,
 ) -> set[str]:
     """Group every NormalizedFinding produced by one scan import into VulnerabilityGroups.
@@ -466,7 +467,9 @@ def group_scan_findings(
     missing: set[str] = set()  # group_keys known not to exist yet in the database
     key_cache: dict[tuple, tuple[str, str, str | None]] = {}
     touched_group_ids: set[uuid.UUID] = set()
+    grouped_rows = 0
     for batch in db.execute(stmt).partitions():
+        grouped_rows += len(batch)
         keyed = []
         for row in batch:
             host = hosts.get(row[9])
@@ -602,6 +605,8 @@ def group_scan_findings(
             cache.mark_dirty(db, "data")  # COPY bypasses the ORM's write tracking
         if on_batch is not None:
             on_batch()  # the job's cancel check (app/ingestion/jobs.py)
+        if on_progress is not None:
+            on_progress(grouped_rows, len(groups))
 
     # Host counts for every touched group, in one aggregate per 2,000 groups.
     ids = list(touched_group_ids)

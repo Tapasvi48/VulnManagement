@@ -3,11 +3,11 @@
  * subtle "Local only" label for screens with no backend counterpart, the toaster for write errors,
  * and the backend score breakdown (0–100).
  */
-import { createContext, Fragment, useContext, useEffect, useState, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Icon } from "../ui/icons";
 import { useToast, cx } from "../ui/kit";
-import { liveFactors, riskPct, type ScoredVuln } from "../data/core";
+import { riskPct, type ScoredVuln } from "../data/core";
 import { liveDataSlice, liveStatusSlice, isLive, loadAll, type Resource, type LoadState } from "./sync";
 import { LIVE_ERROR_EVENT, LIVE_INFO_EVENT } from "./writes";
 import type { LiveSession } from "./LiveGate";
@@ -144,75 +144,106 @@ export function ScannerTags({ bd }: { bd: Bd }) {
 }
 const tone = (r: number) => (r >= 0.8 ? "var(--crit)" : r >= 0.6 ? "var(--high)" : r >= 0.4 ? "var(--med)" : "var(--low)");
 
-/** The backend's score for a unified vulnerability, on 0–100: each weighted signal's points, then the adjustments. */
+interface ThreatPart { key: string; label: string; weight: number; score: number; value: string }
+interface ThreatFactor { key: string; label: string; value: string; source: string; effect: string; used: boolean; decides: boolean }
+interface ThreatDetail { rating: string; source: string; rule: string; band: [number, number]; position: number; parts: ThreatPart[]; value: number; factors: ThreatFactor[] }
+interface Adjustment { key: string; label: string; factor: number; applied: boolean; detail: string }
+
+const r1 = (n: number) => (Math.round(n * 10) / 10).toFixed(1);
+const RATING_TONE: Record<string, string> = { CRITICAL: "tone-crit", HIGH: "tone-high", MEDIUM: "tone-med", LOW: "tone-low", INFO: "tone-neutral" };
+
+/** The backend's score for a unified vulnerability, as a plain calculation: each part's value × its weight, then the adjustments. */
 export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: boolean }) {
   const threshold = liveDataSlice.useSelect((d) => d.scoring?.options?.prioritize_threshold);
   const live = v.live!;
-  const bd = live.breakdown as Bd;
+  const bd = live.breakdown as Bd & { threat?: ThreatDetail; base_score?: number; adjustments?: Adjustment[] };
   const thr = threshold ?? riskPct(0.6);
   const score = live.score;
-  const contributions = new Map((bd.contributions ?? []).map((c) => [c.key, c]));
-  const [all, setAll] = useState(false);
-  const ranked = liveFactors(live).filter((f) => Math.abs(f.effect) >= 0.5 || contributions.has(f.key))
-    .sort((a, b) => Math.abs(b.effect) - Math.abs(a.effect));
-  const factors = all ? ranked : ranked.slice(0, compact ? 4 : 5);
-  const facts: string[] = [];
-  if (live.bucket) facts.push(`Bucket: ${live.bucket}`);
-  if (bd.evidence_tier) facts.push(`Evidence: ${bd.evidence_tier.replace(/_/g, " ")}`);
-  if (bd.node_criticality) facts.push(`Node criticality ${bd.node_criticality.value}/10 (${bd.node_criticality.source.replace(/_/g, " ")}${bd.node_criticality.catalog_entry ? `: ${bd.node_criticality.catalog_entry.name}` : ""})`);
-  if (bd.cve_profile?.rating) facts.push(`CVE rating ${bd.cve_profile.rating}${bd.cve_profile.rating_source ? ` (${bd.cve_profile.rating_source})` : ""}`);
-  if (live.hostCount) facts.push(`${live.hostCount} host${live.hostCount === 1 ? "" : "s"}`);
-  if (bd.crowdstrike?.telecom_actors?.length) facts.push(`Telecom actors: ${bd.crowdstrike.telecom_actors.join(", ")}`);
-  if (live.source) facts.push(`Source: ${live.source.replace(/_/g, " ")}`);
+  const [all, setAll] = useState(!compact);
+  const parts = bd.contributions ?? [];
+  const td = bd.threat;
+  const adj = (bd.adjustments ?? []).filter((a) => a.applied && a.key !== "cap");
+  const base = bd.base_score ?? parts.reduce((a, c) => a + c.points, 0);
+  const crit = bd.node_criticality;
+  const subOf = (c: Contribution): string => {
+    if (c.key === "threat") return td ? `${cap1(td.rating)} · ${td.source === "crowdstrike" ? "CrowdStrike" : "public rating"}` : c.detail;
+    if (c.key === "node_criticality") return crit ? `${crit.value}/10${crit.catalog_entry ? ` · ${crit.catalog_entry.name}` : ""}` : c.detail.replace(/ \(x[0-9.]+ - threat gate\)/, "");
+    return c.detail.replace(/ \(full at \d+\)/, "").replace(/ \(x[0-9.]+ - threat gate\)/, "");
+  };
+  const gateOf = (c: Contribution) => (c.key !== "threat" && c.weight * c.normalized > 0.01 ? c.points / (c.weight * c.normalized) : 1);
   return (
     <div className={cx("lv-score", compact && "compact")}>
       <div className="lv-score-head">
         <span className="lv-score-num" style={{ color: score === null ? "var(--ink-3)" : tone(score / 100) }}>{score === null ? "—" : Math.round(score)}<small>/100</small></span>
-        <span className={cx("badge", v.score.prioritized ? "tone-crit" : "tone-neutral")}>{score === null ? "Not scored yet" : v.score.prioritized ? `Prioritized · ≥ ${thr}` : score < thr ? `Below ${thr}` : live.exception ? `Excepted · ${live.exception.ref}` : v.status === "resolved" ? "Resolved" : `Below ${thr}`}</span>
-        <LiveBadge title="Score computed by the backend from the weights on Settings → Risk configuration" />
-        {!live.hostsLoaded && !(bd.contributions ?? []).length && <span className="faint xs">Loading the full breakdown…</span>}
+        <span className={cx("badge", v.score.prioritized ? "tone-crit" : "tone-neutral")}>{score === null ? "Not scored yet" : v.score.prioritized ? `Prioritized · ≥ ${thr}` : live.exception ? `Excepted · ${live.exception.ref}` : v.status === "resolved" ? "Resolved" : `Below ${thr}`}</span>
+        {td && <span className={cx("badge", RATING_TONE[td.rating] ?? "tone-neutral")} title={td.rule}>Threat {cap1(td.rating)}</span>}
+        {!live.hostsLoaded && !parts.length && <span className="faint xs">Loading the full breakdown…</span>}
       </div>
-      <ScannerTags bd={bd} />
-      {bd.cap && (
-        <div className="small" style={{ color: "var(--ink-2)" }} title={`Without the cap the context signals would have scored it ${Math.round(bd.cap.uncapped)}`}>
-          <Icon name="shield" size={13} /> <b>{bd.cap.label}</b> <span className="muted">· {Math.round(bd.cap.uncapped)} before the cap: node criticality and blast radius alone cannot lift a {bd.cap.level === "info" ? "informational finding" : `${bd.cap.level} threat`} higher</span>
-        </div>
-      )}
       <div className="lv-score-meter" title={`Prioritize threshold ${thr}`}>
         <span style={{ width: `${Math.max(0, Math.min(100, score ?? 0))}%`, background: score === null ? "var(--line)" : tone((score ?? 0) / 100) }} />
         <i style={{ left: `${thr}%` }} />
       </div>
-      {factors.length > 0 && (
-        <div className="lv-score-rows" aria-label="Score by signal, points out of 100">
-          {factors.map((f) => {
-            const c = contributions.get(f.key);
+
+      {parts.length > 0 && (
+        <div className="lv-calc" aria-label="How the score is calculated">
+          {parts.map((c) => {
+            const g = gateOf(c);
             return (
-              <Fragment key={f.key}>
-                <span className="ellipsis" title={f.label}>{f.label}</span>
-                {c ? (
-                  <span className="bar" title={`${Math.round(c.normalized * 100)}% of ${Math.round(c.weight)} points`}><b style={{ width: `${Math.round(Math.max(0, Math.min(1, c.normalized)) * 100)}%` }} /></span>
-                ) : <span className="faint xs ellipsis" title={f.value}>{f.value}</span>}
-                <span className="pts" style={{ color: f.effect < -0.4 ? "var(--low)" : undefined }}>{Math.abs(f.effect) < 0.05 ? "±0" : `${f.effect > 0 ? "+" : "−"}${Math.abs(Math.round(f.effect * 10) / 10)}`}</span>
-                {all && c?.detail && <span className="det">{c.detail}</span>}
-              </Fragment>
+              <div key={c.key} className="lv-calc-row">
+                <span className="nm">{c.label}</span>
+                <span className="sub ellipsis" title={c.detail}>{subOf(c)}</span>
+                <span className="math mono" title={g < 0.995 ? "Node criticality and blast radius count in proportion to the threat (threat gate)" : undefined}>
+                  {r1(c.normalized * 10)}/10 × {Math.round(c.weight)}{g < 0.995 ? ` × ${g.toFixed(2)}` : ""}
+                </span>
+                <b className="pts mono">{r1(c.points)}</b>
+              </div>
             );
           })}
+          <div className="lv-calc-row total"><span className="nm">Base score</span><span /><span /><b className="pts mono">{r1(base)}</b></div>
+          {adj.map((a) => (
+            <div key={a.key} className="lv-calc-row adj">
+              <span className="nm">{a.label}</span>
+              <span className="sub ellipsis" title={a.detail}>{a.detail}</span>
+              <span className="math mono">× {a.factor.toFixed(2)}</span>
+              <span />
+            </div>
+          ))}
+          {bd.cap && (
+            <div className="lv-calc-row adj"><span className="nm">Threat cap</span><span className="sub ellipsis" title={`${Math.round(bd.cap.uncapped)} before the cap`}>{bd.cap.label}</span><span className="math mono">≤ {Math.round(bd.cap.limit)}</span><span /></div>
+          )}
+          <div className="lv-calc-row final"><span className="nm">Risk score</span><span className="sub">{live.bucket ? `${cap1(live.bucket)} priority` : ""}</span><span /><b className="pts mono">{score === null ? "—" : Math.round(score)}</b></div>
         </div>
       )}
-      {(ranked.length > factors.length || all || facts.length > 0) && (
+
+      {td && (
+        <div className="lv-threat">
+          <div className="lv-threat-head">
+            <span className="strong">Threat rating {cap1(td.rating)}</span>
+            <span className="muted small">· {td.rule}</span>
+          </div>
+          <div className="lv-chips">
+            {td.factors.map((f) => (
+              <span key={f.key} className={cx("lv-chip", f.decides && "decides", !f.used && "off")} title={`${f.source}: ${f.effect}`}>
+                <span className="k">{f.label}</span><b>{f.value}</b>
+              </span>
+            ))}
+          </div>
+          {all && (
+            <div className="faint xs" style={{ lineHeight: 1.5 }}>
+              {cap1(td.rating)} is {Math.round(td.band[0] * 100)}–{Math.round(td.band[1] * 100)}% of the threat points. Its place in that range:{" "}
+              {td.parts.map((p, i) => <span key={p.key}>{i ? " + " : ""}{p.label.replace(/ \(.*\)/, "")} {p.value} × {Math.round(p.weight * 100)}%</span>)} = {Math.round(td.position * 100)}%, so the threat counts {r1(td.value * 10)}/10.
+            </div>
+          )}
+        </div>
+      )}
+      {!td && parts.length > 0 && <div className="faint xs">{parts.find((c) => c.key === "threat")?.detail}</div>}
+      <ScannerTags bd={bd} />
+      {compact && td && (
         <button type="button" className="vx-sc-toggle" onClick={() => setAll(!all)} aria-expanded={all}>
-          <Icon name={all ? "chevronUp" : "chevronDown"} size={13} />{all ? "Hide calculation" : `How it's calculated${ranked.length > factors.length ? ` · ${ranked.length - factors.length} more signals` : ""}`}
+          <Icon name={all ? "chevronUp" : "chevronDown"} size={13} />{all ? "Less" : "How the threat rating is placed"}
         </button>
       )}
-      {all && live.rationale && <div className="small muted">{live.rationale}</div>}
-      {all && (
-        <div className="small muted">
-          Weights: threat rating 40, node criticality 40, blast radius 20, out of 100. Without a CrowdStrike rating the threat rating is the public rating,
-          where the scanner's columns set floors: an exploit framework it names (Metasploit, Core Impact, CANVAS) counts as a weaponized exploit,
-          its Exploit? = Yes counts like a public PoC, and Tenable VPR 9.0+ raises the rating to at least High, 7.0+ to at least Medium. They never change the weights.
-        </div>
-      )}
-      {all && facts.length > 0 && <div className="lv-score-facts">{facts.map((f) => <span key={f}>{f}</span>)}</div>}
     </div>
   );
 }
+const cap1 = (x: string) => x ? x.charAt(0).toUpperCase() + x.slice(1).toLowerCase() : x;
