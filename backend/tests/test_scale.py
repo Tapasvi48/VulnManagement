@@ -99,5 +99,6 @@ def test_fifty_thousand_findings_ingest_group_score_and_list(db, client, tmp_pat
     # Loose bounds (a CI machine is slower than a laptop): the pre-scale code took ~10x this.
     assert ingest_seconds < 120, ingest_seconds
     assert score_seconds < 60, score_seconds
-    peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024
+    # ru_maxrss is KiB on Linux and bytes on macOS.
+    peak_mb = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / (1024 * 1024 if sys.platform == "darwin" else 1024)
     assert peak_mb < 1500, peak_mb

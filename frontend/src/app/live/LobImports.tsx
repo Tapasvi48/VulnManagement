@@ -5,7 +5,7 @@
  * taking a column of the file, with the file's first rows - which re-applies the mapping to an
  * inventory already uploaded.
  */
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DataTable, EmptyState, Badge, Progress, type Column } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { ago, fmtDate } from "../data/core";
@@ -101,7 +101,9 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
   const [mapping, setMapping] = useState<FieldMapping>({});
   const [err, setErr] = useState("");
   const [busy, setBusy] = useState(false);
+  const [fileBusy, setFileBusy] = useState(false);
   const [msg, setMsg] = useState("");
+  const fileInput = useRef<HTMLInputElement | null>(null);
   const role = useLiveSession()?.user?.role;
   const canWrite = role === "admin" || role === "analyst";
 
@@ -129,6 +131,18 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
     } catch (e) { setErr(errText(e)); } finally { setBusy(false); }
   };
 
+  const replace = async (f: File) => {
+    if (!rec) return;
+    setFileBusy(true); setErr(""); setMsg("");
+    try {
+      const r = await api.inventory.replaceFile(rec.id, f);
+      setRec(r); setMapping(templateOf(r));
+      setMsg(`File sent again (${r.row_count.toLocaleString()} rows). Check the mapping, then apply it.`);
+      inv.reload();
+    } catch (e) { setErr(errText(e)); } finally { setFileBusy(false); if (fileInput.current) fileInput.current.value = ""; }
+  };
+  const lostFile = !!rec && (rec.status === "awaiting_mapping" || rec.status === "failed");
+
   if (inv.list && !inv.list.length) return <div className="card"><EmptyState icon="columns" title="No inventory uploads yet" body={`Upload a CSV or Excel inventory for ${lobName} on the Uploads view; its fields are mapped there, before the import. Come back here to change the mapping later.`} /></div>;
   return (
     <section className="card pad col" style={{ gap: 14 }}>
@@ -144,6 +158,7 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
         <>
           {rec.status === "awaiting_mapping" && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="info" size={16} style={{ marginTop: 2 }} /><div className="small grow">This file has not been mapped yet, so its {rec.row_count} rows have not updated any asset.</div></div>}
           {rec.status === "failed" && rec.error_message && <div className="imp-error"><Icon name="alert" size={16} className="ico" /><div><b>The last attempt failed</b><span className="why">{rec.error_message}</span></div></div>}
+          {lostFile && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="upload" size={16} style={{ marginTop: 2 }} /><div className="small grow">Was this file uploaded before the server kept a copy in the database? Send the same file again here: the import and its mapping stay, and nothing else is re-created.<div style={{ marginTop: 6 }}><input ref={fileInput} type="file" accept=".csv,.xlsx" style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void replace(f); }} /><button className="btn sm" disabled={!canWrite || fileBusy} onClick={() => fileInput.current?.click()}><Icon name="upload" size={14} /> {fileBusy ? "Uploading…" : "Re-upload this file"}</button></div></div></div>}
           <FieldMapper fields={INVENTORY_TEMPLATE} columns={columns} rows={rows} value={mapping} onChange={setMapping} requirements={req} disabled={!canWrite} title="Inventory template fields" />
           <FilePreview columns={columns} rows={rows} fields={INVENTORY_TEMPLATE} value={mapping} headerRow={rec.column_mapping?.header_row ?? null} totalRows={rec.row_count} />
           <div className="row wrap" style={{ gap: 8 }}>

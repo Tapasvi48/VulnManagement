@@ -455,6 +455,60 @@ def test_apply_mapping_without_file_or_stored_copy_is_410(client, db, env, tmp_p
     assert inv.error_message is None
 
 
+def test_replace_file_keeps_the_row_and_its_mapping(client, db, env, tmp_path):
+    """A row whose copy is gone (uploaded before migration 0054) accepts the file again on the
+    same import: the response to the 410 says the mapping is kept, and this is how it is."""
+    from app.models.inventory_import import InventoryImport
+
+    lob = env["lob"]
+    content = _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS)
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", content)},
+                    data={"fields": json.dumps(TEMPLATE_FIELDS)})
+    assert r.status_code == 200, r.text
+    inv_id = r.json()["id"]
+    inv = db.get(InventoryImport, inv_id)
+    inv.content = None  # simulate an upload from before migration 0054
+    db.commit()
+    (tmp_path / f"inventory_{inv_id}.csv").unlink()
+
+    assert client.post(f"/api/inventory/{inv_id}/apply-mapping",
+                       json={"fields": TEMPLATE_FIELDS}).status_code == 410
+
+    resp = client.post(f"/api/inventory/{inv_id}/file", files={"file": ("cmdb.csv", content)})
+    assert resp.status_code == 200, resp.text
+    body = resp.json()
+    assert body["id"] == inv_id and body["status"] == "awaiting_mapping"
+    assert body["column_mapping"]["fields"] == TEMPLATE_FIELDS
+    assert body["row_count"] == 2 and body["sample_rows"]
+    assert (tmp_path / f"inventory_{inv_id}.csv").exists()
+    db.expire_all()
+    assert db.get(InventoryImport, inv_id).content is not None
+
+    # The mapping applies against the new file and the same row finishes.
+    applied = client.post(f"/api/inventory/{inv_id}/apply-mapping", json={"fields": TEMPLATE_FIELDS})
+    assert applied.status_code == 200, applied.text
+    db.expire_all()
+    assert db.get(InventoryImport, inv_id).status == "complete"
+    assert db.query(HostAsset).filter(HostAsset.software_version == "RHEL 8.6").count() == 1
+
+
+def test_replace_file_rejects_what_the_upload_would(client, db, env):
+    lob = env["lob"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))})
+    inv_id = r.json()["id"]
+    bad = client.post(f"/api/inventory/{inv_id}/file", files={"file": ("notes.txt", b"hello")})
+    assert bad.status_code == 400 and "Unsupported file type" in bad.json()["detail"]
+    empty = client.post(f"/api/inventory/{inv_id}/file", files={"file": ("cmdb.csv", b"")})
+    assert empty.status_code == 400 and "empty" in empty.json()["detail"].lower()
+    header_only = client.post(f"/api/inventory/{inv_id}/file",
+                              files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, []))})
+    assert header_only.status_code == 400 and "no data rows" in header_only.json()["detail"]
+    # The original row and file are untouched by the refusals.
+    assert client.get(f"/api/inventory/{inv_id}", params={"sample": False}).json()["status"] == "awaiting_mapping"
+    assert client.post(f"/api/inventory/{inv_id}/apply-mapping",
+                       json={"fields": TEMPLATE_FIELDS}).status_code == 200
+
+
 def test_template_profile_round_trip_and_auto_apply(client, env):
     fields = {"ip": "Mgmt Address", "node_name": "Element Name", "os_version": "NE Software", "node_type": ""}
     r = client.put("/api/imports/profiles/inventory/OEM export", json={"fields": fields})

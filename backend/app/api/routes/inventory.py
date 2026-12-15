@@ -12,7 +12,7 @@ from app.db.session import SessionLocal
 from app.ingestion.inventory_matcher import run_inventory_match
 from app.models.finding import RawFinding
 from app.models.host_asset import HostAsset
-from app.models.inventory_import import InventoryImport, InventoryRecord
+from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES, InventoryImport, InventoryRecord
 from app.models.line_of_business import LineOfBusiness
 from app.models.scan_import import ScanImport
 from app.schemas.inventory import (
@@ -239,6 +239,102 @@ async def upload_inventory(
     return out
 
 
+@router.post("/inventory/{inventory_id}/file", response_model=InventoryUploadOut)
+async def replace_inventory_file(
+    inventory_id: uuid.UUID, file: UploadFile = File(...), db: Session = Depends(get_db)
+) -> InventoryUploadOut:
+    """Send the file again for an inventory whose copy is gone (a restart before the database
+    copy existed, or an upload past the copy size). The row, its column mapping and its history
+    are kept; the mapping is re-read against the new file's columns and applied from the screen."""
+    from app.ingestion.tabular import TabularError
+
+    inv = get_scoped(db, InventoryImport, inventory_id)
+    if inv is None:
+        raise HTTPException(status_code=404, detail="Inventory import not found")
+    if inv.status in INVENTORY_ACTIVE_STATUSES:
+        raise HTTPException(status_code=409, detail="The inventory is being applied already.")
+
+    filename = file.filename or "unknown"
+    suffix = Path(filename).suffix.lower()
+    file_format = _SUPPORTED_EXTENSIONS.get(suffix)
+    if file_format is None:
+        hint = " Save an old Excel .xls workbook as .xlsx or CSV." if suffix == ".xls" else ""
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type '{suffix or 'none'}'. Upload a .csv or .xlsx inventory.{hint}",
+        )
+
+    old_path = Path(inv.storage_path)
+    target = Path(settings.upload_dir) / f"inventory_{inv.id}{suffix}"
+    target.parent.mkdir(parents=True, exist_ok=True)
+    # Written beside the target and swapped in, so a bad file leaves the old one (if any) alone.
+    staging_path = target.with_name(f"{target.name}.part")
+    written = 0
+    try:
+        with staging_path.open("wb") as out:
+            while chunk := await file.read(4 * 1024 * 1024):
+                written += len(chunk)
+                out.write(chunk)
+    except OSError as exc:
+        staging_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Could not store the file: {exc}") from exc
+    if not written:
+        staging_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="The file is empty.")
+
+    try:
+        head = await run_in_threadpool(_read_inventory_head, str(staging_path), file_format, None, None)
+    except TabularError as exc:
+        staging_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}") from exc
+    except Exception as exc:  # noqa: BLE001
+        staging_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}")
+    if not head["columns"]:
+        staging_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="Inventory file has no header row")
+    if not head["sample"]:
+        staging_path.unlink(missing_ok=True)
+        raise HTTPException(status_code=400, detail="The inventory has a header row but no data rows below it.")
+
+    staging_path.replace(target)
+    if old_path != target:
+        old_path.unlink(missing_ok=True)
+
+    stored: bytes | None = None
+    try:
+        if target.stat().st_size <= _MAX_DB_BYTES:
+            stored = target.read_bytes()
+    except OSError:
+        stored = None
+
+    inv.filename = filename
+    inv.file_format = file_format
+    inv.storage_path = str(target)
+    inv.content = stored
+    inv.detected_columns = head["columns"]
+    inv.row_count = head["total"]
+    inv.matched_count = 0
+    inv.unmatched_count = 0
+    # The old mapping may name columns the new file does not have; it stays for the screen to
+    # review, and the import waits rather than running with it.
+    cm = dict(inv.column_mapping or {})
+    cm.pop("sheet", None)
+    cm.pop("header_row", None)
+    inv.column_mapping = cm
+    inv.status = "awaiting_mapping"
+    inv.error_message = None
+    inv.finished_at = None
+    inv.progress = None
+    db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
+    db.commit()
+    db.refresh(inv)
+
+    out = InventoryUploadOut.model_validate(inv)
+    out.sample_rows = head["sample"]
+    return out
+
+
 @router.get("/inventory/mapping-profiles")
 def inventory_mapping_profiles(db: Session = Depends(get_db)) -> dict:
     """Saved inventory column mappings ({column: target}); same as GET /api/imports/profiles?kind=inventory."""
@@ -380,8 +476,6 @@ def resume_inventory(
     inventory_id: uuid.UUID, background_tasks: BackgroundTasks, db: Session = Depends(get_db)
 ) -> InventoryImportOut:
     """Run a failed inventory (a restart cut it off, or it failed) again with its mapping."""
-    from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES
-
     inv = get_scoped(db, InventoryImport, inventory_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")

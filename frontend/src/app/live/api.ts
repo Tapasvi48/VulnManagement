@@ -294,6 +294,12 @@ export const inventory = {
   },
   /** `{fields}` = {template field: column} (the seven inventory fields), or the older host identifier shape. */
   applyMapping: (id: string, m: { fields: Record<string, string> } | { host_id_column: string; host_id_field: string; field_map: Record<string, string> }) => callDetail<InventoryImportRecord>("POST", `/api/inventory/${id}/apply-mapping`, m),
+  /** Send the file again for an import whose stored copy is gone; the row and its mapping are kept. */
+  replaceFile: (id: string, file: File, onProgress?: (sent: number, total: number) => void) => {
+    const form = new FormData();
+    form.append("file", file, file.name);
+    return upload<InventoryImportRecord>(`/api/inventory/${id}/file`, form, onProgress);
+  },
   remove: (id: string) => call<void>("DELETE", `/api/inventory/${id}`),
 };
 
