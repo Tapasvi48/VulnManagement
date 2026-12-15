@@ -84,7 +84,9 @@ export function LiveLobUploads({ lobId, lobName, onMap }: { lobId: string; lobNa
         {x.error_message && <span className="small" style={{ color: x.status === "failed" ? "var(--crit)" : "var(--ink-3)", whiteSpace: "normal" }}>{x.error_message}</span>}
       </div>) },
     { key: "rows", header: "Rows", align: "right", sort: (x) => x.row_count, render: (x) => <span className="mono small">{x.row_count.toLocaleString()}</span> },
-    { key: "matched", header: "Matched / not scanned", align: "right", sort: (x) => x.matched_count, render: (x) => <span className="mono small">{x.status === "complete" ? `${x.matched_count} / ${x.unmatched_count}` : "—"}</span> },
+    { key: "distinct", header: "Distinct assets", align: "right", sort: (x) => x.progress?.distinct_assets ?? -1,
+      render: (x) => <span className="mono small">{x.progress?.distinct_assets?.toLocaleString() ?? "—"}</span> },
+    { key: "matched", header: "Scan match / no match", align: "right", sort: (x) => x.matched_count, render: (x) => <span className="mono small">{x.status === "complete" ? `${x.matched_count} / ${x.unmatched_count}` : "—"}</span> },
     { key: "at", header: "Uploaded", sort: (x) => x.uploaded_at, render: (x) => <span className="muted small as-nowrap" title={fmtDate(x.uploaded_at)}>{ago(x.uploaded_at)}</span> },
     { key: "act", header: "", render: (x) => <span className="row" style={{ gap: 2, justifyContent: "flex-end" }} onClick={(e) => e.stopPropagation()}>
       <button className="icon-btn sm" title={x.status === "awaiting_mapping" ? "Map columns" : "Edit mapping"} aria-label={`Map columns of ${x.filename}`} onClick={() => onMap(x.id)}><Icon name="columns" size={15} /></button>
@@ -152,7 +154,7 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
       if (off) return;
       setMsg("");
       setRec((old) => old && { ...old, status: r.status, error_message: r.error_message,
-        matched_count: r.matched_count, unmatched_count: r.unmatched_count, row_count: r.row_count });
+        progress: r.progress, matched_count: r.matched_count, unmatched_count: r.unmatched_count, row_count: r.row_count });
     }, (e) => { if (!off) setErr(errText(e)); });
     return () => { off = true; };
   }, [id, current?.phase, rec?.status]);
@@ -230,7 +232,7 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
           {rec.column_mapping?.sheet && <span className="small muted">Sheet {rec.column_mapping.sheet} · {rec.row_count.toLocaleString()} data rows</span>}
           <FilePreview columns={columns} rows={rows} fields={INVENTORY_TEMPLATE} value={mapping} headerRow={rec.column_mapping?.header_row ?? null} totalRows={rec.row_count} />
           <div className="row wrap" style={{ gap: 8 }}>
-            <span className="muted small grow">{rec.status === "complete" ? `Last applied: ${rec.matched_count} matched scanned hosts, ${rec.unmatched_count} not scanned yet.` : ""}{msg && <> {msg}</>}</span>
+            <span className="muted small grow">{rec.status === "complete" ? `${rec.row_count.toLocaleString()} rows read${rec.progress?.distinct_assets != null ? " · " + rec.progress.distinct_assets.toLocaleString() + " distinct assets" : ""} · ${rec.matched_count.toLocaleString()} rows matched scanned hosts.` : ""}{msg && <> {msg}</>}</span>
             {canWrite && <button className="btn sm primary" disabled={lostFile || fileBusy || busy || !req.every((r) => r.met) || /^(queued|matching)$/.test(rec.status)} title={!req.every((r) => r.met) ? req[0]!.message : undefined} onClick={() => void apply()}><Icon name="check" size={14} /> {/^(queued|matching)$/.test(rec.status) ? "Applying…" : "Apply mapping"}</button>}
           </div>
         </>

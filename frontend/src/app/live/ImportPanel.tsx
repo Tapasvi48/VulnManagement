@@ -498,6 +498,7 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
   const pct = running ? Math.min(99, Math.round(overallPct(job))) : Math.round(overallPct(job));
   const recover = job.kind === "inventory" && /no stored copy|no source file|no longer on (the server|disk)|backup is incomplete/i.test(job.error ?? "");
   const original = useRef<HTMLInputElement>(null);
+  const stats = job.inventoryStats;
   const rowsLine = job.phase === "uploading"
     ? uploadLine(job, now)
     : job.rows != null && job.rowsTotal ? `${job.rows.toLocaleString()} of ${job.rowsTotal.toLocaleString()} rows`
@@ -551,9 +552,15 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
       )}
       {job.phase === "done" && job.kind === "inventory" && (job.status === "complete" ? (
         <div className="imp-counts">
-          <div><span className="v">{(job.rowsTotal ?? job.rows ?? 0).toLocaleString()}</span><span className="k">rows applied</span></div>
-          <div><span className="v">{(job.matched ?? 0).toLocaleString()}</span><span className="k">matched {job.key.startsWith("demo-") ? "assets" : "scanned hosts"}</span></div>
-          <div><span className="v">{(job.unmatched ?? 0).toLocaleString()}</span><span className="k">{job.key.startsWith("demo-") ? "not in this LOB yet" : "not scanned yet"}</span></div>
+          <div><span className="v">{(job.rowsTotal ?? job.rows ?? 0).toLocaleString()}</span><span className="k">rows read</span></div>
+          {stats?.distinct_assets != null && <>
+            <div><span className="v">{stats.distinct_assets.toLocaleString()}</span><span className="k">distinct assets</span></div>
+            <div><span className="v">{(stats.repeated_rows ?? 0).toLocaleString()}</span><span className="k">repeated rows</span></div>
+            <div><span className="v">{(stats.missing_ids ?? 0).toLocaleString()}</span><span className="k">missing identifiers</span></div>
+            <div><span className="v">{(stats.ambiguous_rows ?? 0).toLocaleString()}</span><span className="k">ambiguous rows</span></div>
+          </>}
+          <div><span className="v">{(job.matched ?? 0).toLocaleString()}</span><span className="k">{job.key.startsWith("demo-") ? "matched assets" : "rows linked to scanned hosts"}</span></div>
+          <div><span className="v">{Math.max(0, (job.unmatched ?? 0) - (stats?.missing_ids ?? 0) - (stats?.ambiguous_rows ?? 0)).toLocaleString()}</span><span className="k">{job.key.startsWith("demo-") ? "not in this LOB yet" : stats?.distinct_assets != null ? "rows linked to unscanned hosts" : "rows without a scan match"}</span></div>
         </div>
       ) : <div className="small muted">{job.note}</div>)}
       {job.phase === "done" && job.note && job.status === "complete" && <div className="imp-note"><Icon name="info" size={14} className="ico" />{job.note}</div>}

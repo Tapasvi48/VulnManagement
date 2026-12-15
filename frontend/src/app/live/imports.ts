@@ -27,6 +27,7 @@ export interface ImportJob {
   uploadPct: number;
   stage?: string; percent?: number; rows?: number; rowsTotal?: number | null; findings?: number; skipped?: number | null;
   scored?: number; toScore?: number; unique?: number | null; prioritized?: number | null; hosts?: number | null;
+  inventoryStats?: api.InventoryProgress | null;
   matched?: number; unmatched?: number; status?: string; error?: string; note?: string;
   startedAt: string; finishedAt?: string;
   /** The LOB's name as the backend gave it (jobs picked up after a refresh). */
@@ -386,7 +387,7 @@ async function syncFinished() {
 function fromInventory(r: api.InventoryImportRecord): Partial<ImportJob> {
   const p = r.progress ?? {};
   return {
-    id: r.id, status: r.status, stage: p.stage ?? r.status, percent: p.percent ?? undefined, rows: p.rows ?? undefined,
+    inventoryStats: p, id: r.id, status: r.status, stage: p.stage ?? r.status, percent: p.percent ?? undefined, rows: p.rows ?? undefined,
     rowsTotal: p.rows_total ?? r.row_count ?? null, scored: p.scored, toScore: p.to_score, matched: r.matched_count, unmatched: r.unmatched_count,
     stageSeconds: p.stage_seconds ?? undefined,
   };
@@ -474,10 +475,14 @@ async function pollInventory(key: string, id: string) {
     }
   } finally { polling.delete(id); }
 }
-function notifyInventoryEnd(r: { id: string; lob_id: string | null; filename: string; status: string; error_message?: string | null; row_count?: number | null; matched_count?: number | null; unmatched_count?: number | null }) {
+function notifyInventoryEnd(r: { progress?: api.InventoryProgress | null; id: string; lob_id: string | null; filename: string; status: string; error_message?: string | null; row_count?: number | null; matched_count?: number | null; unmatched_count?: number | null }) {
   const link = r.lob_id ? `/lobs/${r.lob_id}?tab=imports` : "/vulnerabilities/imports";
   if (r.status === "complete") {
-    notify(`Inventory ${r.filename} applied`, `${(r.row_count ?? 0).toLocaleString()} rows: ${(r.matched_count ?? 0).toLocaleString()} matched scanned hosts, ${(r.unmatched_count ?? 0).toLocaleString()} not scanned yet${r.error_message ? `. ${r.error_message}` : ""}`, "low", link, `import:inventory:${r.id}`);
+    const stats = r.progress;
+    const result = stats?.distinct_assets != null
+      ? `${stats.distinct_assets.toLocaleString()} distinct assets from ${(r.row_count ?? 0).toLocaleString()} rows`
+      : `${(r.row_count ?? 0).toLocaleString()} rows read`;
+    notify(`Inventory ${r.filename} applied`, [result, r.error_message].filter(Boolean).join(". "), "low", link, `import:inventory:${r.id}`);
   } else {
     notify(`Inventory ${r.filename} failed`, r.error_message || "The inventory match failed", "crit", link, `import:inventory:${r.id}`);
   }
@@ -488,6 +493,7 @@ function fromRecord(r: api.ImportJobRecord): ImportJob {
   const ended = !r.active;
   const ok = r.status === "complete" || r.status === "awaiting_mapping";
   return {
+    inventoryStats: r.kind === "inventory" ? r.progress : undefined,
     key: `${r.kind === "scan" ? "scan" : "inv"}-${r.id}`, kind: r.kind, id: r.id, lobId: r.lob_id ?? "", lobName: r.lob_name ?? undefined, filename: r.filename, size: 0,
     phase: !ended ? "processing" : ok ? "done" : "failed", uploadPct: 100, status: r.status, stage: r.stage ?? r.status,
     percent: r.percent ?? undefined, rows: r.rows ?? undefined, rowsTotal: r.rows_total ?? null,
@@ -532,7 +538,7 @@ export async function resumeImports(): Promise<void> {
       // Ended while the page was reloading: announce it now, once.
       unwatch(r.id);
       if (r.kind === "scan") notifyScanEnd({ id: r.id, filename: r.filename, status: r.status, error_message: r.error_message, finding_count: r.findings, groups_total: r.unique, groups_prioritized: r.prioritized });
-      else notifyInventoryEnd({ id: r.id, lob_id: r.lob_id, filename: r.filename, status: r.status, error_message: r.error_message, row_count: r.rows_total, matched_count: r.matched, unmatched_count: r.unmatched });
+      else notifyInventoryEnd({ progress: r.progress, id: r.id, lob_id: r.lob_id, filename: r.filename, status: r.status, error_message: r.error_message, row_count: r.rows_total, matched_count: r.matched, unmatched_count: r.unmatched });
       void refreshAfter(r.kind);
     }
   }

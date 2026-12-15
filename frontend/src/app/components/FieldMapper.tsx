@@ -23,7 +23,7 @@ export type FieldMapping = Record<string, string>;
 /** The inventory template, in this order (backend: INVENTORY_TEMPLATE). */
 export const INVENTORY_TEMPLATE: TemplateField[] = [
   { key: "ip", label: "IP", hint: "Management / OAM IP. Matched only inside this line of business.", group: "identifier" },
-  { key: "domain_name", label: "Domain name", hint: "Fully qualified DNS name (FQDN).", group: "identifier" },
+  { key: "domain_name", label: "Domain name", hint: "Full hostname such as server01.example.com. Leave unmapped for a shared domain.", group: "identifier" },
   { key: "node_type", label: "Node type", hint: "MME, AMF, HSS, router… Drives criticality." },
   { key: "node_name", label: "Node name", hint: "Hostname / network element name. The strongest identifier.", group: "identifier" },
   { key: "oem", label: "OEM", hint: "Equipment or software maker." },

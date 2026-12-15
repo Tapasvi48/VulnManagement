@@ -217,11 +217,13 @@ export interface InventoryImportRecord {
   progress?: InventoryProgress | null; started_at?: string | null; finished_at?: string | null;
 }
 export interface InventoryProgress {
+  distinct_assets?: number; applied_rows?: number; repeated_rows?: number; missing_ids?: number; ambiguous_rows?: number;
   stage?: string; percent?: number; rows?: number; rows_total?: number | null; scored?: number; to_score?: number;
   regrouped?: boolean; rescored?: number; hosts_changed?: number; interrupted?: boolean; stage_seconds?: Record<string, number>;
 }
 /** One scan or inventory import as GET /api/imports/jobs lists it (running ones, and those ended in the last hours). */
 export interface ImportJobRecord {
+  progress?: InventoryProgress | null;
   kind: "scan" | "inventory"; id: string; lob_id: string | null; lob_name: string | null; filename: string; status: string;
   stage: string | null; percent: number | null; active: boolean; rows: number | null; rows_total: number | null;
   findings?: number | null; hosts?: number | null; unique?: number | null; prioritized?: number | null; scored?: number | null; to_score?: number | null;

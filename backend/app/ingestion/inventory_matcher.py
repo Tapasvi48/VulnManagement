@@ -76,13 +76,17 @@ class _HostKeys:
     def __init__(self, db: Session, lob_name: str):
         prefix = f"{lob_name.lower()}|"
         like = prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_") + "%"
+        self.next_suffix: dict[str, int] = {}
         self.taken = {r[0] for r in db.query(HostAsset.host_key).filter(HostAsset.host_key.like(like, escape="\\"))}
 
     def new(self, base: str) -> str:
-        key, n = base, 1
+        base = base[:255]
+        key, n = base, self.next_suffix.get(base, 1)
         while key in self.taken:
             n += 1
-            key = f"{base}#{n}"
+            suffix = f"#{n}"
+            key = base[:255 - len(suffix)] + suffix
+        self.next_suffix[base] = n
         self.taken.add(key)
         return key
 
@@ -216,72 +220,84 @@ class _TemplateIndex:
     def __init__(self, db: Session, lob_name: str, hosts: list | None = None):
         from sqlalchemy import or_
 
-        self.by_name: dict[str, list[HostAsset]] = {}
-        self.by_fqdn: dict[str, list[HostAsset]] = {}
-        self.by_ip: dict[str, list[HostAsset]] = {}
+        self.by_name: dict[str, set] = {}
+        self.by_fqdn: dict[str, set] = {}
+        self.by_ip: dict[str, set] = {}
+        self.no_ip: set = set()
+        self.no_name: set = set()
+        self.no_fqdn: set = set()
         if hosts is None:
             hosts = db.query(HostAsset).filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None))).all()
         for host in hosts:
             self.add(host)
 
     def add(self, host: HostAsset) -> None:
-        for name in _host_names(host):
-            bucket = self.by_name.setdefault(name, [])
-            if host not in bucket:
-                bucket.append(host)
         known = host.identifiers or {}
-        for fqdn in {str(v).strip().lower() for v in [host.host_fqdn, *known.get("fqdn", [])] if v}:
-            bucket = self.by_fqdn.setdefault(fqdn, [])
-            if host not in bucket:
-                bucket.append(host)
-        for ip in {str(v).strip() for v in [host.host_ip, *known.get("ip", [])] if v}:
-            bucket = self.by_ip.setdefault(ip, [])
-            if host not in bucket:
-                bucket.append(host)
-
-
-def _narrow(hosts: list[HostAsset], domain: str, ip: str) -> list[HostAsset]:
-    """Several assets share the name: keep the one whose FQDN, then IP, the row also gives."""
-    if len(hosts) <= 1:
-        return hosts
-    if domain:
-        hit = [h for h in hosts if domain in _host_names(h)]
-        if len(hit) == 1:
-            return hit
-        hosts = hit or hosts
-    if ip:
-        hit = [h for h in hosts if h.host_ip == ip or ip in (h.identifiers or {}).get("ip", [])]
-        if len(hit) == 1:
-            return hit
-    return hosts
+        names = _host_names(host)
+        addresses = {str(v).strip() for v in [host.host_ip, *known.get("ip", [])] if v}
+        for name in names:
+            self.by_name.setdefault(name, set()).add(host)
+        for fqdn in [host.host_fqdn, *known.get("fqdn", [])]:
+            if fqdn:
+                self.by_fqdn.setdefault(str(fqdn).strip().lower(), set()).add(host)
+        for ip in addresses:
+            self.by_ip.setdefault(ip, set()).add(host)
+        if host.host_fqdn:
+            self.no_fqdn.discard(host)
+        else:
+            self.no_fqdn.add(host)
+        if addresses:
+            self.no_ip.discard(host)
+        else:
+            self.no_ip.add(host)
+        if names:
+            self.no_name.discard(host)
+        else:
+            self.no_name.add(host)
 
 
 def match_template_row(index: _TemplateIndex, node_name: str, domain: str, ip: str) -> tuple[list[HostAsset], bool]:
-    """(the asset the row describes, ambiguous). Node name first, then domain name; the IP is
-    only a hint inside the LOB: it picks an asset only when exactly one there has it and that
-    asset's names do not contradict the row's (a VM and its KVM host share an IP)."""
+    """Match a device, never all machines in a shared DNS domain.
+
+    A node name takes precedence over a domain column. A valid management address
+    distinguishes repeated names. Intersect indexes before enumerating candidates
+    so a common name or domain does not turn an 80k-row import into a quadratic scan.
+    """
     name = node_name.strip().lower()
     dom = domain.strip().lower()
-    if name:
-        found = list(index.by_name.get(name, []))
-        if "." in name:
-            found += [h for h in index.by_name.get(_short(name), []) if h not in found]
-        if found:
-            found = _narrow(found, dom, ip)
-            return (found, False) if len(found) == 1 else ([], True)
-    if dom:
-        found = list(index.by_fqdn.get(dom, [])) or list(index.by_name.get(dom, []))
-        if found:
-            found = _narrow(found, "", ip)
-            return (found, False) if len(found) == 1 else ([], True)
-    if ip:
-        row_names = {n for n in (name, _short(name), dom, _short(dom)) if n}
-        found = [h for h in index.by_ip.get(ip, []) if not row_names or not _host_names(h) or _host_names(h) & row_names]
-        if len(found) == 1:
-            return found, False
-        if len(found) > 1:
-            return [], True
-    return [], False
+    address = ip.strip() if ip and _is_ip(ip.strip()) else ""
+    at_ip = index.by_ip.get(address, set())
+    if not name and not dom:
+        candidates = at_ip
+    else:
+        label = name or dom
+        candidates = index.by_name.get(label, set())
+        # A short label can identify a fully qualified host, but two distinct
+        # qualified names with the same first label are not interchangeable.
+        if not candidates and "." in label and not _is_ip(label):
+            candidates = index.by_name.get(_short(label), set()) & index.no_fqdn
+        if address:
+            candidates = (candidates & at_ip) or (candidates & index.no_ip)
+        if name and dom:
+            exact = candidates & index.by_fqdn.get(dom, set())
+            if exact:
+                candidates = exact
+            elif not address and "." not in name:
+                candidates = candidates & index.no_fqdn
+        if address and not candidates:
+            # An IP-only scan may acquire a name. Named machines sharing an
+            # address must not absorb another node.
+            candidates = at_ip & index.no_name
+    if len(candidates) == 1:
+        return [next(iter(candidates))], False
+    return [], len(candidates) > 1
+
+
+_ID_PLACEHOLDERS = {"-", "--", "n/a", "na", "none", "unknown", "null", "not available", "not applicable"}
+
+
+def _identifier(value: str) -> str:
+    return "" if value.casefold() in _ID_PLACEHOLDERS else value
 
 
 def _new_template_host(db: Session, node_name: str, domain: str, ip: str, lob_name: str,
@@ -301,7 +317,7 @@ def _new_template_host(db: Session, node_name: str, domain: str, ip: str, lob_na
 def _fill_identity(host: HostAsset, node_name: str, domain: str, ip: str) -> None:
     """Identifiers the asset lacks, from the row (never overwrites what a scan reported)."""
     node_name, domain, ip = node_name.strip(), domain.strip(), ip.strip()
-    if domain and not host.host_fqdn:
+    if domain and not host.host_fqdn and not ("." in node_name and not _is_ip(node_name)):
         host.host_fqdn = domain[:255]
     if node_name:
         if "." in node_name and not _is_ip(node_name):
@@ -493,7 +509,11 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
         if on_rows is not None and n % 500 == 0:
             on_rows(n)
         values = {key: (cells[i].strip() if i < width and cells[i] else "") for key, i in wanted}
-        node_name, domain, ip = values.get("node_name", ""), values.get("domain_name", ""), values.get("ip", "")
+        node_name, domain, ip = (_identifier(values.get(k, "")) for k in ("node_name", "domain_name", "ip"))
+        if ip in {"0.0.0.0", "::"} or (ip and not _is_ip(ip)):
+            ip = ""
+        if not node_name and "node_name" in values:
+            values["node_name"] = ""
         identifier = node_name or domain or ip
         if not identifier:
             unmatched += 1
@@ -839,6 +859,13 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     finally:
         table.close()
 
+    from sqlalchemy import func
+
+    linked, distinct_hosts = db.query(
+        func.count(InventoryRecord.matched_host_asset_id),
+        func.count(func.distinct(InventoryRecord.matched_host_asset_id)),
+    ).filter(InventoryRecord.inventory_import_id == inv.id).one()
+    missing = max(0, total - linked - ambiguous)
     inv.row_count = total
     inv.matched_count = matched
     inv.unmatched_count = unmatched
@@ -856,12 +883,21 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
             "and its VMs) and carry no host name or MAC to tell them apart - they were not applied. "
             "Map the host-name column as the identifier instead."
         )
+    notes = [inv.error_message] if inv.error_message else []
+    if missing:
+        notes.append(f"{missing:,} rows had no usable identifier. Check the mapped node name, FQDN and IP columns.")
+    if linked > distinct_hosts:
+        notes.append(f"{linked - distinct_hosts:,} additional rows referred to already counted assets. "
+                     "If these should be separate devices, check the identifier columns and apply the mapping again.")
+    inv.error_message = " ".join(notes) or None
     db.flush()
     if before is not None:
         after = _host_facts(db, lob_name)
         changed = _changed_hosts(before, after)
         regroup = {h for h in changed if _identity(before.get(h)) != _identity(after.get(h))}
-    progress.update("regrouping", rows=total, rows_total=total)
+    progress.update("regrouping", rows=total, rows_total=total, distinct_assets=distinct_hosts,
+                    repeated_rows=linked - distinct_hosts, missing_ids=missing, ambiguous_rows=ambiguous,
+                    applied_rows=linked)
     db.commit()
 
     # Re-applying with a different mapping can leave assets an earlier run created and
