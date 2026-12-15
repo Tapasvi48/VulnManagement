@@ -192,7 +192,7 @@ export interface ImportPreview {
   inventory: {
     fields: ImportField[]; mapping: Record<string, string>; guessed?: Record<string, string>; problems: string[];
     /** Field-first mapping (newer backends): the seven template fields and {field: column}. */
-    template?: { key: string; label: string; hint?: string; identifier?: boolean }[];
+    template?: UploadTemplateField[];
     template_mapping?: Record<string, string>; template_guessed?: Record<string, string>; template_problems?: string[];
     /** The saved mapping applied automatically (its columns are all in the file). */
     profile?: string | null;
@@ -255,7 +255,12 @@ async function callDetail<T>(method: string, path: string, body?: unknown, timeo
   }
   return r.data as T;
 }
+/** A field of an upload template (GET /api/imports/templates) and the column names it is looked for under. */
+export interface UploadTemplateField { key: string; label: string; hint?: string; identifier?: boolean; builtin?: boolean; aliases?: string[]; required?: string | null }
+export interface UploadTemplates { inventory: UploadTemplateField[]; scan: UploadTemplateField[] }
 export const imports = {
+  templates: () => get<UploadTemplates>("/api/imports/templates"),
+  saveTemplate: (kind: "scan" | "inventory", aliases: Record<string, string[]>) => callDetail<UploadTemplates>("PUT", `/api/imports/templates/${kind}`, { aliases }),
   /** Send a file once (raw body, real progress), stored by the backend for 24 h; the answer
    *  carries its preview. Preview again and import by `upload_id` - the file is not sent again. */
   stage: async (file: File, o: { kind?: "auto" | "scan" | "inventory"; sheet?: string | null; headerRow?: number | null } = {},

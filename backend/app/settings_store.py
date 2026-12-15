@@ -78,6 +78,9 @@ DEFAULT_DEDUP_FIELDS = ["node_type", "oem_vendor"]
 # Always-available dedup segments, backed by first-class columns (node_type on HostAsset,
 # oem_vendor/software_product on NormalizedFinding/VulnerabilityGroup).
 BUILTIN_DEDUP_FIELDS = {"node_type", "oem_vendor", "software_product"}
+# Inventory template fields that inventory uploads write to host custom_fields
+# (app/ingestion/inventory_matcher.apply_template_fields), so they can be dedup segments too.
+TEMPLATE_DEDUP_FIELDS = {"oem", "msp", "os_version", "node_name"}
 
 
 # Read on every scoring run and many API requests; cached per settings version (app/cache.py).
@@ -92,7 +95,7 @@ def get_valid_dedup_fields(db: Session) -> set[str]:
         .filter(VulnFieldDefinition.is_system.is_(False))
         .all()
     }
-    return BUILTIN_DEDUP_FIELDS | custom_keys
+    return BUILTIN_DEDUP_FIELDS | TEMPLATE_DEDUP_FIELDS | custom_keys
 
 
 def get_setting(db: Session, key: str) -> str:

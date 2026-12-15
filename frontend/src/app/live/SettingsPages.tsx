@@ -552,12 +552,14 @@ export function LiveUsersPage() {
 }
 
 /* =================================================================== Unified rules (dedup fields) */
-interface DedupOption { key: string; label: string; custom: boolean }
+interface DedupOption { key: string; label: string; custom: boolean; group: "inventory" | "scan" | "other"; hint?: string }
+/** Scan-side segments (columns of the vulnerability itself). */
 const DEDUP_BUILTINS: DedupOption[] = [
-  { key: "node_type", label: "Node Type", custom: false },
-  { key: "oem_vendor", label: "OEM Vendor", custom: false },
-  { key: "software_product", label: "Software Product", custom: false },
+  { key: "oem_vendor", label: "OEM from the scan", custom: false, group: "scan", hint: "The vendor the scanner reports for the vulnerable software." },
+  { key: "software_product", label: "Software product", custom: false, group: "scan", hint: "The product the scanner reports." },
 ];
+/** Inventory template fields that cannot be dedup segments: they identify one asset. */
+const NOT_DEDUP = new Set(["ip", "domain_name"]);
 export function LiveUnifiedPage() {
   const role = useRole();
   const admin = role === "admin";
@@ -570,19 +572,24 @@ export function LiveUnifiedPage() {
   const [confirmRebuild, setConfirmRebuild] = useState(false);
   useEffect(() => {
     let alive = true;
-    Promise.all([api.dedup.get(), api.templates.list()])
-      .then(([cur, defs]) => {
+    Promise.all([api.dedup.get(), api.imports.templates(), api.templates.list()])
+      .then(([cur, tpl, defs]) => {
         if (!alive) return;
         setSelected(cur); setSaved(cur); setError(null);
-        setCustom(defs.filter((f) => !f.is_system && !["lob", "owner", "solution_status"].includes(f.field_key))
-          .map((f) => ({ key: f.field_key, label: f.label, custom: true })));
+        // The inventory upload template is the list to pick from: its built-in fields and your own.
+        const inv: DedupOption[] = tpl.inventory.filter((f) => !NOT_DEDUP.has(f.key))
+          .map((f) => ({ key: f.key, label: f.label, custom: !f.builtin, group: "inventory" as const, hint: f.hint }));
+        const known = new Set([...inv.map((o) => o.key), ...DEDUP_BUILTINS.map((o) => o.key)]);
+        // A key already in use that is no longer in either template stays visible so it can be unticked.
+        const other: DedupOption[] = cur.filter((k) => !known.has(k)).map((k) => ({ key: k, label: defs.find((d) => d.field_key === k)?.label ?? k, custom: true, group: "other" as const }));
+        setCustom([...inv, ...other]);
       })
       .catch((e) => { if (alive) setError(msg(e)); });
     return () => { alive = false; };
   }, []);
   if (error) return <div className="page"><PageHeader title="Unified rules" /><div className="muted">{error}</div></div>;
   if (selected === null) return <div className="page"><PageHeader title="Unified rules" /><div className="muted">Loading…</div></div>;
-  const options = [...DEDUP_BUILTINS, ...custom];
+  const options = [...custom.filter((o) => o.group === "inventory"), ...DEDUP_BUILTINS, ...custom.filter((o) => o.group === "other")];
   const dirty = JSON.stringify([...selected].sort()) !== JSON.stringify([...saved].sort());
   const toggle = (k: string) => setSelected((s) => (s!.includes(k) ? s!.filter((x) => x !== k) : [...s!, k]));
   const preview = ["vulnerability_name", ...selected].join(" :: ");
@@ -607,19 +614,18 @@ export function LiveUnifiedPage() {
         </div>
         <div style={{ height: 12 }} />
         <table className="lv-table">
-          <thead><tr><th style={{ width: 44 }}>Use</th><th>Field</th><th>Key</th><th>Source</th></tr></thead>
+          <thead><tr><th style={{ width: 44 }}>Use</th><th>Field</th><th>From</th></tr></thead>
           <tbody>
             {options.map((o) => (
-              <tr key={o.key}>
-                <td><input type="checkbox" aria-label={`Use ${o.label}`} checked={selected.includes(o.key)} disabled={!admin} onChange={() => toggle(o.key)} /></td>
-                <td><b>{o.label}</b></td>
-                <td className="mono small">{o.key}</td>
-                <td>{o.custom ? <Badge tone="violet">Template field</Badge> : <Badge>Built-in</Badge>}</td>
+              <tr key={o.key} style={{ cursor: admin ? "pointer" : undefined }} onClick={() => admin && toggle(o.key)}>
+                <td><input type="checkbox" aria-label={`Use ${o.label}`} checked={selected.includes(o.key)} disabled={!admin} onClick={(e) => e.stopPropagation()} onChange={() => toggle(o.key)} /></td>
+                <td><b>{o.label}</b>{o.hint && <div className="faint xs">{o.hint}</div>}</td>
+                <td>{o.group === "inventory" ? <Badge tone={o.custom ? "violet" : undefined}>{o.custom ? "Your inventory field" : "Inventory template"}</Badge> : o.group === "scan" ? <Badge>Scan</Badge> : <Badge tone="amber">Not in a template</Badge>}</td>
               </tr>
             ))}
           </tbody>
         </table>
-        <div className="faint small" style={{ marginTop: 8 }}>Add more choices in Template fields: any custom inventory field you create there becomes available here. Changing keys only affects new scans until you rebuild.</div>
+        <div className="faint small" style={{ marginTop: 8 }}>These are the fields of your inventory upload template. Add a field to the inventory template in Template fields and it shows up here; its values come from the column you map to it on upload. Changing keys only affects new scans until you rebuild.</div>
       </Panel>
       <Modal open={confirmRebuild} onClose={() => setConfirmRebuild(false)} title="Rebuild groups?"
         footer={<><span className="spacer" /><button className="btn" onClick={() => setConfirmRebuild(false)}>Cancel</button><button className="btn primary" disabled={!!busy} onClick={rebuild}>{busy === "rebuild" ? "Rebuilding…" : "Save & rebuild"}</button></>}>
@@ -634,6 +640,55 @@ const FIELD_TYPES = ["text", "number", "date", "select", "multiselect"] as const
 const SOURCE_LABEL: Record<string, string> = { scan: "Nessus scan template", inventory: "Inventory template", workflow: "Workflow", legacy: "Legacy" };
 const SOURCE_ORDER = ["scan", "inventory", "workflow", "legacy"];
 const slugify = (s: string) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
+
+/** The two upload templates (inventory and scan) an uploaded file is mapped against: each field
+ *  with the column names it is looked for under, edited here and tried before the built-in guesses. */
+function UploadTemplatesPanel({ canEdit, onAddField, version }: { canEdit: boolean; onAddField: () => void; version: number }) {
+  const { busy, run } = useSaver();
+  const [kind, setKind] = useState<"inventory" | "scan">("inventory");
+  const [tpl, setTpl] = useState<api.UploadTemplates | null>(null);
+  const [draft, setDraft] = useState<Record<string, string>>({});
+  const [error, setError] = useState<string | null>(null);
+  const fill = (t: api.UploadTemplates, k: "inventory" | "scan") => setDraft(Object.fromEntries(t[k].map((f) => [f.key, (f.aliases ?? []).join(", ")])));
+  useEffect(() => { api.imports.templates().then((t) => { setTpl(t); fill(t, kind); setError(null); }).catch((e) => setError(msg(e))); }, [version]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (error) return <Panel title="Upload templates"><div className="muted">{error}</div></Panel>;
+  if (!tpl) return <Panel title="Upload templates"><div className="muted">Loading…</div></Panel>;
+  const rows = tpl[kind];
+  const split = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
+  const dirty = rows.some((f) => (f.aliases ?? []).join(", ") !== split(draft[f.key] ?? "").join(", "));
+  const save = () => void run("tpl", async () => {
+    const aliases = Object.fromEntries(rows.map((f) => [f.key, split(draft[f.key] ?? "")]).filter(([, v]) => (v as string[]).length));
+    const t = await api.imports.saveTemplate(kind, aliases as Record<string, string[]>);
+    setTpl(t); fill(t, kind);
+  }, `${kind === "inventory" ? "Inventory" : "Scan"} template saved`);
+  return (
+    <Panel title="Upload templates" sub="Every uploaded file is mapped against one of these. Type the column names your files use for each field (comma separated): they are matched first, then the usual names. You can still change any column on the upload screen."
+      actions={<>
+        <Seg value={kind} onChange={(k) => { setKind(k); fill(tpl, k); }} options={[{ value: "inventory", label: `Inventory (${tpl.inventory.length})` }, { value: "scan", label: `Scan (${tpl.scan.length})` }]} />
+        {canEdit && kind === "inventory" && <button className="btn" onClick={onAddField}><Icon name="plus" size={15} /> Add field</button>}
+        {canEdit && <button className="btn primary" disabled={!dirty || !!busy} onClick={save}>{busy === "tpl" ? "Saving…" : "Save template"}</button>}
+      </>}>
+      <table className="lv-table">
+        <thead><tr><th style={{ width: "30%" }}>Field</th><th>Column names in your files</th><th style={{ width: 150 }}>Type</th></tr></thead>
+        <tbody>
+          {rows.map((f) => (
+            <tr key={f.key}>
+              <td><b>{f.label}</b>{f.hint && <div className="faint xs">{f.hint}</div>}</td>
+              <td>
+                <input className="input sm" style={{ width: "100%" }} disabled={!canEdit} aria-label={`Column names for ${f.label}`}
+                  placeholder={f.builtin ? "Usual names are already recognised" : `e.g. ${f.label}`}
+                  value={draft[f.key] ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [f.key]: e.target.value }))} />
+              </td>
+              <td>{f.identifier ? <Badge tone="blue">Identifies the asset</Badge> : f.required ? <Badge tone="blue">Needed</Badge> : f.builtin ? <Badge>Built-in</Badge> : <Badge tone="violet">Your field</Badge>}</td>
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {kind === "inventory" && <div className="faint small" style={{ marginTop: 8 }}>Your own inventory fields are kept on each asset, shown in its details and can be picked as deduplication keys in Unified rules.</div>}
+    </Panel>
+  );
+}
+
 export function LiveTemplateFieldsPage() {
   const role = useRole();
   const admin = role === "admin";
@@ -642,7 +697,8 @@ export function LiveTemplateFieldsPage() {
   const [error, setError] = useState<string | null>(null);
   const [edit, setEdit] = useState<api.VulnFieldDefinition | "new" | null>(null);
   const [del, setDel] = useState<api.VulnFieldDefinition | null>(null);
-  const load = () => api.templates.list().then((f) => { setFields(f); setError(null); }).catch((e) => setError(msg(e)));
+  const [tplVersion, setTplVersion] = useState(0);
+  const load = () => api.templates.list().then((f) => { setFields(f); setError(null); setTplVersion((v) => v + 1); }).catch((e) => setError(msg(e)));
   useEffect(() => { void load(); }, []);
   if (error) return <div className="page"><PageHeader title="Template fields" /><div className="muted">{error}</div></div>;
   if (fields === null) return <div className="page"><PageHeader title="Template fields" /><div className="muted">Loading…</div></div>;
@@ -652,7 +708,8 @@ export function LiveTemplateFieldsPage() {
     <div className="page">
       <PageHeader title="Template fields" actions={admin && <button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} /> New field</button>} />
       <ReadOnlyNote role={role} />
-      <Panel title="Templates" sub="Nessus scan columns are fixed by the scanner export (names cannot be renamed) - reorder or hide them. Inventory fields are remapped on every upload and can be extended.">
+      <UploadTemplatesPanel canEdit={role === "admin" || role === "analyst"} onAddField={() => setEdit("new")} version={tplVersion} />
+      <Panel title="All fields" sub="Nessus scan columns are fixed by the scanner export (names cannot be renamed) - reorder or hide them. Inventory fields are remapped on every upload and can be extended.">
         {groups.map((g) => (
           <div key={g.src} style={{ marginBottom: 18 }}>
             <div className="section-label" style={{ display: "flex", gap: 8, alignItems: "center" }}>{SOURCE_LABEL[g.src] ?? g.src}<Badge>{g.rows.length}</Badge></div>

@@ -110,7 +110,8 @@ def _mapping_preview(out: dict, kind: str, mapping: str | None, fields: str | No
     chosen = _json_arg(mapping, "mapping must be a JSON object of {column: field}")
     chosen_fields = _json_arg(fields, "fields must be a JSON object of {template field: column}")
 
-    scan_guess = guess_mapping(columns)
+    # Column names saved on the scan template are tried before the built-in header names.
+    scan_guess = import_mapping.apply_scan_aliases(columns, guess_mapping(columns), import_mapping.template_aliases(db, "scan"))
     kind_guess = import_mapping.guess_kind(scan_guess)
     final_kind = kind if kind in KINDS else kind_guess
     # A saved mapping whose columns are all in this file is applied at once.
@@ -125,11 +126,12 @@ def _mapping_preview(out: dict, kind: str, mapping: str | None, fields: str | No
     _, inv_problems = import_mapping.inventory_column_mapping(columns, inv_map, inv_fields)
 
     # Field-first inventory mapping: the seven template fields, each one column or none.
-    tmpl_guess = import_mapping.guess_template_mapping(columns)
+    template = import_mapping.inventory_template(db)
+    tmpl_guess = import_mapping.guess_template_mapping(columns, template)
     inv_profile = import_mapping.matching_profile(db, "inventory", columns)
     tmpl_default = dict(inv_profile[1]["fields"]) if inv_profile else tmpl_guess
     tmpl_map, tmpl_problems = import_mapping.check_template_mapping(
-        columns, chosen_fields if chosen_fields is not None else tmpl_default)
+        columns, chosen_fields if chosen_fields is not None else tmpl_default, template)
     # Every column not mapped to a template field is kept on the asset as an inventory attribute.
     extra = [c for c in columns if c not in set(tmpl_map.values())]
 
@@ -139,7 +141,7 @@ def _mapping_preview(out: dict, kind: str, mapping: str | None, fields: str | No
                  "profile": scan_profile[0] if scan_profile else None,
                  "unmapped": [c for c in columns if not scan_map.get(c)]},
         "inventory": {"fields": inv_fields, "mapping": inv_map, "guessed": inv_guess, "problems": inv_problems,
-                      "template": import_mapping.INVENTORY_TEMPLATE, "template_mapping": tmpl_map,
+                      "template": template, "template_mapping": tmpl_map,
                       "template_guessed": tmpl_guess, "template_problems": tmpl_problems,
                       "profile": inv_profile[0] if inv_profile else None, "extra_columns": extra},
     }
@@ -322,6 +324,31 @@ def put_profile(kind: str, name: str, body: dict, db: Session = Depends(get_db))
 def delete_profile(kind: str, name: str, db: Session = Depends(get_db)) -> None:
     _writer()
     import_mapping.delete_profile(db, _kind(kind), name)
+
+
+@router.get("/templates")
+def templates(db: Session = Depends(get_db)) -> dict:
+    """The two upload templates an uploaded file is mapped against: inventory (built-in fields
+    plus the custom inventory fields) and scan (the scanner fields), each field with the column
+    names it is looked for under (edited with PUT /api/imports/templates/{kind})."""
+    scan_aliases = import_mapping.template_aliases(db, "scan")
+    return {
+        "inventory": import_mapping.inventory_template(db),
+        "scan": [{"key": f["key"], "label": f["label"], "builtin": True, "aliases": scan_aliases.get(f["key"], []),
+                  "required": f.get("required")} for f in SCAN_FIELDS],
+    }
+
+
+@router.put("/templates/{kind}")
+def put_template(kind: str, body: dict, db: Session = Depends(get_db)) -> dict:
+    """Saves the column names of each field of the `kind` template: {"aliases": {field: [names]}}."""
+    _writer()
+    try:
+        import_mapping.save_template_aliases(db, _kind(kind), body.get("aliases") or {})
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return templates(db)
 
 
 def _scan_job(s, lob_names: dict) -> dict:

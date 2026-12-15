@@ -131,7 +131,7 @@ async def upload_inventory(
     import json
 
     from app.ingestion import staging
-    from app.ingestion.import_mapping import check_template_mapping, inventory_column_mapping, inventory_fields
+    from app.ingestion.import_mapping import check_template_mapping, inventory_column_mapping, inventory_fields, inventory_template
     from app.ingestion.tabular import TabularError
 
     lob = get_scoped(db, LineOfBusiness, lob_id)
@@ -216,7 +216,7 @@ async def upload_inventory(
                 by_field = json.loads(fields)
             except ValueError as exc:
                 raise HTTPException(status_code=400, detail="fields must be a JSON object of {template field: column}.") from exc
-            clean, problems = check_template_mapping(columns, by_field)
+            clean, problems = check_template_mapping(columns, by_field, inventory_template(db))
             if problems:
                 raise HTTPException(status_code=400, detail=" ".join(problems))
             column_mapping = {"fields": clean}
@@ -499,9 +499,9 @@ def apply_mapping(
     where = {k: v for k, v in where.items() if v and not getattr(payload, k)}
     if payload.fields is not None:
         # Field-first: {template field: column}; only those columns are imported.
-        from app.ingestion.import_mapping import check_template_mapping
+        from app.ingestion.import_mapping import check_template_mapping, inventory_template
 
-        clean, problems = check_template_mapping(inv.detected_columns, payload.fields)
+        clean, problems = check_template_mapping(inv.detected_columns, payload.fields, inventory_template(db))
         if problems:
             raise HTTPException(status_code=400, detail=" ".join(problems))
         located = {k: getattr(payload, k) for k in ("sheet", "header_row") if getattr(payload, k)}

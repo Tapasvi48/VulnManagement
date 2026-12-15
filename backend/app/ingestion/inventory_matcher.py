@@ -360,6 +360,10 @@ def apply_template_fields(host: HostAsset, values: dict[str, str], lob_name: str
             custom["os_version"] = value
         elif key == "node_name":
             custom["node_name"] = value
+        elif key not in ("ip", "domain_name"):
+            # A custom template field (Template fields page): kept under its own key, so it
+            # can be a dedup field and a criticality rule value.
+            custom[key] = value
     host.custom_fields = custom
     host.lob = lob_name
 
@@ -504,6 +508,10 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
     wanted = [(key, position[col]) for key, col in fields.items() if col and col in position]
     mapped_cols = {col for col in fields.values() if col}
     extra = [(col, i) for i, col in enumerate(columns) if col not in mapped_cols]
+    from app.ingestion.import_mapping import inventory_template
+
+    custom_label = {f["key"]: f["label"] for f in inventory_template(db) if not f.get("builtin")}
+    custom_keys = [(k, custom_label[k]) for k in fields if k in custom_label]
     matched = unmatched = ambiguous = 0
     records: list[tuple] = []
     created: list[_Light] = []
@@ -570,6 +578,9 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
         _fill_identity(host, node_name, domain, ip)
         apply_template_fields(host, values, lob_name)
         attrs = {col: cells[i].strip() for col, i in extra if i < width and cells[i] and cells[i].strip()}
+        for key, label in custom_keys:
+            if values.get(key):
+                attrs[label] = values[key]
         if review:
             attrs[REVIEW_COLUMN] = review
         # Each asset takes one row of this inventory: its attributes replace what an earlier

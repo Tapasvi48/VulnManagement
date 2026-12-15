@@ -22,7 +22,7 @@ import { Card, Seg, Progress, cx } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { lobsSlice, sessionSlice } from "../data/core";
 import {
-  FieldMapper, FilePreview, INVENTORY_TEMPLATE, SCAN_TEMPLATE, SCAN_ROW_KEYS, guessInventory, inventoryRequirements, scanRequirements, type FieldMapping,
+  FieldMapper, FilePreview, INVENTORY_TEMPLATE, type TemplateField, SCAN_TEMPLATE, SCAN_ROW_KEYS, guessInventory, inventoryRequirements, scanRequirements, type FieldMapping,
 } from "../components/FieldMapper";
 import { liveDataSlice, isLive } from "./sync";
 import { useLiveSession } from "./ui";
@@ -52,6 +52,8 @@ interface Pv {
   kindGuess: EffKind;
   inv: FieldMapping; invGuess: FieldMapping; invProfile?: string | null;
   scan: FieldMapping; scanGuess: FieldMapping; scanExtras: Record<string, string>; scanProfile?: string | null;
+  /** The inventory template the backend maps against (built-in plus your own fields). */
+  invTemplate?: TemplateField[];
 }
 /** {column: field} of a scan to the field rows plus the other recognised columns (kept as they are). */
 function splitScan(byColumn: Record<string, string>): { rows: FieldMapping; extras: Record<string, string> } {
@@ -66,7 +68,8 @@ function fromLive(p: api.ImportPreview): Pv {
   return { format: p.format, columns: p.columns, rows: p.rows, totalRows: p.total_rows, sheets: p.sheets ?? [], sheet: p.sheet, headerRow: p.header_row, notes: p.notes ?? [],
     encoding: p.encoding, delimiter: p.delimiter, kindGuess: p.kind_guess,
     inv, invGuess: p.inventory?.template_guessed ?? inv, invProfile: p.inventory?.profile ?? null,
-    scan: s.rows, scanGuess: g.rows, scanExtras: s.extras, scanProfile: p.scan?.profile ?? null };
+    scan: s.rows, scanGuess: g.rows, scanExtras: s.extras, scanProfile: p.scan?.profile ?? null,
+    invTemplate: p.inventory?.template?.length ? p.inventory.template.map((f) => ({ key: f.key, label: f.label, hint: f.hint, group: f.identifier ? "identifier" as const : undefined })) : undefined };
 }
 /** Column -> field for the scan upload: the field rows, then the other recognised columns no row took. */
 function scanColumnMapping(rows: FieldMapping, extras: Record<string, string>): Record<string, string> {
@@ -120,12 +123,20 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
   const input = useRef<HTMLInputElement>(null);
   const reqSeq = useRef(0);
   const demoProfiles = demoProfilesSlice.use();
+  const [batch, setBatch] = useState<File[] | null>(null);
   useEffect(() => { if (fixedLob) setLob(fixedLob); }, [fixedLob]);
+  /** Several files at once go to the queue; one file goes through the three steps. */
+  const pickMany = (list: FileList | File[] | null | undefined) => {
+    const files = Array.from(list ?? []);
+    if (input.current) input.current.value = "";
+    if (files.length > 1) { pick(null); setBatch(files); return; }
+    pick(files[0] ?? null);
+  };
 
   const tabular = !!file && TABULAR.test(file.name);
   const nessus = !!file && !tabular;
   const effKind: EffKind = nessus ? "scan" : kind === "auto" ? (pv?.kindGuess ?? "inventory") : kind;
-  const fields = effKind === "inventory" ? INVENTORY_TEMPLATE : SCAN_TEMPLATE;
+  const fields = effKind === "inventory" ? pv?.invTemplate ?? INVENTORY_TEMPLATE : SCAN_TEMPLATE;
   const value = effKind === "inventory" ? inv : scan;
   const setValue = (m: FieldMapping) => { (effKind === "inventory" ? setInv : setScan)(m); setProfileMsg(""); };
   const requirements = effKind === "inventory" ? inventoryRequirements(inv) : scanRequirements(scan, pv?.scanExtras);
@@ -300,6 +311,9 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
     <Card pad title={title} sub={sub ?? "Tenable / Nessus CSV, Excel or .nessus scans, and asset inventories (CSV / Excel)."}>
       {!canWrite ? (
         <div className="imp-note"><Icon name="lock" size={14} className="ico" />An analyst or admin uploads scans and inventories.</div>
+      ) : batch ? (
+        <BatchImport files={batch} lobs={lobs} fixedLob={fixedLob} defaultKind={defaultKind} onAdd={(more) => setBatch((b) => [...(b ?? []), ...more])}
+          onClose={() => setBatch(null)} onMapOne={(f) => { setBatch((b) => (b ?? []).filter((x) => x !== f)); pick(f); }} />
       ) : (
         <div className="imp">
           <ol className="imp-stepper" aria-label="Steps">
@@ -316,10 +330,10 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
                 <div className={cx("imp-drop", over && "over")} role="button" tabIndex={0} aria-label="Choose a file to upload"
                   onClick={() => input.current?.click()} onKeyDown={(e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); input.current?.click(); } }}
                   onDragOver={(e) => { e.preventDefault(); setOver(true); }} onDragLeave={() => setOver(false)}
-                  onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files?.[0]; if (f) pick(f); }}>
+                  onDrop={(e) => { e.preventDefault(); setOver(false); pickMany(e.dataTransfer.files); }}>
                   <span className="ico"><Icon name="upload" size={20} /></span>
-                  <span className="big">Drop a file here, or click to browse</span>
-                  <span className="muted small">Choose a scan or inventory file</span>
+                  <span className="big">Drop files here, or click to browse</span>
+                  <span className="muted small">One file, or several scans or inventories: several files are imported one after another</span>
                   <span className="fmts"><span>.csv</span><span>.xlsx</span><span>.nessus</span></span>
                 </div>
               ) : (
@@ -333,7 +347,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
                   {!started && <button className="icon-btn sm" aria-label="Remove the file" title="Remove the file" onClick={reset}><Icon name="x" size={15} /></button>}
                 </div>
               )}
-              <input ref={input} type="file" hidden accept={ACCEPT} onChange={(e) => pick(e.target.files?.[0] ?? null)} />
+              <input ref={input} type="file" hidden multiple accept={ACCEPT} onChange={(e) => pickMany(e.target.files)} />
               {previewing && sending && <UploadBar job={sending} />}
               {previewing && !sending && <div className="imp-upload" role="status">
                 Reading the selected sheet and counting rows…
@@ -372,7 +386,8 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
           {/* ------------------------------------------------ 2 map fields */}
           <section className={cx("imp-step", stepOn === 2 ? "on" : stepOn > 2 ? "done" : "off")} aria-labelledby="imp-s2">
             <div className="imp-step-head"><span className="t" id="imp-s2"><span className="n">2</span>Map fields</span>
-              <span className="d">{effKind === "inventory" ? "Pick the column of your file for each template field. Other columns are kept as asset attributes." : "Pick the column for each scan field. Other columns the scanner export is known to have are kept as detected."}</span></div>
+              <span className="d">{effKind === "inventory" ? "Pick the column of your file for each template field. Other columns are kept as asset attributes." : "Pick the column for each scan field. Other columns the scanner export is known to have are kept as detected."}
+                {live && <> <Link to="/configure/template-fields">Edit the {effKind} template</Link></>}</span></div>
             <div className="imp-step-body">
               {!file || (!pv && !nessus) ? <div className="imp-note"><Icon name="info" size={14} className="ico" />{previewing ? "Reading the file…" : "Choose a CSV or Excel file to map its columns."}</div>
                 : nessus ? <div className="imp-note"><Icon name="checkCircle" size={14} className="ico" />Nothing to map: a .nessus export carries its own fields.</div>
@@ -461,6 +476,165 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
         </div>
       )}
     </Card>
+  );
+}
+
+
+/* ------------------------------------------------------------------ several files */
+type BatchState = "waiting" | "uploading" | "importing" | "done" | "failed" | "needs";
+interface BatchItem { file: File; state: BatchState; kind?: EffKind; jobKey?: string; note?: string }
+const BATCH_LABEL: Record<BatchState, string> = { waiting: "Waiting", uploading: "Uploading", importing: "Importing", done: "Done", failed: "Failed", needs: "Needs mapping" };
+const waitForJob = (key: string, signal: AbortSignal) => new Promise<ImportJob | null>((resolve) => {
+  const t = setInterval(() => {
+    const j = importJobsSlice.get().find((x) => x.key === key);
+    if (signal.aborted || !j || j.phase === "done" || j.phase === "failed") { clearInterval(t); resolve(j ?? null); }
+  }, 700);
+});
+/** What one file of the queue becomes before its import: uploaded (live) and read, its kind and
+ *  mapping taken from the upload templates and saved mappings, or why it needs mapping by hand. */
+interface Prepared { file: File; kind: EffKind; opts?: api.ImportOptions; uploaded?: { uploadSec: number; startedAt: string }; demo?: { table: { columns: string[]; rows: string[][]; format: "csv" | "xlsx" | "nessus" }; map: FieldMapping }; needs?: string }
+
+/**
+ * The queue for several files chosen at once: each file is uploaded and mapped with the upload
+ * templates (and any saved mapping whose columns it has), then imported, one after another so two
+ * imports of one line of business never run together. The next file is uploaded while the one
+ * before it is being imported. A file whose columns the templates cannot place waits for "Map".
+ */
+function BatchImport({ files, lobs, fixedLob, defaultKind, onAdd, onClose, onMapOne }: {
+  files: File[]; lobs: { id: string; name: string }[]; fixedLob?: string; defaultKind: Kind;
+  onAdd: (f: File[]) => void; onClose: () => void; onMapOne: (f: File) => void;
+}) {
+  const live = isLive();
+  const [lob, setLob] = useState(fixedLob ?? "");
+  const [kind, setKind] = useState<Kind>(defaultKind);
+  const [items, setItems] = useState<BatchItem[]>(() => files.map((file) => ({ file, state: "waiting" })));
+  const [running, setRunning] = useState(false);
+  const stop = useRef<AbortController | null>(null);
+  const more = useRef<HTMLInputElement>(null);
+  const jobs = importJobsSlice.useSelect((l) => l);
+  useEffect(() => {
+    setItems((cur) => [...cur, ...files.filter((f) => !cur.some((i) => i.file === f)).map((file) => ({ file, state: "waiting" as const }))]);
+  }, [files]);
+  const set = (file: File, p: Partial<BatchItem>) => setItems((l) => l.map((i) => (i.file === file ? { ...i, ...p } : i)));
+  const lobObj = lob ? { id: lob, name: lobs.find((l) => l.id === lob)?.name ?? "this line of business" } : null;
+
+  const prepare = async (file: File, signal: AbortSignal): Promise<Prepared> => {
+    const tabular = TABULAR.test(file.name);
+    if (!tabular && !/\.(nessus|xml)$/i.test(file.name)) return { file, kind: "scan", needs: `Unsupported file type for '${file.name}'. Use .csv, .xlsx or .nessus.` };
+    if (!tabular && kind === "inventory") return { file, kind: "inventory", needs: "An inventory must be a CSV or Excel file." };
+    if (!live) {
+      if (!tabular) { const t = await readNessus(file); return { file, kind: "scan", demo: { table: { ...t, format: "nessus" }, map: { host: "host", plugin_id: "plugin_id" } } }; }
+      const t = await readLocalTable(file);
+      const k: EffKind = kind === "auto" ? t.kindGuess : kind;
+      const sc = splitScan(Object.fromEntries(Object.entries(t.scan).map(([f, c]) => [c, f])));
+      const map = k === "inventory" ? t.inventory : sc.rows;
+      const req = k === "inventory" ? inventoryRequirements(map) : scanRequirements(map, sc.extras);
+      const miss = req.find((r) => !r.met);
+      return { file, kind: k, needs: miss?.message, demo: { table: { columns: t.columns, rows: t.rows, format: t.format === "xlsx" ? "xlsx" : "csv" }, map: clean(map) } };
+    }
+    const { staged: up, uploadSec } = await stageFile(file, lob, kind, {}, signal);
+    const uploaded = { uploadSec, startedAt: new Date(Date.now() - uploadSec * 1000).toISOString() };
+    if (!tabular) return { file, kind: "scan", opts: { uploadId: up.upload_id }, uploaded };
+    if (!up.preview) return { file, kind: kind === "auto" ? "inventory" : kind, needs: up.preview_error ?? "The file could not be read." };
+    const p = fromLive(up.preview);
+    const k: EffKind = kind === "auto" ? p.kindGuess : kind;
+    const req = k === "inventory" ? inventoryRequirements(p.inv) : scanRequirements(p.scan, p.scanExtras);
+    const miss = req.find((r) => !r.met);
+    if (miss) { void api.imports.discard(up.upload_id).catch(() => undefined); return { file, kind: k, needs: miss.message }; }
+    const opts: api.ImportOptions = k === "inventory"
+      ? { fields: clean(p.inv), sheet: p.sheet, headerRow: p.headerRow, uploadId: up.upload_id }
+      : { mapping: scanColumnMapping(p.scan, p.scanExtras), sheet: p.sheet, headerRow: p.headerRow, uploadId: up.upload_id };
+    return { file, kind: k, opts, uploaded };
+  };
+
+  const run = async () => {
+    if (!lobObj) return;
+    const ctrl = new AbortController();
+    stop.current = ctrl;
+    setRunning(true);
+    const queue = items.filter((i) => i.state === "waiting" || i.state === "failed").map((i) => i.file);
+    const start = (f: File): Promise<Prepared | null> => {
+      set(f, { state: "uploading", note: undefined });
+      return prepare(f, ctrl.signal).catch((e) => { set(f, { state: "failed", note: errText(e) }); return null; });
+    };
+    let next = queue.length ? start(queue[0]) : null;
+    for (let n = 0; n < queue.length && next; n++) {
+      const ready = await next;
+      if (ctrl.signal.aborted) break;
+      // The next file is uploaded while this one is imported.
+      next = n + 1 < queue.length ? start(queue[n + 1]) : null;
+      if (!ready) continue;
+      if (ready.needs) { set(ready.file, { state: "needs", kind: ready.kind, note: ready.needs }); continue; }
+      set(ready.file, { state: "importing", kind: ready.kind });
+      try {
+        const j = !live
+          ? simulateImport(ready.file, lobObj, ready.kind, ready.demo!.table, ready.demo!.map)
+          : ready.kind === "inventory"
+            ? await startInventoryImport(ready.file, lobObj.id, ready.opts, ready.uploaded)
+            : await startScanImport(ready.file, lobObj.id, ready.opts, ready.uploaded);
+        set(ready.file, { jobKey: j.key });
+        const end = j.phase === "failed" ? j : await waitForJob(j.key, ctrl.signal);
+        set(ready.file, { state: end?.phase === "failed" ? "failed" : "done", note: end?.phase === "failed" ? end.error : undefined });
+      } catch (e) { set(ready.file, { state: "failed", note: errText(e) }); }
+    }
+    setRunning(false);
+    stop.current = null;
+  };
+
+  const counts = items.reduce<Record<BatchState, number>>((a, i) => ({ ...a, [i.state]: (a[i.state] ?? 0) + 1 }), {} as Record<BatchState, number>);
+  const pending = (counts.waiting ?? 0) + (counts.failed ?? 0);
+  const finished = !running && items.every((i) => i.state === "done" || i.state === "needs");
+  return (
+    <div className="imp">
+      <div className="imp-opts">
+        {!fixedLob ? (
+          <div className="field">
+            <label htmlFor="imp-batch-lob">Line of business</label>
+            <select id="imp-batch-lob" className={cx("select", !lob && "placeholder")} value={lob} disabled={running} onChange={(e) => setLob(e.target.value)}>
+              <option value="">Select a line of business…</option>
+              {lobs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+            </select>
+          </div>
+        ) : <div className="field"><label>Line of business</label><div className="strong" style={{ height: 36, display: "flex", alignItems: "center" }}>{lobObj?.name}</div></div>}
+        <div className="field">
+          <label>File type</label>
+          <Seg<Kind> value={kind} onChange={(k) => { if (!running) setKind(k); }} options={[
+            { value: "auto", label: "Auto-detect each" }, { value: "scan", label: "All scans" }, { value: "inventory", label: "All inventories" },
+          ]} />
+        </div>
+      </div>
+      <div className="imp-note"><Icon name="info" size={14} className="ico" />Each file is mapped with your upload templates (Settings, Template fields) and saved mappings, then imported one after another. A file whose columns cannot be placed waits for you to map it.</div>
+      <div className="col" style={{ gap: 8 }}>
+        {items.map((i) => {
+          const job = i.jobKey ? jobs.find((j) => j.key === i.jobKey) : undefined;
+          return (
+            <div key={`${i.file.name}-${i.file.size}-${i.file.lastModified}`} className="imp-file" style={{ alignItems: "flex-start" }}>
+              <span className="ico"><Icon name={TABULAR.test(i.file.name) ? "table" : "shield"} size={18} /></span>
+              <div className="grow" style={{ minWidth: 0 }}>
+                <div className="nm" title={i.file.name}>{i.file.name}</div>
+                <div className="meta"><span>{fmtBytes(i.file.size)}</span>{i.kind && <span>{i.kind === "scan" ? "Scan" : "Inventory"}</span>}
+                  <span className={cx(i.state === "failed" && "tone-crit", i.state === "needs" && "tone-high", i.state === "done" && "tone-low")}>{job && i.state === "importing" ? stageLabel(job) : BATCH_LABEL[i.state]}</span></div>
+                {job && i.state === "importing" && <Progress value={overallPct(job)} indeterminate={!hasPercent(job)} label={`Importing ${i.file.name}`} />}
+                {i.note && <div className="small muted" style={{ marginTop: 4 }}>{i.note}</div>}
+              </div>
+              {i.state === "needs" && <button className="btn sm" disabled={running} onClick={() => onMapOne(i.file)}>Map</button>}
+              {!running && (i.state === "waiting" || i.state === "failed" || i.state === "needs") &&
+                <button className="icon-btn sm" aria-label={`Remove ${i.file.name}`} onClick={() => setItems((l) => l.filter((x) => x !== i))}><Icon name="x" size={15} /></button>}
+            </div>
+          );
+        })}
+      </div>
+      <input ref={more} type="file" hidden multiple accept={ACCEPT} onChange={(e) => { const f = Array.from(e.target.files ?? []); e.target.value = ""; if (f.length) onAdd(f); }} />
+      <div className="imp-go">
+        {pending > 0 && <button className="btn primary" disabled={running || !lobObj} onClick={() => void run()}>
+          <Icon name="upload" size={14} /> {running ? "Importing…" : `Import ${pending} file${pending === 1 ? "" : "s"}`}</button>}
+        {running && <button className="btn" onClick={() => stop.current?.abort()}>Stop after this file</button>}
+        {!running && <button className="btn" onClick={() => more.current?.click()}><Icon name="plus" size={14} /> Add files</button>}
+        {!running && <button className="btn ghost" onClick={onClose}>{finished ? "Done" : "Cancel"}</button>}
+        {!lobObj && pending > 0 && <span className="imp-why"><Icon name="info" size={13} />Pick the line of business.</span>}
+        {(counts.done ?? 0) > 0 && <span className="small muted">{counts.done} imported{counts.needs ? `, ${counts.needs} need mapping` : ""}{counts.failed ? `, ${counts.failed} failed` : ""}</span>}
+      </div>
+    </div>
   );
 }
 
