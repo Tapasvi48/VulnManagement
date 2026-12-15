@@ -229,7 +229,7 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
        "Core nodes find each other through it (APN, NAPTR, ENUM). Poisoning or outage "
        "redirects or stops sessions across the core."),
     # --- Mobile core, control plane ---------------------------------------------------------
-    _e("mme", "MME", D_CORE_CP, ["mme", "sgsn mme", "cmm", "usn", "epc mme"], (5, 4, 3, 4, 3),
+    _e("mme", "MME", D_CORE_CP, ["mme", "sgsn mme", "cmm", "usn", "epc mme", "epc", "ugw mme"], (5, 4, 3, 4, 3),
        "Controls attach, mobility and paging for LTE. A pool outage drops every LTE user it "
        "serves; it sees IMSI and cell-level location."),
     _e("amf", "AMF (5G access & mobility)", D_CORE_CP, ["amf"], (5, 4, 3, 4, 3),
@@ -304,7 +304,7 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
        "interconnect-facing, and the usual target for toll fraud."),
     # --- IMS & voice ------------------------------------------------------------------------
     _e("cscf", "CSCF (IMS core)", D_IMS,
-       ["cscf", "p cscf", "s cscf", "i cscf", "pcscf", "scscf", "icscf", "ims core", "cfx"],
+       ["cscf", "p cscf", "s cscf", "i cscf", "pcscf", "scscf", "icscf", "ims core", "cfx", "ims"],
        (5, 4, 3, 4, 4),
        "Session control for VoLTE/VoNR, including emergency calls. Outage is a voice outage."),
     _e("tas", "TAS / MMTel (telephony application server)", D_IMS,
@@ -347,7 +347,7 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
        "Distributes routing to the whole backbone. Whoever controls it controls where "
        "traffic goes."),
     _e("pe_router", "Provider-edge router (PE)", D_TRANSPORT,
-       ["pe router", "pe", "edge router", "provider edge", "service edge"], (4, 2, 3, 3, 2),
+       ["pe router", "pe", "edge router", "provider edge", "service edge", "asr", "asr9k"], (4, 2, 3, 3, 2),
        "Terminates customer and mobile-backhaul VPNs for a region."),
     _e("bng", "BNG / BRAS", D_TRANSPORT, ["bng", "bras", "broadband gateway"],
        (4, 3, 4, 3, 3),
@@ -395,13 +395,13 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
     _e("voicemail", "Voicemail", D_VAS, ["voicemail", "vms", "voice mail"], (2, 3, 3, 1, 2),
        "Stored subscriber messages."),
     _e("in_scp", "Intelligent network (IN / prepaid control)", D_VAS,
-       ["intelligent network", "in scp", "camel", "prepaid in"], (4, 3, 3, 3, 3),
+       ["intelligent network", "in scp", "camel", "prepaid in", "in node", "in platform", "in server", "scp"], (4, 3, 3, 3, 3),
        "Real-time call control for prepaid and number services."),
     _e("vas", "VAS platform (generic)", D_VAS, ["vas", "value added service", "rbt", "crbt"],
        (2, 2, 3, 2, 1), "A revenue add-on; outage rarely affects basic service."),
     # --- Policy & charging ------------------------------------------------------------------
     _e("ocs", "Online charging (OCS / CCS / CHF)", D_CHARGING,
-       ["ocs", "ccs", "chf", "ocf", "online charging", "charging", "charging system"],
+       ["ocs", "ccs", "chf", "ocf", "online charging", "charging", "charging system", "cbs", "convergent billing", "convergent charging", "ocg"],
        (5, 4, 2, 3, 4),
        "Authorises usage in real time. Down means prepaid users cannot call or browse; "
        "tampering is direct revenue fraud."),
@@ -420,7 +420,7 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
        "elements. Owning it is owning the network it manages."),
     _e("orchestrator", "NFV orchestrator / VNF manager / SDN controller", D_OSS,
        ["nfvo", "vnfm", "mano", "orchestrator", "sdn controller", "cloudband", "nso",
-        "service orchestrator"], (5, 3, 2, 5, 1),
+        "service orchestrator", "vnf manager", "nfv manager", "cbam"], (5, 3, 2, 5, 1),
        "Creates, scales and reconfigures network functions automatically."),
     _e("jump_host", "Jump host / bastion / PAM", D_OSS,
        ["jump host", "jump server", "jumpserver", "jump", "bastion", "pam", "cyberark",
@@ -481,7 +481,7 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
        ["acs", "tr 069", "tr069", "cpe management"], (3, 3, 5, 4, 2),
        "Internet-reachable and able to reconfigure or reflash every customer router."),
     _e("olt", "Access node (OLT / DSLAM / MSAN / CMTS)", D_FIXED,
-       ["olt", "dslam", "msan", "cmts", "gpon"], (3, 2, 2, 2, 1),
+       ["olt", "dslam", "msan", "cmts", "gpon", "cpe", "ont", "onu", "home gateway"], (3, 2, 2, 2, 1),
        "Fixed-broadband access for a neighbourhood or exchange area."),
     # --- BSS & enterprise IT ----------------------------------------------------------------
     _e("crm", "CRM / self-care portal", D_IT,
@@ -503,7 +503,8 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
     _e("mail", "Mail server", D_IT, ["mail", "exchange", "smtp", "mail server"],
        (2, 4, 4, 2, 2), "Corporate mail; internet-facing."),
     _e("server", "Server (unspecified role)", D_IT,
-       ["server", "linux", "windows", "linux server", "windows server", "unix", "vm"],
+       ["server", "linux", "windows", "linux server", "windows server", "unix", "vm", "rhel", "centos",
+        "ubuntu", "suse", "sles", "oracle linux", "aix", "solaris", "hp ux", "virtual machine", "host"],
        (3, 3, 2, 2, 1),
        "Role unknown, so rated mid-range. A more specific node type will rate it properly."),
     _e("workstation", "Workstation / laptop", D_IT,
@@ -589,8 +590,36 @@ _TOKEN_RE = re.compile(r"[a-z0-9]+")
 _ID_RE = re.compile(r"[^a-z0-9]+")
 
 
+_ALNUM_RE = re.compile(r"(?<=[a-z])(?=[0-9])|(?<=[0-9])(?=[a-z])")
+# Words an inventory often glues to a node type ("MMEPOOL1", "HSSFE"): split them off so the
+# node type itself still matches.
+_GLUED_SUFFIXES = ("pool", "cluster", "node", "server", "srv", "fe", "be", "gw", "vm", "prod",
+                   "dr", "ha", "primary", "secondary", "site", "core", "app", "db", "lb", "mgmt")
+
+
 def tokenize(text: str | None) -> list[str]:
-    return _TOKEN_RE.findall((text or "").lower())
+    """Lower-cased alphanumeric tokens, with letters and digits split apart
+    ("HLR01" -> hlr 01, "USN9810" -> usn 9810), so a numbered node still matches its type."""
+    raw = text or ""
+    out: list[str] = []
+    for word in _TOKEN_RE.findall(raw.lower()):
+        parts = [p for p in _ALNUM_RE.split(word) if p]
+        out.extend(parts)
+    return out
+
+
+def _glued_variants(tokens: list[str], known: set[str]) -> list[str]:
+    """Split one glued suffix off a token when what is left is itself a node type:
+    "mmepool" -> mme pool, "hssfe" -> hss fe (but "enodb" stays whole)."""
+    out: list[str] = []
+    for t in tokens:
+        for suffix in _GLUED_SUFFIXES:
+            if len(t) > len(suffix) + 2 and t.endswith(suffix) and t[: -len(suffix)] in known:
+                out.extend([t[: -len(suffix)], suffix])
+                break
+        else:
+            out.append(t)
+    return out
 
 
 def clamp_rating(value) -> int:
@@ -840,6 +869,10 @@ class TelecomCatalog:
         stripped = [t[1:] if len(t) > 3 and t[0] in "vc" else t for t in tokens]
         if stripped != tokens:
             variants.append(stripped)
+        for v in list(variants):
+            glued = _glued_variants(v, self._single_aliases())
+            if glued != v:
+                variants.append(glued)
 
         best: tuple | None = None
         best_entry: ResolvedEntry | None = None
@@ -855,7 +888,41 @@ class TelecomCatalog:
                 )
                 if best is None or rank > best:
                     best, best_entry = rank, entry
+        if best_entry is None:
+            # Nothing matched word for word: take a close spelling ("HHS", "eNodB") when it
+            # is clearly one node type.
+            close = self._close_match(node_type)
+            if close is not None:
+                return close
         return best_entry
+
+    def _single_aliases(self) -> set[str]:
+        known = self.__dict__.get("_single_alias_set")
+        if known is None:
+            known = {a[0] for e in self.entries for a in e._alias_tokens if len(a) == 1 and len(a[0]) >= 3}
+            self.__dict__["_single_alias_set"] = known
+        return known
+
+    def _close_match(self, node_type: str | None) -> ResolvedEntry | None:
+        key = "".join(tokenize(node_type))
+        if len(key) < 3:
+            return None
+        best, best_entry, second = 0.0, None, 0.0
+        for entry in self.entries:
+            score = 0.0
+            for alias in entry._alias_tokens:
+                cand = "".join(alias)
+                if len(cand) < 3:
+                    continue
+                score = max(score, difflib.SequenceMatcher(None, key, cand).ratio())
+            if score > best:
+                best, best_entry, second = score, entry, best
+            elif score > second:
+                second = score
+        # Confident and unambiguous only: a near-tie between two node types is left for a person.
+        if best >= 0.86 and best - second >= 0.08:
+            return best_entry
+        return None
 
     def explain(self, entry: ResolvedEntry) -> str:
         ratings = ", ".join(

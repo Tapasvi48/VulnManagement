@@ -212,7 +212,7 @@ def test_manual_mapping_wins_and_is_keyed_loosely():
     catalog = TelecomCatalog({"mappings": {"USN-9810": "mme", "Router": "core_router",
                                            "ghost": "no_such_entry"}})
     assert catalog.match("usn 9810").id == "mme"
-    assert catalog.manual_match("USN9810") is None  # a different token, so not the same key
+    assert catalog.manual_match("USN9810").id == "mme"  # letters and digits split: the same key
     assert catalog.match("Router").id == "core_router"  # manual beats the automatic "router"
     assert "ghost" not in catalog.profile["mappings"]
 
@@ -223,8 +223,11 @@ def test_manual_mapping_wins_and_is_keyed_loosely():
 )
 def test_suggestions_for_near_misses(value, expected):
     catalog = TelecomCatalog()
-    assert catalog.match(value) is None
-    assert expected in [e.id for e in catalog.suggest(value)]
+    # A close, unambiguous spelling now matches by itself; a short one ("HHS") is only suggested.
+    found = catalog.match(value)
+    assert found is None or found.id == expected
+    if found is None:
+        assert expected in [e.id for e in catalog.suggest(value)]
 
 
 def test_no_suggestions_for_something_unrelated():
@@ -294,3 +297,16 @@ def test_workbook_round_trip(client, db, group_on):
     bad = client.post("/api/settings/telecom-criticality/import",
                       files={"file": ("x.csv", b"a,b\n", "text/csv")})
     assert bad.status_code == 400
+
+
+def test_numbered_and_glued_node_types_match_by_name():
+    from app.prioritization.telecom_catalog import TelecomCatalog
+    c = TelecomCatalog(None)
+    expect = {"HLR01": "hlr", "DRA01": "dra", "UDM01": "udm", "MMEPOOL1": "mme",
+              "Huawei USN9810": "mme", "eNodB": "base_station", "RHEL": "server", "vEPC": "mme"}
+    for name, want in expect.items():
+        got = c.match(name)
+        assert got is not None, name
+        assert got.id == want or (want == "base_station" and "Base station" in got.name), (name, got.id)
+    # A glued suffix is only split off a real node type, and nonsense stays unmatched.
+    assert c.match("Prod-App-01") is None and c.match("Unknown") is None

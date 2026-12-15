@@ -322,12 +322,11 @@ export function LiveNodeTypesPage() {
   const [show, setShow] = useState<"all" | "none" | "rated" | "catalog">("all");
   const [picked, setPicked] = useState<string | null>(null);
   const [weights, setWeights] = useState<Record<string, number>>({});
-  const [fieldRules, setFieldRules] = useState<Record<string, Record<string, number | null>>>({});
   const [catQ, setCatQ] = useState("");
   const [catOpen, setCatOpen] = useState(false);
   const [howOpen, setHowOpen] = useState(false);
   const fileRef = useRef<HTMLInputElement>(null);
-  useEffect(() => { if (t) { setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); setFieldRules({}); } }, [t]);
+  useEffect(() => { if (t) setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); }, [t]);
   const all = t?.inventory ?? [];
   const inv = useMemo(() => all.filter((r) => {
     if (q && !r.value.toLowerCase().includes(q.toLowerCase()) && !(r.entry_name ?? "").toLowerCase().includes(q.toLowerCase())) return false;
@@ -344,8 +343,6 @@ export function LiveNodeTypesPage() {
   const unmapped = all.filter((r) => r.match === "none" && !r.rated).length;
   const rated = all.filter((r) => r.rated).length;
   const wDirty = t.factors.some((f) => weights[f.key] !== f.weight);
-  const frDirty = Object.values(fieldRules).some((r) => Object.keys(r).length > 0);
-  const clamp = (v: string) => (v === "" ? null : Math.max(1, Math.min(10, Math.round(Number(v)) || 1)));
   const totalW = t.factors.reduce((a, f) => a + (weights[f.key] ?? f.weight), 0) || 1;
 
   const download = () => void run("dl", async () => {
@@ -373,27 +370,34 @@ export function LiveNodeTypesPage() {
       <ReadOnlyNote role={role} />
       {!t.enabled && <div className="nt-banner">Telecom criticality is off, so every node type scores the default {t.default_weight}/10. Turn it on to use the ratings below.</div>}
 
-      <div className="nt-stats">
-        {([["crit", "Critical", "9–10"], ["high", "High", "7–8"], ["med", "Medium", "4–6"], ["low", "Low", "1–3"]] as const).map(([k, label, range]) => (
-          <div key={k} className={cx("nt-stat", `nt-${k}`)}><span className="nt-stat-n">{bands[k]}</span><span className="nt-stat-l">{label}<span className="faint"> · {range}</span></span></div>
-        ))}
-        <button className={cx("nt-stat nt-plain", show === "none" && "on")} onClick={() => setShow(show === "none" ? "all" : "none")}><span className="nt-stat-n">{unmapped}</span><span className="nt-stat-l">Not mapped yet</span></button>
-        <button className={cx("nt-stat nt-plain", show === "rated" && "on")} onClick={() => setShow(show === "rated" ? "all" : "rated")}><span className="nt-stat-n">{rated}</span><span className="nt-stat-l">Rated by you</span></button>
+      <div className="nt-summary">
+        <div className="nt-summary-text">
+          <b>{all.length.toLocaleString()} node types</b>
+          <span>{(all.length - unmapped - rated).toLocaleString()} matched by name</span>
+          <span>{rated.toLocaleString()} set by you</span>
+          {unmapped > 0 ? <button className={cx("nt-need", show === "none" && "on")} onClick={() => setShow(show === "none" ? "all" : "none")}><Icon name="alert" size={13} />{unmapped} need a look</button>
+            : all.length > 0 ? <span className="nt-ok"><Icon name="checkCircle" size={13} />All matched</span> : null}
+        </div>
+        {all.length > 0 && <div className="nt-bandbar" aria-label="Node types by level">
+          {(["crit", "high", "med", "low"] as const).map((k) => bands[k] > 0 && (
+            <span key={k} className={`nt-${k}`} style={{ flexGrow: bands[k] }} title={`${{ crit: "Critical", high: "High", med: "Medium", low: "Low" }[k]}: ${bands[k]}`}>{bands[k]}</span>
+          ))}
+        </div>}
       </div>
 
       <div className="nt-layout">
         <aside className="nt-list">
           <div className="nt-list-head">
             <input className="input" placeholder={`Search ${all.length} node types`} value={q} onChange={(e) => setQ(e.target.value)} />
-            <Seg size="sm" value={show} onChange={setShow} options={[{ value: "all", label: "All" }, { value: "none", label: "Not mapped" }, { value: "catalog", label: "Catalog" }, { value: "rated", label: "Yours" }]} />
+            <Seg size="sm" value={show} onChange={setShow} options={[{ value: "all", label: "All" }, { value: "none", label: "Need a look" }, { value: "rated", label: "Set by you" }]} />
           </div>
           <div className="nt-list-body">
-            {inv.map((r) => (
+            {[...inv].sort((a, b) => Number(a.match !== "none" || !!a.rated) - Number(b.match !== "none" || !!b.rated) || b.host_count - a.host_count).map((r) => (
               <button key={r.value} className={cx("nt-item", current?.value === r.value && "on")} onClick={() => setPicked(r.value)}>
                 <LevelPill level={r.effective_criticality} />
                 <span className="nt-item-main">
                   <span className="nt-item-name">{r.value}</span>
-                  <span className="nt-item-sub">{r.rule_weight != null ? `Fixed level ${r.rule_weight}` : r.rated ? "Your ratings" : r.entry_name ? `Same as ${r.entry_name}` : "Not mapped, default level"}</span>
+                  <span className={cx("nt-item-sub", r.match === "none" && !r.rated && r.rule_weight == null && "warn")}>{r.rule_weight != null ? `Fixed level ${r.rule_weight}` : r.rated ? "Set by you" : r.entry_name ? `→ ${r.entry_name}` : "No match: pick one"}</span>
                 </span>
                 <span className="nt-item-n" title="Assets">{r.host_count.toLocaleString()}</span>
               </button>
@@ -431,29 +435,7 @@ export function LiveNodeTypesPage() {
         </>}
       </Panel>
 
-      <Panel title="Criticality by OEM, MSP and line of business" sub="A level (1–10) for every asset with this value. When several apply, the highest wins; a level set on the asset itself always wins."
-        actions={admin && frDirty && <button className="btn primary sm" disabled={!!busy} onClick={() => void run("fr", async () => { const s = await liveSaveTelecom({ field_rules: fieldRules }); rescoreToast(toast, s.rescore); void reloadVulnData(); }, "Levels saved")}>Save levels</button>}>
-        {(t.rule_fields ?? []).every((f) => f.values.length === 0)
-          ? <div className="faint small">No OEM, MSP or line of business values yet. They come from the inventory upload.</div>
-          : <div className="nt-fields">
-            {(t.rule_fields ?? []).filter((f) => f.values.length > 0).map((f) => (
-              <div key={f.field_key} className="nt-field">
-                <div className="nt-field-h">{f.label}</div>
-                {f.values.map((v) => {
-                  const edits = fieldRules[f.field_key] ?? {};
-                  const cur = v.value in edits ? edits[v.value] : v.weight;
-                  return (
-                    <div key={v.value} className="nt-field-row">
-                      <span className="grow ellipsis" title={v.value}><b>{v.value}</b> <span className="faint xs">{v.host_count.toLocaleString()} assets</span></span>
-                      <input className="input sm" type="number" min={1} max={10} value={cur ?? ""} placeholder="—" disabled={!admin} style={{ width: 64 }} aria-label={`Level for ${f.label} ${v.value}`}
-                        onChange={(e) => setFieldRules({ ...fieldRules, [f.field_key]: { ...edits, [v.value]: clamp(e.target.value) } })} />
-                    </div>
-                  );
-                })}
-              </div>
-            ))}
-          </div>}
-      </Panel>
+      <FieldLevelsPanel profile={t} admin={admin} />
 
       <Panel title="Telecom catalog" sub={`${t.entries.length} kinds of network element with default ratings. Inventory names are matched to these automatically; pick "Same as" on a node type to choose one by hand.`}
         actions={<button className="btn sm ghost" onClick={() => setCatOpen(!catOpen)}>{catOpen ? "Hide" : "Show catalog"}</button>}>
@@ -486,6 +468,71 @@ export function LiveNodeTypesPage() {
   );
 }
 
+const FIELD_LEVELS: { n: number | null; label: string; band: string }[] = [
+  { n: null, label: "Default", band: "none" }, { n: 3, label: "Low", band: "low" }, { n: 5, label: "Medium", band: "med" },
+  { n: 8, label: "High", band: "high" }, { n: 10, label: "Critical", band: "crit" },
+];
+
+/** A level for every asset with a given OEM, MSP or line of business: one field at a time,
+ *  each value picked from Default / Low / Medium / High / Critical. */
+function FieldLevelsPanel({ profile, admin }: { profile: api.TelecomProfile; admin: boolean }) {
+  const fields = (profile.rule_fields ?? []).filter((f) => f.values.length > 0);
+  const [tab, setTab] = useState<string>(fields[0]?.field_key ?? "");
+  const [q, setQ] = useState("");
+  const [edits, setEdits] = useState<Record<string, Record<string, number | null>>>({});
+  const { busy, run } = useSaver();
+  const toast = useToast();
+  useEffect(() => { setEdits({}); }, [profile]);
+  const field = fields.find((f) => f.field_key === tab) ?? fields[0];
+  const dirty = Object.values(edits).some((r) => Object.keys(r).length > 0);
+  const changed = Object.values(edits).reduce((a, r) => a + Object.keys(r).length, 0);
+  const save = () => void run("fr", async () => {
+    const s = await liveSaveTelecom({ field_rules: edits });
+    rescoreToast(toast, s.rescore);
+    void reloadVulnData();
+  }, "Levels saved");
+  return (
+    <Panel title="Criticality by OEM, MSP and line of business"
+      sub="Set a level for every asset with a given value. If several apply, the highest wins. A level set on the asset itself always wins."
+      actions={admin && dirty && <div className="row" style={{ gap: 8 }}>
+        <button className="btn sm ghost" disabled={!!busy} onClick={() => setEdits({})}>Discard</button>
+        <button className="btn primary sm" disabled={!!busy} onClick={save}>{busy === "fr" ? "Saving…" : `Save ${changed} change${changed === 1 ? "" : "s"}`}</button>
+      </div>}>
+      {!field ? <div className="faint small">No OEM, MSP or line of business values yet. They come from the inventory upload.</div> : <>
+        <div className="row wrap" style={{ gap: 10, marginBottom: 10 }}>
+          <Seg size="sm" value={field.field_key} onChange={(v) => { setTab(v); setQ(""); }} options={fields.map((f) => ({ value: f.field_key, label: `${f.label} (${f.values.length})` }))} />
+          {field.values.length > 8 && <input className="input sm" placeholder={`Search ${field.label}`} value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 220 }} />}
+        </div>
+        <div className="fl-list">
+          {[...field.values].filter((v) => !q || v.value.toLowerCase().includes(q.toLowerCase())).sort((a, b) => b.host_count - a.host_count).map((v) => {
+            const mine = edits[field.field_key] ?? {};
+            const cur = v.value in mine ? mine[v.value] : v.weight;
+            const standard = FIELD_LEVELS.some((l) => l.n === cur);
+            const set = (n: number | null) => {
+              const next = { ...mine };
+              if (n === v.weight) delete next[v.value]; else next[v.value] = n;
+              setEdits({ ...edits, [field.field_key]: next });
+            };
+            return (
+              <div key={v.value} className={cx("fl-row", v.value in mine && "edited")}>
+                <div className="fl-name"><b title={v.value}>{v.value}</b><span>{v.host_count.toLocaleString()} asset{v.host_count === 1 ? "" : "s"}</span></div>
+                <div className="fl-levels" role="radiogroup" aria-label={`Level for ${v.value}`}>
+                  {FIELD_LEVELS.map((l) => (
+                    <button key={l.label} type="button" role="radio" aria-checked={cur === l.n} disabled={!admin}
+                      className={cx("fl-lv", `fl-${l.band}`, cur === l.n && "on")} onClick={() => set(l.n)}
+                      title={l.n == null ? "No level from this value" : `Level ${l.n} of 10`}>{l.label}</button>
+                  ))}
+                  {!standard && cur != null && <span className="fl-custom" title="Set to a level outside the presets">Level {cur}</span>}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      </>}
+    </Panel>
+  );
+}
+
 /** Rates one inventory node type: "Same as" a catalog type or another node type, or its own
  * 1-5 answers on each question, with the level updating as you click. */
 function NodeTypeEditor({ row, profile, admin, onSaved }: { row: InvRow; profile: api.TelecomProfile; admin: boolean; onSaved: (next: string | null) => void }) {
@@ -496,6 +543,7 @@ function NodeTypeEditor({ row, profile, admin, onSaved }: { row: InvRow; profile
   const [f, setF] = useState<Record<string, number>>(() => Object.fromEntries(FACTOR_ORDER.map((k) => [k, row.factors?.[k] ?? startEntry?.factors[k] ?? 3])));
   const [fixed, setFixed] = useState<string>(row.rule_weight != null ? String(row.rule_weight) : "");
   const [alsoFor, setAlsoFor] = useState<string[]>([]);
+  const [tune, setTune] = useState<boolean>(!!row.rated || row.match === "none" || row.rule_weight != null);
   const { busy, run } = useSaver();
   const toast = useToast();
   const weights = Object.fromEntries(profile.factors.map((x) => [x.key, x.weight]));
@@ -568,7 +616,7 @@ function NodeTypeEditor({ row, profile, admin, onSaved }: { row: InvRow; profile
       </div>
 
       <div className="nt-sameas">
-        <label className="small strong-ish">Same as</label>
+        <label className="small strong-ish">{row.match === "auto" && !row.rated ? "Matched by name to" : "Same as"}</label>
         <select className="select" value={sameAs} disabled={!admin} onChange={(e) => pickSameAs(e.target.value)}>
           <option value="">Rate it on its own (answers below)</option>
           {suggestions.length > 0 && <optgroup label="Suggested from the name">
@@ -584,6 +632,12 @@ function NodeTypeEditor({ row, profile, admin, onSaved }: { row: InvRow; profile
         {pickedEntry && <div className="faint xs">{pickedEntry.rationale}</div>}
       </div>
 
+      <button type="button" className="nt-tune" onClick={() => setTune(!tune)} aria-expanded={tune}>
+        <Icon name={tune ? "chevronDown" : "chevronRight"} size={14} />
+        {tune ? "Hide the five ratings" : "Adjust the five ratings"}
+        <span className="nt-mini">{profile.factors.map((x) => <i key={x.key} className={`s${f[x.key] ?? 3}`} title={`${x.label}: ${f[x.key] ?? 3}/5`} />)}</span>
+      </button>
+      {tune && <>
       <div className="nt-qs">
         {profile.factors.map((x) => {
           const v = f[x.key] ?? 3;
@@ -603,11 +657,13 @@ function NodeTypeEditor({ row, profile, admin, onSaved }: { row: InvRow; profile
         })}
       </div>
 
+      <label className="row small" style={{ gap: 8, alignItems: "center" }}>Fixed level
+        <input className="input sm" type="number" min={1} max={10} placeholder="—" value={fixed} disabled={!admin} style={{ width: 64 }} onChange={(e) => setFixed(e.target.value)} />
+        <span className="faint xs">optional, wins over the ratings</span>
+      </label>
+      </>}
+
       <div className="nt-ed-foot">
-        <label className="row small" style={{ gap: 8, alignItems: "center" }}>Fixed level
-          <input className="input sm" type="number" min={1} max={10} placeholder="—" value={fixed} disabled={!admin} style={{ width: 64 }} onChange={(e) => setFixed(e.target.value)} />
-          <span className="faint xs">optional, wins over the answers</span>
-        </label>
         {similar.length > 0 && admin && (
           <div className="nt-similar">
             <span className="small">Same node under another name? Apply this to:</span>
