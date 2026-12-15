@@ -7,6 +7,7 @@ from sqlalchemy.orm import Session
 from app.api.deps import get_db
 from app.api.routes.scans import delete_scan_data
 from app.models.inventory_import import InventoryImport
+from app.models.sbom import SbomSnapshot
 from app.models.line_of_business import LineOfBusiness
 from app.models.scan_import import ScanImport
 from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance
@@ -177,6 +178,7 @@ def _holds_data(db: Session, lob: LineOfBusiness) -> bool:
 
     return bool(
         db.query(ScanImport.id).filter(ScanImport.lob_id == lob.id).first()
+        or db.query(SbomSnapshot.id).filter(SbomSnapshot.lob_id == lob.id).first()
         or db.query(HostAsset.id).filter(HostAsset.lob == lob.name).first()
         or db.query(VulnerabilityGroup.id).filter(VulnerabilityGroup.lob == lob.name).first()
     )

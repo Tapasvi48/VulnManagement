@@ -689,3 +689,24 @@ export const templates = {
   update: (id: string, p: VulnFieldDefinitionUpdate) => call<VulnFieldDefinition>("PATCH", `/api/templates/fields/${id}`, { body: p }),
   remove: (id: string) => call<void>("DELETE", `/api/templates/fields/${id}`),
 };
+
+export interface BomComponent {
+  name: string; version: string; group: string; supplier: string; ecosystem: string;
+  purl: string; license: string; reference: string;
+}
+interface BomStats {
+  format: string; selected: string; count: number; rows: number; duplicates: number; skipped: number;
+  skipped_rows: number[]; missing_version: number; missing_license: number; mapping: Record<string, string>;
+}
+export interface BomPreview extends BomStats {
+  columns: Record<string, string>; choices: string[]; sample: BomComponent[];
+}
+export interface BomSnapshot extends BomStats {
+  id: string; lob_id: string; product: string; release: string; filename: string; uploaded_at: string;
+}
+export const sbom = {
+  list: () => get<BomSnapshot[]>("/api/sbom"),
+  read: (id: string) => callDetail<BomSnapshot & { components: BomComponent[] }>("GET", `/api/sbom/${id}`),
+  preview: (form: FormData) => upload<BomPreview>("/api/sbom", form),
+  save: (form: FormData) => upload<BomSnapshot & { duplicate: boolean }>("/api/sbom", form),
+};

@@ -1,3 +1,4 @@
+from app.models.sbom import SbomSnapshot
 from app.models.scan_import import ScanImport
 from app.models.finding import RawFinding, NormalizedFinding
 from app.models.host_asset import HostAsset
@@ -35,6 +36,7 @@ from app.models.sandbox import SandboxBatch, SandboxVuln, RlsaCveCache
 from app.models.cache_version import CACHE_VERSION_SEQUENCES  # noqa: F401 - app/cache.py counters
 
 __all__ = [
+    "SbomSnapshot",
     "ScanImport",
     "RawFinding",
     "NormalizedFinding",

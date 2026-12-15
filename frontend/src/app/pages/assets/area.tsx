@@ -2,12 +2,13 @@ import { NavLink, Route, useLocation, useParams, Navigate } from "react-router-d
 import type { Area } from "../../shell/area";
 import { SubnavPanel } from "../../shell/area";
 import { assetsSlice, vulnsSlice } from "../../data/core";
-import { liveDataSlice } from "../../live/sync";
+import { isLive, liveDataSlice } from "../../live/sync";
 import { sbomSlice, smartClassesSlice } from "../../data/assets";
 import { Icon } from "../../ui/icons";
 import { cx, useLocalState } from "../../ui/kit";
 import "./assets.css";
 import { Explorer, type ExplorerView } from "./Explorer";
+import { LiveSbom } from "./LiveSbom";
 import { SbomPage } from "./Sbom";
 import { SmartClassDetail, SmartClassesPage } from "./SmartClasses";
 import { SearchPage } from "./Search";
@@ -47,7 +48,7 @@ function AssetsSubnav() {
     { label: "UnifiedDevice", to: "/assets/devices", icon: "server", count: devices },
     { label: "UnifiedIdentity", to: "/assets/identities", icon: "user", count: identities },
     { label: "UnifiedVulnerability", to: "/assets/vulnerabilities", icon: "bug", count: vulnCount },
-    { label: "SBOM", to: "/assets/sbom", icon: "package", count: sbom },
+    { label: "SBOM", to: "/assets/sbom", icon: "package", count: isLive() ? undefined : sbom },
     { label: "Smart classes", to: "/assets/smart-classes", icon: "target", count: classes, end: false },
   ];
   if (!pinned) {
@@ -83,7 +84,7 @@ export const area: Area = {
   routes: (
     <>
       <Route path="/assets" element={<ExplorerRoute view="all" />} />
-      <Route path="/assets/sbom" element={<SbomPage />} />
+      <Route path="/assets/sbom" element={isLive() ? <LiveSbom /> : <SbomPage />} />
       <Route path="/assets/smart-classes" element={<SmartClassesPage />} />
       <Route path="/assets/smart-classes/:id" element={<SmartClassDetail />} />
       <Route path="/assets/:cls" element={<ClassRoute />} />

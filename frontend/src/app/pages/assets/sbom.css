@@ -1,0 +1,34 @@
+.bom-page { font-variant-numeric: tabular-nums; min-width: 0; }
+.bom-page :is(input, select, button, summary):focus-visible,
+.bom-drop:focus-within { outline: 2px solid var(--accent); outline-offset: 3px; }
+.bom-import, .bom-import fieldset { display: grid; min-width: 0; gap: 18px; }
+.bom-import { padding: clamp(14px, 2vw, 24px); }
+.bom-import h2 { font-size: 17px; }
+.bom-import fieldset { padding: 0; margin: 0; border: 0; }
+.bom-drop { display: flex; position: relative; align-items: center; gap: 16px; background: var(--surface-2); padding: 24px; border: 1px dashed var(--ink-4); border-radius: 8px; overflow-wrap: anywhere; }
+.bom-drop:hover { border-color: var(--accent); }
+.bom-drop span { display: block; margin-top: 4px; }
+.bom-drop input { position: absolute; inset: 0; opacity: 0; width: 100%; height: 100%; cursor: pointer; }
+.bom-grid, .bom-context { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 14px; }
+.bom-context { grid-template-columns: minmax(0, 2fr) minmax(0, 1fr) auto; align-items: end; }
+.bom-grid label, .bom-context label { display: grid; gap: 6px; font-size: 13px; min-width: 0; }
+.bom-grid :is(select, input), .bom-context select { width: 100%; min-width: 0; }
+.bom-import summary { cursor: pointer; color: var(--accent); font-weight: 600; }
+.bom-import details[open] summary { margin-bottom: 14px; }
+.bom-scroll { overflow: auto; min-width: 0; }
+.bom-scroll td { max-width: 300px; overflow-wrap: anywhere; white-space: normal; }
+.bom-stats, .bom-meta { display: flex; flex-wrap: wrap; gap: 8px 20px; font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
+.bom-stats strong, .bom-meta strong { color: var(--ink); }
+.bom-error { color: var(--crit); font-size: 14px; overflow-wrap: anywhere; }
+.bom-component { display: grid; gap: 3px; text-align: left; max-width: min(350px, 64vw); padding: 0; border: none; background: transparent; color: inherit; font: inherit; cursor: pointer; }
+.bom-component:hover strong { text-decoration: underline; }
+.bom-component strong { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.bom-detail { margin: 0; }
+.bom-detail > div { padding: 14px 0; border-bottom: 1px solid var(--line); }
+.bom-detail dt { font-size: 12px; color: var(--ink-3); }
+.bom-detail dd { margin: 6px 0 0; overflow-wrap: anywhere; }
+@media (max-width: 780px) {
+  .bom-grid, .bom-context { grid-template-columns: minmax(0, 1fr); }
+  .bom-drop { padding: 14px; }
+  .bom-import select { max-width: 100%; }
+}

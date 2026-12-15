@@ -413,6 +413,8 @@ app.include_router(vulnerability_groups.router)
 app.include_router(dashboard.router)
 app.include_router(lobs.router)
 app.include_router(inventory.router)
+from app.api.routes import sbom as _sbom_routes  # noqa: E402
+app.include_router(_sbom_routes.router)
 app.include_router(ai_settings.router)
 app.include_router(grouping_settings.router)
 app.include_router(exploit_settings.router)

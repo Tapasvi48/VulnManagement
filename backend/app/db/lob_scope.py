@@ -82,6 +82,7 @@ def _add_scope_criteria(state) -> None:
     from app.models.inventory_import import InventoryImport, InventoryRecord
     from app.models.line_of_business import LineOfBusiness
     from app.models.remediation_case import RemediationCase
+    from app.models.sbom import SbomSnapshot
     from app.models.scan_import import ScanImport
     from app.models.ticket import Ticket
     from app.models.vulnerability_group import VulnerabilityGroup
@@ -103,6 +104,7 @@ def _add_scope_criteria(state) -> None:
         with_loader_criteria(RemediationCase, RemediationCase.lob.in_(names), include_aliases=True),
         with_loader_criteria(VulnHostState, VulnHostState.lob.in_(names), include_aliases=True),
         with_loader_criteria(LineOfBusiness, LineOfBusiness.name.in_(names), include_aliases=True),
+        with_loader_criteria(SbomSnapshot, SbomSnapshot.lob_id.in_(lob_ids), include_aliases=True),
         with_loader_criteria(ScanImport, ScanImport.lob_id.in_(lob_ids), include_aliases=True),
         with_loader_criteria(RawFinding, RawFinding.scan_import_id.in_(scan_ids), include_aliases=True),
         with_loader_criteria(NormalizedFinding, NormalizedFinding.raw_finding_id.in_(raw_ids),
