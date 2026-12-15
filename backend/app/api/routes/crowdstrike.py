@@ -235,6 +235,9 @@ def _status_out(db: Session) -> CrowdStrikeStatusOut:
         last_synced_at=newest.isoformat() if newest else None,
         scan_cves=len(wanted),
         scan_cves_covered=covered,
+        hosts=spotlight.get_coverage(db),
+        ingest=spotlight.get_state(db),
+        ingest_settings=spotlight.get_settings(db),
     )
 
 
@@ -244,9 +247,24 @@ def get_status(db: Session = Depends(get_db)) -> CrowdStrikeStatusOut:
 
 
 def _run_sync(full: bool) -> None:
+    """Sync now does all of CrowdStrike: the sensor hosts first (status, last seen, sensor,
+    containment, written to each matched asset and used for its EDR score), then the ExPRT /
+    exploit / actor lookup for the scan CVEs, then - when a LOB is chosen for them - the
+    Spotlight detections as findings. Each part records its own outcome; one failing (for
+    example a missing Hosts: Read scope) does not stop the others."""
     db = SessionLocal()
     try:
+        try:
+            spotlight.refresh_coverage(db)
+        except Exception:  # noqa: BLE001 - recorded in the coverage state
+            logger.exception("CrowdStrike host refresh crashed")
+            db.rollback()
         cs.sync(db, full=full)
+        cfg = spotlight.get_settings(db)
+        if cfg["default_lob_id"] or cfg["rules"]:
+            state = spotlight.get_state(db) or {}
+            if state.get("status") != "running" or not state.get("started_at"):
+                spotlight.ingest(db)
     except Exception:  # noqa: BLE001 - sync records its own failures; this is the last resort
         logger.exception("CrowdStrike sync thread crashed")
     finally:

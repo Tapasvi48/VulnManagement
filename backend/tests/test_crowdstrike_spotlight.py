@@ -351,3 +351,43 @@ def test_incremental_run_with_no_change_imports_nothing_and_full_runs_return(db,
     set_setting(db, spotlight.INGEST_STATE_KEY, state)
     assert spotlight.ingest(db)["mode"] == "full"
     assert fake.filters[-1] == "status:['open','reopen']"
+
+
+def test_host_refresh_keeps_the_sensor_record_and_a_stale_sensor_is_no_edr(client, db, falcon):
+    """Sync now reads the sensor hosts: each matched asset keeps its agent id, status, last
+    seen, sensor and OS; a sensor not seen for a week does not count as EDR for scoring."""
+    _configure(db)
+    falcon([])
+    web = HostAsset(host_key="web01", netbios_name="WEB01", host_ip="10.0.0.1", lob="Core", identifiers={})
+    app = HostAsset(host_key="app03", netbios_name="app03", host_ip="10.0.0.3", lob="Core", identifiers={})
+    db.add_all([web, app])
+    db.flush()
+    out = client.post("/api/crowdstrike/coverage/refresh").json()
+    assert out["status"] == "complete" and out["stale_sensors"] == 1
+    db.expire_all()
+    assert web.edr_details["agent_id"] == "aid1" and web.edr_details["os_version"] == "RHEL 9.2"
+    assert web.edr_details["status"] == "normal"
+    assert app.edr_details["sensor_state"] == "stale" and app.edr_installed is False
+    body = client.get(f"/api/hosts/{web.id}").json()
+    assert body["edr_details"]["agent_id"] == "aid1"
+    status = client.get("/api/crowdstrike/status").json()
+    assert status["hosts"]["assets_with_sensor"] == 2 and status["ingest_settings"]["default_lob_id"] == ""
+
+
+def test_sync_now_runs_hosts_cves_and_findings(monkeypatch, db):
+    """One Sync now covers the hosts, the CVE lookup and (with a LOB chosen) the findings."""
+    from app.api.routes import crowdstrike as route
+
+    ran: list[str] = []
+    monkeypatch.setattr(route, "SessionLocal", lambda: db)
+    monkeypatch.setattr(db, "close", lambda: None)
+    monkeypatch.setattr(spotlight, "refresh_coverage", lambda d: ran.append("hosts"))
+    monkeypatch.setattr(cs, "sync", lambda d, full=False: ran.append("cves"))
+    monkeypatch.setattr(spotlight, "ingest", lambda d: ran.append("findings"))
+    monkeypatch.setattr(spotlight, "get_settings", lambda d: {"default_lob_id": "", "rules": []})
+    route._run_sync(False)
+    assert ran == ["hosts", "cves"]
+    monkeypatch.setattr(spotlight, "get_settings", lambda d: {"default_lob_id": "x", "rules": []})
+    ran.clear()
+    route._run_sync(False)
+    assert ran == ["hosts", "cves", "findings"]

@@ -173,7 +173,7 @@ export function critLevelOf(h: AssetSummary): Asset["criticality"] {
 
 export function mapAsset(h: AssetSummary): Asset {
   const cf = (h.custom_fields ?? {}) as Record<string, unknown>;
-  const x = h as AssetSummary & { in_inventory?: boolean | null; internet_exposed?: boolean | null; edr_installed?: boolean | null; oem?: string | null; software_version?: string | null; support_org?: string | null; hypervisor?: string | null; host_type?: string | null; environment?: string | null };
+  const x = h as AssetSummary & { in_inventory?: boolean | null; internet_exposed?: boolean | null; edr_installed?: boolean | null; edr_details?: Asset["edrDetails"] | null; oem?: string | null; software_version?: string | null; support_org?: string | null; hypervisor?: string | null; host_type?: string | null; environment?: string | null };
   const oem = x.oem ?? pickField(cf, ["oem", "vendor", "oemvendor", "hardwarevendor", "hardwaremakeoem", "hardwaremake", "manufacturer", "make"]);
   const edrRaw = pickField(cf, ["edr", "edrinstalled", "edrstatus", "edragent", "agent", "crowdstrike", "falcon"]);
   const edrProduct = pickField(cf, ["edrproduct", "edrname", "edrvendor"]);
@@ -212,7 +212,8 @@ export function mapAsset(h: AssetSummary): Asset {
     oem,
     supportOrg: x.support_org ?? undefined,
     edrInstalled,
-    edrProduct: edrProduct ?? (edrInstalled ? edrRaw && !truthy(edrRaw) ? edrRaw : "EDR" : undefined),
+    edrDetails: x.edr_details ?? undefined,
+    edrProduct: edrProduct ?? (x.edr_details ? "CrowdStrike" : undefined) ?? (edrInstalled ? edrRaw && !truthy(edrRaw) ? edrRaw : "EDR" : undefined),
     hostType,
     // The KVM host's name (resolved to its asset id within the same LOB by linkHypervisors).
     hypervisorId: x.hypervisor ?? pickField(cf, ["hypervisor", "kvmhost", "parenthost", "host"]) ?? undefined,

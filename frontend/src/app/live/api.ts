@@ -507,11 +507,20 @@ export interface CsSyncState { status: "running" | "complete" | "failed" | strin
 export interface CsStatus {
   configured: boolean; sync: CsSyncState | null; total_cves: number; by_exprt: Record<string, number>; actively_used: number; cisa_kev: number;
   with_actors: number; telecom_actor_cves: number; last_synced_at: string | null; scan_cves: number; scan_cves_covered: number;
+  /** Sensor hosts matched to assets (Sync now reads them first). */
+  hosts?: { status: string; error?: string; finished_at?: string; sensor_hosts?: number; sensor_hosts_seen_recently?: number; assets_total?: number;
+    assets_with_sensor?: number; assets_without_sensor?: number; coverage_percent?: number | null; sensors_not_in_inventory?: number;
+    contained?: number; stale_sensors?: number; platforms?: Record<string, number> } | null;
+  /** Last Spotlight findings import and its settings (a LOB must be chosen for it to run). */
+  ingest?: { status: string; error?: string; finished_at?: string; detections?: number; sensor_hosts?: number; notes?: string[];
+    imports?: { lob: string; findings: number; hosts: number; status: string }[] } | null;
+  ingest_settings?: { default_lob_id: string; enabled: boolean; interval_hours: number } | null;
 }
 export const crowdstrike = {
   status: () => get<CsStatus>("/api/crowdstrike/status"),
   test: () => call<{ ok: boolean; detail: string }>("POST", "/api/crowdstrike/test", { timeoutSec: 60 }),
   sync: (full = false) => call<CsStatus>("POST", "/api/crowdstrike/sync", { body: { full } }),
+  saveIngest: (p: { default_lob_id?: string; enabled?: boolean }) => call<unknown>("PUT", "/api/crowdstrike/ingest", { body: p }),
 };
 /** Advisory sync of one source (csaf, msrc, osv, ghsa, rss). Admin only. */
 export const advisorySyncOne = (source: string) => call<unknown>("POST", `/api/advisories/sync/${encodeURIComponent(source)}`);

@@ -408,7 +408,8 @@ def _short(name) -> str:
 
 
 def compute_coverage(devices: list[dict], assets: list, now: datetime | None = None,
-                     stale_days: int = 7, sample: int = 200, covered_ids: set | None = None) -> dict:
+                     stale_days: int = 7, sample: int = 200, covered_ids: set | None = None,
+                     matches: dict | None = None) -> dict:
     """Matches sensor hosts with assets (host name or MAC - never the IP alone). `assets`
     need id, host_key, host_ip, host_fqdn, netbios_name, mac_address, lob, node_type,
     identifiers. `covered_ids`, when given, collects the ids of assets with a sensor."""
@@ -453,6 +454,8 @@ def compute_coverage(devices: list[dict], assets: list, now: datetime | None = N
             matched_devices.add(str(hit.get("device_id")))
             if covered_ids is not None:
                 covered_ids.add(a.id)
+            if matches is not None:
+                matches[a.id] = hit
         elif len(uncovered) < sample:
             uncovered.append({"id": str(a.id), "host": a.host_fqdn or a.netbios_name or a.host_ip or a.host_key,
                               "ip": a.host_ip, "lob": a.lob, "node_type": a.node_type})
@@ -471,18 +474,78 @@ def compute_coverage(devices: list[dict], assets: list, now: datetime | None = N
     }
 
 
-def apply_edr_flags(db: Session, assets: list, covered_ids: set) -> int:
-    """Asset with a Falcon sensor -> edr_installed True. One without keeps an inventory's
-    answer (it may run another EDR) and is marked False only when nothing said otherwise.
-    Returns how many assets changed; scoring picks the flag up on the next rescore."""
+def _parse_time(value) -> datetime | None:
+    try:
+        moment = datetime.fromisoformat(str(value or "").replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def edr_details(device: dict, now: datetime | None = None, stale_days: int = 7) -> dict:
+    """The sensor record kept on the asset: what the asset page shows and what decides
+    whether its EDR counts (a sensor not seen for stale_days protects nothing)."""
+    now = now or datetime.now(timezone.utc)
+    seen = _parse_time(device.get("last_seen"))
+    age = (now - seen) if seen else None
+    state = ("online" if age is not None and age <= timedelta(hours=24) else
+             "seen recently" if age is not None and age <= timedelta(days=stale_days) else "stale")
+    return {
+        "source": "crowdstrike",
+        "agent_id": str(device.get("device_id") or ""),
+        "hostname": device.get("hostname"),
+        "status": device.get("status") or "normal",  # normal, contained, containment_pending...
+        "sensor_state": state,
+        "last_seen": device.get("last_seen"),
+        "first_seen": device.get("first_seen"),
+        "sensor_version": device.get("agent_version"),
+        "os_version": device.get("os_version"),
+        "platform": device.get("platform_name"),
+        "product_type": device.get("product_type_desc"),
+        "local_ip": device.get("local_ip"),
+        "external_ip": device.get("external_ip"),
+        "reduced_functionality": str(device.get("reduced_functionality_mode") or "").lower() == "yes",
+        "prevention_policy": ((device.get("device_policies") or {}).get("prevention") or {}).get("policy_id"),
+        "tags": list(device.get("tags") or [])[:20],
+        "synced_at": now.isoformat(),
+    }
+
+
+def apply_edr_flags(db: Session, assets: list, covered_ids: set, matches: dict | None = None,
+                    stale_days: int = 7, changed_ids: set | None = None) -> int:
+    """Asset with a Falcon sensor -> edr_installed True and the sensor record kept on it. A
+    sensor not seen for stale_days, or in reduced functionality mode, does not count as EDR
+    for scoring. An asset without a sensor keeps an inventory's answer (it may run another
+    EDR) and is marked False only when nothing said otherwise. Returns how many changed;
+    scoring picks the flag up on the next rescore."""
     changed = 0
+    now = datetime.now(timezone.utc)
+
+    def _note(asset) -> None:
+        if changed_ids is not None:
+            changed_ids.add(asset.id)
+
     for a in assets:
-        if a.id in covered_ids and a.edr_installed is not True:
-            a.edr_installed = True
-            changed += 1
-        elif a.id not in covered_ids and a.edr_installed is None:
-            a.edr_installed = False
-            changed += 1
+        device = (matches or {}).get(a.id)
+        if a.id in covered_ids:
+            details = edr_details(device, now, stale_days) if device else None
+            working = details is None or (details["sensor_state"] != "stale" and not details["reduced_functionality"])
+            if details is not None:
+                a.edr_details = details
+            if a.edr_installed is not working:
+                a.edr_installed = working
+                changed += 1
+                _note(a)
+        else:
+            if (a.edr_details or {}).get("source") == "crowdstrike":
+                a.edr_details = None
+                if a.edr_installed:
+                    a.edr_installed = False
+                    changed += 1
+                _note(a)
+            elif a.edr_installed is None:
+                a.edr_installed = False  # scores the same as unknown: no rescore needed
+                changed += 1
     db.commit()
     return changed
 
@@ -498,8 +561,21 @@ def refresh_coverage(db: Session) -> dict:
             devices = list(fetch_devices(client, cfg["device_filter"]).values())
         assets = db.query(HostAsset).all()
         covered_ids: set = set()
-        result = {"status": "complete", **compute_coverage(devices, assets, covered_ids=covered_ids)}
-        apply_edr_flags(db, assets, covered_ids)
+        matches: dict = {}
+        result = {"status": "complete", **compute_coverage(devices, assets, covered_ids=covered_ids, matches=matches)}
+        details = [edr_details(d) for d in matches.values()]
+        result["contained"] = sum(1 for d in details if d["status"] != "normal")
+        result["stale_sensors"] = sum(1 for d in details if d["sensor_state"] == "stale")
+        changed_ids: set = set()
+        result["assets_changed"] = apply_edr_flags(db, assets, covered_ids, matches, changed_ids=changed_ids)
+        if changed_ids:
+            try:
+                from app.prioritization.pipeline import rescore_hosts
+
+                result["rescored"] = rescore_hosts(db, changed_ids, label="Rescoring after the CrowdStrike host refresh")
+            except Exception:  # noqa: BLE001 - coverage itself succeeded
+                logger.exception("Rescore after the CrowdStrike host refresh failed")
+                db.rollback()
     except Exception as exc:  # noqa: BLE001 - reported, not raised
         db.rollback()
         result = {"status": "failed", "error": cs._safe_error(exc)}
@@ -616,10 +692,11 @@ def ingest(db: Session, session_factory=None) -> dict:
         # Coverage comes for free from the device list just pulled.
         assets = db.query(HostAsset).all()
         covered_ids: set = set()
+        matches: dict = {}
         coverage = {"status": "complete",
-                    **compute_coverage(list(devices.values()), assets, covered_ids=covered_ids),
+                    **compute_coverage(list(devices.values()), assets, covered_ids=covered_ids, matches=matches),
                     "started_at": started.isoformat(), "finished_at": datetime.now(timezone.utc).isoformat()}
-        apply_edr_flags(db, assets, covered_ids)
+        apply_edr_flags(db, assets, covered_ids, matches)
         set_setting(db, COVERAGE_KEY, coverage)
         failed = [i for i in imports if i["status"] == "failed"]
         state = {"status": "failed" if failed and len(failed) == len(imports) else "complete",

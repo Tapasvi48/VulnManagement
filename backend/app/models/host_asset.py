@@ -60,6 +60,9 @@ class HostAsset(Base):
     # asset PATCH, or (edr_installed) the CrowdStrike sensor-coverage refresh.
     internet_exposed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     edr_installed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
+    # The CrowdStrike sensor's own record for this asset (agent id, containment status, last
+    # seen, sensor version, OS), written by the coverage refresh; None when no sensor matched.
+    edr_details: Mapped[dict | None] = mapped_column(JSONB, nullable=True)
 
     # --- Scanner identity and scan history (app/ingestion/asset_identity.py) ---------------
     # The scanner's own id for the host (Tenable host UUID / agent UUID) - the strongest

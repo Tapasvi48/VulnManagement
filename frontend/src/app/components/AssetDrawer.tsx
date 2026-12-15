@@ -265,6 +265,16 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
                   <Control label="Internet exposure" ok={!a.public} value={a.public ? "Internet-facing" : "Internal only"} hint={a.public ? `Raises risk ×${risk.exposedMultiplier.toFixed(2)}` : undefined} />
                   <Control label="Criticality" ok={a.criticality < 4} warn={a.criticality === 4} value={`${a.criticality} of 5`} hint={`Context ×${(risk.criticalityMultipliers[String(a.criticality)] ?? 1).toFixed(2)}`} />
                 </div>
+                {a.edrDetails && (
+                  <div className="muted small">
+                    CrowdStrike sensor: {a.edrDetails.sensor_state ?? a.edrDetails.status ?? "unknown"}
+                    {a.edrDetails.last_seen ? `, last seen ${new Date(a.edrDetails.last_seen).toLocaleString()}` : ""}
+                    {a.edrDetails.sensor_version ? `, version ${a.edrDetails.sensor_version}` : ""}
+                    {a.edrDetails.reduced_functionality ? ", reduced functionality mode" : ""}
+                    {a.edrDetails.prevention_policy ? `, policy ${a.edrDetails.prevention_policy}` : ""}.
+                    {!a.edrInstalled && " A stale or limited sensor gets no EDR discount."}
+                  </div>
+                )}
                 <div className="muted small">
                   {a.edrInstalled
                     ? <>A vulnerability whose affected assets all run EDR gets a {Math.round(risk.controlDiscount * 100)}% control discount in its risk score.</>

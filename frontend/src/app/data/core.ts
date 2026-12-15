@@ -115,6 +115,8 @@ export interface Asset {
   /** EDR agent on the device (CrowdStrike Falcon, SentinelOne, Defender). Identities leave it undefined. */
   edrInstalled?: boolean;
   edrProduct?: string;
+  /** CrowdStrike sensor record for this asset (live mode). */
+  edrDetails?: { status?: string; sensor_state?: string; last_seen?: string | null; sensor_version?: string; reduced_functionality?: boolean; prevention_policy?: string; agent_id?: string; synced_at?: string };
   /** How the device runs: a VM and the KVM host under it can share one management IP. */
   hostType?: "Virtual machine" | "KVM host" | "Bare metal" | "Container host" | "Cloud instance" | "Endpoint";
   hypervisorId?: string;     // asset id of the KVM host for a VM

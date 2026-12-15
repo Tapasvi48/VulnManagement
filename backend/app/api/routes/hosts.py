@@ -543,6 +543,7 @@ def _summary(h: HostAsset, severity_counts: list, crit=None, rules: list | None 
         scan_count=h.scan_count or 0,
         internet_exposed=h.internet_exposed,
         edr_installed=h.edr_installed,
+        edr_details=getattr(h, "edr_details", None),
         severity_counts=severity_counts,
         node_criticality=crit.value if crit is not None else None,
         node_criticality_source=crit.source if crit is not None else None,

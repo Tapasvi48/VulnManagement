@@ -57,6 +57,11 @@ class CrowdStrikeStatusOut(BaseModel):
     # remainder is scored from the public feeds.
     scan_cves: int
     scan_cves_covered: int
+    # Sensor hosts matched to assets (coverage refresh), the last Spotlight findings import
+    # and its settings - all run by Sync now.
+    hosts: dict | None = None
+    ingest: dict | None = None
+    ingest_settings: dict | None = None
 
 
 class CrowdStrikeSyncIn(BaseModel):

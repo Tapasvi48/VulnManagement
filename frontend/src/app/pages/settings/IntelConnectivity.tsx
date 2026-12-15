@@ -12,7 +12,7 @@ import { Link } from "react-router-dom";
 import { Icon } from "../../ui/icons";
 import { BrandIcon } from "../../ui/brands";
 import { Badge, Callout, useToast } from "../../ui/kit";
-import { isLive } from "../../live/sync";
+import { isLive, liveDataSlice } from "../../live/sync";
 import * as api from "../../live/api";
 import type { ConnOverview, ConnResult, ConnSource, CsStatus } from "../../live/api";
 import { Section } from "./common";
@@ -306,11 +306,17 @@ export function CrowdStrikeCard({ admin }: { admin: boolean }) {
     try { setSt(await api.crowdstrike.status()); setErr(null); } catch (e) { setErr(msg(e)); }
   }, [live]);
   useEffect(() => { void load(); }, [load]);
+  const lobs = liveDataSlice.useSelect((d) => d.apiLobs) ?? [];
+  const running = st?.sync?.status === "running" || st?.ingest?.status === "running";
+  const saveLob = async (lob: string) => {
+    try { await api.crowdstrike.saveIngest({ default_lob_id: lob, enabled: !!lob }); await load(); toast(lob ? "Spotlight findings will be imported at each sync" : "Spotlight findings import turned off", "checkCircle"); }
+    catch (e) { toast(msg(e), "alert"); }
+  };
   useEffect(() => {
-    if (!live || st?.sync?.status !== "running") return;
+    if (!live || !running) return;
     const t = window.setTimeout(() => void load(), 4000);
     return () => window.clearTimeout(t);
-  }, [live, st, load]);
+  }, [live, st, load, running]);
 
   const rated = st ? st.total_cves - (st.by_exprt.UNRATED ?? 0) : 0;
   const coverage = st && st.scan_cves ? Math.round((st.scan_cves_covered / st.scan_cves) * 100) : null;
@@ -331,7 +337,7 @@ export function CrowdStrikeCard({ admin }: { admin: boolean }) {
       right={st?.configured && admin ? (
         <span className="row" style={{ gap: 6 }}>
           <button className="btn sm" disabled={!!busy} onClick={() => void testConn()}><Icon name="activity" size={13} /> {busy === "test" ? "Testing…" : "Test connection"}</button>
-          <button className="btn sm primary" disabled={!!busy || syncState?.status === "running"} onClick={() => void syncNow()}><Icon name="refresh" size={13} /> {syncState?.status === "running" ? "Syncing…" : "Sync now"}</button>
+          <button className="btn sm primary" disabled={!!busy || running} onClick={() => void syncNow()}><Icon name="refresh" size={13} /> {running ? "Syncing…" : "Sync now"}</button>
         </span>
       ) : undefined}>
       {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the CrowdStrike status: {err}</div>}
@@ -357,6 +363,35 @@ export function CrowdStrikeCard({ admin }: { admin: boolean }) {
             {coverage != null && <div className="col" style={{ gap: 1, minWidth: 110 }}><span style={{ fontSize: 20, fontWeight: 600 }}>{coverage}%</span><span className="muted small">of scanned CVEs covered ({st.scan_cves_covered.toLocaleString()} / {st.scan_cves.toLocaleString()})</span></div>}
           </div>
           {syncState?.error && <span className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Last error: {syncState.error}</span>}
+          {(syncState?.notes ?? []).map((n) => <span key={n} className="small muted"><Icon name="info" size={13} /> {n}</span>)}
+          <div className="col" style={{ gap: 4, borderTop: "1px solid var(--border)", paddingTop: 8 }}>
+            <span className="small strong">Sensor hosts</span>
+            {!st.hosts || st.hosts.status === "never" ? <span className="small muted">Not read yet. Sync now reads the sensor hosts (needs the Hosts: Read scope).</span>
+              : st.hosts.status === "failed" ? <span className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not read the sensor hosts: {st.hosts.error} Add the Hosts: Read scope to the API client.</span>
+              : <>
+                <div className="row wrap" style={{ gap: 22 }}>
+                  {([[st.hosts.sensor_hosts, "Sensor hosts"], [st.hosts.sensor_hosts_seen_recently, "Seen in the last 7 days"],
+                    [st.hosts.assets_with_sensor, `Assets with a sensor${st.hosts.coverage_percent != null ? ` (${st.hosts.coverage_percent}%)` : ""}`],
+                    [st.hosts.assets_without_sensor, "Assets without a sensor"], [st.hosts.contained, "Contained"], [st.hosts.stale_sensors, "Stale sensors (no EDR credit)"]] as [number | undefined, string][])
+                    .filter(([n]) => n != null).map(([n, l]) => (
+                      <div key={l} className="col" style={{ gap: 1, minWidth: 110 }}><span style={{ fontSize: 18, fontWeight: 600 }}>{Number(n).toLocaleString()}</span><span className="muted small">{l}</span></div>
+                    ))}
+                </div>
+                <span className="muted small">Each matched asset shows its sensor status, last seen and version. When every affected asset has a working sensor, the score gets the EDR discount; a sensor not seen for 7 days gets none.{st.hosts.sensors_not_in_inventory ? ` ${st.hosts.sensors_not_in_inventory.toLocaleString()} sensor hosts are not in the inventory.` : ""}</span>
+              </>}
+          </div>
+          <div className="col" style={{ gap: 4, borderTop: "1px solid var(--border)", paddingTop: 8 }}>
+            <span className="small strong">Spotlight findings</span>
+            <div className="row wrap" style={{ gap: 8, alignItems: "center" }}>
+              <span className="small">Import CrowdStrike's own detections as vulnerabilities into</span>
+              <select className="select sm" value={st.ingest_settings?.default_lob_id ?? ""} disabled={!admin || !live || running} onChange={(e) => void saveLob(e.target.value)} aria-label="Line of business for Spotlight findings">
+                <option value="">Do not import</option>
+                {lobs.map((l) => <option key={l.id} value={l.id}>{l.name}</option>)}
+              </select>
+            </div>
+            {st.ingest?.status === "failed" && <span className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Last import failed: {st.ingest.error}</span>}
+            {st.ingest?.status === "complete" && <span className="small muted">Last import: {(st.ingest.detections ?? 0).toLocaleString()} detections on {(st.ingest.sensor_hosts ?? 0).toLocaleString()} sensor hosts{st.ingest.finished_at ? `, ${new Date(st.ingest.finished_at).toLocaleString()}` : ""}.</span>}
+          </div>
           {testMsg && <span className="small" style={{ color: testMsg.ok ? "var(--low)" : "var(--crit)" }}><Icon name={testMsg.ok ? "checkCircle" : "alert"} size={13} /> {testMsg.detail}</span>}
         </div>
       )}
@@ -367,6 +402,7 @@ export function CrowdStrikeCard({ admin }: { admin: boolean }) {
 /* ------------------------------------------------------------------ every prioritization input */
 const INPUTS: { name: string; brand?: string; kind: string; usedFor: string; where?: string }[] = [
   { name: "CrowdStrike ExPRT", brand: "crowdstrike", kind: "Threat rating", usedFor: "Threat rating (Critical / High / Medium / Low) and exploit status. Actively used is never below High.", where: "/integrations/crowdstrike" },
+  { name: "CrowdStrike sensor", brand: "crowdstrike", kind: "Host EDR", usedFor: "EDR discount when every affected asset has a working sensor; a sensor not seen for 7 days or in reduced functionality mode gets none.", where: "/integrations/crowdstrike" },
   { name: "CISA KEV", kind: "Known exploited", usedFor: "Rated Critical when CrowdStrike has no rating; floors the bucket at High." },
   { name: "VulnCheck KEV", kind: "Known exploited", usedFor: "Same as KEV, wider catalog (only with an API key)." },
   { name: "FIRST EPSS", kind: "Exploit probability", usedFor: "Threat rating when CrowdStrike has no rating: EPSS 10%+ is High, 1%+ Medium." },
