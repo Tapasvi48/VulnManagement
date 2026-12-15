@@ -9,7 +9,8 @@ from app.api.deps import get_db
 from app.db.lob_scope import get_scoped
 from app.config import settings
 from app.db.session import SessionLocal
-from app.ingestion.inventory_matcher import restore_inventory_file, run_inventory_match
+from app.ingestion.inventory_matcher import run_inventory_match
+from app.ingestion.inventory_storage import persist, source_args
 from app.models.finding import RawFinding
 from app.models.host_asset import HostAsset
 from app.models.inventory_import import INVENTORY_ACTIVE_STATUSES, InventoryImport, InventoryRecord
@@ -26,45 +27,55 @@ from app.vulnerability_groups.queries import get_severity_counts_by_host
 
 router = APIRouter(prefix="/api", tags=["inventory"])
 
-_SUPPORTED_EXTENSIONS = {".csv": "csv", ".xlsx": "xlsx"}
+_SUPPORTED_EXTENSIONS = {".csv": "csv", ".tsv": "csv", ".txt": "csv", ".xlsx": "xlsx", ".xlsm": "xlsx"}
 _SAMPLE_ROWS = 5
-# A copy of the upload is kept in the database so a restart that loses the uploads volume does
-# not lose the file. Past this size it is disk-only (a re-upload is asked for if the file goes).
-_MAX_DB_BYTES = 128 * 1024 * 1024
 
 
-def _stored_copy(inv: InventoryImport) -> bytes | None:
-    """The bytes kept in the database at upload, read through the deferred column."""
+def _source(inv: InventoryImport) -> dict:
     from sqlalchemy.exc import DBAPIError
-    from sqlalchemy.orm.exc import DetachedInstanceError
 
     try:
-        return inv.content
-    except DetachedInstanceError:  # its session is gone; the caller still owns a path to try
-        return None
+        return source_args(inv)
     except DBAPIError as exc:
-        # A database behind migration 0054 has no content column: say so instead of claiming the
-        # row has no stored copy, which sends the user to re-upload a file that would be fine.
-        raise HTTPException(
-            status_code=503,
-            detail="The database schema is behind the code (the stored copy of an inventory "
-                   "cannot be read). Run `alembic upgrade head`, or restart the backend so it does, "
-                   "then try again.",
-        ) from exc
+        raise HTTPException(503, "Cannot read the inventory backup. Check database access and run "
+                                 "`alembic upgrade head` before retrying.") from exc
+    except (ValueError, OSError) as exc:
+        raise HTTPException(503, str(exc)) from exc
 
 
-def _restore_stored_file(inv: InventoryImport) -> bool:
-    """Make sure the file the job streams is on disk, rewriting it from the stored copy when a
-    restart removed it. False when there is no file and no stored copy (ask for a re-upload)."""
-    path = Path(inv.storage_path)
-    if path.is_file():
-        return True
-    content = _stored_copy(inv)
-    if content is None:
-        return False
-    restore_inventory_file(path, content)
-    # A read-only volume is OK. Both preview and matching can read the database copy.
-    return True
+def _prepare_match(db, inv):
+    """Backfill a surviving disk-only source in the transaction that queues a retry."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    args = _source(inv)
+    if not args:
+        raise HTTPException(410, "The original inventory file is missing and there is no stored copy. "
+                                 "Choose the original file on this import to keep the mapping.")
+    try:
+        if args.get("path") and not inv.content:
+            persist(db, inv, Path(args["path"]))
+    except (SQLAlchemyError, OSError, ValueError) as exc:
+        db.rollback()
+        raise HTTPException(503, "Could not back up the existing inventory. Check database and storage "
+                                 "access and run alembic upgrade head before retrying.") from exc
+
+
+def _save_source(db, inv, path):
+    from sqlalchemy.exc import SQLAlchemyError
+
+    try:
+        persist(db, inv, path)
+        db.commit()
+    except ValueError as exc:
+        db.rollback()
+        raise HTTPException(400, str(exc)) from exc
+    except FileNotFoundError as exc:
+        db.rollback()
+        raise HTTPException(404, "That upload is no longer here. Choose the file again.") from exc
+    except (OSError, SQLAlchemyError) as exc:
+        db.rollback()
+        raise HTTPException(503, "Inventory was not queued. The server could not save the source file. "
+                                 "Check storage, database space and migration 0055, then retry.") from exc
 
 
 def _read_inventory_head(path: str | None, file_format: str, sheet: str | None, header_row: int | None,
@@ -170,8 +181,12 @@ async def upload_inventory(
             storage_path.unlink(missing_ok=True)
 
     try:
+        if staged and staged[1].get("size") and source.stat().st_size != staged[1]["size"]:
+            raise FileNotFoundError("Incomplete staged file")
         # Count actual data rows off the event loop. Workbook dimensions can be stale.
         head = await run_in_threadpool(_read_inventory_head, str(source), file_format, sheet or None, header_row or None)
+    except FileNotFoundError as exc:
+        raise HTTPException(404, "That upload is no longer here. Choose the file again.") from exc
     except TabularError as exc:
         _drop_unstaged()
         raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}") from exc
@@ -179,6 +194,9 @@ async def upload_inventory(
         _drop_unstaged()
         raise HTTPException(status_code=400, detail=f"Could not parse inventory: {exc}")
     columns, sample = head["columns"], head["sample"]
+    if suffix == ".txt" and len(columns) < 2:
+        _drop_unstaged()
+        raise HTTPException(400, "Unsupported file type. Choose a delimited text table.")
     if not columns:
         _drop_unstaged()
         raise HTTPException(status_code=400, detail="Inventory file has no header row")
@@ -211,18 +229,6 @@ async def upload_inventory(
         _drop_unstaged()  # a staged file stays, to retry with another mapping
         raise
 
-    if staged is not None and staging.take(upload_id, storage_path) is None:
-        raise HTTPException(status_code=404, detail="That upload is no longer here; choose the file again.")
-
-    # Keep a durable copy in the database (see _MAX_DB_BYTES): a restart that loses the uploads
-    # volume then restores the file instead of failing the match with a missing-file error.
-    stored: bytes | None = None
-    try:
-        if storage_path.stat().st_size <= _MAX_DB_BYTES:
-            stored = storage_path.read_bytes()
-    except OSError:
-        stored = None
-
     total = head["total"]
     where = {k: v for k, v in (("sheet", head["sheet"]), ("header_row", head["header_row"])) if v}
     inv = InventoryImport(
@@ -231,7 +237,6 @@ async def upload_inventory(
         filename=filename,
         file_format=file_format,
         storage_path=str(storage_path),
-        content=stored,
         status="matching" if column_mapping else "awaiting_mapping",
         detected_columns=columns,
         column_mapping={**column_mapping, **where},
@@ -239,7 +244,18 @@ async def upload_inventory(
         progress={"stage": "pending", "percent": 0.0, "rows": 0, "rows_total": total} if column_mapping else None,
     )
     db.add(inv)
-    db.commit()
+    # Commit the source before consuming the temporary upload. A failed save can be retried.
+    try:
+        await run_in_threadpool(_save_source, db, inv, source)
+    except Exception:
+        _drop_unstaged()
+        raise
+    if staged is not None:
+        try:
+            staging.take(upload_id, storage_path)
+        except OSError:
+            # The committed backup is authoritative even if this volume disappeared.
+            pass
     db.refresh(inv)
     if column_mapping:
         background_tasks.add_task(run_inventory_match, inv.id, SessionLocal)
@@ -277,6 +293,8 @@ async def replace_inventory_file(
 
     old_path = Path(inv.storage_path)
     target = Path(settings.upload_dir) / f"inventory_{inv.id}{suffix}"
+    if target.exists() or old_path != target:
+        target = target.with_name(f"{target.stem}.{uuid.uuid4().hex}{suffix}")
     target.parent.mkdir(parents=True, exist_ok=True)
     # Written beside the target and swapped in, so a bad file leaves the old one (if any) alone.
     staging_path = target.with_name(f"{target.stem}.{uuid.uuid4().hex}.part{suffix}")
@@ -306,25 +324,16 @@ async def replace_inventory_file(
     if not head["columns"]:
         staging_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="Inventory file has no header row")
+    if suffix == ".txt" and len(head["columns"]) < 2:
+        staging_path.unlink(missing_ok=True)
+        raise HTTPException(400, "Unsupported file type. Choose a delimited text table.")
     if not head["sample"]:
         staging_path.unlink(missing_ok=True)
         raise HTTPException(status_code=400, detail="The inventory has a header row but no data rows below it.")
 
-    staging_path.replace(target)
-    if old_path != target:
-        old_path.unlink(missing_ok=True)
-
-    stored: bytes | None = None
-    try:
-        if target.stat().st_size <= _MAX_DB_BYTES:
-            stored = target.read_bytes()
-    except OSError:
-        stored = None
-
     inv.filename = filename
     inv.file_format = file_format
     inv.storage_path = str(target)
-    inv.content = stored
     inv.detected_columns = head["columns"]
     inv.row_count = head["total"]
     inv.matched_count = 0
@@ -341,8 +350,18 @@ async def replace_inventory_file(
     inv.error_message = None
     inv.finished_at = None
     inv.progress = None
-    db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
-    db.commit()
+    try:
+        await run_in_threadpool(_save_source, db, inv, staging_path)
+    except Exception:
+        staging_path.unlink(missing_ok=True)
+        raise
+    try:
+        staging_path.replace(target)
+        if old_path != target:
+            old_path.unlink(missing_ok=True)
+    except OSError:
+        # A different worker may already have restored the committed source.
+        staging_path.unlink(missing_ok=True)
     db.refresh(inv)
 
     out = InventoryUploadOut.model_validate(inv)
@@ -437,10 +456,10 @@ def target_fields(db: Session = Depends(get_db)) -> dict:
 
 
 def _preview_saved(inv: InventoryImport, sheet: str | None, header_row: int | None, *, count: bool) -> dict:
-    path = inv.storage_path if Path(inv.storage_path).is_file() else None
+    args = _source(inv)
     try:
-        head = _read_inventory_head(path, inv.file_format, sheet, header_row,
-                                    content=None if path else inv.content, sample_only=not count)
+        head = _read_inventory_head(args.get("path"), inv.file_format, sheet, header_row,
+                                    content=args.get("content"), sample_only=not count)
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"Cannot preview inventory: {exc}") from exc
     if not head["sample"]:
@@ -460,16 +479,7 @@ def apply_mapping(
         raise HTTPException(status_code=404, detail="Inventory import not found")
     if inv.status in INVENTORY_ACTIVE_STATUSES:
         raise HTTPException(status_code=409, detail="The inventory is being applied already.")
-    # The job streams the stored file. If a restart removed it, rewrite it from the durable copy
-    # kept in the database; only when there is no copy either (a row from before migration 0054)
-    # ask for a re-upload, based on it failing in the background with a bare open error.
-    if not _restore_stored_file(inv):
-        raise HTTPException(
-            status_code=410,
-            detail="The uploaded file is no longer on the server and there is no stored copy to restore. "
-                   "Send the file again on this import (Re-upload this file), which keeps the "
-                   "column mapping; or delete it and upload it as new.",
-        )
+    _prepare_match(db, inv)
 
     where = {k: (inv.column_mapping or {}).get(k) for k in ("sheet", "header_row")}
     if payload.sheet and payload.sheet != where["sheet"]:
@@ -500,10 +510,7 @@ def apply_mapping(
     inv.status = "matching"
     inv.progress = {"stage": "pending", "percent": 0.0, "rows": 0, "rows_total": inv.row_count or None}
     inv.finished_at = None
-    # Clear any records from a prior mapping attempt so re-applying is idempotent.
-    db.query(InventoryRecord).filter(
-        InventoryRecord.inventory_import_id == inv.id
-    ).delete(synchronize_session=False)
+    inv.error_message = None
     db.commit()
     db.refresh(inv)
 
@@ -524,13 +531,7 @@ def resume_inventory(
     cm = inv.column_mapping or {}
     if not (isinstance(cm.get("fields"), dict) or cm.get("host_id_column")):
         raise HTTPException(status_code=409, detail="Map the inventory's columns first (apply-mapping).")
-    if not _restore_stored_file(inv):
-        raise HTTPException(
-            status_code=410,
-            detail="The uploaded file is no longer on disk and there is no stored copy to restore. "
-                   "Send the file again on this import (Re-upload this file), which keeps the "
-                   "column mapping; or delete it and upload it as new.",
-        )
+    _prepare_match(db, inv)
     inv.status = "matching"
     inv.error_message = None
     inv.finished_at = None
@@ -559,7 +560,7 @@ def get_inventory(inventory_id: uuid.UUID, sample: bool = True, sheet: str | Non
     out = InventoryUploadOut.model_validate(inv)
     if not sample:
         return out
-    if not _restore_stored_file(inv):
+    if not _source(inv):
         out.file_missing = True
         return out
     cm = inv.column_mapping or {}

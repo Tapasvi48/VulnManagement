@@ -281,7 +281,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
         ? { fields: clean(inv), sheet, headerRow, uploadId: staged?.uploadId }
         : { mapping: scanColumnMapping(scan, pv!.scanExtras), sheet, headerRow, uploadId: staged?.uploadId };
       const uploaded = staged ? { uploadSec: staged.uploadSec, startedAt: staged.startedAt } : undefined;
-      const j = effKind === "inventory" ? await startInventoryImport(file, lob, opts, uploaded) : await startScanImport(file, lob, opts, uploaded);
+      const j = effKind === "inventory" ? await startInventoryImport(file, lob, opts, uploaded, setJobKey) : await startScanImport(file, lob, opts, uploaded);
       // The staged file now belongs to the import (or stays for a retry when it was refused).
       if (j.phase !== "failed") setStaged(null);
       setJobKey(j.key);
@@ -289,7 +289,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
   };
 
   const jobs = importJobsSlice.useSelect((l) => l);
-  const others = jobs.filter((j) => j.key !== jobKey && (fixedLob ? j.lobId === fixedLob : true)).slice(0, 5);
+  const others = jobs.filter((j) => !j.staging && j.key !== jobKey && (fixedLob ? j.lobId === fixedLob : true)).slice(0, 5);
   const stepOn = started ? 3 : !file || !pv && !nessus ? 1 : 2;
 
   return (
@@ -433,7 +433,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
               ) : (
                 <>
                   <JobCard job={job!} />
-                  <div className="imp-go"><button className="btn" onClick={reset}><Icon name="plus" size={14} /> Upload another file</button></div>
+                  <div className="imp-go"><button className="btn" disabled={submitting} onClick={reset}><Icon name="plus" size={14} /> Upload another file</button></div>
                 </>
               )}
             </div>
@@ -462,11 +462,12 @@ function stepDone(job: ImportJob, key: string): string {
 /** The bytes of a file being sent: a determinate bar, percent, "12.4 of 20.1 MB · speed · time left". */
 export function UploadBar({ job }: { job: ImportJob }) {
   const now = useNow(true);
-  const pct = Math.round(job.uploadPct);
+  const reading = job.uploadPct >= 100;
+  const pct = Math.floor(job.uploadPct);
   return (
     <div className="imp-upload" aria-live="polite">
-      <div className="row"><span className="strong small">Uploading {job.filename}</span><span className="spacer grow" /><span className="pct">{pct}%</span></div>
-      <Progress value={job.uploadPct} label={`Uploading ${job.filename}`} style={{ height: 8 }} />
+      <div className="row"><span className="strong small">{reading ? "Reading preview and counting rows" : "Uploading"} · {job.filename}</span><span className="spacer grow" />{!reading && <span className="pct">{pct}%</span>}</div>
+      <Progress value={job.uploadPct} indeterminate={reading} label={stageLabel(job)} style={{ height: 8 }} />
       <div className="imp-job-meta"><span>{uploadLine(job, now)}</span><span className="el" title="Time elapsed"><Icon name="clock" size={12} />{fmtElapsed(elapsedSec(job, now))}</span></div>
     </div>
   );
@@ -482,7 +483,9 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
   const now = useNow(running);
   const [resuming, setResuming] = useState(false);
   const determinate = hasPercent(job);
-  const pct = Math.round(job.phase === "uploading" ? job.uploadPct : overallPct(job));
+  const pct = running ? Math.min(99, Math.round(overallPct(job))) : Math.round(overallPct(job));
+  const recover = job.kind === "inventory" && /no stored copy|no source file|no longer on (the server|disk)|backup is incomplete/i.test(job.error ?? "");
+  const original = useRef<HTMLInputElement>(null);
   const rowsLine = job.phase === "uploading"
     ? uploadLine(job, now)
     : job.rows != null && job.rowsTotal ? `${job.rows.toLocaleString()} of ${job.rowsTotal.toLocaleString()} rows`
@@ -544,8 +547,19 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
       {job.phase === "done" && job.kind === "scan" && job.note && <div className="imp-note"><Icon name="info" size={14} className="ico" />{job.note}</div>}
       {job.phase === "failed" && (
         <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" />
-          <div className="grow"><b>{job.interrupted ? (job.id ? "The import was interrupted" : "The upload was interrupted") : "The import failed"}</b><span className="why">{job.error || "No reason was given."}</span></div>
-          {job.resumable && job.id && (
+          <div className="grow"><b>{job.interrupted ? (job.id ? "The import was interrupted" : "The upload was interrupted") : compact ? "Earlier attempt failed" : "The import failed"}</b><span className="why">{job.error || "No reason was given."}</span></div>
+          {job.resumable && job.id && recover && <>
+            <input hidden type="file" ref={original} accept=".csv,.xlsx,.tsv,.txt,.xlsm" onChange={(e) => {
+              const picked = e.target.files?.[0]; e.target.value = "";
+              if (!picked) return;
+              setResuming(true);
+              void resumeJob(job, picked).finally(() => setResuming(false));
+            }} />
+            <button className="btn sm" disabled={resuming} onClick={() => original.current?.click()}>
+              <Icon name="upload" size={13} /> Choose original file
+            </button>
+          </>}
+          {job.resumable && job.id && !recover && (
             <button className="btn sm" disabled={resuming} onClick={() => { setResuming(true); void resumeJob(job).finally(() => setResuming(false)); }}>
               <Icon name="refresh" size={13} /> {resuming ? "Resuming…" : job.kind === "scan" ? "Resume import" : "Apply again"}
             </button>

@@ -10,7 +10,7 @@ import { DataTable, EmptyState, Badge, Progress, type Column } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { ago, fmtDate } from "../data/core";
 import { FieldMapper, FilePreview, INVENTORY_TEMPLATE, guessInventory, inventoryRequirements, type FieldMapping } from "../components/FieldMapper";
-import { ImportPanel } from "./ImportPanel";
+import { ImportPanel, JobCard } from "./ImportPanel";
 import { ScanStatusCell } from "./ImportsPage";
 import { liveDataSlice, liveStatusSlice, loadScans } from "./sync";
 import { importJobsSlice, trackInventory } from "./imports";
@@ -103,6 +103,8 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
   const [busy, setBusy] = useState(false);
   const [fileBusy, setFileBusy] = useState(false);
   const [msg, setMsg] = useState("");
+  const [transfer, setTransfer] = useState<number | null>(null);
+  const current = importJobsSlice.useSelect((jobs) => jobs.find((j) => j.kind === "inventory" && j.id === id));
   const fileInput = useRef<HTMLInputElement | null>(null);
   const role = useLiveSession()?.user?.role;
   const canWrite = role === "admin" || role === "analyst";
@@ -115,6 +117,19 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
     api.inventory.get(id).then((r) => { if (off) return; setRec(r); setMapping(templateOf(r)); }, (e) => { if (!off) setErr(errText(e)); });
     return () => { off = true; };
   }, [id]);
+
+  useEffect(() => {
+    if (!id || !current || !/^(queued|matching)$/.test(rec?.status ?? "") ||
+        (current.phase !== "done" && current.phase !== "failed")) return;
+    let off = false;
+    api.inventory.get(id, false).then((r) => {
+      if (off) return;
+      setMsg("");
+      setRec((old) => old && { ...old, status: r.status, error_message: r.error_message,
+        matched_count: r.matched_count, unmatched_count: r.unmatched_count, row_count: r.row_count });
+    }, (e) => { if (!off) setErr(errText(e)); });
+    return () => { off = true; };
+  }, [id, current?.phase, rec?.status]);
 
   const columns = rec?.detected_columns ?? [];
   const rows = useMemo(() => (rec?.sample_rows ?? []).slice(0, 5).map((r) => columns.map((c) => String(r[c] ?? ""))), [rec, columns]);
@@ -148,11 +163,13 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
     if (!rec) return;
     setFileBusy(true); setErr(""); setMsg("");
     try {
-      const r = await api.inventory.replaceFile(rec.id, f);
+      setTransfer(0);
+      const r = await api.inventory.replaceFile(rec.id, f, (sent, total) =>
+        setTransfer(total ? Math.min(100, sent / total * 100) : 100));
       setRec(r); setMapping(templateOf(r));
       setMsg(`File sent again (${r.row_count.toLocaleString()} rows). Check the mapping, then apply it.`);
       inv.reload();
-    } catch (e) { setErr(errText(e)); } finally { setFileBusy(false); if (fileInput.current) fileInput.current.value = ""; }
+    } catch (e) { setErr(errText(e)); } finally { setFileBusy(false); setTransfer(null); if (fileInput.current) fileInput.current.value = ""; }
   };
   const lostFile = rec?.file_missing === true;
 
@@ -171,7 +188,12 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
         <>
           {rec.status === "awaiting_mapping" && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="info" size={16} style={{ marginTop: 2 }} /><div className="small grow">This file has not been mapped yet, so its {rec.row_count} rows have not updated any asset.</div></div>}
           {rec.status === "failed" && rec.error_message && <div className="imp-error"><Icon name="alert" size={16} className="ico" /><div><b>The last attempt failed</b><span className="why">{rec.error_message}</span></div></div>}
-          {lostFile && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="upload" size={16} style={{ marginTop: 2 }} /><div className="small grow">The original file and its backup are missing. Upload the same file to keep this mapping.<div style={{ marginTop: 6 }}><input ref={fileInput} type="file" accept=".csv,.xlsx" style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void replace(f); }} /><button className="btn sm" disabled={!canWrite || fileBusy} onClick={() => fileInput.current?.click()}><Icon name="upload" size={14} /> {fileBusy ? "Uploading…" : "Re-upload this file"}</button></div></div></div>}
+          {current?.phase === "processing" && <JobCard job={current} />}
+          {transfer !== null && <div className="imp-busy">
+            <Progress value={transfer} indeterminate={transfer >= 100} label="Restoring inventory" />
+            {transfer >= 100 ? "Counting rows and saving the file…" : `Uploading ${Math.floor(transfer)}%`}
+          </div>}
+          {lostFile && <div className="callout warn" style={{ padding: "10px 14px" }}><Icon name="upload" size={16} style={{ marginTop: 2 }} /><div className="small grow">The original file and its backup are missing. Upload the same file to keep this mapping.<div style={{ marginTop: 6 }}><input ref={fileInput} type="file" accept=".csv,.xlsx,.xlsm,.tsv,.txt" style={{ display: "none" }} onChange={(e) => { const f = e.target.files?.[0]; if (f) void replace(f); }} /><button className="btn sm" disabled={!canWrite || fileBusy} onClick={() => fileInput.current?.click()}><Icon name="upload" size={14} /> {fileBusy ? "Uploading…" : "Re-upload this file"}</button></div></div></div>}
           {!!rec.sheets && rec.sheets.length > 1 && <label className="small">Worksheet{" "}
             <select className="select sm" value={rec.column_mapping?.sheet ?? ""} disabled={fileBusy || busy || /^(queued|matching)$/.test(rec.status)}
               onChange={(e) => void selectSheet(e.target.value)}>

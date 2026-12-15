@@ -12,7 +12,6 @@ import logging
 import uuid
 from collections.abc import Callable
 from datetime import datetime, timezone
-from pathlib import Path
 
 from sqlalchemy.orm import Session
 
@@ -464,14 +463,15 @@ def _write_records(db: Session, records: list[tuple]) -> None:
 
 
 def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows, fields: dict[str, str],
-                    lob_name: str, on_rows: Callable[[int], None] | None = None) -> tuple[int, int, int, set]:
+                    lob_name: str, on_rows: Callable[[int], None] | None = None,
+                    on_write: Callable[[int, int], None] | None = None) -> tuple[int, int, int, set, set]:
     """Matches every row with the field-first mapping and writes the result in bulk.
 
     `rows` yields (row number, cells) in `columns` order. The seven template fields go where
     they always did (node type, OEM, MSP, OS / software version on the asset; node name,
     domain name and IP identify it); every other column is kept on the asset as an inventory
     attribute under its own header. Returns (matched, unmatched, ambiguous, the ids of
-    scanned assets whose grouping / scoring facts changed). `on_rows(n)` every 5,000 rows."""
+    scanned assets whose grouping / scoring facts changed). `on_rows(n)` every 500 rows."""
     hosts = _load_light_hosts(db, lob_name)
     index = _TemplateIndex(db, lob_name, hosts)
     keys = _HostKeys(db, lob_name)
@@ -490,7 +490,7 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
         if not any(cells):
             continue
         n += 1
-        if on_rows is not None and n % 5000 == 0:
+        if on_rows is not None and n % 500 == 0:
             on_rows(n)
         values = {key: (cells[i].strip() if i < width and cells[i] else "") for key, i in wanted}
         node_name, domain, ip = values.get("node_name", ""), values.get("domain_name", ""), values.get("ip", "")
@@ -535,7 +535,11 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
     changed = {h.id for h in hosts if h.touched and ((h.scan_count or 0) > 0 or h.last_scanned_at)
                and h.orig_facts is not None and h.facts() != h.orig_facts}
     regroup = {h.id for h in hosts if h.id in changed and _identity(h.facts()) != _identity(h.orig_facts)}
+    if on_write:
+        on_write(0, n)
     _write_light_hosts(db, hosts + created)
+    if on_write:
+        on_write(1, n)
     _write_records(db, records)
     return matched, unmatched, ambiguous, changed, regroup
 
@@ -607,7 +611,7 @@ class _Progress:
     match. A session bound to a single connection (tests) only gets the stage boundaries."""
 
     # Share of the bar per stage (reading the file, matching rows, regrouping, scoring).
-    SPANS = {"queued": (0, 0), "reading": (0, 10), "matching": (10, 55), "regrouping": (55, 75),
+    SPANS = {"queued": (0, 0), "reading": (0, 10), "matching": (10, 45), "writing": (45, 55), "regrouping": (55, 75),
              "scoring": (75, 99), "done": (100, 100)}
 
     def __init__(self, db: Session, inv: InventoryImport):
@@ -670,20 +674,6 @@ class _Progress:
 
 
 @unscoped_fn
-def restore_inventory_file(path: Path, content: bytes) -> None:
-    """Publish a complete file atomically so concurrent readers never see a partial copy."""
-    temp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
-    try:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        try:
-            temp.write_bytes(content)
-            temp.replace(path)
-        finally:
-            temp.unlink(missing_ok=True)
-    except OSError:
-        logger.warning("Cannot restore %s on disk, using the database copy", path)
-
-
 def run_inventory_match(
     inventory_import_id: uuid.UUID, session_factory: Callable[[], Session]
 ) -> None:
@@ -754,35 +744,36 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     from app.ingestion.inventory_parser import is_inventory_header
     from app.ingestion.tabular import open_table
 
-    # The rows are streamed from the stored file. A restart that loses the uploads volume takes
-    # the file but not the row: rewrite it from the durable copy kept in the database, and only
-    # when there is no copy either fail with the recovery step (not "could not be opened: ...
-    # [Errno 2]"). Rows from before migration 0054 have no copy.
-    path = Path(inv.storage_path)
-    stored = None if path.is_file() else inv.content
-    if stored is not None:
-        restore_inventory_file(path, stored)
+    from app.ingestion.inventory_storage import source_args
 
-    if path.is_file():
-        table = open_table(str(path), fmt=inv.file_format, sheet=mapping.get("sheet") or None,
-                           header_row=mapping.get("header_row") or None, known=is_inventory_header)
-    elif stored is not None:
-        # Restoring to disk failed, but the bytes are here: read them straight from memory.
-        table = open_table(content=stored, fmt=inv.file_format, sheet=mapping.get("sheet") or None,
-                           header_row=mapping.get("header_row") or None, known=is_inventory_header)
-    else:
-        raise ValueError(
-            "The uploaded file is no longer on the server and there is no stored copy to restore. "
-            "Upload it again; the column mapping is kept."
-        )
+    source = source_args(inv)
+    if not source:
+        raise ValueError("This earlier inventory has no source file or database backup. "
+                         "Choose the original file to recover this import and keep the mapping.")
+    table = open_table(**source, fmt=inv.file_format, sheet=mapping.get("sheet") or None,
+                       header_row=mapping.get("header_row") or None, known=is_inventory_header)
     try:
         total = inv.row_count or table.count_rows() or 0
-        # A re-run (apply-mapping again, resume) starts from a clean slate of its own records.
-        db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
         progress.update("matching", 0, total, rows_total=total)
         db.commit()
 
-        on_rows = lambda n: progress.publish("matching", n, max(total, n))  # noqa: E731
+        # Replace previous results in the same transaction as the new records.
+        db.query(InventoryRecord).filter(InventoryRecord.inventory_import_id == inv.id).delete(synchronize_session=False)
+
+        from time import monotonic
+        last_update = 0.0
+
+        def on_write(step, count):
+            progress.publish("writing", step, 2, rows=count, rows_total=count)
+
+        def on_rows(n):
+            nonlocal last_update
+            now = monotonic()
+            if n < total and now - last_update < 0.4:
+                return
+            last_update = now
+            progress.publish("matching", n, max(total, n), rows_total=max(total, n))
+
         matched = unmatched = ambiguous = 0
         counted = [0]
 
@@ -794,17 +785,17 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
 
         if template_fields is not None:
             matched, unmatched, ambiguous, changed, regroup = _match_template(
-                db, inv, table.columns, counting(table.rows), template_fields, lob_name, on_rows)
+                db, inv, table.columns, counting(table.rows), template_fields, lob_name, on_rows, on_write)
             before = after = None
         else:
             before = _host_facts(db, lob_name)
-            rows = [row for _number, row in table.records()]
-            counted[0] = len(rows)
+            rows = (row for _number, row in table.records())
             mapped_columns = {c for c in field_map.values() if c} | {host_id_column}
-            host_index = _build_host_index(db, host_attr, lob_name) if rows else {}
+            host_index = _build_host_index(db, host_attr, lob_name)
             keys = _HostKeys(db, lob_name)
             records: list[tuple] = []
             for n, row in enumerate(rows, 1):
+                counted[0] = n
                 if n % 500 == 0:
                     on_rows(n)
                 identifier = (row.get(host_id_column) or "").strip()
@@ -840,7 +831,9 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
                     _apply_fields(host, mapped, lob_name)
                     host.inventory_attributes = attrs
                     host.inventory_import_id = inv.id
+            on_write(0, counted[0])
             db.flush()
+            on_write(1, counted[0])
             _write_records(db, records)
         total = counted[0]
     finally:
@@ -868,7 +861,7 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
         after = _host_facts(db, lob_name)
         changed = _changed_hosts(before, after)
         regroup = {h for h in changed if _identity(before.get(h)) != _identity(after.get(h))}
-    progress.update("regrouping", rows=total)
+    progress.update("regrouping", rows=total, rows_total=total)
     db.commit()
 
     # Re-applying with a different mapping can leave assets an earlier run created and
@@ -913,7 +906,7 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     progress.inv = inv
     inv.status = "complete"
     inv.finished_at = datetime.now(timezone.utc)
-    progress.update("done", regrouped=bool(before_keys), rescored=len(touched), hosts_changed=len(changed),
+    progress.update("done", rows=total, rows_total=total, regrouped=bool(before_keys), rescored=len(touched), hosts_changed=len(changed),
                     hosts_regrouped=len(regroup) if before_keys else 0)
     db.commit()
     logger.info(

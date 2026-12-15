@@ -89,3 +89,14 @@ class InventoryRecord(Base):
     mapped_fields: Mapped[dict] = mapped_column(JSONB, default=dict)
 
     inventory_import: Mapped["InventoryImport"] = relationship(back_populates="records")
+
+
+class InventoryFileChunk(Base):
+    """Large source files, read in order only after a scoped inventory lookup."""
+    __tablename__ = "inventory_file_chunk"
+
+    inventory_id: Mapped[uuid.UUID] = mapped_column(
+        UUID(as_uuid=True), ForeignKey("inventory_import.id", ondelete="CASCADE"), primary_key=True
+    )
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    data: Mapped[bytes] = mapped_column(LargeBinary)

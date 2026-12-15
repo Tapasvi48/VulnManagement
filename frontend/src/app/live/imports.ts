@@ -60,6 +60,7 @@ export const INVENTORY_STAGES: { key: string; label: string }[] = [
   { key: "uploading", label: "Uploading" },
   { key: "reading", label: "Reading the file" },
   { key: "matching", label: "Matching rows to assets" },
+  { key: "writing", label: "Saving assets and inventory rows" },
   { key: "regrouping", label: "Regrouping vulnerabilities by node type" },
   { key: "scoring", label: "Rescoring" },
   { key: "done", label: "Done" },
@@ -76,7 +77,7 @@ export function stageIndex(job: ImportJob): number {
 /** The backend's own timing keys behind each step of the checklist. */
 const STAGE_TIMERS: Record<string, string[]> = {
   parsing: ["parse", "setup"], inserting: ["insert+normalize", "host_matching", "host_scan_records"], grouping: ["grouping", "analyze"],
-  lifecycle: ["lifecycle"], scoring: ["scoring"], reading: ["reading"], matching: ["matching"], regrouping: ["regrouping"],
+  lifecycle: ["lifecycle"], scoring: ["scoring"], reading: ["reading"], matching: ["matching"], writing: ["writing"], regrouping: ["regrouping"],
 };
 /** Seconds a finished step took, as the backend measured it (null when it did not say). */
 export function stageDuration(job: ImportJob, key: string): number | null {
@@ -87,6 +88,8 @@ export function stageDuration(job: ImportJob, key: string): number | null {
 }
 /** What the job is doing now, in words. */
 export function stageLabel(job: ImportJob): string {
+  if (job.phase === "uploading" && job.uploadPct >= 100) return job.staging ? "Reading preview and counting rows" : "Saving file";
+  if (job.stage === "saving" && job.phase === "processing") return "Checking rows and saving the inventory";
   if (job.phase === "uploading") return job.staging ? "Uploading the file" : "Uploading";
   if (job.phase === "done") return "Done";
   if (job.phase === "failed") return job.interrupted ? "Interrupted" : "Failed";
@@ -97,12 +100,13 @@ export function stageLabel(job: ImportJob): string {
 }
 /** Whether the job has a percent to show (older backends give none for inventories; a queued job is only waiting). */
 export function hasPercent(job: ImportJob): boolean {
-  return job.phase !== "processing" || (job.percent != null && job.stage !== "queued");
+  if (job.phase === "uploading") return job.uploadPct < 100;
+  return job.phase !== "processing" || (job.percent != null && !WAITING.test(job.stage ?? ""));
 }
 /** Overall 0–100: the upload is the first 10 %, the job the rest. */
 export function overallPct(job: ImportJob): number {
   if (job.phase === "done") return 100;
-  if (job.phase === "uploading") return job.uploadPct * 0.1;
+  if (job.phase === "uploading") return job.staging ? job.uploadPct : job.uploadPct * 0.1;
   return 10 + Math.max(0, Math.min(100, job.percent ?? 0)) * 0.9;
 }
 /** Seconds since the job started (to its end once it ended). */
@@ -134,6 +138,7 @@ export function fmtLeft(sec: number): string {
 /** "12.4 of 20.1 MB · 4.2 MB/s · 3 s left" while bytes are sent. */
 export function uploadLine(job: ImportJob, now = Date.now()): string {
   if (job.phase !== "uploading" || !job.size) return "";
+  if (job.uploadPct >= 100) return `${fmtBytes(job.size)} sent`;
   const sent = job.sentBytes ?? (job.size * job.uploadPct) / 100;
   const mb = (n: number) => (n / (1 << 20)).toFixed(1);
   const head = job.size >= 1 << 20 ? `${mb(sent)} of ${mb(job.size)} MB` : `${fmtBytes(sent)} of ${fmtBytes(job.size)}`;
@@ -384,15 +389,26 @@ function fromInventory(r: api.InventoryImportRecord): Partial<ImportJob> {
 }
 
 /** Upload an inventory for a LOB with its column mapping and follow the match to the end. */
-export async function startInventoryImport(file: File, lobId: string, opts: api.ImportOptions = {}, uploaded?: { uploadSec: number; startedAt: string }): Promise<ImportJob> {
+export async function startInventoryImport(file: File, lobId: string, opts: api.ImportOptions = {}, uploaded?: { uploadSec: number; startedAt: string }, onStart?: (key: string) => void): Promise<ImportJob> {
   const key = `inv-${Date.now()}-${++seq}`;
   const staged = !!opts.uploadId;
-  const job: ImportJob = { key, kind: "inventory", lobId, filename: file.name, size: file.size, phase: "uploading", uploadPct: staged ? 100 : 0,
+  const job: ImportJob = { key, kind: "inventory", lobId, filename: file.name, size: file.size, phase: staged ? "processing" : "uploading", stage: staged ? "saving" : undefined, uploadPct: staged ? 100 : 0,
     sentBytes: staged ? file.size : 0, uploadStartMs: Date.now(), uploadSec: uploaded?.uploadSec, startedAt: uploaded?.startedAt ?? new Date().toISOString() };
   add(job);
+  onStart?.(key);
   if (!staged) rememberUpload(job);
   try {
-    const r = await api.inventory.upload(lobId, file, opts, (sent, total) => patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100, sentBytes: total ? sent : file.size }));
+    const send = (options: api.ImportOptions) => api.inventory.upload(lobId, file, options, (sent, total) => {
+      if (!options.uploadId) patch(key, { uploadPct: total ? Math.min(100, sent / total * 100) : 100, sentBytes: sent });
+    });
+    let r: api.InventoryImportRecord;
+    try { r = await send(opts); }
+    catch (e) {
+      // A staged file can expire or live on another worker. Only retry a definitive missing-stage response.
+      if (!staged || !(e instanceof api.LiveError) || e.status !== 404 || !/upload is no longer here/i.test(e.message)) throw e;
+      patch(key, { phase: "uploading", stage: undefined, uploadPct: 0, sentBytes: 0, uploadStartMs: Date.now() });
+      r = await send({ ...opts, uploadId: undefined });
+    }
     if (!staged) patch(key, { uploadSec: (Date.now() - (get(key)?.uploadStartMs ?? Date.now())) / 1000 });
     forgetUpload(key);
     patch(key, { ...fromInventory(r), phase: "processing", uploadPct: 100 });
@@ -542,8 +558,9 @@ function recoverInterruptedUploads(items: api.ImportJobRecord[]) {
 
 /** Continue a failed or interrupted job in the backend (scan: from the rows it committed;
  *  inventory: applied again with its stored mapping) and follow it. */
-export async function resumeJob(job: ImportJob): Promise<void> {
+export async function resumeJob(job: ImportJob, file?: File): Promise<void> {
   if (!job.id) return;
+  let restoring = !!file;
   try {
     if (job.kind === "scan") {
       const s = await api.scans.resume(job.id);
@@ -551,13 +568,28 @@ export async function resumeJob(job: ImportJob): Promise<void> {
       watch(s.id);
       void pollScan(job.key, s.id);
     } else {
+      if (file) {
+        patch(job.key, { phase: "uploading", size: file.size, sentBytes: 0, uploadPct: 0, uploadStartMs: Date.now(),
+          startedAt: new Date().toISOString(), finishedAt: undefined, error: undefined });
+        const replacement = await api.inventory.replaceFile(job.id, file, (sent, total) =>
+          patch(job.key, { uploadPct: total ? Math.min(100, sent / total * 100) : 100, sentBytes: sent }));
+        restoring = false;
+        const cm = replacement.column_mapping;
+        const required = cm.fields ? Object.values(cm.fields) : [cm.host_id_column, ...Object.values(cm.field_map ?? {})];
+        if (!required.some(Boolean) || required.some((col) => col && !replacement.detected_columns.includes(col))) {
+          patch(job.key, { ...fromInventory(replacement), phase: "done", resumable: false,
+            note: "File restored. Review the changed columns in the business unit’s mapping screen.", finishedAt: new Date().toISOString() });
+          return;
+        }
+        patch(job.key, { phase: "processing", stage: "pending", uploadPct: 100, percent: undefined });
+      }
       const r = await api.inventory.resume(job.id);
       patch(job.key, { ...fromInventory(r), phase: "processing", error: undefined, interrupted: false, resumable: false, finishedAt: undefined, startedAt: new Date().toISOString() });
       watch(r.id);
       void pollInventory(job.key, r.id);
     }
   } catch (e) {
-    patch(job.key, { error: `Could not resume: ${errText(e)}` });
+    patch(job.key, { phase: "failed", finishedAt: new Date().toISOString(), error: restoring ? `No source file restored. ${errText(e)}` : `Could not resume: ${errText(e)}` });
   }
 }
 

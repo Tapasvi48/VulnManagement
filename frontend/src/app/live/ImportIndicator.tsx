@@ -41,7 +41,7 @@ export function ProgressRing({ value, size = 18, indeterminate, tone }: { value:
   );
 }
 
-const jobPct = (j: ImportJob) => (j.phase === "uploading" ? j.uploadPct : overallPct(j));
+const jobPct = (j: ImportJob) => isRunning(j) ? Math.min(99, overallPct(j)) : overallPct(j);
 const linkOf = (j: ImportJob) => !j.lobId ? "/vulnerabilities/imports"
   : j.phase === "done" ? `/lobs/${j.lobId}?tab=${j.kind === "scan" ? "vulnerabilities" : "assets"}` : `/lobs/${j.lobId}?tab=imports`;
 
@@ -65,6 +65,7 @@ export function ImportIndicator() {
     wasRunning.current = running.map((j) => j.key);
     if (!before.length || running.length) { if (running.length) setEnded(null); return; }
     const finished = jobs.filter((j) => before.includes(j.key));
+    if (!finished.length) { setEnded(null); return; }
     setEnded(finished.some((j) => j.phase === "failed") ? "fail" : "ok");
     const t = setTimeout(() => setEnded(null), 5000);
     return () => clearTimeout(t);
@@ -74,7 +75,8 @@ export function ImportIndicator() {
   const known = running.filter(hasPercent);
   const pct = known.length ? Math.round(known.reduce((a, j) => a + jobPct(j), 0) / known.length) : 0;
   const label = running.length
-    ? `Importing ${running.length} file${running.length === 1 ? "" : "s"}${known.length ? ` · ${pct}%` : ""}`
+    ? running.length === 1 && running[0].staging ? `${stageLabel(running[0])}${known.length ? ` · ${pct}%` : ""}`
+    : `Importing ${running.length} file${running.length === 1 ? "" : "s"}${known.length ? ` · ${pct}%` : ""}`
     : ended === "fail" ? "Import failed" : "Import finished";
   const list = [...running, ...jobs.filter((j) => !isRunning(j))].slice(0, 8);
 
