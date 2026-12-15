@@ -740,18 +740,32 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     from app.ingestion.inventory_parser import is_inventory_header
     from app.ingestion.tabular import open_table
 
-    # Belt and braces with the apply-mapping guard: if the file vanished between the request and
-    # this job, fail with the recovery step instead of "could not be opened: [Errno 2] ...".
-    if not Path(inv.storage_path).exists():
+    # The rows are streamed from the stored file. A restart that loses the uploads volume takes
+    # the file but not the row: rewrite it from the durable copy kept in the database, and only
+    # when there is no copy either fail with the recovery step (not "could not be opened: ...
+    # [Errno 2]"). Rows from before migration 0054 have no copy.
+    path = Path(inv.storage_path)
+    stored = None if path.exists() else inv.content
+    if stored is not None:
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(stored)
+            logger.warning("inventory %s: restored %s from the database copy", inv.id, path)
+        except OSError:
+            logger.exception("inventory %s: could not restore %s from the database copy", inv.id, path)
+
+    if path.exists():
+        table = open_table(str(path), fmt=inv.file_format, sheet=mapping.get("sheet") or None,
+                           header_row=mapping.get("header_row") or None, known=is_inventory_header)
+    elif stored is not None:
+        # Restoring to disk failed, but the bytes are here: read them straight from memory.
+        table = open_table(content=stored, fmt=inv.file_format, sheet=mapping.get("sheet") or None,
+                           header_row=mapping.get("header_row") or None, known=is_inventory_header)
+    else:
         raise ValueError(
-            "The uploaded file is no longer on the server (a restart or cleanup removed it). "
+            "The uploaded file is no longer on the server and there is no stored copy to restore. "
             "Upload it again; the column mapping is kept."
         )
-
-    # Streamed from the stored file (the upload request no longer parses it): the rows are
-    # read once, here, as lists of cells.
-    table = open_table(inv.storage_path, fmt=inv.file_format, sheet=mapping.get("sheet") or None,
-                       header_row=mapping.get("header_row") or None, known=is_inventory_header)
     try:
         total = table.count_rows() or inv.row_count or 0
         # A re-run (apply-mapping again, resume) starts from a clean slate of its own records.

@@ -1,7 +1,7 @@
 import uuid
 from datetime import datetime
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, func
+from sqlalchemy import DateTime, ForeignKey, Integer, LargeBinary, String, Text, func
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -34,6 +34,12 @@ class InventoryImport(Base):
     filename: Mapped[str] = mapped_column(String(512))
     file_format: Mapped[str] = mapped_column(String(16))  # csv | xlsx
     storage_path: Mapped[str] = mapped_column(String(1024))
+    # Durable copy of the uploaded bytes. The file under UPLOAD_DIR is fast to stream, but it
+    # lives in the container's uploads volume: a restart without that mount (or an ephemeral
+    # host) loses it while this row survives on the database volume. The match job and
+    # apply-mapping/resume restore the file from here when it is missing. Deferred so list and
+    # detail responses never load the blob.
+    content: Mapped[bytes | None] = mapped_column(LargeBinary, nullable=True, deferred=True)
     status: Mapped[str] = mapped_column(String(32), default="awaiting_mapping")
 
     # Column header -> sample values, captured at upload so the mapping UI can be built.

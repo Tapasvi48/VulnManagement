@@ -415,21 +415,40 @@ def test_field_first_reapply_and_delete_revert_the_template_fields(client, db, e
     assert db.query(HostAsset).filter(HostAsset.lob == "Packet Core").count() == 0
 
 
-def test_apply_mapping_says_the_file_is_gone_instead_of_failing_the_job(client, db, env, tmp_path):
-    """A recreated container without the uploads volume keeps the import row but loses the file;
-    apply-mapping must answer 410 (and leave the import waiting) instead of queuing a job that
-    dies with "The workbook could not be opened: [Errno 2] ..."."""
+def test_apply_mapping_restores_a_lost_file_from_the_database(client, db, env, tmp_path):
+    """A restart that loses the uploads volume takes the file but not the import row; the copy
+    kept in the database rewrites it, so apply-mapping still matches instead of failing."""
+    lob = env["lob"]
+    r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))})
+    assert r.status_code == 200, r.text
+    inv_id = r.json()["id"]
+    path = tmp_path / f"inventory_{inv_id}.csv"
+    path.unlink()
+
+    resp = client.post(f"/api/inventory/{inv_id}/apply-mapping", json={"fields": TEMPLATE_FIELDS})
+    assert resp.status_code == 200, resp.text
+    assert path.exists()  # rewritten from the database copy
+    db.expire_all()
+    assert db.query(HostAsset).filter(HostAsset.software_version == "RHEL 8.6").count() == 1
+
+
+def test_apply_mapping_without_file_or_stored_copy_is_410(client, db, env, tmp_path):
+    """Rows from before the copy existed have no stored bytes: with the file gone, apply-mapping
+    says so (410) and leaves the import waiting, rather than queuing a job that dies on open."""
     from app.models.inventory_import import InventoryImport
 
     lob = env["lob"]
     r = client.post(f"/api/lobs/{lob.id}/inventory/upload", files={"file": ("cmdb.csv", _csv(TEMPLATE_HEADERS, TEMPLATE_ROWS))})
     assert r.status_code == 200, r.text
     inv_id = r.json()["id"]
+    inv = db.get(InventoryImport, inv_id)
+    inv.content = None  # simulate an upload from before migration 0054
+    db.commit()
     (tmp_path / f"inventory_{inv_id}.csv").unlink()
 
     resp = client.post(f"/api/inventory/{inv_id}/apply-mapping", json={"fields": TEMPLATE_FIELDS})
     assert resp.status_code == 410
-    assert "upload it again" in resp.json()["detail"].lower()
+    assert "no stored copy" in resp.json()["detail"].lower()
     db.expire_all()
     inv = db.get(InventoryImport, inv_id)
     assert inv is not None and inv.status == "awaiting_mapping"

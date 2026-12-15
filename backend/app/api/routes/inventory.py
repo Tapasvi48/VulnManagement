@@ -28,6 +28,35 @@ router = APIRouter(prefix="/api", tags=["inventory"])
 
 _SUPPORTED_EXTENSIONS = {".csv": "csv", ".xlsx": "xlsx"}
 _SAMPLE_ROWS = 5
+# A copy of the upload is kept in the database so a restart that loses the uploads volume does
+# not lose the file. Past this size it is disk-only (a re-upload is asked for if the file goes).
+_MAX_DB_BYTES = 128 * 1024 * 1024
+
+
+def _stored_copy(inv: InventoryImport) -> bytes | None:
+    """The bytes kept in the database at upload, read through the deferred column."""
+    try:
+        return inv.content
+    except Exception:  # noqa: BLE001 - a detached instance or a row from before migration 0054
+        return None
+
+
+def _restore_stored_file(inv: InventoryImport) -> bool:
+    """Make sure the file the job streams is on disk, rewriting it from the stored copy when a
+    restart removed it. False when there is no file and no stored copy (ask for a re-upload)."""
+    path = Path(inv.storage_path)
+    if path.exists():
+        return True
+    content = _stored_copy(inv)
+    if content is None:
+        return False
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(content)
+    except OSError:
+        return False
+    return True
+
 
 
 def _read_inventory_head(path: str, file_format: str, sheet: str | None, header_row: int | None) -> dict:
@@ -175,6 +204,15 @@ async def upload_inventory(
     if staged is not None and staging.take(upload_id, storage_path) is None:
         raise HTTPException(status_code=404, detail="That upload is no longer here; choose the file again.")
 
+    # Keep a durable copy in the database (see _MAX_DB_BYTES): a restart that loses the uploads
+    # volume then restores the file instead of failing the match with a missing-file error.
+    stored: bytes | None = None
+    try:
+        if storage_path.stat().st_size <= _MAX_DB_BYTES:
+            stored = storage_path.read_bytes()
+    except OSError:
+        stored = None
+
     total = head["total"]
     where = {k: v for k, v in (("sheet", sheet or None), ("header_row", header_row or None)) if v}
     inv = InventoryImport(
@@ -183,6 +221,7 @@ async def upload_inventory(
         filename=filename,
         file_format=file_format,
         storage_path=str(storage_path),
+        content=stored,
         status="matching" if column_mapping else "awaiting_mapping",
         detected_columns=columns,
         column_mapping={**column_mapping, **where},
@@ -295,13 +334,13 @@ def apply_mapping(
     inv = get_scoped(db, InventoryImport, inventory_id)
     if inv is None:
         raise HTTPException(status_code=404, detail="Inventory import not found")
-    # The job streams the stored file; if it is gone (the container was recreated without the
-    # uploads volume, or a cleanup removed it) say so before the file is opened in the background,
-    # where it would only surface as "could not be opened: [Errno 2] ...".
-    if not Path(inv.storage_path).exists():
+    # The job streams the stored file. If a restart removed it, rewrite it from the durable copy
+    # kept in the database; only when there is no copy either (a row from before migration 0054)
+    # ask for a re-upload, based on it failing in the background with a bare open error.
+    if not _restore_stored_file(inv):
         raise HTTPException(
             status_code=410,
-            detail="The uploaded file is no longer on the server (a restart or cleanup removed it). "
+            detail="The uploaded file is no longer on the server and there is no stored copy to restore. "
                    "Upload it again; your column mapping is kept.",
         )
 
@@ -351,8 +390,12 @@ def resume_inventory(
     cm = inv.column_mapping or {}
     if not (isinstance(cm.get("fields"), dict) or cm.get("host_id_column")):
         raise HTTPException(status_code=409, detail="Map the inventory's columns first (apply-mapping).")
-    if not Path(inv.storage_path).exists():
-        raise HTTPException(status_code=410, detail="The uploaded file is no longer on disk; upload it again.")
+    if not _restore_stored_file(inv):
+        raise HTTPException(
+            status_code=410,
+            detail="The uploaded file is no longer on disk and there is no stored copy to restore. "
+                   "Upload it again; your column mapping is kept.",
+        )
     inv.status = "matching"
     inv.error_message = None
     inv.finished_at = None
