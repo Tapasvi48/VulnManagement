@@ -293,6 +293,13 @@ def match_template_row(index: _TemplateIndex, node_name: str, domain: str, ip: s
     return [], len(candidates) > 1
 
 
+# Inventory rows that cannot be tied to exactly one existing asset are kept as assets of their
+# own, with this column saying why, so nothing in the file is dropped.
+REVIEW_COLUMN = "Review"
+AMBIGUOUS_NOTE = ("Kept as its own asset: its IP or name is shared by other assets of this line of business "
+                  "and nothing else on the row tells them apart")
+REPEAT_NOTE = "Kept as its own asset: an earlier row of the file has the same node name, domain name and IP"
+
 _ID_PLACEHOLDERS = {"-", "--", "n/a", "na", "none", "unknown", "null", "not available", "not applicable"}
 
 
@@ -378,7 +385,7 @@ class _Light:
                  "inventory_import_id", "new", "touched", "orig", "orig_facts")
 
     WRITTEN = ("host_ip", "host_fqdn", "netbios_name", "node_type", "lob", "oem", "support_org", "software_version",
-               "custom_fields", "inventory_attributes", "inventory_import_id")
+               "custom_fields", "inventory_attributes", "inventory_import_id", "identifiers")
 
     def __init__(self, **values):
         for name in self.__slots__:
@@ -428,9 +435,9 @@ _HOST_INSERT = ("id", "host_key", "host_ip", "host_fqdn", "netbios_name", "node_
 _HOST_INSERT_TYPES = ("uuid", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar",
                       "varchar", "jsonb", "jsonb", "int4", "jsonb", "uuid")
 _HOST_UPDATE = ("id", "host_ip", "host_fqdn", "netbios_name", "node_type", "lob", "oem", "support_org",
-                "software_version", "custom_fields", "inventory_attributes", "inventory_import_id")
+                "software_version", "custom_fields", "inventory_attributes", "inventory_import_id", "identifiers")
 _HOST_UPDATE_TYPES = ("uuid", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar",
-                      "jsonb", "jsonb", "uuid")
+                      "jsonb", "jsonb", "uuid", "jsonb")
 
 
 def _write_light_hosts(db: Session, hosts: list[_Light]) -> tuple[int, int]:
@@ -449,17 +456,19 @@ def _write_light_hosts(db: Session, hosts: list[_Light]) -> tuple[int, int]:
         db.execute(text(
             "CREATE TEMP TABLE _inv_host_update (id uuid PRIMARY KEY, host_ip varchar, host_fqdn varchar, "
             "netbios_name varchar, node_type varchar, lob varchar, oem varchar, support_org varchar, "
-            "software_version varchar, custom_fields jsonb, inventory_attributes jsonb, inventory_import_id uuid) "
+            "software_version varchar, custom_fields jsonb, inventory_attributes jsonb, inventory_import_id uuid, "
+            "identifiers jsonb) "
             "ON COMMIT DROP"))
         _copy_rows(db, "_inv_host_update", _HOST_UPDATE, _HOST_UPDATE_TYPES, (
             (h.id, h.host_ip, h.host_fqdn, h.netbios_name, h.node_type, h.lob, h.oem, h.support_org,
              h.software_version, Jsonb(h.custom_fields or {}), Jsonb(h.inventory_attributes or {}),
-             h.inventory_import_id) for h in changed))
+             h.inventory_import_id, Jsonb(h.identifiers or {})) for h in changed))
         db.execute(text(
             "UPDATE host_asset h SET host_ip = u.host_ip, host_fqdn = u.host_fqdn, netbios_name = u.netbios_name, "
             "node_type = u.node_type, lob = u.lob, oem = u.oem, support_org = u.support_org, "
             "software_version = u.software_version, custom_fields = u.custom_fields, "
-            "inventory_attributes = u.inventory_attributes, inventory_import_id = u.inventory_import_id "
+            "inventory_attributes = u.inventory_attributes, inventory_import_id = u.inventory_import_id, "
+            "identifiers = u.identifiers "
             "FROM _inv_host_update u WHERE h.id = u.id"))
     from app import cache
 
@@ -499,6 +508,12 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
     records: list[tuple] = []
     created: list[_Light] = []
     inv_id = inv.id
+    by_row: dict[str, _Light] = {}
+    for h in hosts:
+        for key in (h.identifiers or {}).get("inventory_row", []) or []:
+            by_row.setdefault(key, h)
+    taken: set = set()
+    occurrence: dict[str, int] = {}
 
     n = 0
     for _number, cells in rows:
@@ -519,19 +534,35 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
             unmatched += 1
             records.append((uuid.uuid4(), inv_id, None, None, values, values))
             continue
-        found, unclear = match_template_row(index, node_name, domain, ip)
-        if unclear:
-            ambiguous += 1
-            unmatched += 1
-            records.append((uuid.uuid4(), inv_id, identifier, None, values, values))
-            continue
-        if found:
-            host = found[0]
+        # Every row is an asset. A row is tied to the asset it landed on the last time this
+        # file (or an earlier version of it) was applied by its identifiers and their
+        # occurrence in the file, so re-applying never creates a second copy.
+        ident_key = "|".join(x.lower() for x in (node_name, domain, ip))
+        occurrence[ident_key] = occurrence.get(ident_key, 0) + 1
+        row_key = ident_key if occurrence[ident_key] == 1 else f"{ident_key}#{occurrence[ident_key]}"
+        host = by_row.get(row_key)
+        review = ""
+        if host is not None and host.id in taken:
+            host = None
+        if host is not None:
+            review = host.inventory_attributes.get(REVIEW_COLUMN, "") if occurrence[ident_key] == 1 else REPEAT_NOTE
         else:
+            found, unclear = match_template_row(index, node_name, domain, ip)
+            if found and found[0].id not in taken:
+                host = found[0]
+            elif unclear:
+                review = AMBIGUOUS_NOTE
+            elif found:
+                review = REPEAT_NOTE
+        if review:
+            ambiguous += 1
+        if host is None:
             primary = (node_name or domain or ip).strip()
             host = _Light(id=uuid.uuid4(), host_key=keys.new(f"{lob_name.lower()}|{primary.lower()}"), lob=lob_name,
                           identifiers={}, custom_fields={}, scan_count=0, new=True)
             created.append(host)
+        taken.add(host.id)
+        host.identifiers = {**(host.identifiers or {}), "inventory_row": [row_key]}
         if (host.scan_count or 0) > 0 or host.last_scanned_at:
             matched += 1
         else:
@@ -539,12 +570,11 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
         _fill_identity(host, node_name, domain, ip)
         apply_template_fields(host, values, lob_name)
         attrs = {col: cells[i].strip() for col, i in extra if i < width and cells[i] and cells[i].strip()}
-        if host.inventory_import_id != inv_id or not host.touched:
-            # The first row of this inventory for the asset replaces what an earlier
-            # inventory left; a second row for the same asset adds to it.
-            host.inventory_attributes = attrs
-        else:
-            host.inventory_attributes = {**host.inventory_attributes, **attrs}
+        if review:
+            attrs[REVIEW_COLUMN] = review
+        # Each asset takes one row of this inventory: its attributes replace what an earlier
+        # inventory left.
+        host.inventory_attributes = attrs
         host.inventory_import_id = inv_id
         host.touched = True
         index.add(host)
@@ -865,7 +895,8 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
         func.count(InventoryRecord.matched_host_asset_id),
         func.count(func.distinct(InventoryRecord.matched_host_asset_id)),
     ).filter(InventoryRecord.inventory_import_id == inv.id).one()
-    missing = max(0, total - linked - ambiguous)
+    # In the field-first import every row with an identifier is an asset (see _match_template).
+    missing = max(0, total - linked - (0 if template_fields is not None else ambiguous))
     inv.row_count = total
     inv.matched_count = matched
     inv.unmatched_count = unmatched
@@ -873,9 +904,8 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
         inv.error_message = None
     elif template_fields is not None:
         inv.error_message = (
-            f"{ambiguous} row(s) could be more than one asset of this LOB (an IP several assets share, e.g. "
-            "a KVM host and its VMs, or a repeated node name) and nothing else on the row tells them apart - "
-            "they were not applied. Map the Node name or Domain name column too."
+            f"{ambiguous:,} row(s) share their node name, domain name or IP with another asset or another row. "
+            f"Each was kept as an asset of its own and marked in the {REVIEW_COLUMN} column in Assets."
         )
     else:
         inv.error_message = (
