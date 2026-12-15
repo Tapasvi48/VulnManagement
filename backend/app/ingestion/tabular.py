@@ -274,9 +274,13 @@ def _choose_sheet(candidates, first_rows, *, sheet, header_row, known):
                 index = next((i for i, r in enumerate(first) if any(c for c in r)), None)
         if index is None:
             continue
-        # The sheet whose header names the most known columns, then the widest table (a
-        # workbook may open on a summary or cover sheet).
-        score = (sum(1 for c in first[index] if c and known(c)) if known else 0) * 1000 + sum(1 for c in first[index] if c)
+        # Prefer matching headers, then width. Break ties using actual data in the
+        # preview so a short summary does not win just because it appears first.
+        score = (
+            sum(1 for c in first[index] if c and known(c)) if known else 0,
+            sum(1 for c in first[index] if c),
+            sum(1 for row in first[index + 1:] if any(c.strip() for c in row)),
+        )
         if chosen is None or score > chosen[0]:
             chosen = (score, ws, index, first)
         if sheet:

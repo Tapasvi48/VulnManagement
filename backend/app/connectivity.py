@@ -452,6 +452,7 @@ def probe(url: str, *, timeout: float = DEFAULT_TIMEOUT, ctx: ssl.SSLContext | N
             out["certificate"] = {"trusted": True, "chain": tls["chain"]}
         except _StepFailed as exc:
             if not (is_public and isinstance(exc.__cause__, ssl.SSLCertVerificationError)
+                    and net_guard.unknown_issuer(exc.__cause__)
                     and net_guard.public_exception(httpx.Request("GET", url))):
                 raise
             out["certificate"] = {"trusted": False, "chain": steps[-1].get("chain", [])}

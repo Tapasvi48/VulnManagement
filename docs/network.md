@@ -3,9 +3,10 @@
 The backend calls public feeds (CISA KEV, FIRST EPSS, NVD, CIRCL, ExploitDB on gitlab.com,
 Metasploit / Nuclei / PoC-in-GitHub / trickest on raw.githubusercontent.com, CSAF advisories on
 www.cisco.com, Siemens and Red Hat, Microsoft MSRC, OSV, GitHub advisories) and the integrations
-you configure (CrowdStrike, Tenable.sc, ServiceNow, Jira). Every call is **https with
-certificate checks on**. Switching to http is not an option: these hosts redirect http to https
-or refuse it, and credentials must never travel in clear text.
+you configure (CrowdStrike, Tenable.sc, ServiceNow, Jira). The backend verifies HTTPS first. By default,
+anonymous GETs to supported public feed hosts can retry over HTTPS without verification
+when the issuer is unknown. Requests carrying API keys still require a trusted certificate.
+See [certificate settings](../certs/README.md) for the admin override and proxy setup.
 
 ## See what fails: the connectivity test
 

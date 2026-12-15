@@ -24,6 +24,7 @@ services:
     environment:
       DATABASE_URL: postgresql+psycopg://vuln:vuln@db:5432/vuln_platform
       UPLOAD_DIR: /data/uploads
+      PUBLIC_SSL_VERIFY: ${PUBLIC_SSL_VERIFY:-0}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       AI_MODEL: ${AI_MODEL:-llama3.1}
       VULNCHECK_API_KEY: ${VULNCHECK_API_KEY:-}

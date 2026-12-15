@@ -95,18 +95,15 @@ _installed = False
 
 # Behind a TLS-inspecting proxy (Zscaler and the like) the public feeds fail certificate checks.
 # An admin can switch verification off for the PUBLIC, keyless feeds only - never for hosts that
-# carry credentials (CrowdStrike, Tenable.sc, ServiceNow). Off is opt-in, stored in app_setting.
+# carry credentials (CrowdStrike, Tenable.sc, ServiceNow). A saved admin preference overrides the startup default.
 PUBLIC_SSL_VERIFY_KEY = "public_ssl_verify"
-_verify_public = True
-_insecure_transport: httpx.HTTPTransport | None = None
+_verify_public = True  # fail closed until startup loads the deployment settings
 
 
 def set_public_verify(verify: bool) -> None:
-    global _verify_public, _insecure_transport
+    global _verify_public
     _verify_public = bool(verify)
-    if not _verify_public and _insecure_transport is None:
-        _insecure_transport = httpx.HTTPTransport(verify=False)
-    logger.info("Certificate checks for public intel sources: %s", "on" if _verify_public else "OFF")
+    logger.info("Anonymous feed certificate fallback: %s", "off" if _verify_public else "enabled")
 
 
 def public_verify() -> bool:
@@ -138,6 +135,30 @@ def public_exception(request: httpx.Request) -> bool:
             and all(key.lower() in safe_params for key in request.url.params))
 
 
+def unknown_issuer(exc: BaseException) -> bool:
+    """Recognize issuer failures even when httpcore wraps the TLS exception."""
+    import ssl
+
+    for _ in range(8):
+        if exc is None:
+            break
+        if isinstance(exc, ssl.SSLCertVerificationError):
+            code = getattr(exc, "verify_code", None)
+            if code in {2, 18, 19, 20, 21, 27}:
+                return True
+        message = str(exc).lower()
+        if (isinstance(exc, ssl.SSLCertVerificationError) or is_cert_error(exc)) and any(
+            marker in message for marker in (
+                "unknown ca", "unknown authority", "untrusted root", "not trusted by the trust provider",
+                "unable to get local issuer", "self-signed certificate", "self signed certificate",
+                "unable to verify the first certificate", "root certificate which is not trusted",
+            )
+        ):
+            return True
+        exc = exc.__cause__ or exc.__context__
+    return False
+
+
 def _guarded(self, request: httpx.Request) -> httpx.Response:
     host = request.url.host
     if not _public(host):
@@ -152,9 +173,14 @@ def _guarded(self, request: httpx.Request) -> httpx.Response:
             f"{host} skipped: unreachable from this network ({FAILURES_TO_TRIP} failed attempts, last "
             f"{'certificate not trusted' if st.get('last_error') == CERT_HINT else st.get('last_error') or 'connection error'}; retry after {until} - or run the connectivity test)",
             request=request)
-    transport = _insecure_for(request) if public_exception(request) else self
     try:
-        response = _original(transport, request)
+        try:
+            response = _original(self, request)
+        except httpx.ConnectError as exc:
+            if not public_exception(request) or not unknown_issuer(exc):
+                raise
+            logger.warning("Retrying anonymous HTTPS feed on %s with an untrusted issuer", host)
+            response = _original(_insecure_for(request), request)
     except (httpx.ConnectError, httpx.ConnectTimeout, httpx.ReadTimeout, httpx.ProxyError) as exc:
         _failed(host, exc)
         raise
@@ -166,14 +192,14 @@ _insecure_by_proxy: dict[str, httpx.HTTPTransport] = {}
 
 
 def _insecure_for(request: httpx.Request) -> httpx.HTTPTransport:
-    """The admin's opt-in no-verify transport for a public feed - through the same proxy the
+    """The fallback transport for a public feed - through the same proxy the
     client would use (HTTPS_PROXY / NO_PROXY), so switching checks off never drops the proxy."""
     proxy = proxy_for(str(request.url))
     key = proxy or ""
     with _lock:
         transport = _insecure_by_proxy.get(key)
         if transport is None:
-            transport = httpx.HTTPTransport(verify=False, proxy=proxy) if proxy else _insecure_transport
+            transport = httpx.HTTPTransport(verify=False, proxy=proxy)
             _insecure_by_proxy[key] = transport
     return transport
 

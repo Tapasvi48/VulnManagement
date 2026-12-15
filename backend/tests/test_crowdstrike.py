@@ -468,9 +468,10 @@ def test_public_ssl_switch_only_affects_public_hosts():
     original = net_guard._original
 
     def record(transport, request):
-        # The opt-in no-verify transport (one per proxy in use), never the verifying one.
-        insecure = transport is net_guard._insecure_transport or transport in net_guard._insecure_by_proxy.values()
+        insecure = transport in net_guard._insecure_by_proxy.values()
         seen.append((request.url.host, insecure))
+        if request.url.host == "www.cisa.gov" and not insecure:
+            raise httpx.ConnectError("CERTIFICATE_VERIFY_FAILED: unable to get local issuer certificate", request=request)
         return httpx.Response(200, request=request)
 
     net_guard._original = record
@@ -479,7 +480,7 @@ def test_public_ssl_switch_only_affects_public_hosts():
         transport = httpx.HTTPTransport()
         net_guard._guarded(transport, httpx.Request("GET", "https://www.cisa.gov/feed"))
         net_guard._guarded(transport, httpx.Request("GET", "https://api.crowdstrike.com/x"))
-        assert seen == [("www.cisa.gov", True), ("api.crowdstrike.com", False)]
+        assert seen == [("www.cisa.gov", False), ("www.cisa.gov", True), ("api.crowdstrike.com", False)]
     finally:
         net_guard.set_public_verify(True)
         net_guard._original = original

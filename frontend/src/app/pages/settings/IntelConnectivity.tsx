@@ -221,10 +221,10 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
                 {!!t?.skipped_files.length && <span className="small" style={{ color: "var(--crit)" }}>Not certificates, skipped: {t.skipped_files.join(", ")}</span>}
                 {live && admin && <label className="small">
                   <input type="checkbox" checked={!data.verify} disabled={savingTrust || anyTesting}
-                    onChange={(e) => void changeTrust(!e.target.checked)} /> Allow untrusted certificates for anonymous public feeds
+                    onChange={(e) => void changeTrust(!e.target.checked)} /> Retry anonymous public feeds when the certificate issuer is unknown
                 </label>}
                 <span className="muted small">Applies to CISA, FIRST, NVD, CIRCL, GitLab and raw GitHub downloads. Requests with API keys still require a trusted certificate.</span>
-                {!data.verify && <span className="small" style={{ color: "var(--high)" }}>These downloads use HTTPS without verifying the source. A proxy could alter feed data.</span>}
+                {!data.verify && <span className="small" style={{ color: "var(--high)" }}>Retries after an unknown issuer error skip certificate checks. A proxy could alter those downloads.</span>}
               </div>
             </div>
             <div style={{ overflowX: "auto" }}>

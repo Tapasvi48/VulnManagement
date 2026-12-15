@@ -238,8 +238,8 @@ def _load_public_ssl_setting(db) -> None:
         from app.models.app_setting import AppSetting
 
         row = db.get(AppSetting, net_guard.PUBLIC_SSL_VERIFY_KEY)
-        env = os.environ.get("PUBLIC_SSL_VERIFY", "").lower()
-        verify = row.value if row is not None and row.value is not None else env not in ("0", "false", "no")
+        env = os.environ.get("PUBLIC_SSL_VERIFY", "0").strip().lower()
+        verify = row.value if row is not None and row.value is not None else env not in ("", "0", "false", "no", "off")
         net_guard.set_public_verify(bool(verify))
     except Exception:  # noqa: BLE001
         logger.exception("Could not load the public SSL setting")
