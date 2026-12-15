@@ -162,7 +162,16 @@ async def _staged_preview(upload_id: str, kind: str, sheet, header_row, mapping,
             raise HTTPException(status_code=400, detail="This is not a Nessus v2 export (.nessus): no NessusClientData_v2 element.")
         return _nessus_preview(fmt)
     out = await run_in_threadpool(_read_table, fmt, kind, sheet, header_row, path=str(path))
-    return _mapping_preview(out, kind, mapping, fields, db)
+    preview = _mapping_preview(out, kind, mapping, fields, db)
+    # The staged bytes are immutable. Reuse an exact count for the same sheet and header.
+    if preview["kind"] == "inventory" and 0 < (out.get("total_rows") or 0) < 2_000_000:
+        try:
+            meta["inventory_count"] = dict(sheet=out["sheet"], header=out["header_row"],
+                                           rows=out["total_rows"], modified=path.stat().st_mtime_ns)
+            staging.save_meta(upload_id, meta)
+        except OSError:
+            pass  # The import can count the rows itself.
+    return preview
 
 
 @router.post("/uploads")

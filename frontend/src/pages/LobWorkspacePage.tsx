@@ -1,3 +1,4 @@
+import { InventoryProgress } from "../components/lob/InventoryProgress";
 import { Crit, RescoreButton, Pager, usePaged } from "../components/uvm/kit";
 import { type ReactNode, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -932,8 +933,12 @@ function InventoryTab({ lobId, lobName }: { lobId: string; lobName: string }) {
     enabled: Boolean(lobName),
   });
 
+  const [inventoryPct, setInventoryPct] = useState(0);
   const uploadMutation = useMutation({
-    mutationFn: (file: File) => uploadInventory(lobId, file),
+    mutationFn: (file: File) => {
+      setInventoryPct(0);
+      return uploadInventory(lobId, file, setInventoryPct);
+    },
     onSuccess: (upload) => {
       setMappingId(upload.id);
       queryClient.invalidateQueries({ queryKey: ["inventory", lobId] });
@@ -983,8 +988,10 @@ function InventoryTab({ lobId, lobName }: { lobId: string; lobName: string }) {
         onChange={(e) => {
           const file = e.target.files?.[0];
           if (file) uploadMutation.mutate(file);
+          e.target.value = "";
         }}
       />
+      <InventoryProgress imports={imports} transfer={uploadMutation.isPending ? inventoryPct : null} />
       {uploadMutation.isError && (
         <Alert severity="error">{(uploadMutation.error as Error).message}</Alert>
       )}
@@ -1024,7 +1031,7 @@ function InventoryTab({ lobId, lobName }: { lobId: string; lobName: string }) {
             <button className="btn btn-ghost" onClick={() => setHistoryOpen(true)}>
               <Icon name="clock" size={15} strokeWidth={1.9} /> Upload history
             </button>
-            <button className="btn btn-primary" onClick={() => inputRef.current?.click()}>
+            <button className="btn btn-primary" disabled={uploadMutation.isPending} onClick={() => inputRef.current?.click()}>
               <Icon name="upload" size={15} strokeWidth={1.9} /> Upload inventory
             </button>
           </span>

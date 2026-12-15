@@ -183,8 +183,13 @@ async def upload_inventory(
     try:
         if staged and staged[1].get("size") and source.stat().st_size != staged[1]["size"]:
             raise FileNotFoundError("Incomplete staged file")
-        # Count actual data rows off the event loop. Workbook dimensions can be stale.
-        head = await run_in_threadpool(_read_inventory_head, str(source), file_format, sheet or None, header_row or None)
+        cached = staged[1].get("inventory_count") if staged else None
+        reuse = bool(cached and cached["sheet"] == (sheet or None) and cached["header"] == header_row
+                     and cached["modified"] == source.stat().st_mtime_ns)
+        head = await run_in_threadpool(_read_inventory_head, str(source), file_format, sheet or None,
+                                       header_row or None, sample_only=reuse)
+        if reuse:
+            head["total"] = cached["rows"]
     except FileNotFoundError as exc:
         raise HTTPException(404, "That upload is no longer here. Choose the file again.") from exc
     except TabularError as exc:

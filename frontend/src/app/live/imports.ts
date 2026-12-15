@@ -157,13 +157,17 @@ export async function stageFile(file: File, lobId: string, kind: "auto" | Import
   const startMs = Date.now();
   add({ key, kind: kind === "auto" ? (/\.(nessus|xml)$/i.test(file.name) ? "scan" : "inventory") : kind, lobId, filename: file.name, size: file.size,
     phase: "uploading", uploadPct: 0, sentBytes: 0, uploadStartMs: startMs, startedAt: new Date(startMs).toISOString(), staging: true });
+  onProgress?.(get(key)!);
+  let transferMs: number | undefined;
   try {
     const staged = await api.imports.stage(file, { kind, sheet: o.sheet, headerRow: o.headerRow }, (sent, total) => {
-      patch(key, { uploadPct: total ? Math.min(100, (sent / total) * 100) : 100, sentBytes: total ? sent : file.size });
+      const pct = total ? Math.min(100, sent / total * 100) : file.size ? Math.min(99, sent / file.size * 100) : 0;
+      if (pct >= 100) transferMs ??= Date.now() - startMs;
+      patch(key, { uploadPct: pct, sentBytes: pct >= 100 ? file.size : sent });
       const j = get(key);
       if (j && onProgress) onProgress(j);
     }, signal);
-    return { staged, uploadSec: (Date.now() - startMs) / 1000 };
+    return { staged, uploadSec: (transferMs ?? Date.now() - startMs) / 1000 };
   } finally {
     importJobsSlice.set((l) => l.filter((j) => j.key !== key));
   }

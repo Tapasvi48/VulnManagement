@@ -168,3 +168,19 @@
 .imp-checklist li .rows, .imp-checklist li .dur { flex: none; margin-left: auto; font-family: var(--mono); font-size: 11.5px; color: var(--ink-3); font-variant-numeric: tabular-nums; white-space: nowrap; }
 .imp-checklist li.on .rows { color: var(--ink-2); }
 .imp-checklist li .rows + .now { margin-left: 6px; }
+
+/* Preserve the track in narrow grids and flex rows, including file recovery. */
+.imp-current { scroll-margin-block: 80px 24px; }
+.imp-upload { grid-template-columns: minmax(0, 1fr); overflow-wrap: anywhere; }
+.imp-upload > .progress, .imp-job > .progress, .imp-busy > .progress {
+  display: block;
+  width: 100%;
+  min-height: 9px;
+  flex: none;
+  background: var(--surface-3, #dbe2ea);
+  border: 1px solid var(--line);
+  box-sizing: border-box;
+}
+.imp-busy > .progress { width: min(36%, 240px); }
+.imp-upload > .progress:not(.indeterminate) > div,
+.imp-job > .progress:not(.indeterminate) > div { background: var(--accent, #1367ba); }

@@ -13,13 +13,32 @@ import { FieldMapper, FilePreview, INVENTORY_TEMPLATE, guessInventory, inventory
 import { ImportPanel, JobCard } from "./ImportPanel";
 import { ScanStatusCell } from "./ImportsPage";
 import { liveDataSlice, liveStatusSlice, loadScans } from "./sync";
-import { importJobsSlice, trackInventory } from "./imports";
+import { importJobsSlice, trackInventory, stageLabel, hasPercent, overallPct } from "./imports";
 import { useLiveSession } from "./ui";
 import * as api from "./api";
 import type { ScanImport } from "../../api/client";
 
 const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
 const INV_LABEL: Record<string, string> = { awaiting_mapping: "Awaiting mapping", queued: "Waiting", matching: "Applying", complete: "Applied", failed: "Failed" };
+
+function InventoryStatus({ item }: { item: api.InventoryImportRecord }) {
+  const job = importJobsSlice.useSelect((jobs) => jobs.find((j) => j.kind === "inventory" && j.id === item.id));
+  const active = job?.phase === "processing";
+  if (!active && !/^(queued|matching)$/.test(item.status)) {
+    return <Badge tone={item.status === "complete" ? "low" : item.status === "failed" ? "crit" : "high"}>
+      {INV_LABEL[item.status] ?? item.status}
+    </Badge>;
+  }
+  const label = active ? stageLabel(job) : INV_LABEL[item.status];
+  const pct = active ? (hasPercent(job) ? overallPct(job) : null) : item.progress?.percent;
+  const rows = active ? job.rows : item.progress?.rows;
+  const total = active ? job.rowsTotal : item.row_count;
+  return <div className="col" style={{ minWidth: 155, gap: 4 }}>
+    <span className="small">{label}{pct != null && pct > 0 ? ` · ${Math.min(99, Math.round(pct))}%` : ""}</span>
+    <Progress value={pct ?? 0} indeterminate={!pct} label={`${item.filename} · ${label}`} />
+    {rows != null && !!total && <span className="xs muted">{rows.toLocaleString()} of {total.toLocaleString()} rows</span>}
+  </div>;
+}
 
 /** This LOB's inventory imports, re-read when an inventory job of the LOB ends. */
 function useInventories(lobId: string) {
@@ -28,6 +47,13 @@ function useInventories(lobId: string) {
   const reload = useCallback(() => { api.inventory.list(lobId).then((l) => { setList(l); setErr(""); }, (e) => setErr(errText(e))); }, [lobId]);
   const ended = importJobsSlice.useSelect((l) => l.filter((j) => j.lobId === lobId && j.kind === "inventory" && (j.phase === "done" || j.phase === "failed" || j.phase === "processing")).map((j) => `${j.key}:${j.phase}`).join(","));
   useEffect(() => { reload(); }, [reload, ended]);
+  useEffect(() => {
+    for (const item of list ?? []) {
+      if (/^(queued|matching)$/.test(item.status) && !importJobsSlice.get().some((j) => j.id === item.id)) {
+        trackInventory(item);
+      }
+    }
+  }, [list]);
   return { list, err, reload };
 }
 
@@ -54,7 +80,7 @@ export function LiveLobUploads({ lobId, lobName, onMap }: { lobId: string; lobNa
     { key: "file", header: "Inventory file", sort: (x) => x.filename, render: (x) => <div style={{ maxWidth: 320 }}><div className="strong small ellipsis" title={x.filename}>{x.filename}</div><div className="faint xs">{x.file_format} · {x.detected_columns.length} columns</div></div> },
     { key: "status", header: "Status", sort: (x) => x.status, render: (x) => (
       <div className="col" style={{ gap: 3, maxWidth: 360 }}>
-        <span><Badge tone={x.status === "complete" ? "low" : x.status === "failed" ? "crit" : x.status === "awaiting_mapping" ? "high" : "info"}>{INV_LABEL[x.status] ?? x.status}{/^(queued|matching)$/.test(x.status) && x.progress?.percent != null ? ` · ${Math.round(x.progress.percent)}%` : ""}</Badge></span>
+        <InventoryStatus item={x} />
         {x.error_message && <span className="small" style={{ color: x.status === "failed" ? "var(--crit)" : "var(--ink-3)", whiteSpace: "normal" }}>{x.error_message}</span>}
       </div>) },
     { key: "rows", header: "Rows", align: "right", sort: (x) => x.row_count, render: (x) => <span className="mono small">{x.row_count.toLocaleString()}</span> },

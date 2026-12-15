@@ -1464,6 +1464,7 @@ export async function updateLob(
 // ---------------------------------------------------------------------------
 
 export interface InventoryImport {
+  progress?: { stage?: string; percent?: number; rows?: number; rows_total?: number } | null;
   id: string;
   lob_id: string;
   filename: string;
@@ -1501,13 +1502,15 @@ export interface InventoryRecord {
 
 export async function uploadInventory(
   lobId: string,
-  file: File
+  file: File,
+  progress?: (percent: number) => void
 ): Promise<InventoryUpload> {
   const formData = new FormData();
   formData.append("file", file);
   const { data } = await apiClient.post<InventoryUpload>(
     `/api/lobs/${lobId}/inventory/upload`,
-    formData
+    formData,
+    { onUploadProgress: ({ loaded, total }) => progress?.(Math.min(100, 100 * loaded / (total || file.size || 1))) }
   );
   return data;
 }

@@ -45,7 +45,13 @@ def new_upload(filename: str | None) -> tuple[str, Path]:
 
 
 def save_meta(upload_id: str, meta: dict) -> None:
-    (staged_dir() / f"{upload_id}.json").write_text(json.dumps(meta))
+    dest = staged_dir() / f"{upload_id}.json"
+    tmp = dest.with_suffix(f".{uuid.uuid4().hex}.tmp")
+    try:
+        tmp.write_text(json.dumps(meta))
+        tmp.replace(dest)
+    finally:
+        tmp.unlink(missing_ok=True)
 
 
 def get(upload_id: str) -> tuple[Path, dict] | None:

@@ -254,6 +254,10 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
 
   const job = importJobsSlice.useSelect((l) => (jobKey ? l.find((j) => j.key === jobKey) ?? null : null));
   const started = !!job;
+  const activeCard = useRef<HTMLDivElement>(null);
+  useEffect(() => {
+    if (started) activeCard.current?.scrollIntoView?.({ block: "nearest" });
+  }, [started, jobKey]);
   const lobObj = lob ? { id: lob, name: lobName.get(lob) ?? "this line of business" } : null;
   const mappedCount = fields.filter((f) => value[f.key]).length;
   const blocker = !file ? "Choose a file first."
@@ -315,7 +319,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
                   onDrop={(e) => { e.preventDefault(); setOver(false); const f = e.dataTransfer.files?.[0]; if (f) pick(f); }}>
                   <span className="ico"><Icon name="upload" size={20} /></span>
                   <span className="big">Drop a file here, or click to browse</span>
-                  <span className="muted small">Scans and inventories up to 200 MB</span>
+                  <span className="muted small">Choose a scan or inventory file</span>
                   <span className="fmts"><span>.csv</span><span>.xlsx</span><span>.nessus</span></span>
                 </div>
               ) : (
@@ -331,8 +335,16 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
               )}
               <input ref={input} type="file" hidden accept={ACCEPT} onChange={(e) => pick(e.target.files?.[0] ?? null)} />
               {previewing && sending && <UploadBar job={sending} />}
-              {previewing && !sending && <div className="imp-busy"><Progress value={0} indeterminate label="Reading the file" style={{ width: 140, flex: "none" }} />Reading the file's headers and first rows…</div>}
-              {staged && !previewing && !started && <div className="imp-sent"><Icon name="checkCircle" size={13} />Uploaded in {fmtSec(staged.uploadSec)}. The import uses this copy; nothing is sent again.</div>}
+              {previewing && !sending && <div className="imp-upload" role="status">
+                Reading the selected sheet and counting rows…
+                <Progress value={0} indeterminate label="Reading the file" />
+              </div>}
+              {staged && !previewing && !started && <div className="imp-upload" role="status">
+                <div className="row wrap"><strong className="small grow">File uploaded · {fmtBytes(file?.size ?? 0)} in {fmtSec(staged.uploadSec)}</strong>
+                  <span className="pct">100% transferred</span></div>
+                <Progress value={100} label="File transfer complete" />
+                <span className="small muted">{pv ? "Review the mapping and start the import." : "Check the file preview before importing."}</span>
+              </div>}
               {error && (
                 <div className="imp-error" role="alert"><Icon name="alert" size={16} className="ico" /><div><b>{pv || !file ? "The import could not start" : "The file could not be read"}</b><span className="why">{error}</span></div></div>
               )}
@@ -360,7 +372,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
           {/* ------------------------------------------------ 2 map fields */}
           <section className={cx("imp-step", stepOn === 2 ? "on" : stepOn > 2 ? "done" : "off")} aria-labelledby="imp-s2">
             <div className="imp-step-head"><span className="t" id="imp-s2"><span className="n">2</span>Map fields</span>
-              <span className="d">{effKind === "inventory" ? "Pick the column of your file for each template field. Columns you do not pick are not imported." : "Pick the column for each scan field. Other columns the scanner export is known to have are kept as detected."}</span></div>
+              <span className="d">{effKind === "inventory" ? "Pick the column of your file for each template field. Other columns are kept as asset attributes." : "Pick the column for each scan field. Other columns the scanner export is known to have are kept as detected."}</span></div>
             <div className="imp-step-body">
               {!file || (!pv && !nessus) ? <div className="imp-note"><Icon name="info" size={14} className="ico" />{previewing ? "Reading the file…" : "Choose a CSV or Excel file to map its columns."}</div>
                 : nessus ? <div className="imp-note"><Icon name="checkCircle" size={14} className="ico" />Nothing to map: a .nessus export carries its own fields.</div>
@@ -432,7 +444,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
                 </div>
               ) : (
                 <>
-                  <JobCard job={job!} />
+                  <div ref={activeCard} className="imp-current"><JobCard job={job!} /></div>
                   <div className="imp-go"><button className="btn" disabled={submitting} onClick={reset}><Icon name="plus" size={14} /> Upload another file</button></div>
                 </>
               )}
@@ -467,7 +479,7 @@ export function UploadBar({ job }: { job: ImportJob }) {
   return (
     <div className="imp-upload" aria-live="polite">
       <div className="row"><span className="strong small">{reading ? "Reading preview and counting rows" : "Uploading"} · {job.filename}</span><span className="spacer grow" />{!reading && <span className="pct">{pct}%</span>}</div>
-      <Progress value={job.uploadPct} indeterminate={reading} label={stageLabel(job)} style={{ height: 8 }} />
+      <Progress value={job.uploadPct} indeterminate={reading || pct === 0} label={stageLabel(job)} style={{ height: 8 }} />
       <div className="imp-job-meta"><span>{uploadLine(job, now)}</span><span className="el" title="Time elapsed"><Icon name="clock" size={12} />{fmtElapsed(elapsedSec(job, now))}</span></div>
     </div>
   );
@@ -503,6 +515,7 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
         <span className="nm" title={job.filename}>{kindLabel} · {job.filename}{lobName ? <span className="muted" style={{ fontWeight: 400 }}> · {lobName}</span> : null}</span>
         <span className="pct">{job.phase === "failed" ? (job.interrupted ? "Interrupted" : "Failed") : job.phase === "done" ? `Done in ${elapsed}` : determinate ? `${pct}%` : ""}</span>
       </div>
+      {job.phase === "done" && !compact && <Progress value={100} label="Finished" />}
       {running && (
         <>
           <Progress value={pct} indeterminate={!determinate} label={`${kindLabel} ${job.filename}: ${stageLabel(job)}`} style={{ height: 8 }} />

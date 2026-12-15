@@ -1,3 +1,4 @@
+import { InventoryProgress } from "./InventoryProgress";
 import { ChangeEvent, ReactNode, useMemo, useRef, useState } from "react";
 import {
   Alert,
@@ -336,6 +337,7 @@ export function LobDetailDrawer({
   const invQuery = useQuery({
     queryKey: ["inventory", lobId],
     queryFn: () => listInventory(lobId!),
+    refetchInterval: (q) => q.state.data?.some((i) => ["matching", "queued"].includes(i.status)) ? 1500 : false,
     enabled: Boolean(lobId),
   });
   const findingsQuery = useQuery({
@@ -364,8 +366,12 @@ export function LobDetailDrawer({
     mutationFn: (file: File) => uploadScan(file, lobId!),
     onSuccess: invalidateAll,
   });
+  const [inventoryPct, setInventoryPct] = useState(0);
   const upInv = useMutation({
-    mutationFn: (file: File) => uploadInventory(lobId!, file),
+    mutationFn: (file: File) => {
+      setInventoryPct(0);
+      return uploadInventory(lobId!, file, setInventoryPct);
+    },
     // An upload lands in "awaiting_mapping" and does nothing until columns are mapped, so
     // go straight to the mapping step rather than leaving the reader to find it.
     onSuccess: (upload) => {
@@ -646,6 +652,7 @@ export function LobDetailDrawer({
                   );
                 })
               )}
+              <InventoryProgress imports={imports} transfer={upInv.isPending ? inventoryPct : null} />
               {upInv.isError && (
                 <Alert severity="error" sx={{ my: 1.5 }}>
                   {(upInv.error as Error).message}
