@@ -95,6 +95,8 @@ export interface Asset {
   os?: string;
   osVersion?: string;
   hostname?: string;
+  /** DNS name (FQDN) when it differs from the hostname (live mode). */
+  domainName?: string;
   ip?: string;
   mac?: string;
   deviceId?: string;

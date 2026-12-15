@@ -84,7 +84,7 @@ function VulnDrawerBody({ vulnId, onClose }: { vulnId: string; onClose: () => vo
               <button key={a!.id} className="list-row" style={{ width: "100%", border: 0, borderBottom: "1px solid var(--line)", background: "none", textAlign: "left" }} onClick={() => setAssetId(a!.id)}>
                 {a!.oem && hasBrand(a!.oem) ? <BrandIcon name={a!.oem} size={16} /> : <Icon name="server" size={15} style={{ color: "var(--ink-4)" }} />}
                 <span className="grow" style={{ minWidth: 0 }}>
-                  <span className="ellipsis strong-ish" style={{ display: "block" }} title={a!.displayName}>{a!.displayName}</span>
+                  <span className="ellipsis strong-ish" style={{ display: "block" }} title={[a!.displayName, a!.ip, a!.domainName].filter(Boolean).join(" · ")}>{a!.displayName}{a!.ip && a!.ip !== a!.displayName && <span className="muted mono" style={{ fontWeight: 400, marginLeft: 8 }}>{a!.ip}</span>}</span>
                   <span className="faint xs ellipsis" style={{ display: "block" }} title={`${a!.lob} · ${a!.nodeType ?? a!.kind} · ${a!.oem ?? ""}`}>{a!.lob} · {a!.nodeType ?? a!.kind}{a!.oem ? ` · ${a!.oem}` : ""} · {a!.environment} · criticality {a!.criticality}</span>
                 </span>
                 {a!.public && <Badge tone="high">Internet</Badge>}

@@ -182,7 +182,13 @@ export function mapAsset(h: AssetSummary): Asset {
   const exposedRaw = pickField(cf, ["internetfacing", "internetexposed", "exposed", "exposure", "public", "dmz"]);
   const hostTypeRaw = (x.host_type ?? pickField(cf, ["hosttype", "platform", "virtualization", "devicetype"]) ?? "").toLowerCase();
   const hostType: Asset["hostType"] = /kvm|hypervisor|esx/.test(hostTypeRaw) ? "KVM host" : /vm|virtual/.test(hostTypeRaw) ? "Virtual machine" : /container|k8s|kube/.test(hostTypeRaw) ? "Container host" : /cloud|ec2|azure|gcp/.test(hostTypeRaw) ? "Cloud instance" : /bare|physical/.test(hostTypeRaw) ? "Bare metal" : /endpoint|laptop|workstation|desktop/.test(hostTypeRaw) ? "Endpoint" : undefined;
-  const name = h.host_fqdn ?? h.netbios_name ?? h.host_ip ?? h.id;
+  // The hostname (inventory node name, else NetBIOS name, else the first label of the DNS name) is
+  // the asset's name; the domain name and IP are shown beside it.
+  const isIp = (v: string) => /^[0-9.]+$|:/.test(v);
+  const nodeName = typeof cf.node_name === "string" && cf.node_name.trim() ? cf.node_name.trim() : undefined;
+  const shortFqdn = h.host_fqdn && !isIp(h.host_fqdn) ? h.host_fqdn.split(".")[0] : h.host_fqdn ?? undefined;
+  const hostName = nodeName ?? h.netbios_name ?? shortFqdn ?? undefined;
+  const name = hostName ?? h.host_ip ?? h.id;
   const y = h as AssetSummary & { inventory_attributes?: Record<string, string>; inventory_source?: { filename: string; uploaded_at: string | null } | null; end_of_life?: boolean };
   return {
     id: h.id,
@@ -194,7 +200,8 @@ export function mapAsset(h: AssetSummary): Asset {
     os: h.operating_system ?? undefined,
     // The inventory's "OS / software version" (template field), else the scanner's OS.
     osVersion: x.software_version ?? undefined,
-    hostname: h.host_fqdn ?? h.netbios_name ?? undefined,
+    hostname: hostName,
+    domainName: h.host_fqdn && h.host_fqdn !== hostName ? h.host_fqdn : undefined,
     ip: h.host_ip ?? undefined,
     mac: h.mac_address ?? undefined,
     deviceId: h.scanner_uuid ?? undefined,

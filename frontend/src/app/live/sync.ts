@@ -309,12 +309,18 @@ export function loadAll(): Promise<void> {
   loading = (async () => {
     // Imports still running in any visible LOB (started before a reload, or elsewhere) are followed again.
     if (typeof window !== "undefined") void import("./imports").then((m) => m.resumeImports()).catch(() => undefined);
-    await Promise.all([loadLobs(), loadScoring()]);
-    await Promise.all([loadVulns(), loadAssets(), loadCounts(), loadPolicy(), loadControls(), loadTelecom(), loadSop(), loadJira(), loadDashboard(), loadScans(), loadUsers(), loadRawFindings()]);
-    await Promise.all([loadTickets(), loadExceptions(), loadCasesTracked()]);
-    await loadDetails();
-    await loadTicketDetails();
-    await loadExceptions(); // re-map scopes now that group keys and hosts are known
+    // Everything that does not need the LOBs and scoring settings starts at once; the lists that
+    // map onto them wait only for those two small reads.
+    const base = Promise.all([loadLobs(), loadScoring()]);
+    const side = Promise.all([loadCounts(), loadPolicy(), loadControls(), loadTelecom(), loadSop(), loadJira(), loadDashboard(), loadScans(), loadUsers()]);
+    const tickets = Promise.all([loadTickets(), loadCasesTracked()]);
+    await base;
+    await Promise.all([loadVulns(), loadAssets(), loadRawFindings()]);
+    await tickets;
+    linkTicketsToVulns(ticketsSlice.get()); // the vulnerabilities may have arrived after the tickets
+    await Promise.all([loadDetails(), loadExceptions(), side]);
+    // Ticket details (linked vulnerabilities, event log) fill in afterwards, one call per ticket.
+    void loadTicketDetails().then(() => loadExceptions());
   })().finally(() => { loading = undefined; });
   return loading;
 }

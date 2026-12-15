@@ -340,6 +340,11 @@ from app.cache import ResponseCacheMiddleware  # noqa: E402
 app.add_middleware(_ApiReadTimeout)
 app.add_middleware(ResponseCacheMiddleware)
 app.add_middleware(_UploadLimit)
+# Compress JSON answers: the vulnerability list with its score breakdowns is ~5 KB a row and
+# shrinks about tenfold, which is most of the console's first load over a VPN.
+from starlette.middleware.gzip import GZipMiddleware  # noqa: E402
+
+app.add_middleware(GZipMiddleware, minimum_size=2048, compresslevel=5)
 
 app.add_middleware(
     CORSMiddleware,

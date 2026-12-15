@@ -102,7 +102,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
   for (const f of findings) bySource.set(f.source, [...(bySource.get(f.source) ?? []), f]);
 
   const props: [string, ReactNode][] = isDev ? [
-    ["hostname", a.hostname], ["ipAddress", <span className="mono">{a.ip}</span>], ["macAddress", <span className="mono">{a.mac}</span>], ["deviceId", <span className="mono small">{a.deviceId}</span>],
+    ["hostname", a.hostname], ["domainName", a.domainName], ["ipAddress", <span className="mono">{a.ip}</span>], ["macAddress", <span className="mono">{a.mac}</span>], ["deviceId", <span className="mono small">{a.deviceId}</span>],
     ["identityKey", <span className="mono small">{a.identityKey}</span>], ["nodeType", a.nodeType], ["oem", a.oem ? <BrandName name={a.oem} /> : undefined], ["hostType", a.hostType], ["hypervisor", host?.displayName],
     ["os", a.os], ["osVersion", a.osVersion], ["kind", a.kind], ["environment", a.environment], ["region", a.region],
     ["public", a.public ? <span className="badge tone-high">Public</span> : "Not Public"], ["edrProduct", <EdrPill installed={!!a.edrInstalled} product={a.edrProduct} full />], ["protected", a.protected], ["encrypted", a.encrypted], ["managed", a.managed],
@@ -131,7 +131,7 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
   return (
     <>
       <Drawer open onClose={onClose} wide
-        title={<span className="row" style={{ gap: 10, minWidth: 0 }}><ClassIcon cls={a.class} size={24} /><span className="ellipsis" title={a.displayName}>{a.displayName}</span></span>}
+        title={<span className="row" style={{ gap: 10, minWidth: 0 }}><ClassIcon cls={a.class} size={24} /><span className="ellipsis" title={[a.displayName, a.ip, a.domainName].filter(Boolean).join(" · ")}>{a.displayName}</span>{a.ip && a.ip !== a.displayName && <span className="muted mono" style={{ fontSize: 13, fontWeight: 400, flex: "none" }}>{a.ip}</span>}</span>}
         sub={<span className="row wrap" style={{ gap: 6 }}>
           <span className="tag class">{a.class}</span>
           {lob ? <Link to={`/lobs/${lob.id}`} className="tag" onClick={onClose}><span className="as-lob-dot" style={{ ["--lob" as string]: lob.color }} />{lob.name}</Link> : <span className="tag">{a.lob}</span>}
@@ -468,7 +468,7 @@ function InventorySection({ a }: { a: Asset }) {
   const nodeName = (host?.custom_fields?.node_name as string | undefined) ?? a.nodeName;
   const template: [string, ReactNode][] = [
     ["IP", (host?.host_ip ?? a.ip) ? <span className="mono">{host?.host_ip ?? a.ip}</span> : undefined],
-    ["Domain name", host?.host_fqdn ?? a.hostname],
+    ["Domain name", host?.host_fqdn ?? a.domainName],
     ["Node type", host?.node_type ?? a.nodeType],
     ["Node name", nodeName],
     ["OEM", host?.oem ?? a.oem],
