@@ -86,7 +86,13 @@ export function JiraSettingsPanel() {
     setChannel(s.channel === "jira" ? "jira" : "email");
   }, [settingsQuery.data]);
 
-    const saveMutation = useMutation({
+  const channelMutation = useMutation({
+    mutationFn: updateJiraSettings,
+    onSuccess: (result) => queryClient.setQueryData(["jira-settings"], result),
+    onError: () => setChannel(settingsQuery.data?.channel === "jira" ? "jira" : "email"),
+  });
+
+  const saveMutation = useMutation({
   mutationFn: async () => {
     const patch: JiraSettingsUpdate = {
       server,
@@ -213,26 +219,29 @@ export function JiraSettingsPanel() {
         actions={
           <Button
             variant="contained"
+            disabled={channelMutation.isPending}
             onClick={() => {
               const next: "email" | "jira" = channel === "jira" ? "email" : "jira";
               setChannel(next);
-              saveMutation.mutate({ channel: next });
+              channelMutation.mutate({ channel: next });
             }}
           >
             Switch to {channel === "jira" ? "email" : "Jira"}
           </Button>
         }
       >
+        {channelMutation.isError && <Alert severity="error">Could not switch the remediation channel.</Alert>}
         <FormControl fullWidth>
           <InputLabel id="remediation-channel-label">Channel</InputLabel>
           <Select
             labelId="remediation-channel-label"
             label="Channel"
+            disabled={channelMutation.isPending}
             value={channel}
             onChange={(e) => {
               const next = e.target.value as "email" | "jira";
               setChannel(next);
-              saveMutation.mutate({ channel: next });
+              channelMutation.mutate({ channel: next });
             }}
           >
             <MenuItem value="email">Email</MenuItem>

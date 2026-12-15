@@ -2904,3 +2904,25 @@ export async function ticketsForVulnerability(groupId: string): Promise<{ id: st
   const { data } = await apiClient.get(`/api/tickets/for-vulnerability/${groupId}`);
   return data;
 }
+
+export interface JiraSettings {
+  server: string; email: string; project_key: string; issue_type: string; sync_interval_seconds: number;
+  channel: string; token: ApiKeyStatus; linked_issues: number; status_map: Record<string, string>;
+  last_sync: Record<string, unknown> | null;
+}
+export type JiraSettingsUpdate = Partial<Omit<JiraSettings, "token" | "linked_issues" | "last_sync">> & {
+  api_token?: string; clear_api_token?: boolean;
+};
+export interface JiraLinkedIssue {
+  ticket_id: string; vulnerability_name: string; lob: string; current_status_key: string;
+  priority_bucket: string | null; jira_issue_key: string | null; jira_issue_url: string | null;
+  jira_last_status: string | null; first_sent_at: string | null;
+}
+export interface JiraTestResult { ok: boolean; detail: string }
+export type JiraSyncResult = Record<"tickets" | "contacts" | "created" | "pushed" | "pulled" | "errors", number>;
+export const getJiraSettings = async () => (await apiClient.get<JiraSettings>("/api/jira/settings")).data;
+export const updateJiraSettings = async (patch: JiraSettingsUpdate) =>
+  (await apiClient.put<JiraSettings>("/api/jira/settings", patch)).data;
+export const getJiraLinkedIssues = async () => (await apiClient.get<JiraLinkedIssue[]>("/api/jira/linked")).data;
+export const testJiraConnection = async () => (await apiClient.post<JiraTestResult>("/api/jira/test")).data;
+export const syncJiraIssues = async () => (await apiClient.post<JiraSyncResult>("/api/jira/sync")).data;
