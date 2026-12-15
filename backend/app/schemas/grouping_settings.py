@@ -85,6 +85,8 @@ class TelecomFactorOut(BaseModel):
     help: str
     weight: float
     default_weight: float
+    # What ratings 1..5 mean for this factor, in telecom terms (LEVEL_GUIDE).
+    levels: list[str] = []
 
 
 class TelecomMatchedValue(BaseModel):

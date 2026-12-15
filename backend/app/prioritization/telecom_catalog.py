@@ -51,39 +51,101 @@ from dataclasses import dataclass, field
 FACTOR_KEYS = ("service_impact", "data_sensitivity", "exposure", "control_reach", "regulatory")
 
 FACTOR_LABELS = {
-    "service_impact": "Service impact",
-    "data_sensitivity": "Data sensitivity",
-    "exposure": "External exposure",
-    "control_reach": "Control reach",
-    "regulatory": "Regulatory obligation",
+    "service_impact": "Customer impact",
+    "data_sensitivity": "Subscriber & PII data",
+    "exposure": "Exposure",
+    "control_reach": "Control over other nodes",
+    "regulatory": "Regulatory & national importance",
+}
+
+# What each rating means, in telecom terms an auditor can check. The customer-impact anchors
+# follow how regulators size outages - subscribers affected (ENISA / EECC Art. 40 incident
+# thresholds, DoT outage reporting) - and the other four mirror the environmental questions
+# used by CVSS (confidentiality / integrity / availability requirements), SSVC (mission
+# prevalence, public well-being impact), Tenable ACR (business criticality, device function,
+# internet exposure) and Qualys asset criticality (1-5), rewritten for network elements.
+LEVEL_GUIDE: dict[str, tuple[str, str, str, str, str]] = {
+    "service_impact": (
+        "Under 10k subscribers, or no customer service (internal, lab, office IT)",
+        "10k to 100k subscribers, or a non-essential service (voicemail, VAS, reporting)",
+        "100k to 1 million subscribers, or one service in a region (SMS, data in a circle)",
+        "1 to 10 million subscribers, or national voice or data degraded",
+        "Over 10 million subscribers, a nationwide outage, or emergency calling (112)",
+    ),
+    "data_sensitivity": (
+        "No subscriber data (configuration, counters only)",
+        "Internal operational data (logs, topology, alarms)",
+        "Usage or location data for some subscribers (CDRs, cell IDs)",
+        "Subscriber identities and PII at scale (IMSI, MSISDN, KYC, billing)",
+        "Authentication secrets or intercept data (Ki/OPc, keys, LI targets)",
+    ),
+    "exposure": (
+        "Isolated management network, reachable through a jump host only",
+        "Internal core network, reachable from other core nodes",
+        "Reachable from the radio side, customer premises or enterprise customers",
+        "Reachable from other operators (roaming, IPX/GRX, SS7/Diameter interconnect)",
+        "Reachable from the internet",
+    ),
+    "control_reach": (
+        "Only itself",
+        "A few nodes at one site",
+        "One network function pool, a region or one domain",
+        "Many network functions or several domains (EMS, NFVI, AAA)",
+        "Most of the network (orchestrator, OSS, PKI, route reflectors, jump hosts)",
+    ),
+    "regulatory": (
+        "No specific obligation",
+        "Internal policy or contractual SLA",
+        "Licence quality-of-service or outage reporting",
+        "Data-protection or data-retention law (DPDP Act, CDR retention)",
+        "Lawful intercept, emergency services, or critical information infrastructure (CII)",
+    ),
 }
 
 FACTOR_HELP = {
     "service_impact": (
-        "How much service is lost if this node is down or compromised. 1 = one site or a "
-        "handful of users; 3 = a region or one service; 5 = network-wide outage of voice, "
-        "data or signalling."
+        "How many customers lose service if this node is down or compromised: 1 = under 10k "
+        "subscribers, 3 = 100k to 1 million or one regional service, 5 = over 10 million, "
+        "nationwide or emergency calling."
     ),
     "data_sensitivity": (
-        "What an attacker reads off it. 1 = nothing subscriber-related; 3 = usage or location "
-        "data; 5 = authentication keys (Ki/K), subscriber identities at scale, intercept "
-        "targets or billing records."
+        "What an attacker reads off it: 1 = no subscriber data, 3 = usage or location data, "
+        "4 = identities and PII at scale, 5 = authentication keys or intercept data."
     ),
     "exposure": (
-        "Who can reach it. 1 = isolated management VLAN only; 3 = reachable from the radio "
-        "side or other operators' signalling; 5 = terminates traffic from the internet, "
-        "roaming partners (IPX/GRX) or interconnect."
+        "Who can reach it: 1 = isolated management network, 3 = radio side or customer "
+        "premises, 4 = other operators (roaming, interconnect), 5 = the internet."
     ),
     "control_reach": (
-        "What else it can control once owned. 1 = only itself; 3 = a group of nodes or one "
-        "domain; 5 = can reconfigure or authenticate to much of the network (OSS, "
-        "orchestrators, jump hosts, PKI, route reflectors)."
+        "What else it can change once taken over: 1 = only itself, 3 = a pool or region, "
+        "5 = most of the network (OSS, orchestrators, PKI, jump hosts)."
     ),
     "regulatory": (
-        "Licence and legal weight. 1 = none specific; 3 = service-quality or data-retention "
-        "obligations; 5 = lawful intercept, emergency calling or subscriber authentication."
+        "Legal and national weight: 1 = none, 3 = licence quality and outage reporting, "
+        "4 = data-protection or retention law, 5 = lawful intercept, emergency services or CII."
     ),
 }
+
+
+def level_text(factor: str, rating: int) -> str:
+    """"3 - 100k to 1 million subscribers ..." - the dropdown text in the workbook."""
+    guide = LEVEL_GUIDE.get(factor)
+    rating = clamp_rating(rating)
+    return f"{rating} - {guide[rating - 1]}" if guide else str(rating)
+
+
+def parse_rating(value) -> int | None:
+    """A 1-5 rating from a number or a dropdown text ("4 - 1 to 10 million ..."); None if blank."""
+    if value is None:
+        return None
+    text = str(value).strip()
+    if not text:
+        return None
+    m = re.match(r"^\s*(\d+(?:\.\d+)?)", text)
+    if not m:
+        raise ValueError(f"not a rating: {text!r}")
+    return clamp_rating(m.group(1))
+
 
 # Service impact leads because availability is what a telecom licence is judged on; the three
 # security-specific factors share most of the rest so that a low-traffic but highly sensitive
@@ -455,6 +517,70 @@ BUILTIN_CATALOG: tuple[CatalogEntry, ...] = (
        (1, 1, 2, 2, 1),
        "No live subscribers. Rated low - raise it if the lab shares credentials or links "
        "with production."),
+    # --- Added: more 5G core, emergency alerting, IP services and edge -------------------
+    _e("nwdaf", "NWDAF (5G analytics)", D_CORE_CP, ["nwdaf", "network data analytics"],
+       (2, 4, 2, 2, 3),
+       "Collects per-subscriber analytics from 5G network functions. Loss degrades "
+       "optimisation, not service; it holds usage and location data."),
+    _e("bsf", "BSF (binding support function)", D_CHARGING, ["bsf", "binding support"],
+       (3, 2, 2, 2, 2), "Binds sessions to the right PCF. An outage breaks policy for new "
+       "sessions in its pool."),
+    _e("cbc", "Cell broadcast centre (public warning)", D_SEC,
+       ["cbc", "cbe", "cell broadcast", "pws", "public warning", "etws", "cmas", "eu alert"],
+       (5, 1, 2, 4, 5),
+       "Sends public-warning messages to every handset in an area. A false alert or a "
+       "missed one is a national-safety event and a licence obligation."),
+    _e("sms_firewall", "SMS firewall / A2P gateway", D_VAS,
+       ["sms firewall", "sms fw", "a2p", "a2p gateway", "sms hub", "smpp gateway"],
+       (3, 3, 5, 2, 3),
+       "Filters SMS from other operators and A2P aggregators. Faces interconnect and the "
+       "internet; bypass enables smishing and SMS fraud at scale."),
+    _e("ims_app", "RCS / VoLTE / VoWiFi application servers", D_IMS,
+       ["rcs", "joyn", "volte as", "vowifi as", "ip sm gw", "ipsmgw", "scc as"], (3, 3, 3, 2, 2),
+       "IMS application services such as RCS messaging and SMS over IP. An outage removes "
+       "one service for many subscribers."),
+    _e("ivr", "IVR / contact-centre platform", D_IT, ["ivr", "contact centre", "contact center",
+                                                       "call centre", "obd"], (2, 3, 3, 1, 2),
+       "Customer care self-service; holds caller identities and some account data."),
+    _e("dhcp_ipam", "DHCP / IPAM", D_TRANSPORT, ["dhcp", "ipam", "ip address management",
+                                                  "infoblox"], (4, 2, 2, 3, 1),
+       "Hands addresses to subscribers or network elements. An outage stops new sessions "
+       "or new node bring-up for everything it serves."),
+    _e("ntp_ptp", "NTP / PTP time servers", D_TRANSPORT, ["ntp server", "ptp grandmaster",
+                                                           "grandmaster", "gnss receiver"],
+       (4, 1, 2, 3, 2),
+       "Time for the network. Bad time breaks TDD radio, certificates and charging records "
+       "across many sites."),
+    _e("vpn_gw", "Remote-access VPN gateway", D_IT, ["vpn", "vpn gateway", "ssl vpn",
+                                                     "remote access", "anyconnect",
+                                                     "globalprotect"], (2, 3, 5, 4, 2),
+       "The front door for staff and vendors from the internet. Once owned it leads to the "
+       "management network."),
+    _e("mec", "MEC / edge computing platform", D_CLOUD, ["mec", "edge computing", "edge cloud",
+                                                         "multi access edge"], (3, 3, 4, 2, 2),
+       "Runs customer and partner workloads next to the user plane. Enterprise tenants can "
+       "reach it."),
+    _e("iot_platform", "IoT / M2M connectivity platform", D_VAS,
+       ["iot platform", "m2m", "m2m platform", "cmp", "connectivity management",
+        "jasper", "nb iot platform"], (3, 3, 4, 3, 3),
+       "Manages SIMs and sessions for enterprise devices (meters, vehicles). Enterprise "
+       "customers log in to it; it can suspend or re-profile many SIMs."),
+    _e("cdn_cache", "CDN / content cache", D_TRANSPORT, ["cdn", "content cache", "cache server",
+                                                         "transparent cache", "ggc"],
+       (2, 1, 4, 1, 1), "Caches video and web content close to users. An outage slows "
+       "service; it faces subscribers."),
+    _e("wifi", "Wi-Fi controller / hotspot gateway", D_FIXED, ["wlc", "wifi controller",
+                                                              "wireless lan controller",
+                                                              "hotspot", "captive portal"],
+       (2, 3, 4, 2, 2), "Public or enterprise Wi-Fi; customers connect to it directly."),
+    _e("satellite_gw", "Satellite ground station / gateway", D_TRANSPORT,
+       ["satellite", "teleport", "vsat hub", "ground station"], (3, 1, 3, 3, 3),
+       "Backhaul for remote sites. An outage cuts every site behind it."),
+    _e("noc_tools", "NOC tools / ticketing / ITSM", D_OSS, ["noc", "itsm", "servicenow",
+                                                           "remedy", "ticketing"],
+       (2, 3, 2, 3, 1), "Holds topology, credentials in tickets and vendor access workflows."),
+    _e("bss", "BSS / CRM / order management", D_IT, ["bss", "order management", "product catalog"], (3, 4, 2, 3, 3),
+       "Activates and changes subscriptions; holds customer KYC and account data."),
 )
 
 _BUILTIN_BY_ID = {entry.id: entry for entry in BUILTIN_CATALOG}

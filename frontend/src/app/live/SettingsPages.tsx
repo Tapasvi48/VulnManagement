@@ -4,7 +4,7 @@
  * node types / telecom criticality, the Jira status mapping, users). The demo keeps the
  * console's in-browser settings pages; these replace them when a backend is connected.
  */
-import { Fragment, useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Badge, Field, Modal, PageHeader, Seg, Select, Toggle } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { useToast, cx } from "../ui/kit";
@@ -26,9 +26,9 @@ function useRole() { return useLiveSession()?.user?.role; }
 function useSaver() {
   const toast = useToast();
   const [busy, setBusy] = useState<string | null>(null);
-  const run = async (key: string, fn: () => Promise<unknown>, ok: string) => {
+  const run = async (key: string, fn: () => Promise<unknown>, ok?: string) => {
     setBusy(key);
-    try { await fn(); toast(ok, "checkCircle"); return true; } catch (e) { toast(msg(e), "alert"); return false; } finally { setBusy(null); }
+    try { await fn(); if (ok) toast(ok, "checkCircle"); return true; } catch (e) { toast(msg(e), "alert"); return false; } finally { setBusy(null); }
   };
   return { busy, run };
 }
@@ -275,124 +275,9 @@ export function LiveSopPage() {
 }
 
 /* =================================================================== node types / telecom criticality */
-export function LiveNodeTypesPage() {
-  const t = liveDataSlice.useSelect((d) => d.telecom);
-  const role = useRole();
-  const admin = role === "admin";
-  const { busy, run } = useSaver();
-  const [weights, setWeights] = useState<Record<string, number>>(() => Object.fromEntries((t?.factors ?? []).map((f) => [f.key, f.weight])));
-  const [rules, setRules] = useState<Record<string, number | null>>({});
-  const [fieldRules, setFieldRules] = useState<Record<string, Record<string, number | null>>>({});
-  const [q, setQ] = useState("");
-  const [picked, setPicked] = useState<string | null>(null);
-  const toast = useToast();
-  useEffect(() => { if (t) { setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); setRules({}); setFieldRules({}); } }, [t]);
-  const inv = useMemo(() => (t?.inventory ?? []).filter((r) => !q || r.value.toLowerCase().includes(q.toLowerCase()) || (r.entry_name ?? "").toLowerCase().includes(q.toLowerCase())), [t, q]);
-  if (!t) return <div className="page"><PageHeader title="Node types" /></div>;
-  const wDirty = t.factors.some((f) => weights[f.key] !== f.weight);
-  const rDirty = Object.keys(rules).length > 0 || Object.values(fieldRules).some((r) => Object.keys(r).length > 0);
-  const clamp = (v: string) => (v === "" ? null : Math.max(1, Math.min(10, Math.round(Number(v)) || 1)));
-  const saveAll = () => void run("save", async () => {
-    const saved = await liveSaveTelecom({ factor_weights: weights, node_type_rules: rules, field_rules: fieldRules });
-    const r = saved.rescore;
-    if (r) toast(r.background ? `Rescoring ${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets in the background` : `${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets rescored`, "checkCircle");
-    void reloadVulnData();
-  }, "Node criticality saved");
-  return (
-    <div className="page">
-      <PageHeader title="Node types" actions={admin && <>
-        <button className="btn" disabled={!!busy} onClick={() => void run("toggle", () => liveSaveTelecom({ enabled: !t.enabled }), t.enabled ? "Telecom criticality off" : "Telecom criticality on")}>{t.enabled ? "Turn off telecom criticality" : "Turn on telecom criticality"}</button>
-        <button className="btn primary" disabled={(!wDirty && !rDirty) || !!busy} onClick={saveAll}>{busy === "save" ? "Saving…" : "Save"}</button>
-      </>} />
-      <ReadOnlyNote role={role} />
-      <Panel title="Business-impact factors" sub={<>Node type criticality (1–10) comes from these factors: <span className="mono small">{t.formula}</span></>}>
-        <div className="lv-grid">
-          {t.factors.map((f) => <Num key={f.key} label={f.label} help={`${f.help} (default ${f.default_weight})`} value={weights[f.key] ?? f.weight} min={0} step={0.05} onChange={(n) => setWeights({ ...weights, [f.key]: n })} disabled={!admin} />)}
-        </div>
-      </Panel>
-      <Panel title="Node types in the inventory" sub="Click a node type to rate it on customer impact, PII data and exposure. Its level (1 to 10) follows from those answers, and saving rescores its assets."
-        actions={<input className="input sm" placeholder="Filter node types" value={q} onChange={(e) => setQ(e.target.value)} style={{ width: 200 }} />}>
-        <table className="lv-table">
-          <thead><tr><th>Node type</th><th>Hosts</th><th>Rated as</th><th>Level from ratings</th><th style={{ width: 110 }}>Fixed level</th><th>Effective</th></tr></thead>
-          <tbody>{inv.map((r) => {
-            const o = r.value in rules ? rules[r.value] : r.rule_weight;
-            const open = picked === r.value;
-            return (
-              <Fragment key={r.value}>
-                <tr className={cx("lv-click", open && "selected")} onClick={() => setPicked(open ? null : r.value)} style={{ cursor: "pointer" }}>
-                  <td><Icon name={open ? "chevronDown" : "chevronRight"} size={13} /> <b>{r.value}</b></td>
-                  <td>{r.host_count}</td>
-                  <td className="small">{r.rated ? <Badge tone="accent">Your ratings</Badge> : r.entry_name ?? <span className="faint">Not rated</span>}{!r.rated && r.match !== "none" && <span className="faint xs"> · catalog</span>}</td>
-                  <td>{r.catalog_criticality ?? "—"}</td>
-                  <td onClick={(e) => e.stopPropagation()}><input className="input sm" type="number" min={1} max={10} value={o ?? ""} placeholder="—" disabled={!admin} aria-label={`Fixed level for ${r.value}`}
-                    onChange={(e) => setRules({ ...rules, [r.value]: clamp(e.target.value) })} /></td>
-                  <td><b>{r.value in rules && rules[r.value] !== null ? rules[r.value] : r.effective_criticality}</b>/10</td>
-                </tr>
-                {open && <tr><td colSpan={6} style={{ background: "var(--surface-2, transparent)" }}>
-                  <NodeTypeRater row={r} profile={t} admin={admin} onDone={() => setPicked(null)} />
-                </td></tr>}
-              </Fragment>
-            );
-          })}
-          {inv.length === 0 && <tr><td colSpan={6} className="faint small">{q ? "No node type matches the filter." : "No node types yet. Upload an inventory with a Node type column, or set the node type on an asset."}</td></tr>}
-          </tbody>
-        </table>
-      </Panel>
-      <Panel title="Criticality by OEM, MSP and line of business" sub="Set a level (1–10) for every asset with this value. When several apply, the highest wins; a level set on the asset itself always wins. Saving rescores the matching assets' vulnerabilities.">
-        {(t.rule_fields ?? []).every((f) => f.values.length === 0)
-          ? <div className="faint small">No OEM, MSP or line of business values yet. They come from the inventory upload.</div>
-          : <div className="lv-grid" style={{ alignItems: "start" }}>
-            {(t.rule_fields ?? []).filter((f) => f.values.length > 0).map((f) => (
-              <table key={f.field_key} className="lv-table">
-                <thead><tr><th>{f.label}</th><th>Assets</th><th style={{ width: 100 }}>Level</th></tr></thead>
-                <tbody>{f.values.filter((v) => !q || v.value.toLowerCase().includes(q.toLowerCase())).map((v) => {
-                  const edits = fieldRules[f.field_key] ?? {};
-                  const cur = v.value in edits ? edits[v.value] : v.weight;
-                  return (
-                    <tr key={v.value}>
-                      <td><b>{v.value}</b></td>
-                      <td>{v.host_count.toLocaleString()}</td>
-                      <td><input className="input sm" type="number" min={1} max={10} value={cur ?? ""} placeholder="—" disabled={!admin} aria-label={`Level for ${f.label} ${v.value}`}
-                        onChange={(e) => setFieldRules({ ...fieldRules, [f.field_key]: { ...edits, [v.value]: clamp(e.target.value) } })} /></td>
-                    </tr>
-                  );
-                })}</tbody>
-              </table>
-            ))}
-          </div>}
-      </Panel>
-      <Panel title="Telecom catalog" sub={`${t.entries.length} entries: what each kind of network element is worth to the business.`} actions={<button className="btn sm ghost" onClick={() => void loadTelecom()}><Icon name="refresh" size={13} /> Reload</button>}>
-        <table className="lv-table">
-          <thead><tr><th>Entry</th><th>Domain</th><th>Criticality</th><th>Factors</th><th>Matches</th></tr></thead>
-          <tbody>{[...t.entries].sort((a, b) => b.criticality - a.criticality).map((e) => (
-            <tr key={e.id}>
-              <td><b>{e.name}</b><div className="faint xs">{e.rationale}</div></td>
-              <td>{e.domain}</td>
-              <td><b>{e.criticality}</b>/10</td>
-              <td className="small">{t.factors.map((f) => `${f.label} ${e.factors[f.key] ?? "—"}`).join(" · ")}</td>
-              <td className="small">{e.matched_values.map((m) => m.value).join(", ") || <span className="faint">—</span>}</td>
-            </tr>
-          ))}</tbody>
-        </table>
-      </Panel>
-    </div>
-  );
-}
-
-/* =================================================================== node type rating */
-/** The questions an admin answers to rate a node type, in plain words, mapped to the catalog's
- * 1-5 factors. The first three are the ones that usually decide a node's level. */
-const RATE_QUESTIONS: { key: string; q: string; opts: [string, string, string] }[] = [
-  { key: "service_impact", q: "Impact on customers if it fails or is compromised", opts: ["Few users", "A region or one service", "Network-wide"] },
-  { key: "data_sensitivity", q: "PII or subscriber data on it", opts: ["None", "Some (usage, location)", "A lot (identities, keys, billing)"] },
-  { key: "exposure", q: "Reachable from outside", opts: ["Internal only", "Partners or radio side", "Internet or roaming"] },
-];
-const MORE_QUESTIONS: typeof RATE_QUESTIONS = [
-  { key: "control_reach", q: "Control over other nodes", opts: ["Only itself", "A group of nodes", "Much of the network"] },
-  { key: "regulatory", q: "Regulatory weight", opts: ["None specific", "Quality or retention rules", "Lawful intercept, emergency, auth"] },
-];
+/* =================================================================== node types (telecom criticality) */
+type InvRow = api.TelecomProfile["inventory"][number];
 const FACTOR_ORDER = ["service_impact", "data_sensitivity", "exposure", "control_reach", "regulatory"];
-const toChoice = (r: number | undefined) => ((r ?? 3) <= 2 ? "1" : (r ?? 3) >= 4 ? "5" : "3");
 
 /** Same formula as the backend (telecom_catalog.criticality_from_factors). */
 function levelFrom(factors: Record<string, number>, weights: Record<string, number>, peakShare: number) {
@@ -403,45 +288,341 @@ function levelFrom(factors: Record<string, number>, weights: Record<string, numb
   const peak = Math.max(...FACTOR_ORDER.filter((k) => (weights[k] ?? 0) > 0).map(sc));
   return Math.max(1, Math.min(10, Math.round(1 + 9 * ((1 - peakShare) * avg + peakShare * peak))));
 }
+const bandOf = (l: number) => (l >= 9 ? { key: "crit", label: "Critical" } : l >= 7 ? { key: "high", label: "High" } : l >= 4 ? { key: "med", label: "Medium" } : { key: "low", label: "Low" });
+function LevelPill({ level, big }: { level: number; big?: boolean }) {
+  const b = bandOf(level);
+  return <span className={cx("nt-pill", `nt-${b.key}`, big && "big")} title={`${b.label} (${level}/10)`}>{level}</span>;
+}
+/** Token similarity of two node type names (0..1): "MME-POOL-2" vs "MME POOL 3" is high. */
+function nameSimilarity(a: string, b: string) {
+  const tok = (x: string) => x.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim().split(" ").map((t) => t.replace(/\d+$/, "")).filter(Boolean);
+  const ta = tok(a), tb = tok(b);
+  if (!ta.length || !tb.length) return 0;
+  const sa = new Set(ta), sb = new Set(tb);
+  const inter = [...sa].filter((t) => sb.has(t)).length;
+  return inter / Math.max(sa.size, sb.size);
+}
+function downloadBlob(blob: Blob, name: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url; a.download = name; a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 2000);
+}
+const rescoreToast = (toast: ReturnType<typeof useToast>, r: { hosts: number; vulnerabilities: number; background: boolean } | null | undefined) => {
+  if (r) toast(r.background ? `Rescoring ${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets in the background` : `${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets rescored`, "checkCircle");
+};
 
-function NodeTypeRater({ row, profile, admin, onDone }: { row: api.TelecomProfile["inventory"][number]; profile: api.TelecomProfile; admin: boolean; onDone: () => void }) {
-  const [f, setF] = useState<Record<string, number>>(() => Object.fromEntries(FACTOR_ORDER.map((k) => [k, row.factors?.[k] ?? 3])));
-  const [more, setMore] = useState(false);
+export function LiveNodeTypesPage() {
+  const t = liveDataSlice.useSelect((d) => d.telecom);
+  const role = useRole();
+  const admin = role === "admin";
+  const { busy, run } = useSaver();
+  const toast = useToast();
+  const [q, setQ] = useState("");
+  const [show, setShow] = useState<"all" | "none" | "rated" | "catalog">("all");
+  const [picked, setPicked] = useState<string | null>(null);
+  const [weights, setWeights] = useState<Record<string, number>>({});
+  const [fieldRules, setFieldRules] = useState<Record<string, Record<string, number | null>>>({});
+  const [catQ, setCatQ] = useState("");
+  const [catOpen, setCatOpen] = useState(false);
+  const [howOpen, setHowOpen] = useState(false);
+  const fileRef = useRef<HTMLInputElement>(null);
+  useEffect(() => { if (t) { setWeights(Object.fromEntries(t.factors.map((f) => [f.key, f.weight]))); setFieldRules({}); } }, [t]);
+  const all = t?.inventory ?? [];
+  const inv = useMemo(() => all.filter((r) => {
+    if (q && !r.value.toLowerCase().includes(q.toLowerCase()) && !(r.entry_name ?? "").toLowerCase().includes(q.toLowerCase())) return false;
+    if (show === "none") return r.match === "none" && !r.rated;
+    if (show === "rated") return !!r.rated;
+    if (show === "catalog") return !r.rated && r.match !== "none";
+    return true;
+  }), [all, q, show]);
+  const current = all.find((r) => r.value === picked) ?? inv[0] ?? null;
+  if (!t) return <div className="page"><PageHeader title="Node types" /></div>;
+
+  const bands = { crit: 0, high: 0, med: 0, low: 0 } as Record<string, number>;
+  for (const r of all) bands[bandOf(r.effective_criticality).key] += 1;
+  const unmapped = all.filter((r) => r.match === "none" && !r.rated).length;
+  const rated = all.filter((r) => r.rated).length;
+  const wDirty = t.factors.some((f) => weights[f.key] !== f.weight);
+  const frDirty = Object.values(fieldRules).some((r) => Object.keys(r).length > 0);
+  const clamp = (v: string) => (v === "" ? null : Math.max(1, Math.min(10, Math.round(Number(v)) || 1)));
+  const totalW = t.factors.reduce((a, f) => a + (weights[f.key] ?? f.weight), 0) || 1;
+
+  const download = () => void run("dl", async () => {
+    downloadBlob(await api.scoring.telecomWorkbook(), `node-criticality-${new Date().toISOString().slice(0, 10)}.xlsx`);
+  }, "Workbook downloaded");
+  const uploadFile = (file: File) => void run("ul", async () => {
+    const r = await api.scoring.importTelecomWorkbook(file);
+    await loadTelecom();
+    rescoreToast(toast, r.rescore);
+    void reloadVulnData();
+    if (r.errors.length) toast(`${r.errors.length} row${r.errors.length === 1 ? "" : "s"} skipped: ${r.errors.slice(0, 2).join("; ")}`, "alert");
+    toast(`Workbook applied: ${r.rated} rated, ${r.mapped} mapped, ${r.overrides} fixed levels, ${r.unchanged} unchanged`, "checkCircle");
+  });
+
+  return (
+    <div className="page nt-page">
+      <PageHeader title="Node types" actions={<>
+        <button className="btn" disabled={!!busy} onClick={download}><Icon name="download" size={14} />{busy === "dl" ? "Preparing…" : "Download Excel"}</button>
+        {admin && <>
+          <button className="btn" disabled={!!busy} onClick={() => fileRef.current?.click()}><Icon name="upload" size={14} />{busy === "ul" ? "Applying…" : "Upload Excel"}</button>
+          <input ref={fileRef} type="file" accept=".xlsx" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadFile(f); }} />
+          <button className="btn ghost" disabled={!!busy} onClick={() => void run("toggle", () => liveSaveTelecom({ enabled: !t.enabled }), t.enabled ? "Telecom criticality off" : "Telecom criticality on")}>{t.enabled ? "Turn off" : "Turn on"}</button>
+        </>}
+      </>} />
+      <ReadOnlyNote role={role} />
+      {!t.enabled && <div className="nt-banner">Telecom criticality is off, so every node type scores the default {t.default_weight}/10. Turn it on to use the ratings below.</div>}
+
+      <div className="nt-stats">
+        {([["crit", "Critical", "9–10"], ["high", "High", "7–8"], ["med", "Medium", "4–6"], ["low", "Low", "1–3"]] as const).map(([k, label, range]) => (
+          <div key={k} className={cx("nt-stat", `nt-${k}`)}><span className="nt-stat-n">{bands[k]}</span><span className="nt-stat-l">{label}<span className="faint"> · {range}</span></span></div>
+        ))}
+        <button className={cx("nt-stat nt-plain", show === "none" && "on")} onClick={() => setShow(show === "none" ? "all" : "none")}><span className="nt-stat-n">{unmapped}</span><span className="nt-stat-l">Not mapped yet</span></button>
+        <button className={cx("nt-stat nt-plain", show === "rated" && "on")} onClick={() => setShow(show === "rated" ? "all" : "rated")}><span className="nt-stat-n">{rated}</span><span className="nt-stat-l">Rated by you</span></button>
+      </div>
+
+      <div className="nt-layout">
+        <aside className="nt-list">
+          <div className="nt-list-head">
+            <input className="input" placeholder={`Search ${all.length} node types`} value={q} onChange={(e) => setQ(e.target.value)} />
+            <Seg size="sm" value={show} onChange={setShow} options={[{ value: "all", label: "All" }, { value: "none", label: "Not mapped" }, { value: "catalog", label: "Catalog" }, { value: "rated", label: "Yours" }]} />
+          </div>
+          <div className="nt-list-body">
+            {inv.map((r) => (
+              <button key={r.value} className={cx("nt-item", current?.value === r.value && "on")} onClick={() => setPicked(r.value)}>
+                <LevelPill level={r.effective_criticality} />
+                <span className="nt-item-main">
+                  <span className="nt-item-name">{r.value}</span>
+                  <span className="nt-item-sub">{r.rule_weight != null ? `Fixed level ${r.rule_weight}` : r.rated ? "Your ratings" : r.entry_name ? `Same as ${r.entry_name}` : "Not mapped, default level"}</span>
+                </span>
+                <span className="nt-item-n" title="Assets">{r.host_count.toLocaleString()}</span>
+              </button>
+            ))}
+            {inv.length === 0 && <div className="faint small" style={{ padding: 14 }}>{all.length ? "No node type matches." : "No node types yet. Upload an inventory with a Node type column."}</div>}
+          </div>
+        </aside>
+        <section className="nt-editor">
+          {current ? <NodeTypeEditor key={current.value + ":" + (current.rated ? "r" : "c") + current.effective_criticality} row={current} profile={t} admin={admin}
+            onSaved={(next) => setPicked(next)} /> : <div className="faint small" style={{ padding: 20 }}>Pick a node type on the left.</div>}
+        </section>
+      </div>
+
+      <Panel title="How the level is calculated" sub="Each node type is rated 1 to 5 on five questions. The level (1 to 10) blends the weighted average with the highest single rating, so a node that is extreme on one question still ranks high."
+        actions={<button className="btn sm ghost" onClick={() => setHowOpen(!howOpen)}>{howOpen ? "Hide" : "Show weights and definitions"}</button>}>
+        {howOpen && <>
+          <table className="lv-table nt-guide">
+            <thead><tr><th style={{ width: 190 }}>Question</th><th style={{ width: 90 }}>Weight</th>{[1, 2, 3, 4, 5].map((n) => <th key={n}>{n}</th>)}</tr></thead>
+            <tbody>{t.factors.map((f) => (
+              <tr key={f.key}>
+                <td><b>{f.label}</b></td>
+                <td><input className="input sm" type="number" min={0} step={1} value={weights[f.key] ?? f.weight} disabled={!admin} style={{ width: 64 }}
+                  onChange={(e) => setWeights({ ...weights, [f.key]: Math.max(0, Number(e.target.value) || 0) })} />
+                  <div className="faint xs">{Math.round((100 * (weights[f.key] ?? f.weight)) / totalW)}%</div></td>
+                {(f.levels ?? []).map((l, i) => <td key={i} className="small">{l}</td>)}
+              </tr>
+            ))}</tbody>
+          </table>
+          <div className="row" style={{ gap: 10, marginTop: 10, alignItems: "center" }}>
+            <span className="mono small faint">{t.formula}</span>
+            <div className="spacer" />
+            {admin && <button className="btn primary sm" disabled={!wDirty || !!busy} onClick={() => void run("w", async () => { const s = await liveSaveTelecom({ factor_weights: weights }); rescoreToast(toast, s.rescore); void reloadVulnData(); }, "Weights saved")}>Save weights</button>}
+          </div>
+          <div className="faint xs" style={{ marginTop: 8 }}>Based on how outages are sized for telecom incident reporting (subscribers affected) and the environmental questions used by CVSS, SSVC, Tenable asset criticality and Qualys asset criticality, rewritten for network elements.</div>
+        </>}
+      </Panel>
+
+      <Panel title="Criticality by OEM, MSP and line of business" sub="A level (1–10) for every asset with this value. When several apply, the highest wins; a level set on the asset itself always wins."
+        actions={admin && frDirty && <button className="btn primary sm" disabled={!!busy} onClick={() => void run("fr", async () => { const s = await liveSaveTelecom({ field_rules: fieldRules }); rescoreToast(toast, s.rescore); void reloadVulnData(); }, "Levels saved")}>Save levels</button>}>
+        {(t.rule_fields ?? []).every((f) => f.values.length === 0)
+          ? <div className="faint small">No OEM, MSP or line of business values yet. They come from the inventory upload.</div>
+          : <div className="nt-fields">
+            {(t.rule_fields ?? []).filter((f) => f.values.length > 0).map((f) => (
+              <div key={f.field_key} className="nt-field">
+                <div className="nt-field-h">{f.label}</div>
+                {f.values.map((v) => {
+                  const edits = fieldRules[f.field_key] ?? {};
+                  const cur = v.value in edits ? edits[v.value] : v.weight;
+                  return (
+                    <div key={v.value} className="nt-field-row">
+                      <span className="grow ellipsis" title={v.value}><b>{v.value}</b> <span className="faint xs">{v.host_count.toLocaleString()} assets</span></span>
+                      <input className="input sm" type="number" min={1} max={10} value={cur ?? ""} placeholder="—" disabled={!admin} style={{ width: 64 }} aria-label={`Level for ${f.label} ${v.value}`}
+                        onChange={(e) => setFieldRules({ ...fieldRules, [f.field_key]: { ...edits, [v.value]: clamp(e.target.value) } })} />
+                    </div>
+                  );
+                })}
+              </div>
+            ))}
+          </div>}
+      </Panel>
+
+      <Panel title="Telecom catalog" sub={`${t.entries.length} kinds of network element with default ratings. Inventory names are matched to these automatically; pick "Same as" on a node type to choose one by hand.`}
+        actions={<button className="btn sm ghost" onClick={() => setCatOpen(!catOpen)}>{catOpen ? "Hide" : "Show catalog"}</button>}>
+        {catOpen && <>
+          <input className="input sm" placeholder="Search the catalog" value={catQ} onChange={(e) => setCatQ(e.target.value)} style={{ width: 260, marginBottom: 10 }} />
+          {[...new Set(t.entries.map((e) => e.domain))].sort().map((dom) => {
+            const items = t.entries.filter((e) => e.domain === dom && (!catQ || (e.name + " " + e.aliases.join(" ")).toLowerCase().includes(catQ.toLowerCase()))).sort((a, b) => b.criticality - a.criticality);
+            if (!items.length) return null;
+            return (
+              <div key={dom} className="nt-cat">
+                <div className="nt-cat-h">{dom}</div>
+                {items.map((e) => (
+                  <div key={e.id} className="nt-cat-row">
+                    <LevelPill level={e.criticality} />
+                    <div className="grow">
+                      <b>{e.name}</b>
+                      <div className="faint xs">{e.rationale}</div>
+                    </div>
+                    <div className="nt-bars" title={t.factors.map((f) => `${f.label}: ${e.factors[f.key]}`).join("\n")}>
+                      {t.factors.map((f) => <span key={f.key} className="nt-bar"><i style={{ height: `${(e.factors[f.key] ?? 0) * 20}%` }} /></span>)}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })}
+        </>}
+      </Panel>
+    </div>
+  );
+}
+
+/** Rates one inventory node type: "Same as" a catalog type or another node type, or its own
+ * 1-5 answers on each question, with the level updating as you click. */
+function NodeTypeEditor({ row, profile, admin, onSaved }: { row: InvRow; profile: api.TelecomProfile; admin: boolean; onSaved: (next: string | null) => void }) {
+  const entries = profile.entries;
+  const byId = useMemo(() => new Map(entries.map((e) => [e.id, e])), [entries]);
+  const startEntry = !row.rated && row.entry_id ? byId.get(row.entry_id) : undefined;
+  const [sameAs, setSameAs] = useState<string>(startEntry ? `e:${startEntry.id}` : "");
+  const [f, setF] = useState<Record<string, number>>(() => Object.fromEntries(FACTOR_ORDER.map((k) => [k, row.factors?.[k] ?? startEntry?.factors[k] ?? 3])));
+  const [fixed, setFixed] = useState<string>(row.rule_weight != null ? String(row.rule_weight) : "");
+  const [alsoFor, setAlsoFor] = useState<string[]>([]);
   const { busy, run } = useSaver();
   const toast = useToast();
   const weights = Object.fromEntries(profile.factors.map((x) => [x.key, x.weight]));
   const level = levelFrom(f, weights, profile.peak_share);
-  const save = (factors: Record<string, number> | null) => void run("rate", async () => {
-    const saved = await liveSaveTelecom({ node_type_factors: { [row.value]: factors } });
-    const r = saved.rescore;
-    if (r) toast(r.background ? `Rescoring ${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets in the background` : `${r.vulnerabilities.toLocaleString()} vulnerabilities on ${r.hosts.toLocaleString()} assets rescored`);
+  const fixedN = fixed === "" ? null : Math.max(1, Math.min(10, Math.round(Number(fixed)) || 1));
+  const effective = fixedN ?? level;
+  const band = bandOf(effective);
+
+  const pickedEntry = sameAs.startsWith("e:") ? byId.get(sameAs.slice(2)) : undefined;
+  const pickSameAs = (v: string) => {
+    setSameAs(v);
+    if (v.startsWith("e:")) { const e = byId.get(v.slice(2)); if (e) setF({ ...e.factors }); }
+    else if (v.startsWith("n:")) { const other = profile.inventory.find((r) => r.value === v.slice(2)); if (other?.factors) setF({ ...other.factors }); }
+  };
+  const setFactor = (k: string, n: number) => {
+    if (!admin) return;
+    const next = { ...f, [k]: n };
+    setF(next);
+    // Changing an answer makes it this node type's own rating.
+    if (pickedEntry && FACTOR_ORDER.some((x) => next[x] !== pickedEntry.factors[x])) setSameAs("");
+  };
+  const matchesEntry = !!pickedEntry && FACTOR_ORDER.every((k) => f[k] === pickedEntry.factors[k]);
+
+  // Node types whose names look like this one and that have no ratings of their own yet.
+  const similar = useMemo(() => profile.inventory
+    .filter((r) => r.value !== row.value && !r.rated && r.rule_weight == null)
+    .map((r) => ({ r, s: nameSimilarity(row.value, r.value) }))
+    .filter((x) => x.s >= 0.5).sort((a, b) => b.s - a.s).slice(0, 8).map((x) => x.r), [profile.inventory, row.value]);
+  const ratedOthers = profile.inventory.filter((r) => r.rated && r.value !== row.value);
+  const suggestions = row.suggestions ?? [];
+  const hosts = row.host_count + similar.filter((r) => alsoFor.includes(r.value)).reduce((a, r) => a + r.host_count, 0);
+
+  const save = () => void run("save", async () => {
+    const targets = [row.value, ...alsoFor];
+    const payload: api.TelecomProfileUpdate = {};
+    if (matchesEntry && pickedEntry) {
+      payload.mappings = Object.fromEntries(targets.map((v) => [v, pickedEntry.id]));
+      payload.node_type_factors = Object.fromEntries(targets.filter((v) => v === row.value ? row.rated : false).map((v) => [v, null]));
+    } else {
+      payload.node_type_factors = Object.fromEntries(targets.map((v) => [v, f]));
+    }
+    // Sent every time: a rating save clears a fixed level unless the save sets one.
+    payload.node_type_rules = { [row.value]: fixedN };
+    const saved = await liveSaveTelecom(payload);
+    rescoreToast(toast, saved.rescore);
     void reloadVulnData();
-    onDone();
-  }, factors ? `${row.value} rated ${level}/10` : `${row.value} back to the catalog rating`);
-  const q = (x: (typeof RATE_QUESTIONS)[number]) => (
-    <div key={x.key} className="row" style={{ gap: 12, alignItems: "center", flexWrap: "wrap" }}>
-      <span className="small" style={{ minWidth: 300 }}>{x.q}</span>
-      <Seg size="sm" value={toChoice(f[x.key])} onChange={(v) => admin && setF({ ...f, [x.key]: Number(v) })}
-        options={x.opts.map((label, i) => ({ value: String(1 + i * 2), label }))} />
-    </div>
-  );
+    // Move on to the next node type that still has no rating of its own.
+    const next = saved.inventory.find((r) => !r.rated && r.match === "none" && !targets.includes(r.value))
+      ?? saved.inventory.find((r) => !r.rated && !targets.includes(r.value));
+    onSaved(next?.value ?? row.value);
+  }, `${row.value}${alsoFor.length ? ` and ${alsoFor.length} similar` : ""} set to ${effective}/10`);
+  const reset = () => void run("reset", async () => {
+    const saved = await liveSaveTelecom({ node_type_factors: { [row.value]: null }, mappings: { [row.value]: null }, ...(row.rule_weight != null ? { node_type_rules: { [row.value]: null } } : {}) });
+    rescoreToast(toast, saved.rescore);
+    void reloadVulnData();
+    onSaved(row.value);
+  }, `${row.value} back to the catalog`);
+
   return (
-    <div className="col" style={{ gap: 10, padding: "8px 4px" }}>
-      <div className="row" style={{ gap: 10, alignItems: "baseline" }}>
-        <b>How critical is {row.value}?</b>
-        <span className="faint small">{row.rated ? "Using your ratings." : row.entry_name ? `Starts from the catalog entry ${row.entry_name}.` : "No catalog entry matches it, so it starts at medium."}</span>
+    <div className="nt-ed">
+      <div className="nt-ed-head">
+        <div className="grow">
+          <div className="nt-ed-title">{row.value}</div>
+          <div className="faint small">{row.host_count.toLocaleString()} asset{row.host_count === 1 ? "" : "s"} · {row.rated ? "rated by you" : row.match === "manual" ? `mapped by hand to ${row.entry_name}` : row.match === "auto" ? `matched by name to ${row.entry_name}` : "no catalog match yet"}</div>
+        </div>
+        <div className={cx("nt-level", `nt-${band.key}`)}>
+          <span className="nt-level-n">{effective}</span><span className="nt-level-of">/10</span>
+          <span className="nt-level-l">{band.label}{fixedN != null ? " · fixed" : ""}</span>
+        </div>
       </div>
-      {RATE_QUESTIONS.map(q)}
-      {more && MORE_QUESTIONS.map(q)}
-      <button type="button" className="btn sm ghost" style={{ alignSelf: "start" }} onClick={() => setMore(!more)}>{more ? "Fewer questions" : "Two more questions (control, regulatory)"}</button>
-      <div className="row" style={{ gap: 10, alignItems: "center" }}>
-        <span>Level <b style={{ fontSize: 18 }}>{level}</b>/10</span>
-        {row.rule_weight != null && <span className="faint small">Saving clears the fixed level {row.rule_weight} so these ratings apply.</span>}
-        {admin && <>
-          <button className="btn primary sm" disabled={!!busy} onClick={() => save(f)}>{busy ? "Saving…" : `Save for ${row.host_count.toLocaleString()} asset${row.host_count === 1 ? "" : "s"}`}</button>
-          {row.rated && <button className="btn sm" disabled={!!busy} onClick={() => save(null)}>Use catalog rating</button>}
-        </>}
-        <button className="btn sm ghost" onClick={onDone}>Close</button>
+
+      <div className="nt-sameas">
+        <label className="small strong-ish">Same as</label>
+        <select className="select" value={sameAs} disabled={!admin} onChange={(e) => pickSameAs(e.target.value)}>
+          <option value="">Rate it on its own (answers below)</option>
+          {suggestions.length > 0 && <optgroup label="Suggested from the name">
+            {suggestions.map((s) => <option key={"s" + s.id} value={`e:${s.id}`}>{s.name} ({s.criticality}/10)</option>)}
+          </optgroup>}
+          {ratedOthers.length > 0 && <optgroup label="Copy the ratings of another node type">
+            {ratedOthers.map((r) => <option key={"n" + r.value} value={`n:${r.value}`}>{r.value} ({r.effective_criticality}/10)</option>)}
+          </optgroup>}
+          {[...new Set(entries.map((e) => e.domain))].sort().map((d) => (
+            <optgroup key={d} label={d}>{entries.filter((e) => e.domain === d && !e.id.startsWith("custom_nt_")).map((e) => <option key={e.id} value={`e:${e.id}`}>{e.name} ({e.criticality}/10)</option>)}</optgroup>
+          ))}
+        </select>
+        {pickedEntry && <div className="faint xs">{pickedEntry.rationale}</div>}
+      </div>
+
+      <div className="nt-qs">
+        {profile.factors.map((x) => {
+          const v = f[x.key] ?? 3;
+          const levels = x.levels ?? [];
+          return (
+            <div key={x.key} className="nt-q">
+              <div className="nt-q-h"><b>{x.label}</b><span className="faint xs">{Math.round((100 * x.weight) / (profile.factors.reduce((a, y) => a + y.weight, 0) || 1))}% weight</span></div>
+              <div className="nt-scale" role="radiogroup" aria-label={x.label}>
+                {[1, 2, 3, 4, 5].map((n) => (
+                  <button key={n} type="button" role="radio" aria-checked={v === n} disabled={!admin} title={levels[n - 1]}
+                    className={cx("nt-step", v === n && "on", `s${n}`)} onClick={() => setFactor(x.key, n)}>{n}</button>
+                ))}
+              </div>
+              <div className="nt-q-def">{levels[v - 1] ?? x.help}</div>
+            </div>
+          );
+        })}
+      </div>
+
+      <div className="nt-ed-foot">
+        <label className="row small" style={{ gap: 8, alignItems: "center" }}>Fixed level
+          <input className="input sm" type="number" min={1} max={10} placeholder="—" value={fixed} disabled={!admin} style={{ width: 64 }} onChange={(e) => setFixed(e.target.value)} />
+          <span className="faint xs">optional, wins over the answers</span>
+        </label>
+        {similar.length > 0 && admin && (
+          <div className="nt-similar">
+            <span className="small">Same node under another name? Apply this to:</span>
+            {similar.map((r) => (
+              <button key={r.value} type="button" className={cx("chip", alsoFor.includes(r.value) && "on")}
+                onClick={() => setAlsoFor(alsoFor.includes(r.value) ? alsoFor.filter((x) => x !== r.value) : [...alsoFor, r.value])}>
+                {alsoFor.includes(r.value) ? "✓ " : "+ "}{r.value} <span className="faint xs">{r.host_count}</span>
+              </button>
+            ))}
+          </div>
+        )}
+        {admin && <div className="row" style={{ gap: 8 }}>
+          <button className="btn primary" disabled={!!busy} onClick={save}>{busy === "save" ? "Saving…" : `Save for ${hosts.toLocaleString()} asset${hosts === 1 ? "" : "s"}`}</button>
+          {(row.rated || row.match === "manual" || row.rule_weight != null) && <button className="btn" disabled={!!busy} onClick={reset}>Back to the catalog</button>}
+        </div>}
       </div>
     </div>
   );

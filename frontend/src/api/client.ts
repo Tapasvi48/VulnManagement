@@ -1936,6 +1936,8 @@ export interface TelecomFactor {
   help: string;
   weight: number;
   default_weight: number;
+  /** What ratings 1..5 mean for this factor, in telecom terms. */
+  levels?: string[];
 }
 
 export interface TelecomMatchedValue {

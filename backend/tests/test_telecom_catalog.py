@@ -160,7 +160,7 @@ def test_catalog_supplies_criticality_when_no_rule_is_set(db, group_on):
     assert result.source == "telecom_catalog"
     assert result.value == 9
     assert result.catalog_entry["id"] == "hss"
-    assert "service impact 5/5" in result.reason
+    assert "customer impact 5/5" in result.reason
 
 
 def test_explicit_rule_beats_catalog(db, group_on):
@@ -267,22 +267,29 @@ def test_workbook_round_trip(client, db, group_on):
     ws = wb["Inventory node types"]
     rows = {r[0].value: r for r in ws.iter_rows(min_row=2) if r[0].value}
     assert set(rows) == {"HSS", "HHS", "Mystery Box"}
-    assert rows["HSS"][2].value.startswith("HSS") and rows["HSS"][4].value == 5
+    assert rows["HSS"][2].value.startswith("HSS") and rows["HSS"][4].value.startswith("5 - Over 10 million")
+    assert "Rating guide" in wb.sheetnames and wb["Lists"].sheet_state == "hidden"
     assert ws.data_validations.dataValidation  # dropdown + number checks are in the file
 
     rows["HHS"][2].value = "HSS (Home Subscriber Server)"  # map the typo
     rows["Mystery Box"][3].value = 7  # override
-    rows["HSS"][4].value = 2  # re-rate just this value's service impact
+    rows["HSS"][4].value = "2 - 10k to 100k subscribers"  # re-rate just this value's customer impact
     buf = io.BytesIO()
     wb.save(buf)
     result = client.post("/api/settings/telecom-criticality/import",
                          files={"file": ("n.xlsx", buf.getvalue(), "application/octet-stream")}).json()
-    assert result["errors"] == [] and result["overrides"] == 1 and result["custom_ratings"] == 1
+    assert result["errors"] == [] and result["overrides"] == 1 and result["rated"] == 1
 
     inv = {r["value"]: r for r in client.get("/api/settings/telecom-criticality").json()["inventory"]}
     assert inv["HHS"]["entry_id"] == "hss" and inv["HHS"]["match"] == "manual"
     assert inv["Mystery Box"]["effective_criticality"] == 7
-    assert inv["HSS"]["entry_id"] == "custom_hss" and inv["HSS"]["effective_criticality"] < 9
+    assert inv["HSS"]["rated"] and inv["HSS"]["factors"]["service_impact"] == 2
+    assert inv["HSS"]["effective_criticality"] < 9
+
+    # Uploading the same file again changes nothing.
+    again = client.post("/api/settings/telecom-criticality/import",
+                        files={"file": ("n.xlsx", buf.getvalue(), "application/octet-stream")}).json()
+    assert again["errors"] == [] and again["unchanged"] == 3
 
     bad = client.post("/api/settings/telecom-criticality/import",
                       files={"file": ("x.csv", b"a,b\n", "text/csv")})

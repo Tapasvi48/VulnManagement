@@ -4,7 +4,7 @@
  * timeout, 401 → sign-out) and throws a LiveError carrying the server's own error text.
  * Shapes mirror src/api/client.ts (the classic app), which is the reference for every endpoint.
  */
-import { backendFetch, backendUpload } from "../data/platform";
+import { backendBase, backendFetch, backendUpload, getBackendToken } from "../data/platform";
 import type {
   AuthStatus, AuthUser, UniqueVulnerability, UniqueVulnerabilityDetail, UniqueVulnerabilityFilters, VulnerabilityCounts,
   AssetSummary, AssetDetail, LineOfBusiness, ScanImport, Finding as ApiFinding, FindingListResponse, TicketSummary, TicketDetail,
@@ -374,7 +374,27 @@ export const scoring = {
   nodeCriticality: () => get<NodeCriticalitySettings>("/api/settings/node-criticality"),
   telecom: () => get<TelecomProfile>("/api/settings/telecom-criticality"),
   saveTelecom: (p: TelecomProfileUpdate) => call<TelecomProfile>("PUT", "/api/settings/telecom-criticality", { body: p }),
+  /** The node criticality workbook (.xlsx with dropdowns). */
+  telecomWorkbook: () => downloadBinary("/api/settings/telecom-criticality/export?format=xlsx"),
+  importTelecomWorkbook: (file: File) => {
+    const form = new FormData();
+    form.append("file", file);
+    return upload<TelecomImportResult>("/api/settings/telecom-criticality/import", form);
+  },
 };
+export interface TelecomImportResult {
+  mapped: number; rated: number; unmapped: number; overrides: number; unchanged: number; errors: string[];
+  rescore?: { hosts: number; vulnerabilities: number; background: boolean } | null;
+}
+/** GET a file from the backend as a Blob (signed-in). */
+export async function downloadBinary(path: string): Promise<Blob> {
+  const headers: Record<string, string> = {};
+  const token = getBackendToken();
+  if (token) headers.Authorization = `Bearer ${token}`;
+  const res = await fetch(backendBase() + path, { headers });
+  if (!res.ok) throw new LiveError(`HTTP ${res.status} from ${path}`, res.status);
+  return res.blob();
+}
 export const sop = {
   list: () => get<SopRule[]>("/api/sop-rules"),
   create: (p: SopRuleCreate) => call<SopRule>("POST", "/api/sop-rules", { body: p }),
