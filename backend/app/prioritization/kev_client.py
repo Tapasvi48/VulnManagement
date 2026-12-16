@@ -143,12 +143,35 @@ class KevRefresh:
             "requests": self.requests, "retries": self.retries,
         }
 
-    def record(self, db: Session, started: datetime, *, cves_changed: int | None = None) -> None:
+    def record(self, db: Session, started: datetime, *, cves_changed: int | None = None,
+               pending: set[str] | None = None) -> None:
+        details = self.details()
+        if pending:
+            details["pending_rescore"] = sorted(pending)[:_MAX_PENDING]
         feed_status.record(
             db, FEED_ID, started=started, item_count=self.total, cves_changed=cves_changed,
-            etag=self.etag, last_modified=self.last_modified, details=self.details(),
+            etag=self.etag, last_modified=self.last_modified, details=details,
             watermark=datetime.now(timezone.utc).isoformat(timespec="seconds"),
         )
+
+
+# KEV changes pulled by the scoring path, kept for the next intel refresh to rescore.
+_MAX_PENDING = 20000
+
+
+def pending_rescore(db: Session) -> set[str]:
+    """CVEs whose KEV membership the scoring path's own pull changed and that no intel refresh
+    has rescored yet: that pull only feeds the vulnerabilities being scored, so without this
+    the next scheduled refresh would see "not modified" and never rescore the others."""
+    status = feed_status.get(db, FEED_ID)
+    details = status.details if status is not None and isinstance(status.details, dict) else {}
+    return set(details.get("pending_rescore") or [])
+
+
+def clear_pending_rescore(db: Session) -> None:
+    status = feed_status.get(db, FEED_ID)
+    if status is not None and isinstance(status.details, dict) and status.details.get("pending_rescore"):
+        status.details = {k: v for k, v in status.details.items() if k != "pending_rescore"}
 
 
 def refresh_kev_catalog(db: Session, *, conditional: bool = True) -> KevRefresh:
@@ -243,7 +266,7 @@ def get_kev_cve_set(db: Session) -> set[str]:
             logger.warning("KEV feed refresh failed: %s", feed_status.describe_error(exc))
             feed_status.record(db, FEED_ID, started=started, error=feed_status.describe_error(exc))
         else:
-            result.record(db, started)
+            result.record(db, started, pending=pending_rescore(db) | result.changed)
         db.commit()
 
     return {row.cve_id for row in db.query(KevEntry.cve_id).all()}

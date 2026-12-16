@@ -505,7 +505,7 @@ def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:
     this asset; rescore them now so the list never shows a score built on the old values.
     A node type change also moves the findings to the right group (node type is part of the
     vulnerability's identity), so the asset's LOB is regrouped first."""
-    from app.prioritization.pipeline import prioritize_dedup_keys
+    from app.ingestion.handoff import rescore_keys
 
     try:
         touched: set[str] = set()
@@ -522,7 +522,7 @@ def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:
             .filter(VulnerabilityGroupInstance.host_asset_id == host.id).distinct().all()
         }
         if touched:
-            prioritize_dedup_keys(db, touched)
+            rescore_keys(db, touched)
     except Exception:  # noqa: BLE001 - the edit itself is saved; the next rescore catches up
         import logging
 

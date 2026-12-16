@@ -126,6 +126,8 @@ DEFAULT_EVIDENCE_TIERS = {
     "nvd_poc": 0.3,
 }
 
+_EVIDENCE_ORDER = {key: n for n, key in enumerate(DEFAULT_EVIDENCE_TIERS)}
+
 # Score at or above which a group lands in each bucket; below the last is "low".
 DEFAULT_BUCKET_THRESHOLDS = {
     "critical": 80.0,
@@ -507,11 +509,19 @@ def normalize_thresholds(thresholds: dict[str, float] | None) -> dict[str, float
 def strongest_evidence(
     evidence: set[str], tiers: dict[str, float]
 ) -> tuple[str | None, float]:
-    """The single highest-scoring applicable tier. Tiers do not stack."""
+    """The single highest-scoring applicable tier. Tiers do not stack. Equal strengths are
+    settled by evidence_order (the catalog's order, then the name): picked from a set, the tier
+    used to depend on the process's hash seed, so the same finding quoted "Proof of concept"
+    in one run and "Exploit available (CrowdStrike)" in the next and was rewritten every time."""
     applicable = [(key, tiers[key]) for key in evidence if key in tiers]
     if not applicable:
         return None, 0.0
-    return max(applicable, key=lambda kv: kv[1])
+    return min(applicable, key=lambda kv: (-kv[1], evidence_order(kv[0])))
+
+
+def evidence_order(tier: str) -> tuple[int, str]:
+    """A fixed order for evidence tiers of equal strength (DEFAULT_EVIDENCE_TIERS order)."""
+    return (_EVIDENCE_ORDER.get(tier, len(_EVIDENCE_ORDER)), tier)
 
 
 def _norm_host_count(host_count: int, cap: int) -> float:
@@ -910,13 +920,22 @@ def compute_score(
     multiplier *= adjust("sla", "Age vs SLA", 1 + float(opts["sla_breach_boost"]),
                          sla_breached and float(opts["sla_breach_boost"]) > 0, sla_detail)
 
-    uncapped = _soft_ceiling(base_score * multiplier, base_score)
+    raw = base_score * multiplier
+    uncapped = _soft_ceiling(raw, base_score)
+    if raw > 0 and abs(uncapped - raw) > 1e-9:
+        # Shown as a step of its own, so base x the listed factors gives the stored score.
+        adjustments.append({"key": "ceiling", "label": "Score ceiling", "factor": round(uncapped / raw, 3),
+                            "applied": True,
+                            "detail": f"{raw:.1f} eased under 100 (scores above {SOFT_KNEE:g} approach 100)"})
     score, cap = apply_cap(uncapped, level, opts)
     if cap is not None:
         adjustments.append({"key": "cap", "label": "Threat cap", "factor": round(score / uncapped, 3) if uncapped else 1.0,
                             "applied": True, "detail": cap["label"]})
+    # The bucket is read from the score as stored (2 decimals): 79.996 is stored as 80.0, and
+    # a stored 80.0 labelled High would contradict the Critical threshold everyone reads.
+    score = round(score, 2)
     return ScoreBreakdown(
-        score=round(score, 2),
+        score=score,
         bucket=bucket_for_score(score, thresholds),
         contributions=contributions,
         weights_used=active,

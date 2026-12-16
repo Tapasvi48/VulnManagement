@@ -10,10 +10,12 @@ import {
   type Asset, type Finding, type Lob, type RemediationCase, type ScoredVuln, type Severity, type VulnStatus,
 } from "../../data/core";
 import { linkTicket, portfolioRiskPct } from "../../data/vulns";
+import { slaSlice } from "../../data/governance";
+import { dueOf } from "../assets/lob/model";
 import { completeStep } from "../../shell/onboarding";
 import { Icon } from "../../ui/icons";
 import {
-  PageHeader, Kpi, Tabs, SearchInput, FilterChip, DataTable, CvssPill, SeverityBadge, Popover, Badge,
+  PageHeader, Kpi, Tabs, SearchInput, FilterChip, DataTable, CvssPill, SeverityBadge, Popover, Badge, Callout,
   copyText, toCsv, cx, useToast, useLocalState, type Column,
 } from "../../ui/kit";
 import { VulnDrawer } from "../../components/VulnDrawer";
@@ -24,7 +26,7 @@ import { Sankey, type SankeyData } from "./Sankey";
 import { BrandIcon, hasBrand } from "../../ui/brands";
 import { AssignPopover, Person, RiskMeter, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
 import { Trends } from "./Trends";
-import { isLive } from "../../live/sync";
+import { isLive, liveDataSlice, loadMatchingVulns, VULN_CAP } from "../../live/sync";
 import * as liveApi from "../../live/api";
 
 type Tab = "vulnerabilities" | "unified" | "prioritized" | "remediation" | "trends";
@@ -141,6 +143,40 @@ export function VulnsPage() {
     const p = parseParams(loc.search, lobs);
     if (p) { if (p.tab) setTab(p.tab); setF(p.filters); setSelected([]); }
   }
+
+  /* ---------- live: the backend holds more than the browser ---------- */
+  // The browser keeps the top VULN_CAP vulnerabilities by priority. When the backend holds more,
+  // a search or a severity / line-of-business / KEV filter on the Unified or Prioritized tab also
+  // asks the backend for its matches (up to 500), so nothing outside the top is out of reach.
+  const vulnTotal = liveDataSlice.useSelect((d) => d.vulnTotal);
+  const serverCounts = liveDataSlice.useSelect((d) => d.counts);
+  const deadlines = liveDataSlice.useSelect((d) => d.deadlines);
+  const sla = slaSlice.use();
+  const partial = isLive() && !!vulnTotal && vulnTotal > scored.length;
+  const [lookup, setLookup] = useState<{ key: string; busy: boolean; total?: number; error?: string } | null>(null);
+  const lookupKey = useMemo(() => {
+    if (!partial || (tab !== "unified" && tab !== "prioritized")) return "";
+    const q: Record<string, string> = {};
+    if (tab === "prioritized") q.tab = "prioritized";
+    else if (f.kev.includes("kev")) q.tab = "kev";
+    const search = f.search.trim();
+    if (search.length >= 2) q.search = search;
+    if (f.severity.length === 1) q.severity = f.severity[0].toLowerCase();
+    if (f.lob.length === 1) q.lob = f.lob[0];
+    const narrowed = q.search || q.severity || q.lob || q.tab === "kev";
+    return narrowed ? JSON.stringify(q) : "";
+  }, [partial, tab, f.search, f.severity, f.lob, f.kev]);
+  useEffect(() => {
+    if (!lookupKey) { setLookup(null); return; }
+    let alive = true;
+    const t = window.setTimeout(() => {
+      setLookup({ key: lookupKey, busy: true });
+      loadMatchingVulns(JSON.parse(lookupKey) as liveApi.UniqueVulnerabilityFilters)
+        .then((r) => { if (alive) setLookup({ key: lookupKey, busy: false, total: r.total }); })
+        .catch((e) => { if (alive) setLookup({ key: lookupKey, busy: false, error: e instanceof Error ? e.message : String(e) }); });
+    }, 350);
+    return () => { alive = false; window.clearTimeout(t); };
+  }, [lookupKey]);
 
   /* ---------- derived ---------- */
   const vulnById = useMemo(() => new Map(scored.map((v) => [v.id, v])), [scored]);
@@ -294,6 +330,22 @@ export function VulnsPage() {
     ...common((r: FRow) => r.v).slice(1),
     ...tail((r: FRow) => r.v, (r: FRow) => r.f.detectedAt),
   ];
+  /** When the vulnerability falls due under the SLA policy (the backend's deadline in live mode). */
+  const dueTime = (v: ScoredVuln) => {
+    if (v.status === "resolved") return Number.MAX_SAFE_INTEGER;
+    const d = dueOf(v, sla, deadlines); return d ? d.getTime() : Number.MAX_SAFE_INTEGER - 1;
+  };
+  const dueCell = (v: ScoredVuln) => {
+    if (v.status === "resolved") return <span className="faint">—</span>;
+    if (v.live?.exception) return <span className="muted small" title={`Exception ${v.live.exception.ref}`}>Excepted</span>;
+    const d = dueOf(v, sla, deadlines);
+    if (!d) return <span className="faint">—</span>;
+    const days = Math.ceil((d.getTime() - Date.now()) / 86_400_000);
+    const tone = days < 0 ? "var(--crit)" : days <= 7 ? "var(--high)" : undefined;
+    return <span className="small" style={{ color: tone, fontWeight: tone ? 600 : undefined }} title={d.toLocaleDateString()}>
+      {days < 0 ? `${-days}d overdue` : days === 0 ? "Due today" : `in ${days}d`}
+    </span>;
+  };
   const vulnCols: Column<ScoredVuln>[] = [
     { key: "title", header: "Vulnerability", render: (v) => vulnCell(v), sort: (v) => v.title, width: 340 },
     common((v: ScoredVuln) => v)[0],
@@ -302,6 +354,7 @@ export function VulnsPage() {
     { key: "nodeType", header: "Node type", render: (v) => multi(assetDims.get(v.id)?.node), sort: (v) => assetDims.get(v.id)?.node[0] ?? "~", width: 140 },
     { key: "oem", header: "OEM", render: (v) => multi(assetDims.get(v.id)?.oem, true), sort: (v) => assetDims.get(v.id)?.oem[0] ?? "~", width: 120 },
     ...common((v: ScoredVuln) => v).slice(1),
+    { key: "due", header: "SLA due", render: (v) => dueCell(v), sort: (v) => dueTime(v), width: 120 },
     ...tail((v: ScoredVuln) => v, (v: ScoredVuln) => v.firstSeen),
   ];
   /* Inventory field columns: the grouping (dedup) fields first, then every other inventory
@@ -420,7 +473,14 @@ export function VulnsPage() {
       toast(`Exported ${Math.max(0, csv.trim().split("\n").length - 1)} vulnerabilities`, "download");
     } catch (e) { toast(`Export failed: ${e instanceof Error ? e.message : String(e)}`, "alert"); }
   };
-  const tabCounts = { vulnerabilities: openFindings.length, unified: scored.length, prioritized: prioritizedAll.length, remediation: activeCases.length };
+  // Live: the tab badges are the backend's totals (the browser may hold only the top of them).
+  const tabCounts = {
+    vulnerabilities: openFindings.length,
+    unified: live && serverCounts ? Math.max(serverCounts.ranked, scored.length) : scored.length,
+    prioritized: live && serverCounts && partial ? Math.max(serverCounts.prioritized, prioritizedAll.length) : prioritizedAll.length,
+    remediation: activeCases.length,
+  };
+  const unresolvedTotal = live && serverCounts && partial ? Math.max(serverCounts.unresolved, unresolved.length) : unresolved.length;
   const rowsShown = tab === "vulnerabilities" ? findingRows.length : tab === "remediation" ? caseRows.length : vulnRows.length;
 
   return (
@@ -437,8 +497,10 @@ export function VulnsPage() {
       <div className="grid g4" data-tour="kpis">
         <Kpi value={<span className="vx-kpi-risk">{risk}<span className="of"> /100</span></span>} label="Overall risk score" icon="hash" tone="neutral" editable onEdit={() => nav("/configure/risk")}
           meta={<>Top-decile open risk · prioritized at risk ≥ {thr}</>} onClick={() => applyKpi("prioritized", {})} />
-        <Kpi value={unresolved.length.toLocaleString()} label="Unresolved vulnerabilities" icon="bell" tone="crit"
-          meta={<>{unresolved.filter((v) => v.kev).length} KEV-listed · {unresolved.filter((v) => !v.assignee).length} unassigned</>}
+        <Kpi value={unresolvedTotal.toLocaleString()} label="Unresolved vulnerabilities" icon="bell" tone="crit"
+          meta={partial
+            ? <>{(serverCounts?.kev ?? 0).toLocaleString()} known exploited · {(serverCounts?.prioritized ?? 0).toLocaleString()} prioritized</>
+            : <>{unresolved.filter((v) => v.kev).length} KEV-listed · {unresolved.filter((v) => !v.assignee).length} unassigned</>}
           onClick={() => applyKpi("unified", { status: UNRESOLVED })} />
         <Kpi value={stats.crit.toLocaleString()} label="Critical findings" icon="binoculars" tone="high"
           meta={<>{stats.critPrio.toLocaleString()} prioritized · {stats.critNoPlan.toLocaleString()} without a plan</>}
@@ -510,7 +572,11 @@ export function VulnsPage() {
           )}
           {filtersActive && <button className="btn ghost" onClick={() => { setF(EMPTY); setSelected([]); }}><Icon name="x" size={14} />Clear filters</button>}
           <div className="spacer" />
-          <span className="muted small">{rowsShown.toLocaleString()} {tab === "remediation" ? `plans${f.caseStatus.length ? "" : " · resolved hidden"}` : tab === "vulnerabilities" ? "findings" : "vulnerabilities"}</span>
+          <span className="muted small">
+            {lookup?.busy && <span className="faint">Searching all {compact(vulnTotal ?? 0)}… · </span>}
+            {rowsShown.toLocaleString()} {tab === "remediation" ? `plans${f.caseStatus.length ? "" : " · resolved hidden"}` : tab === "vulnerabilities" ? "findings" : "vulnerabilities"}
+            {!lookup?.busy && lookup?.total !== undefined && lookup.total > rowsShown && <span className="faint"> · {lookup.total.toLocaleString()} match on the server</span>}
+          </span>
           {tab !== "remediation" && (
             <Popover align="right" width={260} trigger={({ toggle }) => <button className="btn" onClick={toggle}><Icon name="columns" size={15} />Columns</button>}>
               {allColDefs.filter((c) => c.key !== "title").map((c) => {
@@ -533,6 +599,15 @@ export function VulnsPage() {
             </Popover>
           )}
         </div>
+
+        {partial && (tab === "unified" || tab === "prioritized") && (
+          <Callout tone={lookup?.error ? "warn" : "info"} icon="info">
+            {lookup?.error
+              ? <>The backend search failed ({lookup.error}); showing matches among the {scored.length.toLocaleString()} vulnerabilities loaded.</>
+              : <>Showing the top {Math.min(VULN_CAP, scored.length).toLocaleString()} of {(vulnTotal ?? 0).toLocaleString()} vulnerabilities by priority.
+                {" "}Search, or filter by one severity or line of business, to look through all of them; the export covers every row.</>}
+          </Callout>
+        )}
 
         {selected.length > 0 && tab !== "remediation" && (
           <div className="bulkbar vx-bulk">

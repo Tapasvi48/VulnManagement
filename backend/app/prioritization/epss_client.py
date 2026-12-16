@@ -202,16 +202,49 @@ class EpssRefresh:
     batches: int = 0
     failed_batches: int = 0
     errors: list[str] = field(default_factory=list)
+    # Not asked: already holding today's model scores (or read in the last
+    # _REFRESH_MIN_AGE), or answered "no score" within _MISS_RECHECK.
+    skipped_fresh: int = 0
+    skipped_miss: int = 0
 
 
-def refresh_epss_scores(db: Session, cve_ids: list[str]) -> EpssRefresh:
-    """Re-fetches EPSS for every given CVE (TTL ignored), in batches of _BATCH_SIZE, and
-    writes the results through to epss_cache. A failed batch leaves its cached scores as they
+# EPSS publishes one model run a day. A score read this recently, or one already of today's
+# model date, is not asked for again by a refresh - so Sync all right after the scheduled
+# refresh (or the other way round) costs no request at all.
+_REFRESH_MIN_AGE = timedelta(hours=12)
+
+
+def due_for_refresh(db: Session, cve_ids: list[str], now: datetime | None = None) -> tuple[list[str], int, int]:
+    """(CVEs a refresh should ask the API for, how many are fresh, how many are recent misses)."""
+    now = now or datetime.now(timezone.utc)
+    today = now.date()
+    cutoff = now - _REFRESH_MIN_AGE
+    fresh: set[str] = set()
+    for start in range(0, len(cve_ids), 5000):
+        chunk = cve_ids[start:start + 5000]
+        fresh |= {
+            r[0] for r in db.query(EpssCache.cve_id).filter(
+                EpssCache.cve_id.in_(chunk),
+                (EpssCache.fetched_at >= cutoff) | (EpssCache.score_date >= today),
+            )
+        }
+    rest = [c for c in cve_ids if c not in fresh]
+    missed = _recent_misses(db, rest)
+    return [c for c in rest if c not in missed], len(fresh), len(missed)
+
+
+def refresh_epss_scores(db: Session, cve_ids: list[str], *, force: bool = False) -> EpssRefresh:
+    """Re-fetches EPSS for the given CVEs, in batches of _BATCH_SIZE, and writes the results
+    through to epss_cache. CVEs whose cached score is of today's model date or was read in the
+    last _REFRESH_MIN_AGE, and CVEs EPSS answered "no score" for within _MISS_RECHECK, are not
+    asked again (force=True asks for all). A failed batch leaves its cached scores as they
     were and is reported in `errors`; the other batches still land. Commits."""
     from app.prioritization.feed_status import describe_error
 
     unique = sorted({c.strip().upper() for c in cve_ids if c and c.strip()})
     out = EpssRefresh()
+    if not force:
+        unique, out.skipped_fresh, out.skipped_miss = due_for_refresh(db, unique)
     api_base = str(get_setting(db, "epss_api_base"))
     for start in range(0, len(unique), _BATCH_SIZE):
         chunk = unique[start : start + _BATCH_SIZE]

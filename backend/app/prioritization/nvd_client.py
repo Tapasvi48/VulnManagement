@@ -58,6 +58,32 @@ PAGE_SIZE = 2000
 WATERMARK_OVERLAP = timedelta(minutes=15)
 # Safety stop per run (2000 records a page); a backlog carries on from the watermark.
 MAX_PAGES_PER_RUN = 200
+# NVD asks API users to sync the change feed no more often than every two hours; a run that
+# comes sooner (Sync all straight after the scheduled refresh) reads nothing.
+MIN_SYNC_INTERVAL = timedelta(hours=2)
+
+
+def change_feed_watermark(db: Session) -> datetime | None:
+    """Up to when the change feed has been applied (None before the first incremental run).
+    Every cached CVE is rewritten by the change feed when NVD modifies it, so a cached row is
+    current up to max(its fetched_at, this watermark) and never needs a per-CVE re-fetch."""
+    from app.prioritization import feed_status
+
+    status = feed_status.get(db, FEED_ID)
+    if status is None or not status.watermark or not status.last_success_at:
+        return None
+    try:
+        moment = datetime.fromisoformat(status.watermark)
+    except ValueError:
+        return None
+    return moment if moment.tzinfo else moment.replace(tzinfo=timezone.utc)
+
+
+def _row_is_current(row: CveEnrichment, cutoff: datetime, watermark: datetime | None) -> bool:
+    fetched = row.fetched_at
+    if fetched is not None and fetched.tzinfo is None:
+        fetched = fetched.replace(tzinfo=timezone.utc)
+    return (fetched is not None and fetched >= cutoff) or (watermark is not None and watermark >= cutoff)
 
 
 def _throttle(has_key: bool) -> None:
@@ -210,7 +236,9 @@ def get_cve_enrichment(
     if force:
         missing, result = list(unique), {}
     else:
-        result = {cve: row for cve, row in cached.items() if row.fetched_at >= cutoff}
+        # A cached row is never asked again per CVE while the change feed keeps it current.
+        watermark = change_feed_watermark(db) if fetch_missing else None
+        result = {cve: row for cve, row in cached.items() if _row_is_current(row, cutoff, watermark)}
         missing = [cve for cve in unique if cve not in result]
     if not missing or not fetch_missing:
         # Cache-only mode still returns any stale rows we have - stale CWE is fine, it does
@@ -279,9 +307,14 @@ def refresh_missing_cvss(db: Session, cve_ids: list[str], *, max_fetch: int | No
     ttl = get_float_setting(db, "nvd_cache_ttl_hours") or 168.0
     cutoff = datetime.now(timezone.utc) - timedelta(hours=ttl)
     cached = {row.cve_id: row for row in db.query(CveEnrichment).filter(CveEnrichment.cve_id.in_(unique)).all()}
+    # A row without a score (NVD has no metric yet, or no record: "not found" is remembered as
+    # an empty row) is asked again after the TTL - unless the change feed has run since, which
+    # rewrites it the moment NVD adds a metric or publishes the record.
+    watermark = change_feed_watermark(db)
     todo = [
         cve for cve in unique
-        if cve not in cached or (cached[cve].cvss_v3_score is None and cached[cve].fetched_at < cutoff)
+        if cve not in cached or (cached[cve].cvss_v3_score is None
+                                 and not _row_is_current(cached[cve], cutoff, watermark))
     ]
     limit = max_fetch if max_fetch is not None else max_fetch_per_run(db)
     out.skipped = max(0, len(todo) - limit)
@@ -357,6 +390,7 @@ class NvdSync:
     # {cve: (CVSS before, CVSS after)} for every tracked CVE written this run
     scores: dict[str, tuple[float | None, float | None]] = field(default_factory=dict)
     complete: bool = True  # False when the page cap or a throttle cut the run short
+    skipped_recent: bool = False  # the last sync was under MIN_SYNC_INTERVAL ago: nothing read
     throttled: bool = False
     errors: list[str] = field(default_factory=list)
     requests: int = 0
@@ -368,6 +402,7 @@ class NvdSync:
             "mode": self.mode, "windows": self.windows, "pages": self.pages,
             "modified_total": self.modified_total, "updated": self.updated,
             "rejected": len(self.rejected), "complete": self.complete, "throttled": self.throttled,
+            "skipped_recent": self.skipped_recent,
             "requests": self.requests, "retries": self.retries,
             "waited_seconds": round(self.waited_seconds, 1),
         }
@@ -412,6 +447,12 @@ def sync_changes(
     if previous is None:
         out.mode = "backfill"
         out.watermark = now
+        return out
+    if previous.tzinfo is None:
+        previous = previous.replace(tzinfo=timezone.utc)
+    if now - previous < MIN_SYNC_INTERVAL:
+        out.watermark = previous
+        out.skipped_recent = True
         return out
 
     wanted = {c.upper() for c in tracked}

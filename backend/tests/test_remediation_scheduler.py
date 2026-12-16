@@ -50,6 +50,7 @@ def test_integrations_loop_runs_every_step_even_when_one_fails(monkeypatch):
 
     monkeypatch.setattr("app.remediation.jira_sync.jira_sync_if_due", boom)
     monkeypatch.setattr("app.remediation.external_tickets.sync_if_due", lambda _db: calls.append("tickets"))
+    monkeypatch.setattr("app.ingestion.crowdstrike_spotlight.coverage_if_due", lambda _db: calls.append("cs_hosts"))
     monkeypatch.setattr("app.ingestion.crowdstrike_spotlight.ingest_if_due", lambda _db: calls.append("cs"))
     monkeypatch.setattr("app.ingestion.importers.scheduler.importers_sync_if_due", lambda _db: calls.append("importers"))
     monkeypatch.setattr("app.prioritization.intel_refresh.enrich_new_cves_if_any",
@@ -61,4 +62,4 @@ def test_integrations_loop_runs_every_step_even_when_one_fails(monkeypatch):
             calls.append("rollback")
 
     sch._integrations(_Db())
-    assert calls == ["jira", "rollback", "tickets", "cs", "importers", "new_cves", "teams"]
+    assert calls == ["jira", "rollback", "tickets", "cs_hosts", "cs", "importers", "new_cves", "teams"]

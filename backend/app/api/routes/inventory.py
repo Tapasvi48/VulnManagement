@@ -615,9 +615,9 @@ def delete_inventory(inventory_id: uuid.UUID, db: Session = Depends(get_db)) -> 
     touched = regroup_lob(db, lob_id)
     if touched:
         try:
-            from app.prioritization.pipeline import prioritize_dedup_keys
+            from app.ingestion.handoff import rescore_keys
 
-            prioritize_dedup_keys(db, touched)
+            rescore_keys(db, touched)
         except Exception:  # noqa: BLE001 - the delete itself has succeeded
             db.rollback()
 

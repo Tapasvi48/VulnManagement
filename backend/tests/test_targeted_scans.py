@@ -194,7 +194,7 @@ def test_new_this_week_inbox(client, db):
     assert kev["affected"]["basis"] == "product" and kev["affected"]["by_lob"] == {"Core": 2}  # mme1 and web1 run PHP
     assert kev["products"] and "PHP" in kev["products"][0]
     assert out["counts"]["total"] == 2 and out["counts"]["unconfirmed"] == 1 and out["sync"]["intel_interval_hours"] == 24
-    assert all(v == 24 for v in out["sync"]["advisory_intervals"].values())
+    assert all(v == 24 for k, v in out["sync"]["advisory_intervals"].items() if k != "crowdstrike")  # CrowdStrike remediations are local, every 6 h
 
     # Filters and keyset paging.
     assert [i["key"] for i in client.get("/api/intel/new", params={"source": "kev"}).json()["items"]] == ["CVE-2026-8888"]

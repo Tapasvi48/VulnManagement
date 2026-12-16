@@ -145,8 +145,8 @@ export function Avatar({ name, size }: { name: string; size?: "sm" }) {
   return <span className={cx("avatar", "hued", size)} title={name} style={{ ["--av-h" as string]: hue } as CSSProperties}>{ini}</span>;
 }
 
-export function Toggle({ on, onChange, label }: { on: boolean; onChange: (v: boolean) => void; label?: string }) {
-  return <button type="button" role="switch" aria-checked={on} aria-label={label} className={cx("toggle", on && "on")} onClick={() => onChange(!on)} />;
+export function Toggle({ on, onChange, label, disabled }: { on: boolean; onChange: (v: boolean) => void; label?: string; disabled?: boolean }) {
+  return <button type="button" role="switch" aria-checked={on} aria-label={label} className={cx("toggle", on && "on")} disabled={disabled} onClick={() => onChange(!on)} />;
 }
 
 export function Slider({ value, min, max, step, onChange, label, style }: { value: number; min: number; max: number; step?: number; onChange: (v: number) => void; label?: string; style?: CSSProperties }) {

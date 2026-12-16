@@ -44,6 +44,7 @@ import httpx
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from app.cache import memo as _memo
 from app.models.threat_intel import CrowdStrikeCve, CrowdStrikeLookup
 from app.models.vulnerability_group import VulnerabilityGroup
 from app.settings_store import (
@@ -456,6 +457,28 @@ def upsert_rows(db: Session, rows: dict[str, dict]) -> int:
     return len(payload)
 
 
+# The columns a score reads (pipeline.score_dedup_key, via get_cs_intel): a sync that leaves
+# them as they were changes no score, so its CVEs need no rescore.
+_SCORED_COLUMNS = (
+    "exprt_rating", "exploit_status", "base_score", "vector", "is_cisa_kev", "actors",
+    "description", "remediation", "references", "vendor_advisory",
+)
+
+
+def scoring_fingerprints(db: Session, cves: list[str]) -> dict[str, str]:
+    """{cve: digest of the columns scoring reads} for the CVEs that have a row."""
+    from sqlalchemy import text
+
+    out: dict[str, str] = {}
+    cols = ", ".join(f'c."{c}"' for c in _SCORED_COLUMNS)
+    ordered = sorted(set(cves))
+    for start in range(0, len(ordered), 5000):
+        out.update(dict(db.execute(text(
+            f"SELECT c.cve_id, md5(row({cols})::text) FROM crowdstrike_cve c WHERE c.cve_id = ANY(:cves)"),
+            {"cves": ordered[start:start + 5000]}).all()))
+    return out
+
+
 def _coalesce(new, old):
     from sqlalchemy import func
 
@@ -494,10 +517,17 @@ class CsIntel:
 def get_cs_intel(db: Session, cve_ids: list[str]) -> CsIntel:
     """Aggregates the local CrowdStrike rows for a CVE set. Table read only - no network."""
     unique = sorted({c.strip().upper() for c in cve_ids if c and c.strip()})
-    result = CsIntel()
     if not unique:
-        return result
-    for row in db.query(CrowdStrikeCve).filter(CrowdStrikeCve.cve_id.in_(unique)).all():
+        return CsIntel()
+    return aggregate_cs_rows(db.query(CrowdStrikeCve).filter(CrowdStrikeCve.cve_id.in_(unique)).all())
+
+
+def aggregate_cs_rows(rows) -> CsIntel:
+    """CsIntel of a CVE set from its crowdstrike_cve rows (ORM rows or any object with the same
+    attributes - the scoring run reads a whole chunk's rows in one query and aggregates each
+    finding's share here, rather than one query per finding)."""
+    result = CsIntel()
+    for row in sorted(rows, key=lambda r: r.cve_id):
         result.covered.append(row.cve_id)
         rank, best = _EXPRT_RANK.get(row.exprt_rating or "", 0), _EXPRT_RANK.get(result.exprt_rating or "", 0)
         if rank > best:
@@ -539,6 +569,21 @@ def get_cs_intel(db: Session, cve_ids: list[str]) -> CsIntel:
 
 def _actor_key(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", (name or "").lower())
+
+
+def watchlist_difference(before: list[str], after: list[str]) -> set[str]:
+    """Normalised actor keys added to or removed from the telecom watch list."""
+    a = {_actor_key(n) for n in before or [] if _actor_key(n)}
+    b = {_actor_key(n) for n in after or [] if _actor_key(n)}
+    return a ^ b
+
+
+def cves_with_actors(db: Session, actor_keys: set[str]) -> set[str]:
+    """CVEs whose CrowdStrike record attributes any of these (normalised) actors."""
+    if not actor_keys:
+        return set()
+    rows = db.query(CrowdStrikeCve.cve_id, CrowdStrikeCve.actors).filter(CrowdStrikeCve.actors.isnot(None)).all()
+    return {cve for cve, actors in rows if any(_actor_key(a) in actor_keys for a in (actors or []))}
 
 
 def telecom_actors_in(actors: list[str], watchlist: list[str]) -> list[str]:
@@ -722,12 +767,18 @@ def _collect_intel(client: httpx.Client, cve_ids: list[str], merged: dict[str, d
     return found
 
 
+@_memo(namespaces=("data",), ttl=600)
 def scan_cves(db: Session) -> list[str]:
-    """Every CVE currently present in the platform's own vulnerability data."""
-    cves: set[str] = set()
-    for (cve_list,) in db.query(VulnerabilityGroup.cve_list).all():
-        cves.update(c.strip().upper() for c in (cve_list or []) if c and c.strip())
-    return sorted(c for c in cves if _CVE_RE.fullmatch(c))
+    """Every CVE currently present in the platform's own vulnerability data. One DISTINCT over
+    the unnested lists in the database (it used to pull every group's list into Python - the
+    CrowdStrike status poll spent ~0.4 s on it at 34k groups), cached until the data changes."""
+    from sqlalchemy import text
+
+    rows = db.execute(text(
+        "SELECT DISTINCT upper(btrim(c)) FROM vulnerability_group g, unnest(g.cve_list) AS c "
+        "WHERE c IS NOT NULL AND btrim(c) <> ''"
+    )).all()
+    return sorted(c for (c,) in rows if _CVE_RE.fullmatch(c))
 
 
 def check_connection(db: Session) -> tuple[bool, str]:
@@ -839,6 +890,7 @@ def sync(db: Session, *, full: bool = False, include_estate: bool | None = None)
         return state
 
     _set_state(db, status="running", to_look_up=len(todo), **base, **stats)
+    before = scoring_fingerprints(db, todo)
     try:
         cfg = get_crowdstrike_settings(db)
         intel_on = cfg["use_intel_api"]
@@ -887,7 +939,12 @@ def sync(db: Session, *, full: bool = False, include_estate: bool | None = None)
             from app.db.session import SessionLocal
             from app.prioritization.pipeline import rescore_for_cves
 
-            state["rescored"] = rescore_for_cves(db, set(todo), session_factory=SessionLocal)
+            # Only the CVEs whose CrowdStrike data changed: a lookup that found nothing new (or
+            # nothing at all) changes no score.
+            after = scoring_fingerprints(db, todo)
+            changed = {c for c in todo if after.get(c) != before.get(c)}
+            state["cves_changed"] = len(changed)
+            state["rescored"] = rescore_for_cves(db, changed, session_factory=SessionLocal) if changed else 0
         except Exception:  # noqa: BLE001 - the sync itself succeeded
             logger.exception("Rescore after CrowdStrike sync failed")
             db.rollback()

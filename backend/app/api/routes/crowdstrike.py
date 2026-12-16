@@ -14,6 +14,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
+from app.cache import memo
 from app.api.routes.exploit_settings import _key_status
 from app.db.session import SessionLocal
 from app.models.threat_intel import CrowdStrikeCve
@@ -96,7 +97,17 @@ def update_settings(
         set_secret(db, "crowdstrike_client_id", payload.client_id)
     if payload.client_secret and payload.client_secret.strip():
         set_secret(db, "crowdstrike_client_secret", payload.client_secret)
+    actors_before = get_crowdstrike_settings(db)["telecom_actors"]
     set_crowdstrike_settings(db, values)
+    actors_after = get_crowdstrike_settings(db)["telecom_actors"]
+    if actors_before != actors_after:
+        # The watch list feeds the threat score: rescore the CVEs attributed to an actor that
+        # was added or removed (and nothing else).
+        cves = cs.cves_with_actors(db, cs.watchlist_difference(actors_before, actors_after))
+        if cves:
+            from app.prioritization.pipeline import dedup_keys_for_cves, rescore_keys_soon
+
+            rescore_keys_soon(db, dedup_keys_for_cves(db, cves), label="Rescoring after a watch list change")
     return _settings_out(db)
 
 
@@ -189,7 +200,14 @@ def refresh_coverage(db: Session = Depends(get_db)) -> dict:
     return spotlight.refresh_coverage(db)
 
 
-def _status_out(db: Session) -> CrowdStrikeStatusOut:
+@memo(namespaces=("intel", "data", "settings"), ttl=600)
+def _cve_stats(db: Session) -> dict:
+    """The CVE counts of the status card. They move only when CrowdStrike rows, the scans or
+    the watch list change, so they are cached on those data versions: the card is polled every
+    few seconds during a sync and used to recount everything (~0.25-0.5 s at 34k groups)."""
+    from sqlalchemy import String, any_, bindparam
+    from sqlalchemy.dialects.postgresql import ARRAY
+
     by_exprt = {rating: 0 for rating in cs.EXPRT_RATINGS}
     by_exprt["UNRATED"] = 0
     for rating, n in (
@@ -215,26 +233,26 @@ def _status_out(db: Session) -> CrowdStrikeStatusOut:
     wanted = cs.scan_cves(db)
     covered = 0
     if wanted:
-        covered = (
-            db.query(func.count())
-            .select_from(CrowdStrikeCve)
-            .filter(CrowdStrikeCve.cve_id.in_(wanted))
-            .scalar()
-            or 0
-        )
+        covered = count(CrowdStrikeCve.cve_id == any_(bindparam("wanted", list(wanted), type_=ARRAY(String))))
     newest = db.query(func.max(CrowdStrikeCve.synced_at)).scalar()
+    return {
+        "total_cves": sum(by_exprt.values()),
+        "by_exprt": by_exprt,
+        "actively_used": count(CrowdStrikeCve.exploit_status >= cs.EXPLOIT_ACTIVELY_USED),
+        "cisa_kev": count(CrowdStrikeCve.is_cisa_kev.is_(True)),
+        "with_actors": len(actor_rows),
+        "telecom_actor_cves": telecom_actor_cves,
+        "last_synced_at": newest.isoformat() if newest else None,
+        "scan_cves": len(wanted),
+        "scan_cves_covered": covered,
+    }
+
+
+def _status_out(db: Session) -> CrowdStrikeStatusOut:
     return CrowdStrikeStatusOut(
         configured=_configured(db),
         sync=get_crowdstrike_sync_state(db),
-        total_cves=sum(by_exprt.values()),
-        by_exprt=by_exprt,
-        actively_used=count(CrowdStrikeCve.exploit_status >= cs.EXPLOIT_ACTIVELY_USED),
-        cisa_kev=count(CrowdStrikeCve.is_cisa_kev.is_(True)),
-        with_actors=len(actor_rows),
-        telecom_actor_cves=telecom_actor_cves,
-        last_synced_at=newest.isoformat() if newest else None,
-        scan_cves=len(wanted),
-        scan_cves_covered=covered,
+        **_cve_stats(db),
         hosts=spotlight.get_coverage(db),
         ingest=spotlight.get_state(db),
         ingest_settings=spotlight.get_settings(db),

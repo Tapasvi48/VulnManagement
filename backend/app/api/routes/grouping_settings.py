@@ -102,10 +102,17 @@ def get_prioritization_tiers_setting(db: Session = Depends(get_db)) -> Prioritiz
 def update_prioritization_tiers_setting(
     payload: PrioritizationTiersOut, db: Session = Depends(get_db)
 ) -> PrioritizationTiersOut:
+    before = get_prioritization_tiers(db)
     set_prioritization_tiers(
         db, {"sop": payload.sop, "public_exploit": payload.public_exploit, "ai_reasoning": payload.ai_reasoning}
     )
-    return PrioritizationTiersOut(**get_prioritization_tiers(db))
+    after = get_prioritization_tiers(db)
+    if after != before:
+        # The tiers decide which rules may move a bucket: every score is rescored at once.
+        from app.prioritization.pipeline import rescore_after_settings_change
+
+        rescore_after_settings_change(db, label="Rescoring after a prioritization tier change")
+    return PrioritizationTiersOut(**after)
 
 
 @router.get("/node-criticality", response_model=CriticalityRulesOut)
@@ -127,14 +134,17 @@ def update_node_criticality_setting(
     return CriticalityRulesOut(rules=get_criticality_rules(db), rescore=rescore)
 
 
-def _catalog_levels(db: Session, profile: dict) -> dict[str, int | None]:
-    """What the telecom catalog rates each node type of the estate (None: no match / off)."""
+def _catalog_levels(db: Session, profile: dict) -> dict[str, tuple | None]:
+    """What the telecom catalog says of each node type of the estate (None: no match / off):
+    its level and everything a score's explanation quotes of it (entry, factors, reasoning),
+    so a re-mapping or re-rating that keeps the level still refreshes the explanations."""
     catalog = TelecomCatalog(profile)
     values = [r[0] for r in db.query(HostAsset.node_type).filter(HostAsset.node_type.isnot(None)).distinct()]
-    out: dict[str, int | None] = {}
+    out: dict[str, tuple | None] = {}
     for value in values:
         entry = catalog.match(value) if catalog.enabled and value else None
-        out[value] = entry.criticality if entry is not None else None
+        out[value] = (entry.criticality, entry.id, entry.name, entry.domain, repr(entry.factors),
+                      entry.rationale, catalog.explain(entry)) if entry is not None else None
     return out
 
 
@@ -149,7 +159,19 @@ def _rescore_changed(db: Session, rules_before: dict, rules_after: dict,
         changed.setdefault("node_type", set()).update(rule_value_key(v) for v in moved)
     if not changed:
         return None
-    return RescoreOut(**rescore_hosts(db, hosts_matching_rule_values(db, changed)))
+    hosts = hosts_matching_rule_values(db, changed)
+    if moved:
+        # A catalog rating moved: the catalog view quoted on every finding of those node types
+        # changes too, so all of their vulnerabilities are rescored.
+        return RescoreOut(**rescore_hosts(db, hosts))
+    # A rule change: only the findings whose node criticality it actually moves (a finding is
+    # rated by its most critical host - a new MME level changes nothing on one that also sits
+    # on an HSS). Unchanged scores would not be written anyway; this skips scoring them.
+    from app.prioritization.pipeline import keys_whose_criticality_changes, rescore_keys_soon
+
+    keys = keys_whose_criticality_changes(db, hosts, rules_before, rules_after)
+    out = rescore_keys_soon(db, keys, label="Rescoring after a criticality change")
+    return RescoreOut(hosts=len(hosts), vulnerabilities=out["vulnerabilities"], background=out["background"])
 
 
 @router.get("/node-criticality/values", response_model=CriticalityValuesOut)
@@ -455,6 +477,14 @@ def update_telecom_criticality(
         set_criticality_rules(db, rules)
     set_telecom_profile(db, merged)
     out = _telecom_profile_out(db)
+    if TelecomCatalog(get_telecom_profile(db)).factor_weights != TelecomCatalog(current).factor_weights:
+        # The method's factor weights are quoted on every finding's explanation and can move
+        # any catalog level: everything is rescored (unchanged scores are not rewritten).
+        from app.prioritization.pipeline import rescore_after_settings_change
+
+        done = rescore_after_settings_change(db, label="Rescoring after a node rating method change")
+        out.rescore = RescoreOut(hosts=0, vulnerabilities=done["vulnerabilities"], background=done["background"])
+        return out
     out.rescore = _rescore_changed(db, rules_before, get_criticality_rules(db), levels_before,
                                    _catalog_levels(db, get_telecom_profile(db)))
     return out

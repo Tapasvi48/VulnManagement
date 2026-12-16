@@ -22,6 +22,8 @@ const BUCKETS = ["critical", "high", "medium", "low"] as const;
 const cap = (s: string) => s.charAt(0).toUpperCase() + s.slice(1);
 
 function useRole() { return useLiveSession()?.user?.role; }
+/** Every settings page sits under Settings, like the demo's settings frame. */
+const SETTINGS_CRUMBS = [{ label: "Settings", to: "/configure/risk" }];
 /** Saves with a busy flag; success and the server's error text go to a toast. */
 function useSaver() {
   const toast = useToast();
@@ -50,6 +52,19 @@ function Num({ label, help, value, onChange, min, max, step = 1, disabled }: { l
     </label>
   );
 }
+/** A page's own load state: a spinner line while loading, the server's error with a Retry. */
+function Loading({ what }: { what: string }) {
+  return <div className="lv-status" aria-live="polite"><span className="lv-spin" /><span className="lv-status-msg">Loading {what} from the backend…</span></div>;
+}
+function LoadError({ what, error, retry }: { what: string; error: string; retry: () => void }) {
+  return (
+    <div className="lv-status error" role="alert">
+      <Icon name="alert" size={16} className="lv-status-ico" />
+      <span className="lv-status-msg"><b>Could not load {what}.</b> {error}</span>
+      <button className="btn sm" onClick={retry}><Icon name="refresh" size={14} /> Retry</button>
+    </div>
+  );
+}
 const ReadOnlyNote = ({ role }: { role?: string }) => (role === "admin" ? null : <div className="lv-status"><Icon name="info" size={15} /><span className="lv-status-msg">Only an admin can change these settings; you can review them.</span></div>);
 
 /* =================================================================== risk scoring */
@@ -62,7 +77,7 @@ export function LiveRiskPage() {
   const { busy, run: save } = useSaver();
   const [draft, setDraft] = useState<ScoringConfig | null>(() => (cfg ? structuredClone(cfg) : null));
   useEffect(() => { if (cfg) setDraft(structuredClone(cfg)); }, [cfg]);
-  if (!cfg || !draft) return <div className="page"><PageHeader title="Risk configuration" /></div>;
+  if (!cfg || !draft) return <div className="page"><PageHeader title="Risk configuration" crumbs={SETTINGS_CRUMBS} /></div>;
   const enabled = new Set(draft.options.enabled_signals);
   const total = draft.signals.reduce((s, x) => s + (enabled.has(x.key) ? draft.weights[x.key] ?? 0 : 0), 0);
   const dirty = JSON.stringify(draft) !== JSON.stringify(cfg);
@@ -72,7 +87,7 @@ export function LiveRiskPage() {
   const running = run?.status === "running";
   return (
     <div className="page">
-      <PageHeader title="Risk configuration" actions={admin && <>
+      <PageHeader title="Risk configuration" crumbs={SETTINGS_CRUMBS} actions={admin && <>
         <button className="btn" disabled={!dirty || !!busy} onClick={() => setDraft(structuredClone(cfg))}>Discard</button>
         <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void save("save", () => liveSaveScoring({ weights: draft.weights, thresholds: draft.thresholds, options: draft.options }), "Scoring saved. Re-prioritize to apply it to every vulnerability.")}>{busy === "save" ? "Saving…" : "Save"}</button>
       </>} />
@@ -186,6 +201,15 @@ export function LiveControlsPanel() {
 }
 
 /* =================================================================== SLA policy */
+/** Why an SLA policy cannot be saved, or null when it can. */
+function slaProblem(d: RemediationPolicy): string | null {
+  for (const b of BUCKETS) { const n = d.sla_days[b]; if (!Number.isInteger(n) || n < 1) return `${cap(b)}: days must be a whole number of at least 1.`; }
+  if (!Number.isFinite(d.critical_node_threshold) || d.critical_node_threshold < 1 || d.critical_node_threshold > 10) return "Critical node from: a node criticality from 1 to 10.";
+  if (!Number.isFinite(d.critical_node_factor) || d.critical_node_factor <= 0 || d.critical_node_factor > 1) return "SLA factor on critical nodes: more than 0, at most 1.";
+  if (!Number.isInteger(d.due_soon_days) || d.due_soon_days < 1) return "Due soon within: whole days, at least 1.";
+  if (!Number.isInteger(d.followup_interval_days) || d.followup_interval_days < 1) return "Follow up every: whole days, at least 1.";
+  return null;
+}
 export function LiveSlaPage() {
   const policy = liveDataSlice.useSelect((d) => d.policy);
   const role = useRole();
@@ -193,18 +217,26 @@ export function LiveSlaPage() {
   const { busy, run } = useSaver();
   const [d, setD] = useState<RemediationPolicy | null>(() => (policy ? structuredClone(policy) : null));
   useEffect(() => { if (policy) setD(structuredClone(policy)); }, [policy]);
-  if (!d || !policy) return <div className="page"><PageHeader title="SLA policy" /></div>;
+  // Loading / errors: the route banner above (resource "policy").
+  if (!d || !policy) return <div className="page"><PageHeader title="SLA policy" crumbs={SETTINGS_CRUMBS} /></div>;
   const dirty = JSON.stringify(d) !== JSON.stringify(policy);
+  const problem = slaProblem(d);
+  // The backend's rule (remediation/deadlines.py): on a critical node, max(1, round(days × factor)).
+  const onCritical = (days: number) => Math.max(1, Math.round(days * d.critical_node_factor));
   return (
     <div className="page">
-      <PageHeader title="SLA policy" actions={admin && <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void run("save", () => liveSavePolicy(d), "SLA policy saved")}>{busy ? "Saving…" : "Save"}</button>} />
+      <PageHeader title="SLA policy" crumbs={SETTINGS_CRUMBS} actions={admin && <>
+        {dirty && <button className="btn" disabled={!!busy} onClick={() => setD(structuredClone(policy))}>Discard changes</button>}
+        <button className="btn primary" disabled={!dirty || !!problem || !!busy} title={problem ?? undefined} onClick={() => void run("save", () => liveSavePolicy(d), "SLA policy saved")}>{busy ? "Saving…" : "Save"}</button>
+      </>} />
       <ReadOnlyNote role={role} />
-      <Panel title="Days to remediate, by priority" sub="The clock starts when a vulnerability is first seen. Deadlines, overdue counts and follow-ups on the Deadlines page use these.">
+      {dirty && problem && <div className="lv-status error" role="alert"><Icon name="alert" size={16} className="lv-status-ico" /><span className="lv-status-msg"><b>Not saved yet.</b> {problem}</span></div>}
+      <Panel title="Days to remediate, by priority" sub="The clock starts when a vulnerability is first seen. The Deadlines page, overdue counts and follow-ups use these.">
         <div className="lv-grid">
           {BUCKETS.map((b) => <Num key={b} label={cap(b)} help="days" value={d.sla_days[b] ?? NaN} min={1} onChange={(n) => setD({ ...d, sla_days: { ...d.sla_days, [b]: n } })} disabled={!admin} />)}
         </div>
       </Panel>
-      <Panel title="Critical nodes and follow-up">
+      <Panel title="Critical nodes and follow-up" sub="A vulnerability on a node whose criticality is at or above the threshold gets a shorter deadline.">
         <div className="lv-grid">
           <Num label="Critical node from" help="Node criticality 1–10" value={d.critical_node_threshold} min={1} max={10} onChange={(n) => setD({ ...d, critical_node_threshold: n })} disabled={!admin} />
           <Num label="SLA factor on critical nodes" help="0.5 halves the days" value={d.critical_node_factor} min={0.1} max={1} step={0.05} onChange={(n) => setD({ ...d, critical_node_factor: n })} disabled={!admin} />
@@ -214,6 +246,16 @@ export function LiveSlaPage() {
           <label>Close across scan policies<select className="select" value={d.close_across_policies ? "1" : "0"} disabled={!admin} onChange={(e) => setD({ ...d, close_across_policies: e.target.value === "1" })}><option value="1">On</option><option value="0">Off</option></select></label>
         </div>
       </Panel>
+      {!problem && (
+        <Panel title="Resulting deadlines" sub="Days from first seen, as the backend will compute them with the values above.">
+          <table className="lv-table">
+            <thead><tr><th>Priority</th><th>Any node</th><th>Critical node (criticality ≥ {d.critical_node_threshold})</th></tr></thead>
+            <tbody>{BUCKETS.map((b) => (
+              <tr key={b}><td><b>{cap(b)}</b></td><td>{d.sla_days[b]} days</td><td>{onCritical(d.sla_days[b])} days</td></tr>
+            ))}</tbody>
+          </table>
+        </Panel>
+      )}
     </div>
   );
 }
@@ -231,7 +273,7 @@ export function LiveSopPage() {
   const setR = (p: Partial<SopRuleCreate>) => edit && setEdit({ ...edit, r: { ...edit.r, ...p } });
   return (
     <div className="page">
-      <PageHeader title="SOP rules" actions={canEdit && !edit && <button className="btn primary" onClick={() => setEdit({ r: { ...EMPTY_SOP } })}><Icon name="plus" size={14} /> Add rule</button>} />
+      <PageHeader title="SOP rules" crumbs={SETTINGS_CRUMBS} actions={canEdit && !edit && <button className="btn primary" onClick={() => setEdit({ r: { ...EMPTY_SOP } })}><Icon name="plus" size={14} /> Add rule</button>} />
       <Panel title="Severity overrides at ingestion" sub="A matching finding is re-rated to the rule's severity when a scan is imported (lower priority number wins). Existing findings change at the next import.">
         {edit && r && (
           <div className="lv-panel" style={{ margin: 0, background: "var(--surface-2)" }}>
@@ -250,7 +292,7 @@ export function LiveSopPage() {
             </div>
           </div>
         )}
-        {rules.length === 0 ? <div className="faint small">No SOP rules yet.</div> : (
+        {rules.length === 0 ? <div className="faint small">No SOP rules yet.{canEdit ? " Add one to rate matching findings the same way on every import." : ""}</div> : (
           <table className="lv-table">
             <thead><tr><th>Rule</th><th>Match</th><th>Severity</th><th>Priority</th><th>Re-rated</th><th>State</th><th /></tr></thead>
             <tbody>{[...rules].sort((a, b) => a.priority - b.priority).map((x) => (
@@ -336,7 +378,7 @@ export function LiveNodeTypesPage() {
     return true;
   }), [all, q, show]);
   const current = all.find((r) => r.value === picked) ?? inv[0] ?? null;
-  if (!t) return <div className="page"><PageHeader title="Node types" /></div>;
+  if (!t) return <div className="page"><PageHeader title="Node types" crumbs={SETTINGS_CRUMBS} /></div>;
 
   const bands = { crit: 0, high: 0, med: 0, low: 0 } as Record<string, number>;
   for (const r of all) bands[bandOf(r.effective_criticality).key] += 1;
@@ -359,7 +401,7 @@ export function LiveNodeTypesPage() {
 
   return (
     <div className="page nt-page">
-      <PageHeader title="Node types" actions={<>
+      <PageHeader title="Node types" crumbs={SETTINGS_CRUMBS} actions={<>
         <button className="btn" disabled={!!busy} onClick={download}><Icon name="download" size={14} />{busy === "dl" ? "Preparing…" : "Download Excel"}</button>
         {admin && <>
           <button className="btn" disabled={!!busy} onClick={() => fileRef.current?.click()}><Icon name="upload" size={14} />{busy === "ul" ? "Applying…" : "Upload Excel"}</button>
@@ -693,12 +735,12 @@ export function LiveJiraPage() {
   const { busy, run } = useSaver();
   const [rows, setRows] = useState<[string, string][]>(() => Object.entries(j?.status_map ?? {}));
   useEffect(() => { if (j) setRows(Object.entries(j.status_map)); }, [j]);
-  if (!j) return <div className="page"><PageHeader title="Jira" /></div>;
+  if (!j) return <div className="page"><PageHeader title="Jira status mapping" crumbs={SETTINGS_CRUMBS} /></div>;
   const clean = Object.fromEntries(rows.filter(([k, v]) => k.trim() && v).map(([k, v]) => [k.trim().toLowerCase(), v]));
   const dirty = JSON.stringify(clean) !== JSON.stringify(j.status_map);
   return (
     <div className="page">
-      <PageHeader title="Jira" actions={admin && <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void run("save", () => liveSaveStatusMap(clean), "Status mapping saved")}>{busy ? "Saving…" : "Save mapping"}</button>} />
+      <PageHeader title="Jira status mapping" crumbs={SETTINGS_CRUMBS} actions={admin && <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void run("save", () => liveSaveStatusMap(clean), "Status mapping saved")}>{busy ? "Saving…" : "Save mapping"}</button>} />
       <ReadOnlyNote role={role} />
       <Panel title="Connection" sub="The backend talks to Jira; the API token is set on the backend and never sent to the browser.">
         <div className="lv-grid">
@@ -744,13 +786,13 @@ export function LiveUsersPage() {
   const reload = () => api.auth.users().then((u) => { setUsers(u); setError(""); void loadUsers(); }, (e) => setError(msg(e)));
   useEffect(() => { if (role === "admin") void reload(); }, [role]); // eslint-disable-line react-hooks/exhaustive-deps
   if (role !== "admin") {
-    return <div className="page"><PageHeader title="Users" /><div className="lv-status"><Icon name="info" size={15} /><span className="lv-status-msg">Only an admin manages users. You are signed in as {me?.email} ({me?.role_label ?? me?.role}).</span></div></div>;
+    return <div className="page"><PageHeader title="Users & roles" crumbs={SETTINGS_CRUMBS} /><div className="lv-status"><Icon name="info" size={15} /><span className="lv-status-msg">Only an admin manages users. You are signed in as {me?.email} ({me?.role_label ?? me?.role}).</span></div></div>;
   }
   const patch = (u: AuthUser, p: Parameters<typeof api.auth.updateUser>[1], ok: string) => void run(u.id, () => api.auth.updateUser(u.id, p).then(reload), ok);
   return (
     <div className="page">
-      <PageHeader title="Users" actions={!add && <button className="btn primary" onClick={() => setAdd({ email: "", name: "", role: "analyst", organization: "", lob: "", password: "" })}><Icon name="plus" size={14} /> Add user</button>} />
-      {error && <div className="lv-status error" role="alert"><span className="lv-status-msg"><b>Could not load users.</b> {error}</span></div>}
+      <PageHeader title="Users & roles" crumbs={SETTINGS_CRUMBS} actions={!add && <button className="btn primary" onClick={() => setAdd({ email: "", name: "", role: "analyst", organization: "", lob: "", password: "" })}><Icon name="plus" size={14} /> Add user</button>} />
+      {error && <LoadError what="users" error={error} retry={() => void reload()} />}
       {add && (
         <Panel title="New user" sub="With a temporary password the user must change it at first sign-in. Without one, the account signs in through Active Directory.">
           <div className="lv-grid">
@@ -768,7 +810,7 @@ export function LiveUsersPage() {
         </Panel>
       )}
       <Panel title="Accounts" sub="Admins manage everything; analysts work the queue; viewers read. OEM and MSP accounts see only the partner portal with the tickets assigned to their organization.">
-        {!users ? <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading users…</span></div> : (
+        {!users ? (error ? <div className="faint small">No accounts to show.</div> : <Loading what="users" />) : (
           <table className="lv-table">
             <thead><tr><th>User</th><th>Role</th><th>Scope</th><th>Sign-in</th><th>Last sign-in</th><th>State</th></tr></thead>
             <tbody>{users.map((u) => (
@@ -807,6 +849,7 @@ export function LiveUnifiedPage() {
   const [custom, setCustom] = useState<DedupOption[]>([]);
   const [error, setError] = useState<string | null>(null);
   const [confirmRebuild, setConfirmRebuild] = useState(false);
+  const [attempt, setAttempt] = useState(0);
   useEffect(() => {
     let alive = true;
     Promise.all([api.dedup.get(), api.imports.templates(), api.templates.list()])
@@ -823,9 +866,9 @@ export function LiveUnifiedPage() {
       })
       .catch((e) => { if (alive) setError(msg(e)); });
     return () => { alive = false; };
-  }, []);
-  if (error) return <div className="page"><PageHeader title="Unified rules" /><div className="muted">{error}</div></div>;
-  if (selected === null) return <div className="page"><PageHeader title="Unified rules" /><div className="muted">Loading…</div></div>;
+  }, [attempt]);
+  if (error) return <div className="page"><PageHeader title="Unified rules" crumbs={SETTINGS_CRUMBS} /><LoadError what="the deduplication keys" error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} /></div>;
+  if (selected === null) return <div className="page"><PageHeader title="Unified rules" crumbs={SETTINGS_CRUMBS} /><Loading what="the deduplication keys" /></div>;
   const options = [...custom.filter((o) => o.group === "inventory"), ...DEDUP_BUILTINS, ...custom.filter((o) => o.group === "other")];
   const dirty = JSON.stringify([...selected].sort()) !== JSON.stringify([...saved].sort());
   const toggle = (k: string) => setSelected((s) => (s!.includes(k) ? s!.filter((x) => x !== k) : [...s!, k]));
@@ -839,7 +882,7 @@ export function LiveUnifiedPage() {
   }, "Groups rebuilt");
   return (
     <div className="page">
-      <PageHeader title="Unified rules" actions={admin && <>
+      <PageHeader title="Unified rules" crumbs={SETTINGS_CRUMBS} actions={admin && <>
         <button className="btn" disabled={!!busy || (!dirty && saved.length === 0)} onClick={() => setConfirmRebuild(true)}><Icon name="refresh" size={15} /> Rebuild groups</button>
         <button className="btn primary" disabled={!dirty || !!busy} onClick={save}>{busy === "save" ? "Saving…" : "Save keys"}</button>
       </>} />
@@ -887,9 +930,10 @@ function UploadTemplatesPanel({ canEdit, onAddField, version }: { canEdit: boole
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
   const fill = (t: api.UploadTemplates, k: "inventory" | "scan") => setDraft(Object.fromEntries(t[k].map((f) => [f.key, (f.aliases ?? []).join(", ")])));
-  useEffect(() => { api.imports.templates().then((t) => { setTpl(t); fill(t, kind); setError(null); }).catch((e) => setError(msg(e))); }, [version]); // eslint-disable-line react-hooks/exhaustive-deps
-  if (error) return <Panel title="Upload templates"><div className="muted">{error}</div></Panel>;
-  if (!tpl) return <Panel title="Upload templates"><div className="muted">Loading…</div></Panel>;
+  const [attempt, setAttempt] = useState(0);
+  useEffect(() => { api.imports.templates().then((t) => { setTpl(t); fill(t, kind); setError(null); }).catch((e) => setError(msg(e))); }, [version, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
+  if (error) return <Panel title="Upload templates"><LoadError what="the upload templates" error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} /></Panel>;
+  if (!tpl) return <Panel title="Upload templates"><Loading what="the upload templates" /></Panel>;
   const rows = tpl[kind];
   const split = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
   const dirty = rows.some((f) => (f.aliases ?? []).join(", ") !== split(draft[f.key] ?? "").join(", "));
@@ -937,13 +981,13 @@ export function LiveTemplateFieldsPage() {
   const [tplVersion, setTplVersion] = useState(0);
   const load = () => api.templates.list().then((f) => { setFields(f); setError(null); setTplVersion((v) => v + 1); }).catch((e) => setError(msg(e)));
   useEffect(() => { void load(); }, []);
-  if (error) return <div className="page"><PageHeader title="Template fields" /><div className="muted">{error}</div></div>;
-  if (fields === null) return <div className="page"><PageHeader title="Template fields" /><div className="muted">Loading…</div></div>;
+  if (error) return <div className="page"><PageHeader title="Template fields" crumbs={SETTINGS_CRUMBS} /><LoadError what="the template fields" error={error} retry={() => { setError(null); void load(); }} /></div>;
+  if (fields === null) return <div className="page"><PageHeader title="Template fields" crumbs={SETTINGS_CRUMBS} /><Loading what="the template fields" /></div>;
   const groups = SOURCE_ORDER.map((src) => ({ src, rows: fields.filter((f) => f.source === src).sort((a, b) => a.sort_order - b.sort_order || a.label.localeCompare(b.label)) })).filter((g) => g.rows.length > 0);
   const toggleRequired = (f: api.VulnFieldDefinition, v: boolean) => void run(`req-${f.id}`, async () => { await api.templates.update(f.id, { is_required: v }); await load(); }, `${f.label} ${v ? "required" : "optional"}`);
   return (
     <div className="page">
-      <PageHeader title="Template fields" actions={admin && <button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} /> New field</button>} />
+      <PageHeader title="Template fields" crumbs={SETTINGS_CRUMBS} actions={admin && <button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} /> New field</button>} />
       <ReadOnlyNote role={role} />
       <UploadTemplatesPanel canEdit={role === "admin" || role === "analyst"} onAddField={() => setEdit("new")} version={tplVersion} />
       <Panel title="All fields" sub="Nessus scan columns are fixed by the scanner export (names cannot be renamed) - reorder or hide them. Inventory fields are remapped on every upload and can be extended.">
@@ -958,7 +1002,7 @@ export function LiveTemplateFieldsPage() {
                     <td><b>{f.label}</b>{f.is_system && <span style={{ marginLeft: 6 }}><Badge tone="violet">System</Badge></span>}<div className="mono faint xs">{f.field_key}</div></td>
                     <td>{f.field_type}</td>
                     <td className="small">{f.options.length ? f.options.join(", ") : <span className="faint">—</span>}</td>
-                    <td><Toggle label={`Required: ${f.label}`} on={f.is_required} onChange={(v) => toggleRequired(f, v)} /></td>
+                    <td><Toggle label={`Required: ${f.label}`} on={f.is_required} disabled={!admin || busy === `req-${f.id}`} onChange={(v) => toggleRequired(f, v)} /></td>
                     <td className="row" style={{ gap: 4, justifyContent: "flex-end" }}>
                       {admin && <button className="icon-btn sm" aria-label={`Edit ${f.label}`} onClick={() => setEdit(f)}><Icon name="pencil" size={14} /></button>}
                       {admin && <button className="icon-btn sm" aria-label={`Delete ${f.label}`} onClick={() => setDel(f)}><Icon name="trash" size={14} /></button>}

@@ -971,13 +971,13 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     db.commit()
     if touched:
         try:
-            from app.prioritization.pipeline import prioritize_dedup_keys
+            from app.ingestion.handoff import rescore_keys
 
             def _scored(done: int, total_keys: int) -> None:
                 progress.update("scoring", done, total_keys)
                 db.commit()
 
-            prioritize_dedup_keys(db, touched, session_factory=session_factory, progress_cb=_scored,
+            rescore_keys(db, touched, session_factory=session_factory, progress_cb=_scored,
                                   label=f"Scoring after inventory {inv.filename}")
         except Exception:
             logger.exception("Rescore after inventory match failed for import=%s", inventory_import_id)

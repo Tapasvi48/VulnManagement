@@ -15,7 +15,7 @@ import type {
 } from "../../api/client";
 
 export type {
-  AuthStatus, AuthUser, UniqueVulnerability, UniqueVulnerabilityDetail, AssetSummary, AssetDetail, LineOfBusiness, ScanImport, ApiFinding,
+  AuthStatus, AuthUser, UniqueVulnerability, UniqueVulnerabilityDetail, UniqueVulnerabilityFilters, AssetSummary, AssetDetail, LineOfBusiness, ScanImport, ApiFinding,
   TicketSummary, TicketDetail, RiskExceptionRecord, RiskExceptionInput, CompensatingControl, CompensatingControlInput, RemediationPolicy,
   TrackingDetail, ScoringConfig, ScoringConfigUpdate, ScorePreview, ScorePreviewRequest, TelecomProfile, TelecomProfileUpdate, SopRule,
   SopRuleCreate, SopRuleUpdate, DashboardMetrics, CisoOverview, DeadlineList, ReprioritizeStatus, VulnerabilityCounts, PortalTicketDetail,
@@ -25,6 +25,8 @@ export type {
 export interface LiveRowExtras {
   host_ids?: string[]; open_host_ids?: string[]; user_tags?: string[]; open_host_count?: number;
   exception_ref?: string | null; exception_expires_at?: string | null;
+  /** Remediation deadline on list rows (newer backends): SLA days, due date and register state. */
+  sla_days?: number | null; due_at?: string | null; deadline_state?: string | null;
 }
 /** LOB fields the backend added for the console. */
 export type LiveLob = LineOfBusiness & { owner_email?: string | null; tenable_repository?: string | null };
@@ -90,7 +92,7 @@ export interface ScoringProgress {
 export const vulns = {
   list: (f: UniqueVulnerabilityFilters & { breakdown?: "full" } = {}, limit = 500, offset = 0) => get<{ total: number; items: (UniqueVulnerability & LiveRowExtras)[] }>("/api/vulnerabilities", { ...f, limit, offset }),
   /** Every row; `breakdown: "full"` asks for the complete score breakdown (contributions) on each row (newer backends). */
-  all: (f: UniqueVulnerabilityFilters & { breakdown?: "full" } = {}) => allPages((l, o) => vulns.list(f, l, o)),
+  all: (f: UniqueVulnerabilityFilters & { breakdown?: "full" } = {}, cap = 20000) => allPages((l, o) => vulns.list(f, l, o), cap),
   counts: (f: UniqueVulnerabilityFilters = {}) => get<VulnerabilityCounts>("/api/vulnerabilities/counts", { ...f }),
   detail: (id: string) => get<UniqueVulnerabilityDetail>(`/api/vulnerabilities/${id}`),
   /** Up to 500 details in one request (hosts, occurrences, scanner text, full breakdown; no plugin output). Newer backends; older ones answer 404/405. */

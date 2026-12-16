@@ -72,6 +72,8 @@ export interface LiveData {
   hostCounts?: api.HostCounts;
   /** Backend SLA deadline per unified vulnerability id. */
   deadlines?: Record<string, { due: string | null; state: string; slaDays: number | null }>;
+  /** How many unified vulnerabilities the backend holds (the browser keeps the top VULN_CAP). */
+  vulnTotal?: number;
 }
 export const liveDataSlice = createSlice<LiveData>("live.data", () => ({}), { persist: false, live: "shared" });
 export const setLiveData = (p: Partial<LiveData>) => liveDataSlice.set((d) => ({ ...d, ...p }));
@@ -119,14 +121,43 @@ export async function loadScoring() {
   });
 }
 
+/** Unified vulnerabilities held in the browser: the top VULN_CAP in the backend's priority order
+ *  (bucket, then risk score). Beyond that the Unified / Prioritized tabs fetch what a search or
+ *  filter matches from the backend (loadMatchingVulns), and totals come from /counts. Each row
+ *  carries a slim breakdown; the full one (contributions) is fetched when a vulnerability is
+ *  opened (ensureDetail). Loading every row with its full breakdown took minutes at lakhs. */
+export const VULN_CAP = 5000;
+type LiveRow = api.UniqueVulnerability & api.LiveRowExtras;
+/** The rows' own deadline fields (newer backends) as the deadlines map; null when they have none. */
+function deadlinesOf(items: LiveRow[]): LiveData["deadlines"] | null {
+  if (!items.length || !("deadline_state" in items[0])) return null;
+  return Object.fromEntries(items.map((g) => [g.id, { due: g.due_at ?? null, state: g.deadline_state ?? "unscored", slaDays: g.sla_days ?? null }]));
+}
+let rowDeadlines = false;
 export async function loadVulns() {
   return track("vulns", async () => {
-    // Full score breakdown and host ids on every row, so the queue and its score panels need no per-row call.
-    const { items, total } = await api.vulns.all({ breakdown: "full" });
+    const { items, total } = await api.vulns.all({}, VULN_CAP);
     const prev = new Map(vulnsSlice.get().map((v) => [v.id, v]));
     vulnsSlice.set(items.map((g) => mapVuln(g, prev.get(g.id))));
+    const dl = deadlinesOf(items);
+    rowDeadlines = !!dl;
+    setLiveData(dl ? { vulnTotal: total, deadlines: dl } : { vulnTotal: total });
     return { total, n: items.length };
   }, (x) => x.total);
+}
+
+/** Make sure the rows a search / filter matches are in the browser, also beyond the top
+ *  VULN_CAP: one request (500 rows) to the backend, the rows not yet held are added. */
+export async function loadMatchingVulns(f: api.UniqueVulnerabilityFilters): Promise<{ total: number; added: number }> {
+  const { items, total } = await api.vulns.list(f, 500, 0);
+  const have = new Set(vulnsSlice.get().map((v) => v.id));
+  const fresh = items.filter((g) => !have.has(g.id));
+  if (fresh.length) {
+    vulnsSlice.set((l) => [...l, ...fresh.map((g) => mapVuln(g))]);
+    const dl = deadlinesOf(fresh);
+    if (dl) liveDataSlice.set((d) => ({ ...d, deadlines: { ...(d.deadlines ?? {}), ...dl } }));
+  }
+  return { total, added: fresh.length };
 }
 
 export async function loadCounts() {
@@ -192,9 +223,16 @@ function linkTicketsToVulns(ts: Ticket[]) {
 
 export async function loadExceptions() {
   return track("exceptions", async () => {
-    // The deadlines register carries each vulnerability's SLA due date and whether an exception is in force.
-    const [list, dl] = await Promise.all([api.exceptions.list(), api.policy.allDeadlines()]);
-    setLiveData({ exceptions: list, deadlines: Object.fromEntries(dl.items.map((t) => [t.group_id, { due: t.due_at, state: t.state, slaDays: t.sla_days }])) });
+    // Newer backends put each row's due date and exception flag on the list rows (loadVulns), so
+    // only the exceptions in force are read from the register (for their approver). Older ones:
+    // the whole register, as before.
+    const [list, dl] = await Promise.all([api.exceptions.list(), api.policy.allDeadlines(rowDeadlines ? { state: "exception" } : {})]);
+    if (rowDeadlines) {
+      const mine = Object.fromEntries(dl.items.map((t) => [t.group_id, { due: t.due_at, state: t.state, slaDays: t.sla_days }]));
+      liveDataSlice.set((d) => ({ ...d, exceptions: list, deadlines: { ...(d.deadlines ?? {}), ...mine } }));
+    } else {
+      setLiveData({ exceptions: list, deadlines: Object.fromEntries(dl.items.map((t) => [t.group_id, { due: t.due_at, state: t.state, slaDays: t.sla_days }])) });
+    }
     const inForce = new Map(dl.items.filter((t) => t.state === "exception").map((t) => [t.group_id, { ref: t.exception_ref ?? "", expiresAt: t.exception_expires_at, approver: t.exception_approver }]));
     vulnsSlice.set((l) => l.map((v) => {
       if (!v.live) return v;
@@ -247,7 +285,8 @@ export const loadRawFindings = () => track("findings", async () => {
  * full breakdown. Newer backends serve them in bulk (`POST /api/vulnerabilities/details`, 500 a
  * request: the whole seed in two requests); older ones only per vulnerability, fetched a few at a time.
  */
-export const DETAIL_CAP = 1500;
+/** Details fetched up front (the top of the queue); any other one is fetched when it is opened. */
+export const DETAIL_CAP = 500;
 const BULK_DETAILS = 250;
 /** null until the first bulk call says whether the backend has it. */
 let bulkDetails: boolean | null = null;
@@ -318,9 +357,15 @@ export function loadAll(): Promise<void> {
     await Promise.all([loadVulns(), loadAssets(), loadRawFindings()]);
     await tickets;
     linkTicketsToVulns(ticketsSlice.get()); // the vulnerabilities may have arrived after the tickets
-    await Promise.all([loadDetails(), loadExceptions(), side]);
-    // Ticket details (linked vulnerabilities, event log) fill in afterwards, one call per ticket.
-    void loadTicketDetails().then(() => loadExceptions());
+    await Promise.all([loadExceptions(), side]);
+    // Findings of the top of the queue and ticket details (linked vulnerabilities, event log) fill
+    // in afterwards; the pages are usable before.
+    void loadDetails();
+    void loadTicketDetails().then(() => {
+      // Exceptions' covered vulnerabilities, against the rows now held (no request).
+      const list = liveDataSlice.get().exceptions;
+      if (list) exceptionsSlice.set(list.map((r) => mapException(r, vulnsSlice.get())));
+    });
   })().finally(() => { loading = undefined; });
   return loading;
 }

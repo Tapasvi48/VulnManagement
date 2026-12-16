@@ -129,6 +129,10 @@ def _contradicts(existing: dict[str, set[str]], incoming: HostIds) -> bool:
     return any(theirs and existing[kind] and not (theirs & existing[kind]) for kind, theirs in pairs)
 
 
+# Identifiers that tell one device from another behind a shared IP.
+_STRONG_KINDS = ("scanner_uuid", "agent", "fqdn", "netbios", "mac")
+
+
 class AssetResolver:
     """Resolves scanned hosts to assets for one LOB, with an in-memory index built once per
     scan - a scan of thousands of hosts is not thousands of lookups."""
@@ -179,14 +183,24 @@ class AssetResolver:
             other = self.db.get(HostAsset, other_id) if other_id is not None else None
             if other is not None:
                 return other
-        lookups = [("agent", ids.agent), ("fqdn", ids.fqdn), ("netbios", ids.netbios), *(("mac", m) for m in sorted(ids.macs)), ("ip", ids.ip)]
+        lookups = [("agent", ids.agent), ("fqdn", ids.fqdn), ("netbios", ids.netbios), *(("mac", m) for m in sorted(ids.macs))]
         for kind, value in lookups:
             if not value:
                 continue
             for host in self._index.get((kind, value), []):
                 if not _contradicts(self._ids[host.id], ids):
                     return host
-        return None
+        if not ids.ip:
+            return None
+        # By IP, only when the IP points at one device. Several assets of this LOB can share
+        # an address (a KVM host and its VMs): a result that reports nothing but that IP is
+        # then the asset known by that IP alone (an earlier IP-only result), or a new one -
+        # never whichever device happened to be listed first.
+        fits = [h for h in self._index.get(("ip", ids.ip), []) if not _contradicts(self._ids[h.id], ids)]
+        if len(fits) <= 1:
+            return fits[0] if fits else None
+        bare = [h for h in fits if not any(self._ids[h.id][k] for k in _STRONG_KINDS)]
+        return bare[0] if len(bare) == 1 else None
 
     def _unique_key(self, ids: HostIds) -> str:
         base = f"{(self.lob or 'unassigned').lower()}|{ids.primary() or 'unidentified'}"

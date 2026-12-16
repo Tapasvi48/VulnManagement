@@ -29,6 +29,7 @@ run at any time and gives the same answer.
 """
 
 import logging
+import uuid
 from datetime import datetime, timezone
 
 from sqlalchemy import String
@@ -102,17 +103,25 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
             "policy": scan_by_id[hs.scan_import_id].policy_name,
             "found": set(),
         }
-    rows = (
-        db.query(RawFinding.host_asset_id, RawFinding.scan_import_id, VulnerabilityGroup.group_key)
-        .join(NormalizedFinding, NormalizedFinding.raw_finding_id == RawFinding.id)
-        .join(VulnerabilityGroupInstance, VulnerabilityGroupInstance.normalized_finding_id == NormalizedFinding.id)
-        .join(VulnerabilityGroup, VulnerabilityGroup.id == VulnerabilityGroupInstance.vulnerability_group_id)
-        .filter(RawFinding.scan_import_id.in_(scan_by_id), VulnerabilityGroup.lob == lob_name)
+    # Streamed through a server-side cursor on the driver (plain tuples), with each group_key
+    # string kept once: a LOB's replay reads lakhs of rows, and an ORM row plus a fresh string
+    # per row was most of a large regroup's lifecycle time and peak memory.
+    rows_sql = (
+        "SELECT r.host_asset_id, r.scan_import_id, g.group_key FROM raw_finding r "
+        "JOIN normalized_finding n ON n.raw_finding_id = r.id "
+        "JOIN vulnerability_group_instance i ON i.normalized_finding_id = n.id "
+        "JOIN vulnerability_group g ON g.id = i.vulnerability_group_id "
+        "WHERE r.scan_import_id = ANY(%(scans)s) AND g.lob = %(lob)s"
+        + (" AND r.host_asset_id = ANY(%(hosts)s)" if host_ids is not None else "")
     )
-    if only is not None:
-        rows = rows.filter(RawFinding.host_asset_id == any_(only))
-    rows = rows.all()
-    for host_id, scan_id, group_key in rows:
+    interned: dict[str, str] = {}
+    db.flush()
+    reader = db.connection().connection.driver_connection.cursor(name=f"replay_{uuid.uuid4().hex}")
+    reader.itersize = 50000
+    reader.execute(rows_sql, {"scans": list(scan_by_id), "lob": lob_name,
+                              "hosts": list(host_ids) if host_ids is not None else None})
+    for host_id, scan_id, group_key in reader:
+        group_key = interned.setdefault(group_key, group_key)
         obs = observations.get((host_id, scan_id))
         if obs is None:
             # Scans ingested before host_scan existed: known only through their findings,
@@ -123,6 +132,7 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
             }
         obs["found"].add(group_key)
 
+    reader.close()
     by_host: dict = {}
     for (host_id, scan_id), obs in observations.items():
         by_host.setdefault(host_id, []).append((obs["time"], str(scan_id), scan_id, obs))
@@ -162,24 +172,42 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
         for key, st in host_states.items():
             states[(key, host_id)] = st
 
-    import uuid
-
-    from sqlalchemy import insert
-
     _state_rows().delete(synchronize_session=False)
-    # Bulk insert: a LOB can have lakhs of (vulnerability, host) pairs.
-    payload = [
-        {"id": uuid.uuid4(), "lob": lob_name, "group_key": key, "host_asset_id": host_id, "status": st["status"],
-         "first_seen_at": st["first"], "last_seen_at": st["last"], "fixed_at": st["fixed"],
-         "fixed_by_scan_id": st["fixed_by"], "times_reopened": st["reopened"],
-         # What the next scan needs to continue the replay incrementally (see apply_scan).
-         "last_credentialed": st["cred"], "last_policy": st["policy"], "replayed": True}
-        for (key, host_id), st in states.items()
-    ]
-    for start in range(0, len(payload), 5000):
-        db.execute(insert(VulnHostState.__table__), payload[start:start + 5000])
+    _copy_states(db, lob_name, states)
     db.flush()
     return {"pairs": len(states), "open": sum(1 for s in states.values() if s["status"] == OPEN)}
+
+
+_STATE_COLUMNS = (
+    ("id", "uuid"), ("lob", "varchar"), ("group_key", "varchar"), ("host_asset_id", "uuid"), ("status", "varchar"),
+    ("first_seen_at", "timestamptz"), ("last_seen_at", "timestamptz"), ("fixed_at", "timestamptz"),
+    ("fixed_by_scan_id", "uuid"), ("times_reopened", "int4"), ("last_credentialed", "bool"),
+    ("last_policy", "varchar"), ("replayed", "bool"),
+)
+
+
+def _copy_states(db: Session, lob_name: str, states: dict) -> None:
+    """The replayed pairs, written with COPY (a LOB can have lakhs of them: executemany of
+    5,000-row batches was most of a large regroup's lifecycle time). Time-ordered ids keep
+    the primary-key index appending. replayed marks what the next scan needs to continue
+    the replay incrementally (see apply_scan)."""
+    if not states:
+        return
+    from app import cache
+    from app.ingestion.ids import uuid7
+
+    db.flush()
+    conn = db.connection().connection.driver_connection
+    cols = ", ".join(c for c, _t in _STATE_COLUMNS)
+    with conn.cursor() as cur:
+        with cur.copy(f"COPY vuln_host_state ({cols}) FROM STDIN") as copy:
+            copy.set_types([t for _c, t in _STATE_COLUMNS])
+            for (key, host_id), st in states.items():
+                copy.write_row((
+                    uuid7(), lob_name, key, host_id, st["status"], st["first"], st["last"], st["fixed"],
+                    st["fixed_by"], st["reopened"], st["cred"], st["policy"], True,
+                ))
+    cache.mark_dirty(db, "data")  # COPY bypasses the ORM's write tracking
 
 
 def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = None, group_keys=None) -> dict:
@@ -187,75 +215,93 @@ def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = Non
     (or, with `group_keys`, onto those groups only).
 
     The per-host pairs are summed in SQL (one row per vulnerability), not loaded: a LOB can
-    hold lakhs of pairs. Only groups whose values actually change are written."""
-    from sqlalchemy import String as _Str, any_, bindparam, func
+    hold lakhs of pairs. Dates and host counts are written by one set-based UPDATE, and only
+    on groups whose values change; only the groups that close or reopen are loaded, for the
+    status change and its event log (loading every group of the LOB and flushing them one
+    UPDATE each was most of a large regroup's lifecycle time)."""
+    from sqlalchemy import String as _Str, bindparam, text
     from sqlalchemy.dialects.postgresql import ARRAY
-    from sqlalchemy.orm import load_only
 
-    keys = bindparam("only_keys", sorted(group_keys), type_=ARRAY(_Str)) if group_keys is not None else None
-
+    from app import cache
     from app.remediation import deadlines
 
     if auto_close is None:
         auto_close = deadlines.get_policy(db)["auto_close"]
-    S = VulnHostState
-    is_open = S.status == OPEN
-    agg = {
-        row[0]: row[1:]
-        for row in db.query(
-            S.group_key,
-            func.count(S.id),
-            func.count(S.id).filter(is_open),
-            func.min(S.first_seen_at),
-            func.max(S.last_seen_at).filter(is_open),
-            func.max(S.fixed_at),
-        ).filter(S.lob == lob_name, *([S.group_key == any_(keys)] if keys is not None else []))
-        .group_by(S.group_key)
-    }
-
-    G = VulnerabilityGroup
     result = {"closed": 0, "reopened": 0}
-    groups = (
-        db.query(G)
-        .options(load_only(G.id, G.group_key, G.solution_status, G.closed_reason, G.resolved_at,
-                           G.first_seen_at, G.host_count, G.next_followup_at))
-        .filter(G.lob == lob_name, *([G.group_key == any_(keys)] if keys is not None else []))
-        .all()
+    keys = sorted(group_keys) if group_keys is not None else None
+    if keys is not None and not keys:
+        db.commit()
+        return result
+    db.flush()  # pending ORM changes first: the statements below read and write the same rows
+    params: dict = {"lob": lob_name, "resolved": RESOLVED, "auto_close": bool(auto_close)}
+    only = ""
+    bind = []
+    if keys is not None:
+        only = " AND group_key = ANY(:only_keys)"
+        params["only_keys"] = keys
+        bind = [bindparam("only_keys", type_=ARRAY(_Str))]
+    agg = (
+        "SELECT group_key, count(*) AS n_all, count(*) FILTER (WHERE status = 'open') AS n_open, "
+        "min(first_seen_at) AS first, max(last_seen_at) FILTER (WHERE status = 'open') AS latest_open, "
+        "max(fixed_at) AS latest_fixed FROM vuln_host_state WHERE lob = :lob" + only + " GROUP BY group_key"
     )
-    pending = [(g, agg[g.group_key]) for g in groups if g.group_key in agg]
-    for group, (n_all, n_open, first, latest_open, latest_fixed) in pending:
-        if first is not None and group.first_seen_at != first:
-            group.first_seen_at = first
-        host_count = n_open if n_open else n_all
-        if group.host_count != host_count:
-            group.host_count = host_count
+    updated = db.execute(text(
+        "UPDATE vulnerability_group g SET first_seen_at = coalesce(a.first, g.first_seen_at), "
+        "host_count = CASE WHEN a.n_open > 0 THEN a.n_open ELSE a.n_all END, last_seen_at = now() "
+        f"FROM ({agg}) a WHERE g.lob = :lob AND g.group_key = a.group_key "
+        "AND ((a.first IS NOT NULL AND g.first_seen_at IS DISTINCT FROM a.first) "
+        "     OR g.host_count IS DISTINCT FROM CASE WHEN a.n_open > 0 THEN a.n_open ELSE a.n_all END) "
+        "RETURNING g.id"
+    ).bindparams(*bind), params).all()
+    if updated:
+        cache.mark_dirty(db, "data")
+        # A group this session already holds re-reads what was just written.
+        changed_ids = {r[0] for r in updated}
+        for obj in list(db.identity_map.values()):
+            if isinstance(obj, VulnerabilityGroup) and obj.id in changed_ids:
+                db.expire(obj, ["first_seen_at", "host_count", "last_seen_at"])
 
-        if n_open and group.solution_status == RESOLVED:
-            latest = latest_open
-            if group.closed_reason == "not_seen_in_scan" or (
-                latest and group.resolved_at and latest > group.resolved_at
-            ):
+    # Groups that close (fixed on every host) or reopen (open again on some host).
+    candidates = db.execute(text(
+        "SELECT g.id, a.n_all, a.n_open, a.latest_open, a.latest_fixed FROM vulnerability_group g "
+        f"JOIN ({agg}) a ON a.group_key = g.group_key WHERE g.lob = :lob AND ("
+        "(a.n_open > 0 AND g.solution_status = :resolved) "
+        "OR (:auto_close AND a.n_open = 0 AND g.solution_status IS DISTINCT FROM :resolved))"
+    ).bindparams(*bind), params).all()
+    G = VulnerabilityGroup
+    for start in range(0, len(candidates), 2000):
+        part = candidates[start:start + 2000]
+        loaded = {g.id: g for g in db.query(G).filter(G.id.in_([r[0] for r in part]))}
+        for gid, n_all, n_open, latest_open, latest_fixed in part:
+            group = loaded.get(gid)
+            if group is None:
+                continue
+            if n_open and group.solution_status == RESOLVED:
+                if group.closed_reason == "not_seen_in_scan" or (
+                    latest_open and group.resolved_at and latest_open > group.resolved_at
+                ):
+                    deadlines.set_status(
+                        db, group, DEFAULT_SOLUTION_STATUS, actor="system",
+                        reason=f"reported again on {n_open} host(s)",
+                    )
+                    deadlines.log_event(
+                        db, group, "reopened",
+                        f"Reopened — a later scan found it again on {n_open} host(s).", "system",
+                    )
+                    result["reopened"] += 1
+            elif not n_open and auto_close and group.solution_status != RESOLVED:
                 deadlines.set_status(
-                    db, group, DEFAULT_SOLUTION_STATUS, actor="system",
-                    reason=f"reported again on {n_open} host(s)",
+                    db, group, RESOLVED, actor="system", closed_reason="not_seen_in_scan",
+                    reason=f"fixed on all {n_all} host(s)", now=latest_fixed,
                 )
                 deadlines.log_event(
-                    db, group, "reopened",
-                    f"Reopened — a later scan found it again on {n_open} host(s).", "system",
+                    db, group, "auto_closed",
+                    f"Closed automatically — rescans no longer report it on any of its "
+                    f"{n_all} host(s).",
+                    "system",
                 )
-                result["reopened"] += 1
-        elif not n_open and auto_close and group.solution_status != RESOLVED:
-            deadlines.set_status(
-                db, group, RESOLVED, actor="system", closed_reason="not_seen_in_scan",
-                reason=f"fixed on all {n_all} host(s)", now=latest_fixed,
-            )
-            deadlines.log_event(
-                db, group, "auto_closed",
-                f"Closed automatically — rescans no longer report it on any of its "
-                f"{n_all} host(s).",
-                "system",
-            )
-            result["closed"] += 1
+                result["closed"] += 1
+        db.flush()
     db.commit()
     return result
 

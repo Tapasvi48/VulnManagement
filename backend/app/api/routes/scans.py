@@ -15,7 +15,7 @@ from app.models.finding import NormalizedFinding, RawFinding
 from app.models.line_of_business import LineOfBusiness
 from app.models.scan_import import ScanImport
 from app.models.vulnerability_group import VulnerabilityGroupInstance
-from app.prioritization.pipeline import prioritize_dedup_keys
+from app.ingestion.handoff import rescore_keys
 from app.schemas.scans import ScanImportOut
 
 router = APIRouter(prefix="/api/scans", tags=["scans"])
@@ -313,4 +313,4 @@ def delete_scan(scan_id: uuid.UUID, db: Session = Depends(get_db)) -> None:
     touched = regroup_lob(db, lob_id)
     _cleanup_hosts(db, lob_id)
     if touched:
-        prioritize_dedup_keys(db, touched)
+        rescore_keys(db, touched)

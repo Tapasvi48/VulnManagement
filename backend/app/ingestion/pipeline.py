@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 from app.csv_limits import cap_text
 from app.grouping.pipeline import group_scan_findings
 from app.ingestion.asset_identity import AssetResolver, HostScanRecorder
+from app.ingestion.ids import uuid7
 from app.ingestion.nessus_csv_parser import parse_nessus_csv_file, parse_nessus_xlsx_file
 from app.ingestion.nessus_xml_parser import ParsedHostFinding, parse_nessus_file
 from app.ingestion.normalizer import extract_software_identity, normalized_severity_from_raw
@@ -196,7 +197,7 @@ class _FindingWriter:
         self.db.flush()
         raw_rows, norm_rows = [], []
         for host_id, item in self.rows:
-            raw_id = uuid.uuid4()
+            raw_id = uuid7()
             # A Plugin Output of hundreds of KB (package lists, certificate dumps) is kept up to
             # PLUGIN_OUTPUT_MAX_CHARS with a flag on the row - never a reason to fail the row.
             plugin_output, full_length = cap_text(item.plugin_output)
@@ -216,7 +217,7 @@ class _FindingWriter:
             base_severity = normalized_severity_from_raw(item.severity, item.cvss_v3_score)
             rule = self._rule_for(name, product, item.cve_list, item.plugin_id)
             norm_rows.append((
-                uuid.uuid4(), raw_id, name, rule.priority_bucket if rule else base_severity,
+                uuid7(), raw_id, name, rule.priority_bucket if rule else base_severity,
                 rule.name if rule else None, bool(rule), base_severity, cpe, vendor, product, version,
                 item.cve_list[0] if item.cve_list else None,
             ))
@@ -612,7 +613,7 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
     prioritized = 0
     try:
         from app.db.session import SessionLocal
-        from app.prioritization.pipeline import prioritize_dedup_keys
+        from app.ingestion.handoff import rescore_keys as rescore_dedup_keys
 
         def _progress(done: int, _total: int) -> None:
             # Per scored chunk: the scan shows "N of M scored" while scoring runs.
@@ -625,7 +626,7 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
             jobs.check_cancel(db, scan_import_id)
 
         prioritized = reused
-        if not rescore_keys or prioritize_dedup_keys(
+        if not rescore_keys or rescore_dedup_keys(
             db, rescore_keys, session_factory=SessionLocal,
             label=f"Scoring {scan_import.filename}", progress_cb=_progress,
         ):

@@ -547,8 +547,15 @@ def test_nvd_catalog_backfill_for_a_large_estate_resumes_across_runs(db, feeds, 
     details = _status(db, "nvd").details
     assert details["catalog_index"] is None and details["catalog_written"] == 2
     assert db.query(CveEnrichment).count() == 3  # nothing stored for CVEs we do not track
-    # Done: the next run neither pages the catalog nor asks per CVE.
+    # Done: an immediate rerun reads nothing at all (the watermark is fresh) ...
     feeds.requests.clear()
+    assert intel_refresh._refresh_nvd(db, tracked) == set()
+    assert feeds.to(NVD_HOST) == []
+    # ... and once the watermark is older than MIN_SYNC_INTERVAL the next run neither pages
+    # the catalog nor asks per CVE: it reads the change feed only.
+    status = _status(db, "nvd")
+    status.watermark = (datetime.now(timezone.utc) - nvd_client.MIN_SYNC_INTERVAL - timedelta(minutes=5)).isoformat()
+    db.commit()
     assert intel_refresh._refresh_nvd(db, tracked) == set()
     assert [("lastModStartDate" in r.url.params) for r in feeds.to(NVD_HOST)] == [True]
     assert _status(db, "nvd").last_error is None

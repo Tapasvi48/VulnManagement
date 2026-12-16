@@ -31,7 +31,6 @@ from app.schemas.dashboard import (
     NetPrioritization,
     PrioritizedVulnerability,
 )
-from app.vulnerability_groups.queries import get_conflicting_dedup_keys
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
 
@@ -112,20 +111,18 @@ def get_dashboard_summary(
         )
     total_raw_findings = raw_query.count()
 
-    conflicting_keys = get_conflicting_dedup_keys(db)
-    conflicting_query = (
-        db.query(VulnerabilityGroup)
-        .filter(VulnerabilityGroup.dedup_key.in_(conflicting_keys))
-        if conflicting_keys
-        else None
+    # Groups whose dedup key has siblings in disagreement on solution status: six columns,
+    # joined to the conflicting keys in SQL (not every whole row, nor an IN list of keys).
+    G = VulnerabilityGroup
+    conflicting = (
+        db.query(G.dedup_key).group_by(G.dedup_key)
+        .having(func.count(func.distinct(G.solution_status)) > 1).subquery()
     )
-    if conflicting_query is not None and lob is not None:
-        conflicting_query = conflicting_query.filter(VulnerabilityGroup.lob == lob)
-    conflicting_rows = (
-        conflicting_query.order_by(VulnerabilityGroup.dedup_key).all()
-        if conflicting_query is not None
-        else []
-    )
+    conflicting_query = db.query(G.id, G.dedup_key, G.vulnerability_name, G.lob, G.owner, G.solution_status).join(
+        conflicting, conflicting.c.dedup_key == G.dedup_key)
+    if lob is not None:
+        conflicting_query = conflicting_query.filter(G.lob == lob)
+    conflicting_rows = conflicting_query.order_by(G.dedup_key, G.id).all()
 
     return DashboardSummary(
         total_groups=total_groups,
@@ -138,14 +135,14 @@ def get_dashboard_summary(
         by_solution_status=_counts_by(db, VulnerabilityGroup.solution_status, lob),
         conflicting_status=[
             ConflictingGroupRow(
-                group_id=g.id,
-                dedup_key=g.dedup_key,
-                vulnerability_name=g.vulnerability_name,
-                lob=g.lob,
-                owner=g.owner,
-                solution_status=g.solution_status,
+                group_id=gid,
+                dedup_key=key,
+                vulnerability_name=name,
+                lob=g_lob,
+                owner=owner,
+                solution_status=status,
             )
-            for g in conflicting_rows
+            for gid, key, name, g_lob, owner, status in conflicting_rows
         ],
     )
 

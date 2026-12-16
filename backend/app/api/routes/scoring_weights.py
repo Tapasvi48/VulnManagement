@@ -66,7 +66,15 @@ def update_config(
     submitted = payload.model_dump(exclude_unset=True)
     merged = {**current, **{k: v for k, v in submitted.items() if v is not None}}
     set_scoring_config(db, merged)
-    return _config_out(get_scoring_config(db))
+    after = get_scoring_config(db)
+    if after != current:
+        # A weight or threshold applies to every score: rescore now (only moved scores are
+        # written). Before, a save changed nothing until someone ran Re-prioritize, so the
+        # list, the buckets and "How this risk is scored" disagreed with the new settings.
+        from app.prioritization.pipeline import rescore_after_settings_change
+
+        rescore_after_settings_change(db, label="Rescoring after a scoring weights change")
+    return _config_out(after)
 
 
 @router.post("/preview", response_model=ScorePreviewOut)

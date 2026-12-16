@@ -141,12 +141,9 @@ check("unified vulnerabilities: every group loaded and mapped", async () => {
   }
   const g = first.items[0];
   const m = vs.find((v) => v.id === g.id);
-  const full = await api.vulns.list({ breakdown: "full" }, 5, 0);
-  if (full.items.every((x) => x.risk_score === null || Array.isArray(x.score_breakdown?.contributions))) {
-    // Newer backends: the list carries the whole breakdown, so every score panel is complete without detail calls.
-    const missing = vs.filter((v) => v.live.score !== null && !(v.live.breakdown.contributions ?? []).length);
-    eq(missing.length, 0, "scored vulnerabilities without their factor breakdown");
-  }
+  // The list rows are slim (no factor contributions): the full breakdown comes with the details
+  // of the top of the queue (loadDetails, after the first load) or when a vulnerability is opened.
+  if ("deadline_state" in g) eq(sync.liveDataSlice.get().deadlines[g.id]?.state, g.deadline_state, "deadline from the list row");
   if (Array.isArray(g.host_ids)) {
     // The list row names its hosts: the console has them without the per-vulnerability detail call.
     const fromList = map.mapVuln(g);
@@ -159,7 +156,8 @@ check("unified vulnerabilities: every group loaded and mapped", async () => {
   eq(m.lob, g.lob, "lob");
   eq(m.status, map.statusOf(g.solution_status, g.assignee), "status mapping");
 });
-check("score breakdown: backend score on 0–100, factors add up to it", () => {
+check("score breakdown: backend score on 0–100, factors add up to it", async () => {
+  await sync.loadDetails(); // runs in the background after loadAll
   const scored = core.scoreAll(core.vulnsSlice.get(), core.assetsSlice.get(), core.riskSlice.get());
   const withBd = scored.filter((v) => v.live.score !== null && v.live.hostsLoaded && (v.live.breakdown.contributions ?? []).length);
   assert(withBd.length > 50, `breakdowns loaded for most vulnerabilities (${withBd.length})`);
@@ -214,7 +212,8 @@ check("SLA deadlines from the backend register", () => {
   const d = sync.liveDataSlice.get().deadlines;
   eq(Object.keys(d).length, core.vulnsSlice.get().length, "one deadline row per vulnerability");
   const ciso = sync.liveDataSlice.get().ciso;
-  eq(Object.values(d).filter((x) => x.state === "overdue").length, ciso.overdue, "overdue = CISO overdue");
+  // Only comparable when the browser holds the whole estate (it keeps the top VULN_CAP).
+  if ((sync.liveDataSlice.get().vulnTotal ?? 0) <= core.vulnsSlice.get().length) eq(Object.values(d).filter((x) => x.state === "overdue").length, ciso.overdue, "overdue = CISO overdue");
   eq(Object.values(d).filter((x) => x.state === "exception").length, core.vulnsSlice.get().filter((v) => v.live.exception).length, "excepted rows");
 });
 check("drawer / detail: ensureDetail fetches one vulnerability on demand", async () => {

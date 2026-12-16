@@ -106,25 +106,30 @@ async def import_telecom_intel(
 # --- compensating controls ---------------------------------------------------
 
 
-def _facts_for_groups(db: Session) -> list[controls_mod.FindingFacts]:
+def _facts_for_groups(db: Session) -> list[tuple[controls_mod.FindingFacts, int]]:
+    """The facts a control's scope can match, once per distinct (node type, LOB, CVEs, name)
+    with how many vulnerabilities share them - grouped in SQL, not one object per row."""
+    from sqlalchemy import func
+
+    G = VulnerabilityGroup
     return [
-        controls_mod.FindingFacts(
-            node_types={node_type} if node_type else set(),
-            lobs={lob} if lob else set(),
-            cves=set(cves or []),
-            plugin_ids=set(),
-            vulnerability_name=name,
+        (
+            controls_mod.FindingFacts(
+                node_types={node_type} if node_type else set(),
+                lobs={lob} if lob else set(),
+                cves=set(cves or []),
+                plugin_ids=set(),
+                vulnerability_name=name,
+            ),
+            n,
         )
-        # Four columns, not whole rows: the JSONB breakdowns made the list take half a second.
-        for node_type, lob, cves, name in db.query(
-            VulnerabilityGroup.node_type, VulnerabilityGroup.lob, VulnerabilityGroup.cve_list,
-            VulnerabilityGroup.vulnerability_name,
-        )
+        for node_type, lob, cves, name, n in db.query(G.node_type, G.lob, G.cve_list, G.vulnerability_name, func.count())
+        .group_by(G.node_type, G.lob, G.cve_list, G.vulnerability_name)
     ]
 
 
 def _control_out(
-    control: CompensatingControl, facts: list[controls_mod.FindingFacts], catalog: TelecomCatalog
+    control: CompensatingControl, facts: list[tuple[controls_mod.FindingFacts, int]], catalog: TelecomCatalog
 ) -> ControlOut:
     scope = controls_mod.normalize_scope(control.scope)
     # Plugin-id scoping needs the raw findings, which this count does not load; such a
@@ -140,19 +145,19 @@ def _control_out(
         review_by=control.review_by,
         expired=bool(control.review_by and control.review_by < date.today()),
         covered_vulnerabilities=sum(
-            1 for f in facts if controls_mod.control_matches(countable, f, catalog)
+            n for f, n in facts if controls_mod.control_matches(countable, f, catalog)
         ),
     )
 
 
 @router.get("/compensating-controls", response_model=list[ControlOut])
 def list_controls(db: Session = Depends(get_db)) -> list[ControlOut]:
+    controls = db.query(CompensatingControl).order_by(CompensatingControl.name).all()
+    if not controls:  # nothing to count: do not read the estate
+        return []
     facts = _facts_for_groups(db)
     catalog = TelecomCatalog(get_telecom_profile(db))
-    return [
-        _control_out(c, facts, catalog)
-        for c in db.query(CompensatingControl).order_by(CompensatingControl.name).all()
-    ]
+    return [_control_out(c, facts, catalog) for c in controls]
 
 
 @router.get("/compensating-controls/options", response_model=ControlOptionsOut)

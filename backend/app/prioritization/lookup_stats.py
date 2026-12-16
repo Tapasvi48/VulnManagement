@@ -78,15 +78,25 @@ def record_intel_lookups(
 
 
 def _upsert(db: Session, rows: list[dict]) -> None:
-    """One statement shape executed for many rows (cached and batched by the driver), not one
-    giant VALUES list compiled afresh for every run - which cost seconds per 10,000 CVEs."""
-    stmt = insert(IntelLookup)
-    stmt = stmt.on_conflict_do_update(
-        index_elements=["source_id", "cve_id"],
-        set_={"hit": stmt.excluded.hit, "last_seen_at": func.now()},
-    )
-    for start in range(0, len(rows), 5000):
-        db.execute(stmt, rows[start:start + 5000])
+    """One INSERT ... SELECT FROM unnest(...) per 20,000 rows (three array parameters, one
+    round trip), and a row is rewritten only when its hit flag flipped or it was last seen
+    over an hour ago: a rescore of an unchanged estate used to rewrite every (source, CVE)
+    row on every run - most of a second per 1,000 keys spent on telemetry."""
+    from sqlalchemy import text
+
+    for start in range(0, len(rows), 20000):
+        part = rows[start:start + 20000]
+        db.execute(
+            text(
+                "INSERT INTO intel_lookup (source_id, cve_id, hit) "
+                "SELECT * FROM unnest(CAST(:sources AS varchar[]), CAST(:cves AS varchar[]), CAST(:hits AS boolean[])) "
+                "ON CONFLICT (source_id, cve_id) DO UPDATE SET hit = excluded.hit, last_seen_at = now() "
+                "WHERE intel_lookup.hit IS DISTINCT FROM excluded.hit "
+                "OR intel_lookup.last_seen_at IS NULL OR intel_lookup.last_seen_at < now() - interval '1 hour'"
+            ),
+            {"sources": [r["source_id"] for r in part], "cves": [r["cve_id"] for r in part],
+             "hits": [bool(r["hit"]) for r in part]},
+        )
 
 
 def record_crowdstrike_lookups(db: Session, cve_list: list[str], covered: list[str]) -> None:

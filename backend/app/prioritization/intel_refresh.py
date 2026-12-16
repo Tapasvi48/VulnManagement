@@ -43,6 +43,7 @@ from datetime import datetime, timedelta, timezone
 from sqlalchemy.orm import Session
 
 from app import net_guard
+from app.cache import memo as _memo
 from app.models.solution_status import RESOLVED
 from app.models.threat_intel import CveEnrichment, EpssCache, ExploitRef, IntelFeedStatus, KevEntry
 from app.models.vulnerability_group import VulnerabilityGroup
@@ -145,9 +146,11 @@ def start_job(db: Session, trigger: str) -> dict:
 
 
 def _refresh_kev(db: Session, cves: set[str]) -> set[str]:
-    from app.prioritization.kev_client import FEED_ID, refresh_kev_catalog
+    from app.prioritization.kev_client import FEED_ID, pending_rescore, refresh_kev_catalog
 
     started = _now()
+    # Changes the scoring path's own KEV pull made since the last refresh: still to rescore.
+    pending = pending_rescore(db)
     try:
         result = refresh_kev_catalog(db)
     except Exception as exc:  # noqa: BLE001 - the cached catalog stays (nothing was written)
@@ -156,8 +159,8 @@ def _refresh_kev(db: Session, cves: set[str]) -> set[str]:
         feed_status.record(db, FEED_ID, started=started, error=error)
         db.commit()
         return set()
-    changed = result.changed & cves
-    result.record(db, started, cves_changed=len(changed))
+    changed = (result.changed | pending) & cves
+    result.record(db, started, cves_changed=len(changed))  # pending handed over: cleared
     db.commit()
     logger.info("Intel refresh: CISA KEV %d CVEs (%s; %d added, %d removed, %d updated; %d on open vulnerabilities)",
                 result.total, "not modified" if result.not_modified else "downloaded", len(result.added),
@@ -238,7 +241,8 @@ def _refresh_epss(db: Session, cves: set[str]) -> set[str]:
         warning = f"{fallback_note}" + (f"; {warning}" if warning else "")
     feed_status.record(db, FEED_ID, started=started, warning=warning,
                        item_count=len(result.scores), cves_changed=len(changed),
-                       details={"mode": "api", "batches": result.batches, "failed_batches": result.failed_batches})
+                       details={"mode": "api", "batches": result.batches, "failed_batches": result.failed_batches,
+                                "skipped_fresh": result.skipped_fresh, "skipped_miss": result.skipped_miss})
     db.commit()
     logger.info("Intel refresh: EPSS %d scores for %d CVEs, %d moved enough to rescore",
                 len(result.scores), len(ordered), len(changed))
@@ -484,10 +488,29 @@ def status(db: Session) -> dict:
     feeds = []
     from app import connectivity
 
+    # The connectivity sources are built once for the page (feed_context rebuilt all of them,
+    # ~30 settings reads, for each of the seven feeds).
+    try:
+        by_id = {src.id: src for src in connectivity.sources(db)}
+    except Exception:  # noqa: BLE001 - the status page must load whatever a setting holds
+        by_id = {}
+
+    def _where(feed: str) -> dict:
+        from urllib.parse import urlsplit
+
+        src = by_id.get(connectivity.FEED_SOURCE.get(feed))
+        if src is None:
+            return {}
+        host = (urlsplit(src.test_url).hostname or "").lower()
+        guard = connectivity.guard_note(host)
+        return {"url": src.url, "host": host, "source_id": src.id,
+                "retry_at": guard.get("retry_at") if guard else None,
+                "guard_note": guard.get("note") if guard else None}
+
     for feed, label, description in FEEDS:
         row = rows.get(feed)
         try:
-            where = connectivity.feed_context(db, feed)
+            where = _where(feed)
         except Exception:  # noqa: BLE001 - the status page must load whatever a setting holds
             where = {}
         success = row.last_success_at if row else None
@@ -552,7 +575,10 @@ def cves_without_intel(db: Session, limit: int = 20000) -> list[str]:
     return [r[0] for r in rows]
 
 
+@_memo(namespaces=("data", "intel"), ttl=60)
 def count_cves_without_intel(db: Session) -> int:
+    """Polled by the new-CVE status card; cached until scans or intel change (60 s at most,
+    since "EPSS has nothing" notes are not a cache-invalidating write)."""
     from sqlalchemy import text
 
     return int(db.execute(text("SELECT count(*) " + _WITHOUT_INTEL_SQL), {"resolved": RESOLVED}).scalar() or 0)
@@ -896,8 +922,27 @@ def pick_up_stragglers(db: Session, session_factory: Callable[[], Session] | Non
     """Intel-loop step: open CVEs a pass missed - the pass after an import failed (NVD / EPSS
     down), ran out of its NVD budget, or never started because another pass held the lock -
     get their intel here, after the scheduled refresh had its turn. Same guards as the
-    integrations step, so the two never run at once."""
+    integrations step, so the two never run at once. Also rescores the open vulnerabilities
+    whose KEV listing the scoring path's own catalog pull changed (kev_client.pending_rescore),
+    instead of leaving them for the next daily refresh."""
+    if not (net_guard.offline() or _run_lock.locked()):
+        rescore_pending_kev(db, session_factory)
     return enrich_new_cves_if_any(db, session_factory=session_factory)
+
+
+def rescore_pending_kev(db: Session, session_factory: Callable[[], Session] | None = None) -> int:
+    """Rescores the open vulnerabilities carrying a CVE whose KEV membership changed in a pull
+    no refresh has acted on yet, then forgets those CVEs. Returns dedup keys rescored."""
+    from app.prioritization import kev_client, pipeline
+
+    pending = kev_client.pending_rescore(db)
+    if not pending:
+        return 0
+    keys = pipeline.rescore_for_cves(db, pending, session_factory=session_factory, open_only=True,
+                                     label="Rescoring after a CISA KEV change", enrich=False)
+    kev_client.clear_pending_rescore(db)
+    db.commit()
+    return keys
 
 
 def start_new_cve_enrichment(session_factory: Callable[[], Session]) -> bool:

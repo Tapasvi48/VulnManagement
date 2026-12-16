@@ -24,6 +24,7 @@ from app.models.scan_import import ScanImport
 from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance
 from app.settings_store import get_dedup_fields
 from app.db.lob_scope import unscoped_fn
+from app.ingestion.ids import uuid7
 
 _SEVERITY_RANK = {"info": 0, "low": 1, "medium": 2, "high": 3, "critical": 4}
 
@@ -183,7 +184,7 @@ def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
 
     touched: set[str] = set()
     for scan_id in scan_ids:
-        touched |= group_scan_findings(db, scan_id)
+        touched |= group_scan_findings(db, scan_id, count_hosts=False)  # refresh_lob counts below
 
     if old_ids:
         # Where each finding landed now - one join, not an IN list of every finding id.
@@ -205,47 +206,127 @@ def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
 
 def _hand_over(db: Session, old_groups: list, finding_to_old: dict, new_of: dict) -> None:
     """Old groups none of whose findings remain: deleted, handing their history (status,
-    deadlines, events, tickets) to the one group all their findings moved to, if one."""
+    deadlines, events, tickets) to the one group all their findings moved to, if one.
+
+    Set-based: the successors and the tickets are read in one query each, the events move in
+    one UPDATE and the groups go in one DELETE per 5,000 (a delete through the ORM loaded
+    each group's instances and cost a few statements per group - thousands per regroup)."""
+    from sqlalchemy import bindparam, text
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
     from app.models.remediation import RemediationTicket
-    from app.models.vulnerability_group import VulnEvent
 
     old_ids = [g.id for g in old_groups]
+    if not old_ids:
+        return
     findings_of_old: dict = {}
     for finding_id, group_id in finding_to_old.items():
         findings_of_old.setdefault(group_id, []).append(finding_id)
-    still_used = {
-        row[0]
-        for row in db.query(VulnerabilityGroupInstance.vulnerability_group_id)
-        .filter(_in_ids(VulnerabilityGroupInstance.vulnerability_group_id, old_ids))
-        .distinct()
-        .all()
-    }
-    for old in old_groups:
-        if old.id in still_used:
-            continue
+    still_used: set = set()
+    for start in range(0, len(old_ids), 20000):
+        still_used.update(
+            row[0]
+            for row in db.query(VulnerabilityGroupInstance.vulnerability_group_id)
+            .filter(_in_ids(VulnerabilityGroupInstance.vulnerability_group_id, old_ids[start:start + 20000]))
+            .distinct()
+        )
+    gone = [old for old in old_groups if old.id not in still_used]
+    if not gone:
+        return
+    successor_of: dict = {}
+    for old in gone:
         successors = {new_of[f] for f in findings_of_old.get(old.id, ()) if f in new_of}
         if len(successors) == 1:
-            new = db.get(VulnerabilityGroup, successors.pop())
-            if new is not None and new.id != old.id:
-                if new.solution_status == old.solution_status or new.solution_status in (None, "solution_not_available"):
-                    for name in _TRACKING_FIELDS:
-                        setattr(new, name, getattr(old, name))
-                if not new.priority_bucket:
-                    for name in _SCORE_FIELDS:
-                        setattr(new, name, getattr(old, name))
-                db.query(VulnEvent).filter(VulnEvent.vulnerability_group_id == old.id).update(
-                    {"vulnerability_group_id": new.id}, synchronize_session=False
-                )
-                taken = {
-                    r[0] for r in db.query(RemediationTicket.contact_id)
-                    .filter(RemediationTicket.vulnerability_group_id == new.id).all()
-                }
-                for ticket in db.query(RemediationTicket).filter(
-                    RemediationTicket.vulnerability_group_id == old.id
-                ).all():
-                    if ticket.contact_id not in taken:
-                        ticket.vulnerability_group_id = new.id
-        db.delete(old)
+            new_id = successors.pop()
+            if new_id != old.id:
+                successor_of[old.id] = new_id
+
+    db.flush()
+    if successor_of:
+        uuids = ARRAY(PG_UUID(as_uuid=True))
+        # Status, deadlines and follow-up (when the successor's status is the same or not
+        # set yet) and the last score (when the successor has none) come from the old group,
+        # in two UPDATEs. Where several old groups hand over to one, the last one counts, as
+        # it did when they were copied one by one.
+        source_of: dict = {}
+        for old in gone:
+            if old.id in successor_of:
+                source_of[successor_of[old.id]] = old.id
+        pairs = {"olds": list(source_of.values()), "news": list(source_of)}
+        mapping = (
+            "FROM unnest(:olds, :news) AS m(old_id, new_id) JOIN vulnerability_group o ON o.id = m.old_id "
+            "WHERE n.id = m.new_id"
+        )
+        for fields, condition in (
+            (_TRACKING_FIELDS, " AND (n.solution_status = o.solution_status OR n.solution_status IS NULL "
+                               "OR n.solution_status = 'solution_not_available')"),
+            (_SCORE_FIELDS, " AND coalesce(n.priority_bucket, '') = ''"),
+        ):
+            sets = ", ".join(f"{f} = o.{f}" for f in fields)
+            db.execute(
+                text(f"UPDATE vulnerability_group n SET {sets}, last_seen_at = now() {mapping}{condition}")
+                .bindparams(bindparam("olds", type_=uuids), bindparam("news", type_=uuids)),
+                pairs,
+            )
+        for obj in list(db.identity_map.values()):
+            if isinstance(obj, VulnerabilityGroup) and obj.id in source_of:
+                db.expire(obj)
+        movers = list(successor_of)
+        tickets_of: dict = {}
+        taken: dict = {}
+        for start in range(0, len(movers), 5000):
+            for ticket in db.query(RemediationTicket).filter(
+                _in_ids(RemediationTicket.vulnerability_group_id, movers[start:start + 5000])
+            ):
+                tickets_of.setdefault(ticket.vulnerability_group_id, []).append(ticket)
+        targets = list(set(successor_of.values()))
+        for start in range(0, len(targets), 5000):
+            for group_id, contact_id in db.query(RemediationTicket.vulnerability_group_id, RemediationTicket.contact_id).filter(
+                _in_ids(RemediationTicket.vulnerability_group_id, targets[start:start + 5000])
+            ):
+                taken.setdefault(group_id, set()).add(contact_id)
+        for old in gone:
+            new_id = successor_of.get(old.id)
+            if new_id is None:
+                continue
+            # A ticket moves unless the successor already has one for that contact (as it
+            # stood before this group's tickets moved).
+            already = set(taken.get(new_id, ()))
+            for ticket in tickets_of.get(old.id, ()):
+                if ticket.contact_id not in already:
+                    ticket.vulnerability_group_id = new_id
+                    taken.setdefault(new_id, set()).add(ticket.contact_id)
+        db.flush()
+        olds = list(successor_of)
+        db.execute(
+            text(
+                "UPDATE vuln_event e SET vulnerability_group_id = m.new_id "
+                "FROM unnest(:olds, :news) AS m(old_id, new_id) WHERE e.vulnerability_group_id = m.old_id"
+            ).bindparams(bindparam("olds", type_=ARRAY(PG_UUID(as_uuid=True))),
+                         bindparam("news", type_=ARRAY(PG_UUID(as_uuid=True)))),
+            {"olds": olds, "news": [successor_of[o] for o in olds]},
+        )
+    # The groups themselves (their remaining tickets, events and links cascade in the
+    # database, as they did when the ORM deleted them).
+    gone_ids = [old.id for old in gone]
+    gone_set = set(gone_ids)
+    for start in range(0, len(gone_ids), 5000):
+        db.execute(
+            text("DELETE FROM vulnerability_group WHERE id = ANY(:ids)").bindparams(
+                bindparam("ids", type_=ARRAY(PG_UUID(as_uuid=True)))),
+            {"ids": gone_ids[start:start + 5000]},
+        )
+    for old in gone:
+        if old in db:
+            db.expunge(old)
+    if successor_of:
+        for tickets in tickets_of.values():
+            for ticket in tickets:
+                if ticket.vulnerability_group_id in gone_set and ticket in db:
+                    db.expunge(ticket)  # cascaded away with its group
+    from app import cache
+
+    cache.mark_dirty(db, "data")
 
 
 def regroup_hosts(db: Session, lob_id: uuid.UUID | None, host_ids) -> set[str]:
@@ -291,13 +372,7 @@ def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
     G = VulnerabilityGroup
     hosts = bindparam("hosts", host_ids, type_=ARRAY(PG_UUID(as_uuid=True)))
 
-    def placements() -> list[tuple]:
-        return (
-            db.query(VGI.id, VGI.normalized_finding_id, VGI.vulnerability_group_id, G.group_key, G.dedup_key)
-            .join(G, G.id == VGI.vulnerability_group_id)
-            .filter(VGI.host_asset_id == any_(hosts), G.lob == lob_name)
-            .all()
-        )
+    from sqlalchemy import text
 
     t0 = time.perf_counter()
     times: dict[str, float] = {}
@@ -308,20 +383,37 @@ def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
         times[name] = round(now - t0, 2)
         t0 = now
 
-    before = placements()
-    finding_to_old = {r[1]: r[2] for r in before}
-    old_ids = list({r[2] for r in before})
-    touched_keys = {r[4] for r in before}
-    group_keys = {r[3] for r in before}
-    inst_ids = [r[0] for r in before]
-    for start in range(0, len(inst_ids), 20000):
-        db.query(VGI).filter(_in_ids(VGI.id, inst_ids[start:start + 20000])).delete(synchronize_session=False)
+    # The hosts' findings leave their groups: one DELETE ... RETURNING (it used to read every
+    # placement, then delete them by id 20,000 at a time). Kept: which group each finding was
+    # in, to hand a group's history to the one group all its findings move to.
+    db.flush()
+    finding_to_old: dict = {}
+    for finding_id, group_id in db.execute(
+        text(
+            "DELETE FROM vulnerability_group_instance i USING vulnerability_group g "
+            "WHERE g.id = i.vulnerability_group_id AND g.lob = :lob AND i.host_asset_id = ANY(:hosts) "
+            "RETURNING i.normalized_finding_id, i.vulnerability_group_id"
+        ).bindparams(hosts),
+        {"lob": lob_name},
+    ):
+        finding_to_old[finding_id] = group_id
+    old_ids = list(set(finding_to_old.values()))
+    touched_keys: set[str] = set()
+    group_keys: set[str] = set()
+    for start in range(0, len(old_ids), 20000):
+        for group_key, dedup_key in db.query(G.group_key, G.dedup_key).filter(_in_ids(G.id, old_ids[start:start + 20000])):
+            group_keys.add(group_key)
+            touched_keys.add(dedup_key)
+    if finding_to_old:
+        from app import cache
+
+        cache.mark_dirty(db, "data")
     db.commit()
     mark("unlink")
 
     scan_ids = [r[0] for r in db.query(ScanImport.id).filter(ScanImport.lob_id == lob_id)]
     for scan_id in scan_ids:
-        touched_keys |= group_scan_findings(db, scan_id, host_ids=host_ids)
+        touched_keys |= group_scan_findings(db, scan_id, host_ids=host_ids, count_hosts=False)  # refresh_hosts counts
     mark("group")
 
     # The groups the hosts left: their aggregates from the findings that remain (a group
@@ -362,10 +454,21 @@ def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
             group.host_count = counts[group.id]
 
     mark("aggregates")
-    after = placements()
-    new_of = {r[1]: r[2] for r in after}
-    touched_keys |= {r[4] for r in after}
-    group_keys |= {r[3] for r in after}
+    # Where the findings are now, and the groups the hosts are in now.
+    new_of: dict = {}
+    new_group_ids: set = set()
+    for finding_id, group_id in db.query(VGI.normalized_finding_id, VGI.vulnerability_group_id).join(
+        G, G.id == VGI.vulnerability_group_id
+    ).filter(VGI.host_asset_id == any_(hosts), G.lob == lob_name).yield_per(50000):
+        new_of[finding_id] = group_id
+        new_group_ids.add(group_id)
+    new_group_ids = list(new_group_ids)
+    for start in range(0, len(new_group_ids), 20000):
+        for group_key, dedup_key in db.query(G.group_key, G.dedup_key).filter(
+            _in_ids(G.id, new_group_ids[start:start + 20000])
+        ):
+            group_keys.add(group_key)
+            touched_keys.add(dedup_key)
     if old_groups:
         _hand_over(db, old_groups, finding_to_old, new_of)
     db.commit()
@@ -400,6 +503,7 @@ def group_scan_findings(
     db: Session, scan_import_id: uuid.UUID, changed: set[str] | None = None, on_batch=None,
     on_progress=None,
     host_ids: list | None = None,
+    count_hosts: bool = True,
 ) -> set[str]:
     """Group every NormalizedFinding produced by one scan import into VulnerabilityGroups.
 
@@ -422,6 +526,8 @@ def group_scan_findings(
     rescore besides the vulnerabilities whose open hosts changed.
 
     `host_ids`, when given, limits it to those hosts' findings (regroup_hosts).
+
+    `count_hosts=False` leaves the groups' host counts to the lifecycle replay that follows.
     """
     from types import SimpleNamespace
 
@@ -452,32 +558,41 @@ def group_scan_findings(
             custom = {**(custom or {}), "domain_name": r[5]}
         hosts[r[0]] = (r[1], r[2], r[3], custom)
 
-    linked = select(VGI.id).where(VGI.normalized_finding_id == NormalizedFinding.id).exists()
-    stmt = (
-        select(
-            NormalizedFinding.id, NormalizedFinding.vulnerability_name, NormalizedFinding.normalized_severity,
-            NormalizedFinding.oem_vendor, NormalizedFinding.software_product, NormalizedFinding.software_version,
-            RawFinding.cvss_v3_score, RawFinding.cvss_v2_score, RawFinding.cve_list, RawFinding.host_asset_id,
-            linked.label("linked"),
-        )
-        .join(RawFinding, NormalizedFinding.raw_finding_id == RawFinding.id)
-        .where(RawFinding.scan_import_id == scan_import_id)
-        # Informational results (severity 0: scan information, service detection, OS
-        # identification) are facts about the host, not vulnerabilities. They stay on the
-        # raw findings and still prove the host was scanned (host_scan), but never become a
-        # vulnerability to fix, count or chase.
-        .where(func.coalesce(func.lower(NormalizedFinding.normalized_severity), "") != "info")
-        .execution_options(yield_per=GROUPING_BATCH)
+    # Informational results (severity 0: scan information, service detection, OS
+    # identification) are facts about the host, not vulnerabilities. They stay on the raw
+    # findings and still prove the host was scanned (host_scan), but never become a
+    # vulnerability to fix, count or chase. Read through a server-side cursor on the driver
+    # (plain tuples): building an ORM result row per finding was a fifth of grouping's time.
+    findings_sql = (
+        "SELECT n.id, n.vulnerability_name, n.normalized_severity, n.oem_vendor, n.software_product, "
+        "n.software_version, r.cvss_v3_score, r.cvss_v2_score, r.cve_list, r.host_asset_id, "
+        "EXISTS (SELECT 1 FROM vulnerability_group_instance i WHERE i.normalized_finding_id = n.id) AS linked "
+        "FROM normalized_finding n JOIN raw_finding r ON n.raw_finding_id = r.id "
+        "WHERE r.scan_import_id = %(scan)s AND coalesce(lower(n.normalized_severity), '') <> 'info'"
+        + (" AND r.host_asset_id = ANY(%(hosts)s)" if host_ids is not None else "")
     )
-    if only is not None:
-        stmt = stmt.where(RawFinding.host_asset_id == any_(only))
+    findings_params = {"scan": scan_import_id, "hosts": list(host_ids) if host_ids is not None else None}
 
-    groups: dict[str, VulnerabilityGroup] = {}
+    # Groups as plain records, not ORM objects: building a VulnerabilityGroup per new group and
+    # flushing it (an INSERT ... RETURNING per row, the statement re-parsed per batch) and an
+    # attribute event per merged row was most of grouping's time once an inventory split a
+    # LOB's vulnerabilities by node type (lakhs of groups). New groups are inserted with one
+    # executemany per batch; changed ones are written once, at the end, in one UPDATE per
+    # 5,000 rows (see _write_group_changes).
+    db.flush()  # anything the caller has pending is visible to the reads below
+    groups: dict[str, _Group] = {}
     missing: set[str] = set()  # group_keys known not to exist yet in the database
     key_cache: dict[tuple, tuple[str, str, str | None]] = {}
     touched_group_ids: set[uuid.UUID] = set()
     grouped_rows = 0
-    for batch in db.execute(stmt).partitions():
+    driver = db.connection().connection.driver_connection
+    reader = driver.cursor(name=f"grouping_{uuid.uuid4().hex}")
+    reader.itersize = GROUPING_BATCH
+    reader.execute(findings_sql, findings_params)
+    while True:
+        batch = reader.fetchmany(GROUPING_BATCH)
+        if not batch:
+            break
         grouped_rows += len(batch)
         keyed = []
         for row in batch:
@@ -502,21 +617,22 @@ def group_scan_findings(
                 hit = key_cache[ck] = (dedup_key, compute_group_key(dedup_key, lob), lob)
             keyed.append((hit, row, host))
 
-        # Existing groups for this batch's keys, one query.
+        # Existing groups for this batch's keys, one query per 5,000 keys.
         unknown = sorted({k[0][1] for k in keyed if not k[1][10]} - groups.keys() - missing)
         for start in range(0, len(unknown), 5000):
             part = unknown[start:start + 5000]
             # One array parameter, not an IN list of 1,000 placeholders: the driver re-parses
             # a query text that long on every call (seconds per regroup of a large LOB).
             keys = bindparam("group_keys", part, type_=ARRAY(String))
-            for g in db.query(VulnerabilityGroup).filter(VulnerabilityGroup.group_key == any_(keys)):
-                groups[g.group_key] = g
+            for r in db.execute(
+                select(*_GROUP_COLUMNS).where(VulnerabilityGroup.group_key == any_(keys))
+            ):
+                groups[r.group_key] = _Group.loaded(r)
             missing.update(k for k in part if k not in groups)
 
         instances = []
+        created: list[dict] = []
         pending: dict[str, list] = {}  # group_key -> [severity rank, severity, max v3, max v2, CVEs]
-        befores: dict[str, tuple] = {}
-        custom_changed: set[str] = set()
         for (dedup_key, group_key, lob), row, host in keyed:
             (nf_id, name, severity, oem, product, version, cvss3, cvss2, cves, host_id, is_linked) = row
             node_type, _host_lob, owner, custom = host
@@ -525,35 +641,22 @@ def group_scan_findings(
                 continue
             group = groups.get(group_key)
             if group is None:
-                group = VulnerabilityGroup(
-                    id=uuid.uuid4(),
-                    dedup_key=dedup_key,
-                    group_key=group_key,
-                    node_type=node_type or "Unclassified",
-                    vulnerability_name=name,
-                    oem_vendor=oem,
-                    software_product=product,
-                    software_version=version,
-                    lob=lob or "Unassigned",
-                    owner=owner,
-                    max_severity=severity,
-                    max_cvss_v3=cvss3,
-                    max_cvss_v2=cvss2,
-                    cve_list=list(dict.fromkeys(cves or [])),
-                    custom_fields=dict(custom or {}),
+                group = groups[group_key] = _Group.new(
+                    uuid7(), dedup_key, severity, cvss3, cvss2, list(dict.fromkeys(cves or [])), owner,
+                    dict(custom or {}),
                 )
-                db.add(group)
-                groups[group_key] = group
+                created.append({
+                    "id": group.id, "dedup_key": dedup_key, "group_key": group_key,
+                    "node_type": node_type or "Unclassified", "vulnerability_name": name, "oem_vendor": oem,
+                    "software_product": product, "software_version": version, "lob": lob or "Unassigned",
+                    "owner": owner, "max_severity": severity, "max_cvss_v3": cvss3, "max_cvss_v2": cvss2,
+                    "cve_list": list(group.cves), "custom_fields": dict(group.custom), "host_count": 0,
+                })
                 missing.discard(group_key)
                 if changed is not None:
                     changed.add(dedup_key)
             else:
-                if changed is not None and dedup_key not in changed and group_key not in befores:
-                    befores[group_key] = (dedup_key, (group.max_severity, group.max_cvss_v3, group.max_cvss_v2,
-                                                      list(group.cve_list or []), group.owner))
-                # Aggregated per batch in plain values and applied to the ORM row once (below):
-                # setting cve_list / max_* on the mapped object per finding cost a sorted set
-                # union and attribute event per row - most of grouping's time at 10 lakh rows.
+                # Aggregated per batch in plain values and applied to the group once (below).
                 agg = pending.get(group_key)
                 if agg is None:
                     agg = pending[group_key] = [0, None, None, None, set()]
@@ -568,37 +671,33 @@ def group_scan_findings(
                     agg[4].update(cves)
                 # Later hosts can contribute template fields the first host lacked.
                 if custom:
-                    merged = dict(group.custom_fields or {})
-                    changed_fields = False
+                    merged = None
                     for key, value in custom.items():
-                        if value not in (None, "") and not merged.get(key):
+                        if value not in (None, "") and not group.custom.get(key):
+                            if merged is None:
+                                merged = dict(group.custom)
                             merged[key] = value
-                            changed_fields = True
-                    if changed_fields:
-                        group.custom_fields = merged
-                        custom_changed.add(group_key)
+                    if merged is not None:
+                        group.custom = merged
+                        group.custom_changed = True
                 if group.owner is None and owner:
                     group.owner = owner
             touched_group_ids.add(group.id)
-            instances.append((uuid.uuid4(), group.id, nf_id, host_id))
+            instances.append((uuid7(), group.id, nf_id, host_id))
 
         for group_key, (rank, severity, cvss3, cvss2, cves) in pending.items():
             group = groups[group_key]
-            if rank > _SEVERITY_RANK.get(group.max_severity, 0):
-                group.max_severity = severity
-            if cvss3 is not None and (group.max_cvss_v3 is None or cvss3 > group.max_cvss_v3):
-                group.max_cvss_v3 = cvss3
-            if cvss2 is not None and (group.max_cvss_v2 is None or cvss2 > group.max_cvss_v2):
-                group.max_cvss_v2 = cvss2
+            if rank > _SEVERITY_RANK.get(group.sev, 0):
+                group.sev = severity
+            if cvss3 is not None and (group.v3 is None or cvss3 > group.v3):
+                group.v3 = cvss3
+            if cvss2 is not None and (group.v2 is None or cvss2 > group.v2):
+                group.v2 = cvss2
             if cves:
-                group.cve_list = sorted(set(group.cve_list or ()) | cves)
-        for group_key, (dedup_key, before) in befores.items():
-            group = groups[group_key]
-            after = (group.max_severity, group.max_cvss_v3, group.max_cvss_v2, list(group.cve_list or []), group.owner)
-            if before != after or group_key in custom_changed:
-                changed.add(dedup_key)
+                group.cves = sorted(set(group.cves or ()) | cves)
 
-        db.flush()  # groups exist before their instances reference them
+        if created:
+            _insert_groups(db, created)  # groups exist before their instances reference them
         if instances:
             conn = db.connection().connection.driver_connection
             with conn.cursor() as cur:
@@ -609,16 +708,20 @@ def group_scan_findings(
                     copy.set_types(["uuid", "uuid", "uuid", "uuid"])
                     for inst in instances:
                         copy.write_row(inst)
+        if created or instances:
             from app import cache
 
-            cache.mark_dirty(db, "data")  # COPY bypasses the ORM's write tracking
+            cache.mark_dirty(db, "data")  # COPY / Core writes bypass the ORM's write tracking
         if on_batch is not None:
             on_batch()  # the job's cancel check (app/ingestion/jobs.py)
         if on_progress is not None:
             on_progress(grouped_rows, len(groups))
+    reader.close()
 
-    # Host counts for every touched group, in one aggregate per 2,000 groups.
-    ids = list(touched_group_ids)
+    # Host counts for every touched group, in one aggregate per 20,000 groups. A caller that
+    # replays the lifecycle right after (regroup_lob, regroup_hosts) skips this: the
+    # lifecycle writes every one of these groups' host count again (open hosts).
+    ids = list(touched_group_ids) if count_hosts else []
     by_id = {g.id: g for g in groups.values()}
     for start in range(0, len(ids), 20000):
         chunk = ids[start:start + 20000]
@@ -629,8 +732,143 @@ def group_scan_findings(
         ):
             by_id[group_id].host_count = n
 
+    if changed is not None:
+        # What a rescan changed in a group it did not create: severity, CVSS, CVEs, owner or
+        # template fields (the host count follows the lifecycle's open-host change set).
+        for group in groups.values():
+            if not group.is_new and group.dedup_key not in changed and group.content_changed():
+                changed.add(group.dedup_key)
+    _write_group_changes(db, [g for g in groups.values() if g.id in touched_group_ids and g.dirty()])
     db.commit()
     return touched_dedup_keys
+
+
+class _Group:
+    """One vulnerability group as grouping needs it: its id and the aggregates a scan can
+    change, with the values it had when read (or inserted) to tell what to write back."""
+
+    __slots__ = ("id", "dedup_key", "sev", "v3", "v2", "cves", "owner", "custom", "host_count",
+                 "is_new", "custom_changed", "orig")
+
+    @classmethod
+    def loaded(cls, r) -> "_Group":
+        g = cls()
+        g.id, g.dedup_key = r.id, r.dedup_key
+        g.sev, g.v3, g.v2 = r.max_severity, r.max_cvss_v3, r.max_cvss_v2
+        g.cves, g.owner, g.custom = list(r.cve_list or []), r.owner, dict(r.custom_fields or {})
+        g.host_count, g.is_new, g.custom_changed = r.host_count, False, False
+        g.orig = g.state()
+        return g
+
+    @classmethod
+    def new(cls, id_, dedup_key, sev, v3, v2, cves, owner, custom) -> "_Group":
+        g = cls()
+        g.id, g.dedup_key, g.sev, g.v3, g.v2 = id_, dedup_key, sev, v3, v2
+        g.cves, g.owner, g.custom, g.host_count = cves, owner, custom, 0
+        g.is_new, g.custom_changed = True, False
+        g.orig = g.state()  # as inserted
+        return g
+
+    def state(self) -> tuple:
+        return (self.sev, self.v3, self.v2, list(self.cves), self.owner, dict(self.custom), self.host_count)
+
+    def content_changed(self) -> bool:
+        return self.state()[:5] != self.orig[:5] or self.custom_changed
+
+    def dirty(self) -> bool:
+        return self.state() != self.orig
+
+
+def _insert_groups(db: Session, rows: list[dict]) -> None:
+    """New groups in one INSERT ... SELECT per 5,000, from a JSON array: an executemany ran
+    the statement once per group (a quarter of a large regroup's grouping time at lakhs of
+    new groups). The model's Python-side defaults are filled here, as the ORM would; columns
+    with only a server default take it."""
+    import json
+
+    from sqlalchemy import text
+
+    table = VulnerabilityGroup.__table__
+    for row in rows:
+        for column, default in _PY_DEFAULTS:
+            if column not in row:
+                row[column] = default.arg(None) if default.is_callable else default.arg
+    columns = sorted(rows[0]) if rows else []
+    names = ", ".join(columns)
+    stmt = text(
+        f"INSERT INTO {table.name} ({names}) SELECT {names} "
+        f"FROM jsonb_populate_recordset(NULL::{table.name}, CAST(:rows AS jsonb))"
+    )
+    for start in range(0, len(rows), 5000):
+        db.execute(stmt, {"rows": json.dumps(rows[start:start + 5000], default=str)})
+
+
+# (column, ColumnDefault) for the group columns whose default is computed in Python.
+_PY_DEFAULTS = tuple(
+    (c.name, c.default) for c in VulnerabilityGroup.__table__.columns
+    if c.default is not None and (c.default.is_scalar or c.default.is_callable)
+)
+
+
+_GROUP_COLUMNS = (
+    VulnerabilityGroup.id, VulnerabilityGroup.group_key, VulnerabilityGroup.dedup_key,
+    VulnerabilityGroup.max_severity, VulnerabilityGroup.max_cvss_v3, VulnerabilityGroup.max_cvss_v2,
+    VulnerabilityGroup.cve_list, VulnerabilityGroup.owner, VulnerabilityGroup.custom_fields,
+    VulnerabilityGroup.host_count,
+)
+
+
+def _write_group_changes(db: Session, changed_groups: list) -> None:
+    """The aggregates grouping changed, in one UPDATE per 5,000 groups (last_seen_at moves as
+    the model's onupdate would move it). A VulnerabilityGroup of these the session already
+    holds (regroup_lob keeps the LOB's loaded) gets the written values as its committed state,
+    so a later flush neither reverts nor re-reads them."""
+    import json
+
+    from sqlalchemy import text
+    from sqlalchemy.orm.attributes import set_committed_value
+    from sqlalchemy.orm.util import identity_key
+
+    stmt = text(
+        "UPDATE vulnerability_group g SET max_severity = u.max_severity, max_cvss_v3 = u.max_cvss_v3, "
+        "max_cvss_v2 = u.max_cvss_v2, cve_list = u.cve_list, owner = u.owner, custom_fields = u.custom_fields, "
+        "host_count = u.host_count, last_seen_at = now() "
+        "FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS u(id uuid, max_severity varchar, max_cvss_v3 float8, "
+        "max_cvss_v2 float8, cve_list varchar[], owner varchar, custom_fields jsonb, host_count int) "
+        "WHERE g.id = u.id"
+    )
+    counts_only = [g for g in changed_groups if g.state()[:6] == g.orig[:6]]
+    if counts_only:
+        # Only the host count moved (the usual case for an existing group): a narrow UPDATE.
+        from sqlalchemy import bindparam
+        from sqlalchemy.dialects.postgresql import ARRAY, INTEGER, UUID as PG_UUID
+
+        narrow = text(
+            "UPDATE vulnerability_group g SET host_count = u.n, last_seen_at = now() "
+            "FROM unnest(:ids, :counts) AS u(id, n) WHERE g.id = u.id"
+        ).bindparams(bindparam("ids", type_=ARRAY(PG_UUID(as_uuid=True))), bindparam("counts", type_=ARRAY(INTEGER)))
+        for start in range(0, len(counts_only), 20000):
+            part = counts_only[start:start + 20000]
+            db.execute(narrow, {"ids": [g.id for g in part], "counts": [g.host_count for g in part]})
+        narrowed = {g.id for g in counts_only}
+        wide = [g for g in changed_groups if g.id not in narrowed]
+    else:
+        wide = changed_groups
+    for start in range(0, len(wide), 5000):
+        part = wide[start:start + 5000]
+        rows = [{"id": str(g.id), "max_severity": g.sev, "max_cvss_v3": g.v3, "max_cvss_v2": g.v2,
+                 "cve_list": list(g.cves or []), "owner": g.owner, "custom_fields": g.custom or {},
+                 "host_count": g.host_count} for g in part]
+        db.execute(stmt, {"rows": json.dumps(rows, default=str)})
+    if not changed_groups:
+        return
+    for g in changed_groups:
+        obj = db.identity_map.get(identity_key(VulnerabilityGroup, g.id))
+        if obj is not None:
+            for attr, value in (("max_severity", g.sev), ("max_cvss_v3", g.v3), ("max_cvss_v2", g.v2),
+                                ("cve_list", list(g.cves or [])), ("owner", g.owner),
+                                ("custom_fields", dict(g.custom or {})), ("host_count", g.host_count)):
+                set_committed_value(obj, attr, value)
 
 
 _BUILTIN_FIELDS = ("node_type", "oem_vendor", "software_product")

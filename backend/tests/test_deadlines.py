@@ -121,6 +121,12 @@ def test_deadline_list_and_ciso_overview(client, db):
     db.add(RiskException(reference="SOD-1", status="approved", scope={"group_keys": [waived.group_key]}))
     make("vendor", age_days=2, status="solution_not_available")
     db.flush()
+    # Exceptions reach the lists, counts, deadlines and dashboards through the in-force flag on
+    # each vulnerability; every API path that writes an exception refreshes it (added here by hand).
+    from app.remediation.exceptions import refresh_exception_flags
+
+    refresh_exception_flags(db, commit=False)
+    db.flush()
 
     listing = client.get("/api/remediation/deadlines").json()
     assert listing["counts"]["overdue"] == 1 and listing["counts"]["exception"] == 1
