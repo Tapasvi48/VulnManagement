@@ -796,12 +796,18 @@ def get_scan_metrics(
         func.count().filter(_IS_RESOLVED, G.resolved_at >= since),
     ).filter(g_scope).one()
 
-    last_scan = db.query(func.max(func.coalesce(ScanImport.scan_timestamp, ScanImport.uploaded_at)))
-    if lob is not None:
-        last_scan = last_scan.join(LineOfBusiness, LineOfBusiness.id == ScanImport.lob_id).filter(LineOfBusiness.name == lob)
+    # The latest scan date the per-host state saw (a finding seen, or a fix confirmed); the
+    # import's own scan date / upload time only when there is no per-host state yet.
+    last_seen, last_fixed = scoped(db.query(func.max(S.last_seen_at), func.max(S.fixed_at))).one()
+    last_scan_at = max((d for d in (last_seen, last_fixed) if d is not None), default=None)
+    if last_scan_at is None:
+        last_scan = db.query(func.max(func.coalesce(ScanImport.scan_timestamp, ScanImport.uploaded_at)))
+        if lob is not None:
+            last_scan = last_scan.join(LineOfBusiness, LineOfBusiness.id == ScanImport.lob_id).filter(LineOfBusiness.name == lob)
+        last_scan_at = last_scan.scalar()
 
     return ScanMetrics(
-        as_of=now, lob=lob, days=days, last_scan_at=last_scan.scalar(),
+        as_of=now, lob=lob, days=days, last_scan_at=last_scan_at,
         open_instances=open_instances,
         open_critical=next((r.open for r in by_severity if r.severity == "critical"), 0),
         open_high=next((r.open for r in by_severity if r.severity == "high"), 0),

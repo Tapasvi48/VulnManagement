@@ -3,6 +3,7 @@ single-flight memo, the exception register's SQL counts and the scan-dated dashb
 
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from fastapi import APIRouter
@@ -147,6 +148,9 @@ def test_scan_metrics_use_scan_dates(client, db):
     assert sum(p["new"] for p in trend) == 5 - 1  # the 100-day-old pair predates the 12 weeks
     assert sum(p["fixed"] for p in trend) == 2
     assert trend[-1]["open"] == 3
+    # The last scan is the latest scan-dated observation (open pairs last seen a day ago), not an upload time.
+    gap = datetime.fromisoformat(m["as_of"].replace("Z", "+00:00")) - datetime.fromisoformat(m["last_scan_at"].replace("Z", "+00:00"))
+    assert timedelta(hours=23) < gap < timedelta(hours=25)
 
 
 def test_scan_metrics_lob_scope(client, db):
