@@ -17,6 +17,7 @@
 import { createSlice } from "../data/store";
 import { notificationsSlice, type AppNotification, type Asset } from "../data/core";
 import * as api from "./api";
+import { inBackground } from "../data/platform";
 import { LIVE_ERROR_EVENT, LIVE_INFO_EVENT } from "./writes";
 
 export type ImportKind = "scan" | "inventory";
@@ -327,7 +328,7 @@ async function pollScan(key: string, id: string) {
     while (Date.now() - started < 12 * 3600_000) {
       if (!get(key)) return; // cleared
       let s: api.LiveScanImport;
-      try { s = await api.scans.job(id); failures = 0; }
+      try { s = await inBackground(() => api.scans.job(id)); failures = 0; }
       catch (e) {
         if (++failures >= 20) { patch(key, { phase: "failed", error: `Lost track of the import: ${errText(e)}` }); return; }
         await sleep(Math.min(15000, 1000 * failures)); continue;
@@ -453,7 +454,7 @@ async function pollInventory(key: string, id: string) {
     while (Date.now() - started < 6 * 3600_000) {
       if (!get(key)) return;
       let r: api.InventoryImportRecord;
-      try { r = await api.inventory.get(id, false); failures = 0; }
+      try { r = await inBackground(() => api.inventory.get(id, false)); failures = 0; }
       catch (e) {
         if (++failures >= 20) { patch(key, { phase: "failed", error: `Lost track of the import: ${errText(e)}` }); return; }
         await sleep(Math.min(15000, 1000 * failures)); continue;
@@ -525,7 +526,7 @@ export async function resumeImports(): Promise<void> {
   if (typeof window === "undefined" || Date.now() - resumedAt < 5000) return;
   resumedAt = Date.now();
   let items: api.ImportJobRecord[] | null = null;
-  try { items = (await api.imports.jobs(24)).items ?? []; } catch { /* older backend: the scan list still resumes scans */ }
+  try { items = (await inBackground(() => api.imports.jobs(24))).items ?? []; } catch { /* older backend: the scan list still resumes scans */ }
   recoverInterruptedUploads(items ?? []);
   if (!items) return;
   const watched = new Set(readJson<string[]>(WATCH_KEY, []));

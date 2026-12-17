@@ -2,6 +2,7 @@
  * OWNER: platform area. Alerts and alert rules, compliance frameworks, integrations, and the
  * small query language (FIND … WITH … THAT …) used by rules and compliance evidence.
  */
+import { useSyncExternalStore } from "react";
 import { createSlice, isLiveMode, uid } from "./store";
 import { assetsSlice, vulnsSlice, casesSlice, findingsSlice, ticketsSlice, workflowsSlice, notificationsSlice, logActivity, currentUser, type Asset, type Vulnerability, type RemediationCase, type Ticket, type Finding, type ScoredVuln, type CasePriority } from "./core";
 import { mulberry32, pick, int, chance, daysAgo, DAY, NOW } from "./rng";
@@ -810,16 +811,57 @@ function fmtDetail(d: unknown): string {
   if (Array.isArray(d)) return d.map((x) => (x && typeof x === "object" && "msg" in x ? `${((x as { loc?: unknown[] }).loc ?? []).slice(1).join(".")}: ${(x as { msg: string }).msg}` : String(x))).join("; ");
   try { return JSON.stringify(d); } catch { return String(d); }
 }
-/** Call the backend with a timeout. Never throws; `error` holds the real failure text. */
-export async function backendFetch<T = unknown>(path: string, init: { method?: string; body?: unknown; timeoutSec?: number } = {}): Promise<BackendResult<T>> {
-  const first = await backendFetchOnce<T>(path, init);
-  // A read the server turned away because every database connection was busy is tried once
-  // more after the wait it asks for (a burst of page loads right after an import).
-  const busy = first.status === 503 && (init.method ?? "GET") === "GET" && !!first.data && typeof first.data === "object"
-    && (first.data as { error?: string }).error === "database_busy";
-  if (!busy) return first;
-  await new Promise((r) => setTimeout(r, 3000));
-  return backendFetchOnce<T>(path, init);
+/* -------------------------------------------------------------- requests in flight
+   Every backend request the user waits for is counted while it runs; the shell's top loading bar
+   reads the count. Background polling (job progress, prioritization and import status) is not
+   counted, so the bar does not blink every few seconds: pass `background: true`, or start the
+   request inside `inBackground(() => ...)`. File uploads (backendUpload) are not counted either:
+   they show their own progress in the import indicator. */
+let inFlight = 0;
+let quietDepth = 0;
+const inFlightListeners = new Set<() => void>();
+const emitInFlight = () => inFlightListeners.forEach((l) => l());
+/** Count one request as in flight (unless `background`); call the returned function once when it ends. */
+export function trackRequest(background = quietDepth > 0): () => void {
+  if (background) return () => undefined;
+  inFlight++;
+  emitInFlight();
+  let ended = false;
+  return () => { if (ended) return; ended = true; inFlight--; emitInFlight(); };
+}
+/** Run `fn` with the backend requests it starts (synchronously, before its first await) marked as
+ *  background: they are not shown by the loading bar. For polling reads; `when = false` runs it as
+ *  a normal request (a poller's first read, which the page waits for). */
+export function inBackground<T>(fn: () => T, when = true): T {
+  if (!when) return fn();
+  quietDepth++;
+  try { return fn(); } finally { quietDepth--; }
+}
+export function inFlightCount() { return inFlight; }
+export function subscribeInFlight(cb: () => void): () => void {
+  inFlightListeners.add(cb);
+  return () => { inFlightListeners.delete(cb); };
+}
+/** The number of backend requests in flight that the user waits for (background polling excluded). */
+export function useInFlight(): number {
+  return useSyncExternalStore(subscribeInFlight, inFlightCount, inFlightCount);
+}
+
+/** Call the backend with a timeout. Never throws; `error` holds the real failure text.
+ *  `background: true` keeps it off the loading bar (also inside `inBackground`). */
+export async function backendFetch<T = unknown>(path: string, init: { method?: string; body?: unknown; timeoutSec?: number; background?: boolean } = {}): Promise<BackendResult<T>> {
+  // Read before the first await: `inBackground` marks only what starts synchronously inside it.
+  const done = trackRequest(init.background ?? quietDepth > 0);
+  try {
+    const first = await backendFetchOnce<T>(path, init);
+    // A read the server turned away because every database connection was busy is tried once
+    // more after the wait it asks for (a burst of page loads right after an import).
+    const busy = first.status === 503 && (init.method ?? "GET") === "GET" && !!first.data && typeof first.data === "object"
+      && (first.data as { error?: string }).error === "database_busy";
+    if (!busy) return first;
+    await new Promise((r) => setTimeout(r, 3000));
+    return await backendFetchOnce<T>(path, init);
+  } finally { done(); }
 }
 async function backendFetchOnce<T = unknown>(path: string, init: { method?: string; body?: unknown; timeoutSec?: number } = {}): Promise<BackendResult<T>> {
   const base = backendBase();
@@ -861,7 +903,8 @@ async function backendFetchOnce<T = unknown>(path: string, init: { method?: stri
  * imports. `onProgress(sent, total)` fires from the first byte. Never throws; `error` holds the
  * server's own message (the FastAPI `detail`) or the network failure.
  */
-/** POST with upload progress. `form` is multipart, or a raw Blob / File sent as the body
+/** POST with upload progress. Not counted by the loading bar: file uploads show their own byte
+ *  progress in the top bar's import indicator and can run for minutes. `form` is multipart, or a raw Blob / File sent as the body
  *  (application/octet-stream - the staged upload, streamed to disk by the backend). `signal`
  *  aborts it (the result is then a failure with status 0 and `aborted`). */
 export function backendUpload<T = unknown>(path: string, form: FormData | Blob, onProgress?: (sent: number, total: number) => void, timeoutSec = 3600,

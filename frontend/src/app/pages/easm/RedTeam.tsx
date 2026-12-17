@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { PageHeader, Tabs, Modal, Field, ConfirmDialog, useToast, Seg, FilterChip } from "../../ui/kit";
+import { PageHeader, Tabs, Modal, Field, ConfirmDialog, PageLoading, useToast, Seg, FilterChip } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { TECHNIQUES, lobName, type AttackPath, type Campaign } from "../../data/easm";
 import { EaFrame } from "./frame";
@@ -164,7 +164,7 @@ function Campaigns() {
             </div></section>
           );
         })}
-        {!cps.length && <div className="card"><div className="ea-empty-sm">{cC.loading ? "Loading…" : "No campaigns yet. Create one, or validate an attack path."}</div></div>}
+        {!cps.length && <div className="card">{cC.loading ? <PageLoading compact label="Loading campaigns…" /> : <div className="ea-empty-sm">No campaigns yet. Create one, or validate an attack path.</div>}</div>}
       </div>
       {create && <NewCampaign onClose={() => setCreate(false)} />}
       <ConfirmDialog open={!!del} danger title="Delete campaign?" confirmLabel="Delete" body={`“${del?.name}” and its run history are removed. Findings it raised stay.`} onClose={() => setDel(null)}

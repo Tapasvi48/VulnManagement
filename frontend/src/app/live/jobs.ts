@@ -11,9 +11,11 @@
  *   - When a regroup, rename or prioritize job completes, the vulnerability data on screen is reloaded.
  *
  * The prioritization status (GET /api/prioritization/status) is polled the same way.
+ * These reads run in the background: the shell's loading bar does not show them.
  */
 import { useEffect, useSyncExternalStore } from "react";
 import * as api from "./api";
+import { inBackground } from "../data/platform";
 import { isLive, loadCounts, loadDashboard, loadDetails, loadVulns } from "./sync";
 
 type Listener = () => void;
@@ -39,7 +41,7 @@ async function poll() {
   if (inflight || !isLive()) return;
   inflight = true;
   try {
-    const { items } = await api.jobs.list({ active: true, limit: 50 });
+    const { items } = await inBackground(() => api.jobs.list({ active: true, limit: 50 }));
     const before = new Set(state.active.map((j) => j.id));
     const byId = { ...state.byId };
     for (const j of items) byId[j.id] = j;
@@ -65,7 +67,7 @@ function schedule() {
 /** Read one job now (after starting it, or when it left the active list). */
 export async function refreshJob(id: string): Promise<api.Job | null> {
   try {
-    const j = await api.jobs.get(id);
+    const j = await inBackground(() => api.jobs.get(id));
     const prev = state.byId[id];
     const byId = { ...state.byId, [id]: j };
     const finished = !isActiveJob(j) && !state.finished.includes(id) ? [id, ...state.finished].slice(0, 30) : state.finished;
@@ -159,7 +161,7 @@ let prioUsers = 0;
 export async function refreshPrioritization(): Promise<api.PrioritizationStatus | null> {
   if (!isLive()) return null;
   try {
-    const s = await api.prioritization.status();
+    const s = await inBackground(() => api.prioritization.status());
     prio = { status: s, error: null };
     if (s.job) {
       const prev = state.byId[s.job.id];

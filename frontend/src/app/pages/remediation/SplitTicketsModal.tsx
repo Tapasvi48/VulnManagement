@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from "react";
 import { partyLabel, personName, INTERNAL_PARTY, type RemediationCase } from "../../data/core";
 import { applySplit, planSplit } from "../../data/remediation";
-import { Callout, Modal, Tag, cx, useToast } from "../../ui/kit";
+import { Callout, Modal, PageLoading, Tag, cx, useToast } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { isLive, reportLiveError } from "../../live/writes";
 import * as api from "../../live/api";
@@ -75,7 +75,7 @@ export function SplitTicketsModal({ open, onClose, kase }: { open: boolean; onCl
         One ticket per responsible party and line of business: the OEM or MSP that maintains the node (its support organization, else the OEM ownership rule), and an internal ticket for the LOB owner for the rest. Each vendor sees only its own ticket and nodes in the partner portal.
       </div>
       {loadError && <Callout tone="warn" title="Could not load the preview">{loadError}</Callout>}
-      {live && !liveRows && !loadError && <div className="muted small row" style={{ gap: 8 }}><span className="pf-spin" /> Loading the preview…</div>}
+      {live && !liveRows && !loadError && <PageLoading compact label="Loading the preview…" />}
       {rows.length === 0 && (live ? !!liveRows : true) && <Callout tone="info" title="Nothing to split">The case has no open vulnerability on any node. Add vulnerabilities or wait for the next scan.</Callout>}
       {rows.length > 0 && (
         <div className="table-wrap" style={{ maxHeight: 360, overflow: "auto" }}>

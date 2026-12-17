@@ -10,6 +10,7 @@
  * into the console's EASM types (data/easm.ts), so pages never see server shapes.
  */
 import { createSlice } from "../data/store";
+import { trackRequest } from "../data/platform";
 import {
   PHASES, CATEGORIES, SEVS, hostIdFor,
   type EaSev, type Category, type Triage, type TargetKind, type ScanProfile, type ScanMode, type Attribution, type Grade, type ChangeKind,
@@ -42,6 +43,7 @@ export async function easmFetch<T = unknown>(path: string, init: { method?: stri
   const started = Date.now();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutSec) * 1000);
   const method = init.method ?? "GET";
+  const done = trackRequest(); // the shell's loading bar
   try {
     const headers: Record<string, string> = { Accept: "application/json" };
     if (init.body !== undefined) headers["Content-Type"] = "application/json";
@@ -61,7 +63,7 @@ export async function easmFetch<T = unknown>(path: string, init: { method?: stri
   } catch (e) {
     const aborted = e instanceof DOMException && e.name === "AbortError";
     return { ok: false, status: 0, ms: Date.now() - started, error: aborted ? `Timed out after ${timeoutSec}s waiting for ${base}/api/easm${path}` : `${e instanceof Error ? e.message : String(e)} (${base}/api/easm${path}). Check the URL, that the server is running, and that it is reachable from this origin (same-origin proxy or CORS).` };
-  } finally { clearTimeout(timer); }
+  } finally { clearTimeout(timer); done(); }
 }
 
 /* ---------------------------------------------------------------- server rows (typed from server.py / db.py) */

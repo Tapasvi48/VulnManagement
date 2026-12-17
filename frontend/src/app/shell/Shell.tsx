@@ -19,6 +19,7 @@ import { loadAll } from "../live/sync";
 import { ImportIndicator } from "../live/ImportIndicator";
 import { PrioritizeIndicator } from "../live/PrioritizeIndicator";
 import { JobsIndicator } from "../live/JobsUI";
+import { TopLoadingBar } from "./LoadingBar";
 
 import { RAIL, type RailItem } from "./rail";
 export { RAIL };
@@ -205,6 +206,7 @@ export function Shell({ areas, children }: { areas: Area[]; children: ReactNode 
       {Sub && <div className="subnav-scrim" onClick={() => setSubOpen(false)} />}
       <div className="main">
         <header className="topbar">
+          <TopLoadingBar />
           {Sub && (
             <button className="icon-btn subnav-toggle" onClick={() => setSubOpen((o) => !o)} aria-label={subOpen ? "Hide section menu" : "Show section menu"} aria-expanded={subOpen} title="Section menu">
               <Icon name={subOpen ? "chevronsLeft" : "list"} size={18} />

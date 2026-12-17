@@ -4,7 +4,7 @@
  * timeout, 401 → sign-out) and throws a LiveError carrying the server's own error text.
  * Shapes mirror src/api/client.ts (the classic app), which is the reference for every endpoint.
  */
-import { backendBase, backendFetch, backendUpload, getBackendToken } from "../data/platform";
+import { backendBase, backendFetch, backendUpload, getBackendToken, trackRequest } from "../data/platform";
 import type {
   AuthStatus, AuthUser, UniqueVulnerability, UniqueVulnerabilityDetail, UniqueVulnerabilityFilters, VulnerabilityCounts,
   AssetSummary, AssetDetail, LineOfBusiness, ScanImport, Finding as ApiFinding, FindingListResponse, TicketSummary, TicketDetail,
@@ -412,9 +412,12 @@ export async function downloadBinary(path: string): Promise<Blob> {
   const headers: Record<string, string> = {};
   const token = getBackendToken();
   if (token) headers.Authorization = `Bearer ${token}`;
-  const res = await fetch(backendBase() + path, { headers });
-  if (!res.ok) throw new LiveError(`HTTP ${res.status} from ${path}`, res.status);
-  return res.blob();
+  const done = trackRequest();
+  try {
+    const res = await fetch(backendBase() + path, { headers });
+    if (!res.ok) throw new LiveError(`HTTP ${res.status} from ${path}`, res.status);
+    return await res.blob();
+  } finally { done(); }
 }
 export const sop = {
   list: () => get<SopRule[]>("/api/sop-rules"),

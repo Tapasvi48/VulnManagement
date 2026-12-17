@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { PageHeader, DataTable, Drawer, Tabs, Field, ConfirmDialog, SearchInput, useToast, Progress, copyText, Seg, Toggle, type Column } from "../../ui/kit";
+import { PageHeader, DataTable, Drawer, Tabs, Field, ConfirmDialog, SearchInput, Spinner, useToast, Progress, copyText, Seg, Toggle, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
 import { scansSlice, SCHEDULES, scheduleLabel, settingsSlice, lobName, findingsSlice, hostsSlice, PHASES, logEa, hostIdFor, CATEGORIES, type EaScan, type ScanArtifact, type EngineFailure, type EaFinding, type EaSev, type PhaseKey, type Category, type EaTarget } from "../../data/easm";
@@ -93,7 +93,7 @@ function Runs({ rows, loading, error, onOpen }: { rows: EaScan[]; loading: boole
       <div className="ea-filters">
         <SearchInput value={q} onChange={setQ} placeholder="Search scope or run #" />
         <ESelect value={status} onChange={setStatus} placeholder="Any status" options={["running", "queued", "completed", "failed", "cancelled"]} />
-        {loading && <span className="small muted">Loading…</span>}
+        {loading && <span className="inline-loading"><Spinner size="sm" />Loading…</span>}
         {error && <span className="ea-pill bad" title={error}>Load failed</span>}
       </div>
       <DataTable rows={list} columns={cols} rowKey={(s) => s.id} onRowClick={(s) => onOpen(s.id)} empty={<div className="ea-empty-sm">{rows.length ? "No run matches these filters." : emptyNote({ loading, error }, "No scans yet. Start one with Run a scan.")}</div>} />

@@ -14,7 +14,7 @@
  * Nothing here rescores: corrected vulnerabilities wait for the next prioritization run.
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Modal, SearchInput, cx, useToast } from "../ui/kit";
+import { Modal, PageLoading, SearchInput, Spinner, cx, useToast } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import * as api from "./api";
 import { JobProgress } from "./JobsUI";
@@ -144,11 +144,12 @@ export function FieldValuesPanel({ lobId, lobName, onChanged, onPickNodeType }: 
         <div className="row wrap" style={{ gap: 8 }}>
           <SearchInput value={q} onChange={setQ} placeholder={`Find a ${label.toLowerCase()}`} style={{ width: 240 }} />
           <span className="spacer grow" />
+          {data && loading && <span className="inline-loading" role="status"><Spinner size="sm" />Updating…</span>}
           {data && <span className="muted small">{data.values.filter((v) => v.value !== null).length.toLocaleString()} values · {totalHosts.toLocaleString()} assets{blanks ? ` · ${blanks.hosts.toLocaleString()} blank` : ""}</span>}
           {canEdit && blanks && blanks.hosts > 0 && <button className="btn sm" onClick={() => { setEdit({ from: null, hosts: blanks.hosts }); setTo(""); }}><Icon name="pencil" size={13} /> Fill {blanks.hosts.toLocaleString()} blank</button>}
         </div>
         {error && <div className="lv-status error" role="alert"><Icon name="alert" size={15} className="lv-status-ico" /><span className="lv-status-msg"><b>Could not load the values.</b> {error}</span><button className="btn sm" onClick={() => setTick((n) => n + 1)}><Icon name="refresh" size={14} /> Retry</button></div>}
-        {!error && !data && loading && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Reading the values of {label}…</span></div>}
+        {!error && !data && loading && <PageLoading compact label={`Reading the values of ${label}…`} />}
         {data && (
           <div className="fv-scroll">
             <table className="lv-table" aria-busy={loading}>

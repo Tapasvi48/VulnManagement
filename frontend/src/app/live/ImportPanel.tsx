@@ -18,7 +18,7 @@
  */
 import { useEffect, useMemo, useRef, useState } from "react";
 import { Link } from "react-router-dom";
-import { Card, Seg, Progress, cx } from "../ui/kit";
+import { Card, Seg, Progress, Spinner, cx } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { lobsSlice, sessionSlice } from "../data/core";
 import {
@@ -453,7 +453,7 @@ export function ImportPanel({ lobId: fixedLob, defaultKind = "auto", title = "Up
               {!started ? (
                 <div className="imp-go">
                   <button className="btn primary" disabled={!!blocker || submitting} onClick={() => void submit()}>
-                    <Icon name="upload" size={14} /> {submitting ? "Starting…" : effKind === "inventory" ? "Import inventory" : "Import scan"}
+                    {submitting ? <Spinner size="sm" /> : <Icon name="upload" size={14} />} {submitting ? "Starting…" : effKind === "inventory" ? "Import inventory" : "Import scan"}
                   </button>
                   {blocker && <span className="imp-why"><Icon name="info" size={13} />{blocker}</span>}
                 </div>
@@ -627,7 +627,7 @@ function BatchImport({ files, lobs, fixedLob, defaultKind, onAdd, onClose, onMap
       <input ref={more} type="file" hidden multiple accept={ACCEPT} onChange={(e) => { const f = Array.from(e.target.files ?? []); e.target.value = ""; if (f.length) onAdd(f); }} />
       <div className="imp-go">
         {pending > 0 && <button className="btn primary" disabled={running || !lobObj} onClick={() => void run()}>
-          <Icon name="upload" size={14} /> {running ? "Importing…" : `Import ${pending} file${pending === 1 ? "" : "s"}`}</button>}
+          {running ? <Spinner size="sm" /> : <Icon name="upload" size={14} />} {running ? "Importing…" : `Import ${pending} file${pending === 1 ? "" : "s"}`}</button>}
         {running && <button className="btn" onClick={() => stop.current?.abort()}>Stop after this file</button>}
         {!running && <button className="btn" onClick={() => more.current?.click()}><Icon name="plus" size={14} /> Add files</button>}
         {!running && <button className="btn ghost" onClick={onClose}>{finished ? "Done" : "Cancel"}</button>}
@@ -755,7 +755,7 @@ export function JobCard({ job, lobName, compact }: { job: ImportJob; lobName?: s
           </>}
           {job.resumable && job.id && !recover && (
             <button className="btn sm" disabled={resuming} onClick={() => { setResuming(true); void resumeJob(job).finally(() => setResuming(false)); }}>
-              <Icon name="refresh" size={13} /> {resuming ? "Resuming…" : job.kind === "scan" ? "Resume import" : "Apply again"}
+              {resuming ? <Spinner size="sm" /> : <Icon name="refresh" size={13} />} {resuming ? "Resuming…" : job.kind === "scan" ? "Resume import" : "Apply again"}
             </button>
           )}
         </div>

@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { DataTable, Modal, Field, Toggle, SearchInput, ConfirmDialog, useToast, Seg, type Column } from "../../ui/kit";
+import { DataTable, Modal, Field, Toggle, SearchInput, ConfirmDialog, Spinner, useToast, Seg, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { people as peopleList, personName, currentUser } from "../../data/core";
 import { eaLobs, defaultEaLob } from "../../data/easm";
@@ -75,7 +75,7 @@ export function SeedsTab() {
         <ESelect value={lob} onChange={setLob} placeholder="All LOBs" options={eaLobs().map((l) => ({ value: l.id, label: l.name }))} />
         <ESelect value={surface} onChange={setSurface} placeholder="Any surface" options={[{ value: "external", label: "External" }, { value: "internal", label: "Internal" }]} />
         {(q || lob || surface) && <ChipX label="Clear filters" onClear={() => { setQ(""); setLob(""); setSurface(""); }} />}
-        {targets.loading && <span className="small muted">Loading…</span>}
+        {targets.loading && <span className="inline-loading"><Spinner size="sm" />Loading…</span>}
         {targets.error && <span className="ea-pill bad" title={targets.error}>Load failed</span>}
         <span className="spacer" />
         <CopyMenu what="seeds" rows={() => rows.map((t) => ({ label: t.label, value: t.value, kind: t.kind, surface: t.surface, lob: lobName(t.lob), owner: t.owner, schedule: scheduleLabel(t.scheduleMinutes), profile: t.profile, max_ips: t.maxIps, enabled: t.enabled, tags: t.tags.join(" "), last_scan: t.lastScanAt ?? "" }))} />

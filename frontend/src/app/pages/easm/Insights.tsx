@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useNavigate } from "react-router-dom";
-import { PageHeader, Card, Seg, EmptyState } from "../../ui/kit";
+import { PageHeader, Card, Seg, EmptyState, PageLoading } from "../../ui/kit";
 import { SeriesChart, HBars, Donut } from "../insights/widgets";
 import { eaLobs } from "../../data/easm";
 import { isOpen, daysLeft, scoreBreakdown, lobColor, SEVS, type EaSev } from "../../data/easm";
@@ -78,7 +78,7 @@ export function InsightsPage() {
   const newRecent = daily.reduce((s, d) => s + d.newAssets, 0);
   const pal = ["var(--accent)", "var(--violet)", "var(--info)", "var(--pink)", "var(--med)", "var(--low)", "var(--ink-3)"];
 
-  if (!ea.hosts.length) return <EaFrame><PageHeader title="Insights" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Insights" }]} /><Card><EmptyState icon="trending" title={ea.loading ? "Loading…" : "No data yet"} body="Trends appear after the first discovery run." /></Card></EaFrame>;
+  if (!ea.hosts.length) return <EaFrame><PageHeader title="Insights" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Insights" }]} /><Card>{ea.loading ? <PageLoading label="Loading the trends from the EASM server…" /> : <EmptyState icon="trending" title="No data yet" body="Trends appear after the first discovery run." />}</Card></EaFrame>;
   return (
     <EaFrame wide>
       <PageHeader title="Insights" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Insights" }]} actions={<Seg size="sm" value={range} onChange={setRange} options={[{ value: "30", label: "30 days" }, { value: "90", label: "90 days" }]} />} />

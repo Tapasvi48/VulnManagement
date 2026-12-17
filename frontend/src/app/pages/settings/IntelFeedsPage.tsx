@@ -11,10 +11,11 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { Link, Navigate, useSearchParams } from "react-router-dom";
 import { Icon } from "../../ui/icons";
-import { Badge, Callout, Progress, Toggle, useToast } from "../../ui/kit";
+import { Badge, Callout, PageLoading, Progress, Spinner, Toggle, useToast } from "../../ui/kit";
 import { isLive } from "../../live/sync";
 import { useLiveSession, LiveBadge } from "../../live/ui";
 import * as api from "../../live/api";
+import { inBackground } from "../../data/platform";
 import type { IntelFeedStatus, IntelRefreshJob, IntelStatus, NewCveStatus, SyncAllSource, SyncAllState } from "../../live/api";
 import { SettingsFrame, Section } from "./common";
 import { ConnectivitySection, CrowdStrikeCard, PrioritizationInputs } from "./IntelConnectivity";
@@ -123,10 +124,12 @@ function NewCveSync({ admin, now }: { admin: boolean; now: number }) {
     if (!live) return () => window.clearTimeout(demoTimer.current);
     let alive = true;
     let timer: number | undefined;
+    let first = true;
     const tick = async () => {
-      try { const s = await api.newCves.status(); if (alive) { setSt(s); setErr(null); } }
+      // Later reads are background polls: the shell's loading bar shows only the first.
+      try { const s = await inBackground(() => api.newCves.status(), !first); if (alive) { setSt(s); setErr(null); } }
       catch (e) { if (alive) setErr(msg(e)); }
-      finally { if (alive) timer = window.setTimeout(tick, runningRef.current ? 3000 : 30000); }
+      finally { first = false; if (alive) timer = window.setTimeout(tick, runningRef.current ? 3000 : 30000); }
     };
     void tick();
     return () => { alive = false; window.clearTimeout(timer); };
@@ -168,7 +171,7 @@ function NewCveSync({ admin, now }: { admin: boolean; now: number }) {
     <Section title="Sync new vulnerabilities" icon="zap"
       sub="CVEs on open vulnerabilities that have no EPSS, CVSS or KEV data yet: new scan findings, new advisories for products in the estate and CVEs a case watches. Ingestion enriches them at once; the scheduler picks up any left behind on every intel cycle.">
       {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the status: {err}</div>}
-      {!st && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+      {!st && !err && <PageLoading compact label="Loading the sync status…" />}
       {st && (
         <div className="row wrap" style={{ gap: 16, alignItems: "center" }}>
           <div className="col" style={{ gap: 2, minWidth: 120 }}>
@@ -192,7 +195,7 @@ function NewCveSync({ admin, now }: { admin: boolean; now: number }) {
           {admin && (
             <button className="btn" disabled={busy || st.offline || st.refresh_running} onClick={() => void run()}
               title={st.offline ? "Public threat intel is offline on this installation" : undefined}>
-              <Icon name="refresh" size={15} /> {busy ? "Syncing…" : "Sync new vulnerabilities"}
+              {busy ? <Spinner size="sm" /> : <Icon name="refresh" size={15} />} {busy ? "Syncing…" : "Sync new vulnerabilities"}
             </button>
           )}
         </div>
@@ -256,10 +259,11 @@ function SyncAllSection({ admin, now, offline, onDone }: { admin: boolean; now: 
     if (!live) return () => demoTimers.current.forEach((t) => window.clearTimeout(t));
     let alive = true;
     let timer: number | undefined;
+    let first = true;
     const tick = async () => {
-      try { const s = await api.intel.syncAllStatus(); if (alive) { setSt(s); setErr(null); } }
+      try { const s = await inBackground(() => api.intel.syncAllStatus(), !first); if (alive) { setSt(s); setErr(null); } }
       catch (e) { if (alive) setErr(msg(e)); }
-      finally { if (alive) timer = window.setTimeout(tick, runningRef.current ? 2000 : 30000); }
+      finally { first = false; if (alive) timer = window.setTimeout(tick, runningRef.current ? 2000 : 30000); }
     };
     void tick();
     return () => { alive = false; window.clearTimeout(timer); };
@@ -335,7 +339,7 @@ function SyncAllSection({ admin, now, offline, onDone }: { admin: boolean; now: 
         </div>
         {admin ? (
           <button className="btn primary" disabled={running || starting} onClick={() => void start()}>
-            <Icon name="refresh" size={15} /> {running ? "Syncing…" : starting ? "Starting…" : "Sync all"}
+            {running || starting ? <Spinner size="sm" /> : <Icon name="refresh" size={15} />} {running ? "Syncing…" : starting ? "Starting…" : "Sync all"}
           </button>
         ) : <span className="muted small">Only an admin can sync</span>}
       </div>
@@ -463,10 +467,11 @@ function AdvisorySources({ admin, now, onSummary }: { admin: boolean; now: numbe
     if (!live) return;
     let alive = true;
     let timer: number | undefined;
+    let first = true;
     const poll = async () => {
       let delay = 30000;
       try {
-        const r = await api.advisories.sources();
+        const r = await inBackground(() => api.advisories.sources(), !first);
         if (!alive) return;
         const running = r.job?.status === "running";
         setRows(r.sources);
@@ -480,6 +485,7 @@ function AdvisorySources({ admin, now, onSummary }: { admin: boolean; now: numbe
       } catch (e) {
         if (alive) { setErr(msg(e)); setPhase(""); }
       }
+      first = false;
       if (alive) timer = window.setTimeout(poll, delay);
     };
     void poll();
@@ -527,7 +533,7 @@ function AdvisorySources({ admin, now, onSummary }: { admin: boolean; now: numbe
         sub={<>Fix guidance from vendors and CrowdStrike, matched to your estate by CVE and product. New advisories that touch the estate land in <Link className="link" to="/vulnerabilities/new">New this week</Link>. They never change a risk score on their own.</>}
         right={<div className="row" style={{ gap: 10 }}>
           {admin && <label className="row small" style={{ gap: 8 }}><Toggle on={master} label="Vendor advisories on" onChange={(v) => { if (toggling !== "*") void flipMaster(v); }} /><b>{master ? "On" : "Off"}</b></label>}
-          {admin && <button className="btn sm" disabled={!master || busy || !!phase || !!editing || !rows?.some((r) => r.enabled && r.configured !== false)} onClick={() => void sync()}><Icon name="refresh" size={13} /> {busy ? "Starting…" : phase ? "Syncing…" : "Sync now"}</button>}
+          {admin && <button className="btn sm" disabled={!master || busy || !!phase || !!editing || !rows?.some((r) => r.enabled && r.configured !== false)} onClick={() => void sync()}>{busy || phase ? <Spinner size="sm" /> : <Icon name="refresh" size={13} />} {busy ? "Starting…" : phase ? "Syncing…" : "Sync now"}</button>}
         </div>}>
         <div className="if-adv-head">
           <Link className="if-adv-count" to="/vulnerabilities/advisories"><b>{total.toLocaleString()}</b><span>advisories held · open the list</span><Icon name="chevronRight" size={14} /></Link>
@@ -539,7 +545,7 @@ function AdvisorySources({ admin, now, onSummary }: { admin: boolean; now: numbe
           onSaved={() => { setEditing(null); setRefresh((x) => x + 1); toast("Advisory source saved", "checkCircle"); }} />}
         {jobError && <div role="alert" className="small" style={{ color: "var(--crit)" }}>Last sync: {shortFeedError(jobError).line}</div>}
         {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the advisory sources: {err}</div>}
-        {!rows && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+        {!rows && !err && <PageLoading compact label="Loading the advisory sources…" />}
         {ordered && (
           <div className={"if-src-grid" + (master ? "" : " is-off")}>
             {ordered.map((r) => {
@@ -664,15 +670,17 @@ export function IntelFeedsPage() {
     if (!live) return;
     let alive = true;
     let timer: number | undefined;
+    let first = true;
     const tick = async () => {
       try {
-        const s = await api.intel.status();
+        const s = await inBackground(() => api.intel.status(), !first);
         if (!alive) return;
         setStatus(s);
         setLoadError(null);
       } catch (e) {
         if (alive) setLoadError(msg(e));
       } finally {
+        first = false;
         if (alive) timer = window.setTimeout(tick, runningRef.current ? 2000 : 30000);
       }
     };
@@ -728,7 +736,7 @@ export function IntelFeedsPage() {
           <span className="lv-status-msg"><b>Could not load the feed status.</b> {loadError}</span>
         </div>
       )}
-      {!status && !loadError && <div className="lv-status" aria-live="polite"><span className="lv-spin" /><span className="lv-status-msg">Loading feed status from the backend…</span></div>}
+      {!status && !loadError && <PageLoading compact label="Loading feed status from the backend…" />}
       {status?.offline && (
         <Callout tone="warn" title="Public threat intel is offline">
           This installation runs with PUBLIC_INTEL_OFFLINE set: the feeds are never contacted and scores use the cached data below.

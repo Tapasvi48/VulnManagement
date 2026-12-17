@@ -16,7 +16,7 @@ import { targetedScansSlice } from "../../data/scans";
 import { demoInbox, inboxFromApi, INBOX_SOURCE_LABEL, type InboxItem, type InboxSource } from "../../data/inbox";
 import { NewCaseModal, type NewCaseAdvisory, type NewCaseProps } from "../../components/NewCaseModal";
 import { TargetedScanModal, type ScanTarget } from "../../components/TargetedScanModal";
-import { Badge, Callout, CvssPill, DataTable, FilterChip, Kpi, PageHeader, SearchInput, Seg, SeverityBadge, Tag, useToast, type Column } from "../../ui/kit";
+import { Badge, Callout, CvssPill, DataTable, FilterChip, Kpi, PageHeader, PageLoading, SearchInput, Seg, SeverityBadge, Spinner, Tag, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { isLive } from "../../live/writes";
 import * as api from "../../live/api";
@@ -174,8 +174,8 @@ export function NewThisWeekPage() {
       </div>
       <DataTable rows={rows} columns={cols} rowKey={(i) => i.key} initialSort={{ key: "at", dir: "desc" }}
         onRowClick={(i) => { if (i.case) nav(`/remediation/cases/${i.case.id}`); else if (i.vulnIds.length === 1) nav(`/vulnerabilities/${i.vulnIds[0]}`); }}
-        empty={live && liveItems === null && !err ? <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading new vulnerabilities…</span></div> : <div className="muted small" style={{ padding: 16 }}>Nothing new touches the estate in the last {days} days.</div>}
-        footerExtra={live && livePage?.next_cursor ? <button className="btn sm" disabled={more} onClick={() => void loadMore()}>{more ? "Loading…" : "Load more"}</button> : undefined}
+        empty={live && liveItems === null && !err ? <PageLoading compact label="Loading new vulnerabilities…" /> : <div className="muted small" style={{ padding: 16 }}>Nothing new touches the estate in the last {days} days.</div>}
+        footerExtra={live && livePage?.next_cursor ? <button className="btn sm" disabled={more} onClick={() => void loadMore()}>{more ? <><Spinner size="sm" />Loading…</> : "Load more"}</button> : undefined}
         toolbar={<>
           <SearchInput value={q} onChange={setQ} placeholder="CVE, product, advisory…" style={{ width: 240 }} />
           <FilterChip label="Source" options={(["nvd", "kev", "advisory", "scan"] as InboxSource[]).map((s) => ({ value: s, label: INBOX_SOURCE_LABEL[s] }))} selected={src} onChange={setSrc} />

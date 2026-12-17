@@ -14,7 +14,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { assetsSlice } from "../data/core";
 import { Icon } from "../ui/icons";
-import { cx, EmptyState, FilterChip, Popover, SearchInput, useLocalState, useToast } from "../ui/kit";
+import { cx, EmptyState, FilterChip, PageLoading, Popover, SearchInput, Spinner, useLocalState, useToast } from "../ui/kit";
 import { AssetDrawer } from "../components/AssetDrawer";
 import * as api from "./api";
 import { mapAsset } from "./map";
@@ -203,12 +203,13 @@ export function LiveAssets({ lob, title, refreshKey = 0, nodeType }: { lob?: str
               ))}
             </tbody>
           </table>
+          {loading && !error && rows.length === 0 && <PageLoading compact label="Loading the assets…" />}
           {!loading && !error && rows.length === 0 && <EmptyState icon="server" title={anyFilter ? "No asset matches" : "No assets yet"} body={anyFilter ? "Try removing a filter or changing the search." : "Upload an inventory or a scan to list assets here."} />}
           {error && <div className="imp-error" role="alert" style={{ margin: 12 }}><Icon name="alert" size={16} className="ico" /><div><b>The assets could not be loaded</b><span className="why">{error}</span></div></div>}
         </div>
         <div className="tbl-foot">
           <span>{total == null ? "…" : total === 0 ? "0" : `${(page * PAGE + 1).toLocaleString()}–${Math.min(total, (page + 1) * PAGE).toLocaleString()}`} of {total?.toLocaleString() ?? "…"}{sort.key === "risk" ? " · most critical node first" : ""}</span>
-          {loading && <span className="muted">Loading…</span>}
+          {loading && rows.length > 0 && <span className="inline-loading"><Spinner size="sm" />Loading…</span>}
           <div className="spacer" />
           <span>Page {(page + 1).toLocaleString()} of {pages.toLocaleString()}</span>
           <button className="icon-btn sm" disabled={page === 0} onClick={() => setPage(0)} aria-label="First page"><Icon name="chevronsLeft" size={14} /></button>

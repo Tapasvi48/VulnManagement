@@ -5,7 +5,7 @@ import {
   EXC_STATUS_LABEL, EXC_TONE, type ExceptionStatus, type RiskException,
 } from "../../data/remediation";
 import {
-  Avatar, Badge, Callout, ConfirmDialog, DataTable, Drawer, Kpi, Modal, PageHeader, SearchInput, SeverityBadge, Tabs, copyText, toCsv, useToast, type Column,
+  Avatar, Badge, Callout, ConfirmDialog, DataTable, Drawer, Kpi, Modal, PageHeader, SearchInput, SeverityBadge, Spinner, Tabs, copyText, toCsv, useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { CreateExceptionModal } from "../../components/CreateExceptionModal";
@@ -82,7 +82,7 @@ export function ExceptionsPage() {
     <div className="page rm-page">
       <PageHeader title="Exceptions" crumbs={[{ label: "Remediation", to: "/remediation" }]} actions={<>
         <button className="btn sm" onClick={() => copyText(toCsv(rows.map((e) => ({ id: e.id, scope: e.title, vulns: e.vulnIds.length, assets: e.assetIds.length, status: EXC_STATUS_LABEL[e.eff], requester: e.requester, approver: e.approver, expires: e.expiresAt.slice(0, 10), servicenow: e.snowId ?? "", justification: e.justification, control: e.compensatingControl })))).then((ok) => toast(ok ? `Copied ${rows.length} exceptions as CSV` : "Clipboard is blocked in this frame"))}><Icon name="copy" size={14} /> Copy as CSV</button>
-        <button className="btn sm" onClick={doSync} disabled={syncing}>{syncing ? <Icon name="refresh" size={14} style={{ animation: "spin 1s linear infinite" }} /> : <BrandIcon name="ServiceNow" size={14} />} {syncing ? "Syncing…" : "Sync with ServiceNow"}</button>
+        <button className="btn sm" onClick={doSync} disabled={syncing}>{syncing ? <Spinner size="sm" /> : <BrandIcon name="ServiceNow" size={14} />} {syncing ? "Syncing…" : "Sync with ServiceNow"}</button>
         <button className="btn sm primary" onClick={() => setCreating(true)}><Icon name="plus" size={14} /> Request exception</button>
       </>} />
       <style>{"@keyframes spin { to { transform: rotate(360deg); } }"}</style>

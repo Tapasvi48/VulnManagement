@@ -6,7 +6,7 @@
  */
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { Icon, Mark } from "../ui/icons";
-import { Badge, EmptyState, SeverityBadge, Tabs, cx, useToast } from "../ui/kit";
+import { Badge, EmptyState, PageLoading, SeverityBadge, Tabs, cx, useToast } from "../ui/kit";
 import * as api from "./api";
 import { useLiveSession } from "./ui";
 import { severityOf } from "./map";
@@ -74,7 +74,7 @@ export function LivePortal() {
           <div className="lv-kpi"><div className="v">{open.reduce((s, t) => s + t.hosts_open, 0)}</div><div className="l">Hosts to fix</div></div>
         </div>
         {err && <div className="lv-status error" role="alert"><Icon name="alert" size={16} /><span className="lv-status-msg"><b>Could not load your tickets.</b> {err}</span><button className="btn sm" onClick={() => void load()}>Retry</button></div>}
-        {!list && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading your tickets…</span></div>}
+        {!list && !err && <PageLoading label="Loading your tickets…" />}
         {list && (
           <div className="lv-portal-split">
             <section className="lv-panel" style={{ padding: 10 }}>
@@ -91,7 +91,7 @@ export function LivePortal() {
             <section className="lv-panel">
               {!sel && <EmptyState icon="ticket" title="Pick a ticket" />}
               {sel && detailErr && <div className="lv-status error"><Icon name="alert" size={16} /><span className="lv-status-msg">{detailErr}</span></div>}
-              {sel && !detail && !detailErr && <div className="lv-status"><span className="lv-spin" />Loading {sel.ref}…</div>}
+              {sel && !detail && !detailErr && <PageLoading compact label={`Loading ${sel.ref}…`} />}
               {sel && detail && detail.id === sel.id && (
                 <>
                   <div className="lv-panel-head">

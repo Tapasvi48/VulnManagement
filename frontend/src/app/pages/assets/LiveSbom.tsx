@@ -3,7 +3,7 @@ import { lobsSlice } from "../../data/core";
 import { sbom, type BomComponent, type BomSnapshot } from "../../live/api";
 import { useLiveSession } from "../../live/ui";
 import { Icon } from "../../ui/icons";
-import { DataTable, Drawer, EmptyState, PageHeader, SearchInput, useToast, type Column } from "../../ui/kit";
+import { DataTable, Drawer, EmptyState, PageHeader, PageLoading, SearchInput, useToast, type Column } from "../../ui/kit";
 import { exportCsv, exportMessage } from "./lob/model";
 import { fields, SbomImport } from "./SbomImport";
 import "./sbom.css";
@@ -108,7 +108,7 @@ export function LiveSbom() {
       toast(duplicate ? "This release was already saved. Opened the existing copy." : "Release saved", "checkCircle");
     }} />}
     {error && <div className="bom-error" role="alert">{error} <button className="btn sm" onClick={() => setReload((n) => n + 1)}>Retry</button></div>}
-    {!editing && !error && !imports && <div role="status">Loading releases…</div>}
+    {!editing && !error && !imports && <PageLoading label="Loading releases…" />}
     {!editing && !error && imports?.length === 0 && <EmptyState icon="package" title="No software bills of materials yet"
       body={canWrite ? "Import a vendor file to review versions and licenses, then compare it with the next release." : "An analyst or admin can import vendor files for your business unit."} />}
     {!editing && active && <>
@@ -129,7 +129,7 @@ export function LiveSbom() {
         <span>{active.missing_version} missing versions · {active.missing_license} missing licenses</span>
       </div>
       {baseline && <p className="muted small">Changes are relative to the comparison release. A version change removes the old version and adds the new one. Updated means the supplier or license changed.</p>}
-      {!rows && !error && <span role="status">Loading components…</span>}
+      {!rows && !error && <PageLoading compact label="Loading components…" />}
       {rows && <div className="as-tblcard"><DataTable rows={filtered} columns={columns} rowKey={(c) => c.key}
         onRowClick={setDetail} pageSize={30} maxHeight="60vh" toolbar={<>
           <SearchInput value={query} onChange={setQuery} placeholder="Search components, suppliers or licenses" />
