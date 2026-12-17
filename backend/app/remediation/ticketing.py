@@ -143,6 +143,25 @@ def scoped_counts(db: Session, ticket_ids: list) -> dict:
     return {tid: (int(v or 0), int(h or 0)) for tid, v, h in rows}
 
 
+def _linked_counts(db: Session, ticket_ids: list) -> dict:
+    """{ticket id: (linked vulnerabilities, of which not resolved)} in one aggregate (it was one
+    query per ticket loading every linked vulnerability's whole row - seconds per list request
+    at a few thousand tickets)."""
+    if not ticket_ids:
+        return {}
+    TV, G = TicketVulnerability, VulnerabilityGroup
+    out: dict = {}
+    for start in range(0, len(ticket_ids), 5000):
+        rows = (
+            db.query(TV.ticket_id, func.count(G.id), func.count(G.id).filter(G.solution_status != RESOLVED))
+            .join(G, G.id == TV.vulnerability_group_id)
+            .filter(TV.ticket_id.in_(ticket_ids[start:start + 5000]))
+            .group_by(TV.ticket_id)
+        )
+        out.update({tid: (int(n), int(n_open)) for tid, n, n_open in rows})
+    return out
+
+
 def refresh_verification(db: Session) -> int:
     """Rescan truth: a ticket whose vulnerabilities are all closed is Verified; a Verified or
     Resolved ticket whose vulnerability a rescan found again goes back to In progress. A
@@ -152,6 +171,7 @@ def refresh_verification(db: Session) -> int:
     changed = 0
     pending = db.query(Ticket).filter(Ticket.status != "verified").all()
     scoped = open_pairs_by_ticket(db, [t.id for t in pending])
+    linked = _linked_counts(db, [t.id for t in pending if t.id not in scoped])
     for ticket in pending:
         if ticket.id in scoped:
             if scoped[ticket.id] == 0:
@@ -159,13 +179,14 @@ def refresh_verification(db: Session) -> int:
                            comment="no node on it is still open (confirmed by rescan)")
                 changed += 1
             continue
-        groups = linked_groups(db, ticket)
-        if groups and all(g.solution_status == RESOLVED for g in groups):
+        n_linked, n_open = linked.get(ticket.id, (0, 0))
+        if n_linked and not n_open:
             set_status(db, ticket, "verified", actor="system",
                        comment="every vulnerability on it is closed (confirmed by rescan or closed by hand)")
             changed += 1
     verified = db.query(Ticket).filter(Ticket.status == "verified").all()
     scoped = open_pairs_by_ticket(db, [t.id for t in verified])
+    linked = _linked_counts(db, [t.id for t in verified if t.id not in scoped])
     for ticket in verified:
         if ticket.id in scoped:
             if scoped[ticket.id]:
@@ -174,10 +195,10 @@ def refresh_verification(db: Session) -> int:
                 event(db, ticket, "reopened", "Reopened by rescan", "system")
                 changed += 1
             continue
-        reopened = [g for g in linked_groups(db, ticket) if g.solution_status != RESOLVED]
+        reopened = linked.get(ticket.id, (0, 0))[1]
         if reopened:
             set_status(db, ticket, "in_progress", actor="system",
-                       comment=f"a rescan found {len(reopened)} vulnerabilit{'y' if len(reopened) == 1 else 'ies'} again")
+                       comment=f"a rescan found {reopened} vulnerabilit{'y' if reopened == 1 else 'ies'} again")
             event(db, ticket, "reopened", "Reopened by rescan", "system")
             changed += 1
     if changed:
