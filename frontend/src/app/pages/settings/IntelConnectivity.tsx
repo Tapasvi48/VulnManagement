@@ -390,7 +390,13 @@ export function CrowdStrikeCard({ admin }: { admin: boolean }) {
               </select>
             </div>
             {st.ingest?.status === "failed" && <span className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Last import failed: {st.ingest.error}</span>}
-            {st.ingest?.status === "complete" && <span className="small muted">Last import: {(st.ingest.detections ?? 0).toLocaleString()} detections on {(st.ingest.sensor_hosts ?? 0).toLocaleString()} sensor hosts{st.ingest.finished_at ? `, ${new Date(st.ingest.finished_at).toLocaleString()}` : ""}.</span>}
+            {st.ingest?.status === "running" && st.ingest.phase && <span className="small muted"><Icon name="refresh" size={13} /> {
+              st.ingest.phase === "hosts" ? "Reading the sensor hosts…"
+                : st.ingest.phase === "detections" ? `Reading Spotlight detections: ${(st.ingest.detections ?? 0).toLocaleString()} so far${st.ingest.sensor_hosts ? ` on ${st.ingest.sensor_hosts.toLocaleString()} sensor hosts` : ""}…`
+                  : st.ingest.phase === "importing" ? `Importing ${(st.ingest.detections ?? 0).toLocaleString()} detections${st.ingest.importing ? ` into ${st.ingest.importing}` : ""}…`
+                    : "Saving CrowdStrike ratings…"}</span>}
+            {st.ingest?.status === "complete" && <span className="small muted">Last import{st.ingest.mode === "incremental" ? ` (changes on ${(st.ingest.changed_hosts ?? 0).toLocaleString()} hosts${st.ingest.closed_detections ? `, ${st.ingest.closed_detections.toLocaleString()} closed by Falcon` : ""})` : ""}: {(st.ingest.detections ?? 0).toLocaleString()} detections on {(st.ingest.sensor_hosts ?? 0).toLocaleString()} sensor hosts{st.ingest.finished_at ? `, ${new Date(st.ingest.finished_at).toLocaleString()}` : ""}.</span>}
+            {st.ingest?.status === "complete" && st.ingest.complete === false && <span className="small" style={{ color: "var(--high)" }}><Icon name="alert" size={13} /> Not every detection could be read, so this import closed nothing. {(st.ingest.notes ?? []).join(" ")}</span>}
           </div>
           {testMsg && <span className="small" style={{ color: testMsg.ok ? "var(--low)" : "var(--crit)" }}><Icon name={testMsg.ok ? "checkCircle" : "alert"} size={13} /> {testMsg.detail}</span>}
         </div>

@@ -573,8 +573,13 @@ export interface CsStatus {
     contained?: number; stale_sensors?: number; platforms?: Record<string, number> } | null;
   /** Last Spotlight findings import and its settings (a LOB must be chosen for it to run). */
   ingest?: { status: string; error?: string; finished_at?: string; detections?: number; sensor_hosts?: number; notes?: string[];
-    imports?: { lob: string; findings: number; hosts: number; status: string }[] } | null;
-  ingest_settings?: { default_lob_id: string; enabled: boolean; interval_hours: number } | null;
+    imports?: { lob: string; findings: number; hosts: number; status: string }[];
+    /** While running: hosts, detections, saving, importing. */
+    phase?: string; importing?: string; requests?: number;
+    /** full or incremental; complete=false: some detections could not be read, so nothing was closed. */
+    mode?: string; complete?: boolean; changed_hosts?: number | null; closed_detections?: number | null;
+    cves_written?: number; assets_updated?: number } | null;
+  ingest_settings?: { default_lob_id: string; enabled: boolean; interval_hours: number; max_rows?: number; workers?: number } | null;
 }
 export const crowdstrike = {
   status: () => get<CsStatus>("/api/crowdstrike/status"),
