@@ -100,7 +100,7 @@ _UPSERT_BATCH = 500
 # A CVE looked up within this window is skipped by the incremental sync (not by a full one).
 LOOKUP_FRESH_HOURS = 24
 _MAX_PAGES_PER_BATCH = 20  # targeted Spotlight: stop paging once every CVE in the batch is seen
-_RETRIES = 3
+_RETRIES = 5  # transient server errors / dropped connections per request (see _request)
 
 
 class CrowdStrikeError(Exception):
@@ -424,10 +424,11 @@ _ROW_COLUMNS = (
 )
 
 
-def upsert_rows(db: Session, rows: dict[str, dict]) -> int:
+def upsert_rows(db: Session, rows: dict[str, dict], keep_host_count: bool = False) -> int:
     """Writes merged rows. A row replaces what was stored for that CVE, except that a sync
     which carries no ExPRT rating (Intelligence, a sparse CSV) never erases one already held
-    from Spotlight."""
+    from Spotlight. keep_host_count: the rows saw only part of the estate (an incremental
+    Spotlight ingestion), so the stored sensor host count is only ever raised."""
     if not rows:
         return 0
     now = datetime.now(timezone.utc)
@@ -452,6 +453,10 @@ def upsert_rows(db: Session, rows: dict[str, dict]) -> int:
             updates[keep] = _coalesce(getattr(excluded, keep), table.c[keep])
         # Merge, never erase: an Intelligence or CSV row carries no Spotlight details.
         updates["details"] = table.c.details.op("||")(excluded.details)
+        if keep_host_count:
+            from sqlalchemy import func
+
+            updates["sensor_host_count"] = func.greatest(excluded.sensor_host_count, table.c.sensor_host_count)
         db.execute(stmt.on_conflict_do_update(index_elements=[table.c.cve_id], set_=updates))
     db.commit()
     return len(payload)
@@ -635,53 +640,117 @@ def _credentials(db: Session) -> tuple[str, str, str]:
 
 @contextmanager
 def _open_client(db: Session):
-    """An httpx client holding a fresh bearer token (valid ~30 minutes, enough for a sync).
+    """An httpx client holding a bearer token, renewed before it expires.
 
     A context manager rather than a returned client: httpx refuses to `with` a client that
     has already sent a request ("Cannot open a client instance more than once"), and the
-    token request has to come first."""
-    api_base, client_id, client_secret = _credentials(db)
-    with httpx.Client(base_url=api_base, timeout=60.0) as client:
+    token request has to come first.
 
-        def login() -> None:
-            client.headers.pop("Authorization", None)
-            resp = client.post(
-                "/oauth2/token", data={"client_id": client_id, "client_secret": client_secret}
-            )
-            resp.raise_for_status()
-            token = resp.json().get("access_token")
-            if not token:
-                raise CrowdStrikeError("CrowdStrike returned no access token.")
-            client.headers["Authorization"] = f"Bearer {token}"
+    Falcon tokens live ~30 minutes (expires_in); a full Spotlight ingestion of a large estate
+    takes longer, so _request renews the token shortly before it runs out and, should one be
+    revoked early, once more on a 401. One lock serialises renewals: the ingestion pages from
+    several threads through the same client."""
+    import threading
+    import time
+
+    api_base, client_id, client_secret = _credentials(db)
+    with httpx.Client(base_url=api_base, timeout=httpx.Timeout(120.0, connect=30.0)) as client:
+        lock = threading.Lock()
+
+        def login(stale_token: str | None = None) -> None:
+            with lock:
+                if stale_token is not None and client.headers.get("Authorization") != stale_token:
+                    return  # another thread has renewed it already
+                client.headers.pop("Authorization", None)
+                resp = client.post(
+                    "/oauth2/token", data={"client_id": client_id, "client_secret": client_secret}
+                )
+                resp.raise_for_status()
+                body = resp.json()
+                token = body.get("access_token")
+                if not token:
+                    raise CrowdStrikeError("CrowdStrike returned no access token.")
+                try:
+                    lifetime = float(body.get("expires_in") or 1799)
+                except (TypeError, ValueError):
+                    lifetime = 1799.0
+                client._cs_expires_at = time.monotonic() + max(60.0, lifetime - _TOKEN_RENEW_EARLY)  # type: ignore[attr-defined]
+                client.headers["Authorization"] = f"Bearer {token}"
 
         login()
-        client._cs_login = login  # type: ignore[attr-defined]  # re-login on a 401 mid-sync
+        client._cs_login = login  # type: ignore[attr-defined]  # renew before expiry / on a 401
         yield client
 
 
+# Retries. A rate limit (429) is waited out as Falcon says (X-RateLimit-RetryAfter is the epoch
+# second the bucket refills; Retry-After a number of seconds) and retried up to _RATE_RETRIES
+# times. A server error (500/502/503/504) or a dropped connection / timeout is retried with
+# exponential backoff up to _RETRIES times: a full ingestion of a large estate is thousands of
+# requests over many minutes, and one transient failure used to abort the whole run.
+_RATE_RETRIES = 10
+_RETRY_STATUSES = (500, 502, 503, 504)
+_MAX_WAIT = 60.0
+_TOKEN_RENEW_EARLY = 120.0  # renew this many seconds before the token's expires_in
+
+
+def _rate_limit_wait(resp: httpx.Response, attempt: int) -> float:
+    import time
+
+    wait = None
+    reset = resp.headers.get("X-RateLimit-RetryAfter")
+    if reset:
+        try:
+            value = float(reset)
+            # An epoch timestamp (Falcon) or, from a proxy, a plain number of seconds.
+            wait = value - time.time() if value > 1e9 else value
+        except ValueError:
+            wait = None
+    if wait is None:
+        try:
+            wait = float(resp.headers.get("Retry-After") or 0)
+        except ValueError:
+            wait = 0.0
+    return min(max(wait, 0.5 * 2 ** min(attempt, 6)), _MAX_WAIT)
+
+
 def _request(client: httpx.Client, method: str, path: str, **kwargs) -> httpx.Response:
-    """One API call with CrowdStrike's rate limit honoured (429 -> wait Retry-After, retry)
-    and one re-login when the 30-minute token expires mid-sync (401)."""
+    """One API call that survives what a long sync meets: rate limits (429, waited out and
+    retried), transient server errors and dropped connections (backoff, retried), and the
+    30-minute token running out (renewed beforehand, or re-login once on a 401). Raises
+    httpx.HTTPStatusError / httpx.TransportError when retries are exhausted."""
     import time
 
     reauthed = False
-    for attempt in range(_RETRIES + 1):
-        resp = client.request(method, path, **kwargs)
-        if resp.status_code == 429 and attempt < _RETRIES:
-            try:
-                wait = float(resp.headers.get("Retry-After") or 0)
-            except ValueError:
-                wait = 0
-            time.sleep(min(max(wait, 2 ** attempt), 30))
+    throttled = failures = 0
+    login = getattr(client, "_cs_login", None)
+    while True:
+        expires = getattr(client, "_cs_expires_at", None)
+        if login is not None and isinstance(expires, (int, float)) and time.monotonic() >= expires:
+            login(client.headers.get("Authorization"))
+        token = client.headers.get("Authorization") if login is not None else None
+        try:
+            resp = client.request(method, path, **kwargs)
+        except httpx.TransportError:
+            failures += 1
+            if failures > _RETRIES:
+                raise
+            time.sleep(min(2.0 ** failures, 30.0))
             continue
-        if resp.status_code == 401 and not reauthed and getattr(client, "_cs_login", None):
+        status = resp.status_code
+        if status == 429 and throttled < _RATE_RETRIES:
+            time.sleep(_rate_limit_wait(resp, throttled))
+            throttled += 1
+            continue
+        if status in _RETRY_STATUSES and failures < _RETRIES:
+            failures += 1
+            time.sleep(min(2.0 ** failures, 30.0))
+            continue
+        if status == 401 and not reauthed and login is not None:
             reauthed = True
-            client._cs_login()  # type: ignore[attr-defined]
+            login(token)
             continue
         resp.raise_for_status()
         return resp
-    resp.raise_for_status()
-    return resp
 
 
 def _iter_spotlight(client: httpx.Client, fql: str, max_pages: int | None = None,
