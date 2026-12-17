@@ -132,11 +132,13 @@ _COMPLETE_FORMATS = ("nessus_xml", "crowdstrike_spotlight")
 _RAW_COLUMNS = (
     "id", "scan_import_id", "host_asset_id", "host_ip", "host_fqdn", "netbios_name", "mac_address",
     "plugin_id", "plugin_name", "severity", "cvss_v2_score", "cvss_v3_score", "cve_list", "description",
-    "solution", "plugin_output", "vpr_score", "exploit_available", "raw_row",
+    "solution", "plugin_output", "vpr_score", "exploit_available", "raw_row", "first_discovered_at",
+    "last_observed_at",
 )
 _RAW_TYPES = (
     "uuid", "uuid", "uuid", "varchar", "varchar", "varchar", "varchar", "varchar", "varchar", "int4",
-    "float8", "float8", "varchar[]", "text", "text", "text", "float8", "bool", "jsonb",
+    "float8", "float8", "varchar[]", "text", "text", "text", "float8", "bool", "jsonb", "timestamptz",
+    "timestamptz",
 )
 _NORM_COLUMNS = (
     "id", "raw_finding_id", "vulnerability_name", "normalized_severity", "sop_rule_name",
@@ -209,6 +211,7 @@ class _FindingWriter:
                 item.mac_address, item.plugin_id, item.plugin_name, item.severity, item.cvss_v2_score,
                 item.cvss_v3_score, list(item.cve_list or []), item.description, item.solution,
                 plugin_output, item.vpr_score, item.exploit_available, Jsonb(raw_row),
+                item.first_discovered, item.last_observed,
             ))
             cpe, vendor, product, version = extract_software_identity(
                 plugin_output, explicit_cpe=raw_row.get("cpe")
@@ -393,9 +396,10 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
         resolver = AssetResolver(db, _resolve_scan_lob(db, scan_import_id))
         recorder = HostScanRecorder(
             scan_import_id,
-            scan_import.scan_timestamp or scan_import.uploaded_at,
+            scan_import.scan_timestamp,
             # A .nessus file is the scanner's full result; a CSV export may be filtered.
             complete_by_default=scan_import.file_format in _COMPLETE_FORMATS,
+            fallback_time=scan_import.uploaded_at,
         )
         if skip:
             # A resumed run: host_scan rows are only written after the whole file is read, so
@@ -468,6 +472,10 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
             # Nothing usable in the file: say why, instead of a "complete" scan with nothing in it.
             raise ValueError(_nothing_read_message(scan_import.filename, parse_stats))
         scan_import.host_count = recorder.flush(db, hosts_seen)
+        if scan_import.scan_timestamp is None and recorder.latest_file_time is not None:
+            # A file uploaded without a scan date (a CSV export, a .nessus) is dated by what the
+            # scanner wrote in it (latest HOST_END / Last Observed), not by the upload.
+            scan_import.scan_timestamp = recorder.latest_file_time
         stages.mark("host_scan_records")
         db.expire_on_commit = True
         if finding_count and unnamed >= finding_count * 0.9:

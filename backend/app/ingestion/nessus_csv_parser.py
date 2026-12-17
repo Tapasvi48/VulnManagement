@@ -15,6 +15,7 @@ import re
 from collections.abc import Iterator
 
 from app.ingestion.nessus_xml_parser import ParsedHostFinding
+from app.ingestion.scan_dates import parse_scan_date
 
 from app.csv_limits import cap_text, raise_field_limit
 
@@ -421,7 +422,10 @@ def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, s
                 header: cap_text(_clean(row.get(header)))[0] for header in unmapped_headers
             }
 
+            first_text, last_text = get(row, "first_discovered"), get(row, "last_observed")
             yield ParsedHostFinding(
+                first_discovered=parse_scan_date(first_text) if first_text else None,
+                last_observed=parse_scan_date(last_text) if last_text else None,
                 host_ip=get(row, "host"),
                 host_fqdn=get(row, "fqdn"),
                 netbios_name=get(row, "netbios_name"),
@@ -457,8 +461,8 @@ def _parse_rows(fieldnames: list[str], reader, *, mapping: dict | None = None, s
                     "exploit_ease": get(row, "exploit_ease"),
                     "synopsis": get(row, "synopsis"),
                     "see_also": get(row, "see_also"),
-                    "first_discovered": get(row, "first_discovered"),
-                    "last_observed": get(row, "last_observed"),
+                    "first_discovered": first_text,
+                    "last_observed": last_text,
                     "vuln_publication_date": get(row, "vuln_publication_date"),
                     "patch_publication_date": get(row, "patch_publication_date"),
                     "remarks": get(row, "remarks"),

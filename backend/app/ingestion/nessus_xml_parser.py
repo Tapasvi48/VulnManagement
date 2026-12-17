@@ -8,6 +8,7 @@ style attacks embedded in a malicious or corrupted scan file.
 
 from collections.abc import Iterator
 from dataclasses import dataclass
+from datetime import datetime
 from xml.etree.ElementTree import Element
 
 from defusedxml import ElementTree as ET
@@ -47,6 +48,11 @@ class ParsedHostFinding:
     # findings on. Records that the host WAS scanned (so its old findings can be closed);
     # never becomes a finding itself.
     host_only: bool = False
+    # The scanner's own dates for this finding on this host (Tenable.sc "First Discovered" /
+    # "Last Observed", or a connector's equivalent), parsed - None when the source has none.
+    # They feed vuln_host_state.first_seen_at / last_seen_at (app/remediation/lifecycle.py).
+    first_discovered: datetime | None = None
+    last_observed: datetime | None = None
 
 
 def _text(el: Element, tag: str) -> str | None:
