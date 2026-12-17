@@ -104,9 +104,13 @@ class CrowdStrikeIngestSettings(BaseModel):
     default_lob_id: str = ""
     rules: list[dict] = []
     device_filter: str = ""
-    max_rows: int = 500000
+    # Optional cap on detections per run (0 = none). A run that hits it closes nothing.
+    max_rows: int = 0
     # How often the sensor host status is refreshed on each asset (0 = only on Sync now).
     hosts_interval_hours: int = 4
+    full_sync_days: int = 7
+    # Spotlight queries read in parallel (1-8).
+    workers: int = 4
 
 
 class CrowdStrikeIngestSettingsUpdate(BaseModel):
@@ -117,6 +121,8 @@ class CrowdStrikeIngestSettingsUpdate(BaseModel):
     device_filter: str | None = None
     max_rows: int | None = None
     hosts_interval_hours: int | None = None
+    full_sync_days: int | None = None
+    workers: int | None = None
 
 
 class CrowdStrikeIngestOut(BaseModel):

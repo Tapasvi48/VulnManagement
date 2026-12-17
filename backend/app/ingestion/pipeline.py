@@ -395,7 +395,9 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
             scan_import_id,
             scan_import.scan_timestamp or scan_import.uploaded_at,
             # A .nessus file is the scanner's full result; a CSV export may be filtered.
-            complete_by_default=scan_import.file_format in _COMPLETE_FORMATS,
+            # An importer can say its file is not the full result (import option complete=False,
+            # e.g. a CrowdStrike run that could not read every detection): then nothing closes.
+            complete_by_default=scan_import.file_format in _COMPLETE_FORMATS and options.get("complete", True) is not False,
         )
         if skip:
             # A resumed run: host_scan rows are only written after the whole file is read, so

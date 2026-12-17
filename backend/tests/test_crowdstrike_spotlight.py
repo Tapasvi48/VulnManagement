@@ -85,9 +85,8 @@ class FakeFalcon:
 
             ids = json.loads(request.content)["ids"]
             return httpx.Response(200, json={"resources": [DEVICES[i] for i in ids if i in DEVICES]})
-        if path == spotlight.VULN_QUERY_PATH:
+        if path in (spotlight.VULN_QUERY_PATH, spotlight.VULN_COMBINED_PATH):
             fql = query["filter"][0]
-            self.filters.append(fql)
             rows = self.vulns
             if fql.startswith("updated_timestamp:>"):
                 since = fql.split("'")[1]
@@ -96,18 +95,28 @@ class FakeFalcon:
                 assert fql.startswith("status:['open','reopen']")
                 rows = [v for v in rows if v.get("status", "open") in ("open", "reopen")]
                 if "+aid:[" in fql:
-                    wanted_aids = {a.strip("'") for a in fql.split("+aid:[")[1].rstrip("]").split(",")}
+                    wanted_aids = {a.strip("'") for a in fql.split("+aid:[")[1].split("]")[0].split(",")}
                     rows = [v for v in rows if v["aid"] in wanted_aids]
-            ids = [v["id"] for v in rows]
+            if "+created_timestamp:>='" in fql:  # a keyset restart / end-of-stream check
+                since = fql.split("+created_timestamp:>='")[1].split("'")[0]
+                rows = [v for v in rows if (v.get("created_timestamp") or "")[:19] + "Z" >= since]
+            if path == spotlight.VULN_QUERY_PATH:  # count probe
+                assert query["limit"] == ["1"]
+                return httpx.Response(200, json={"resources": [v["id"] for v in rows[:1]],
+                                                 "meta": {"pagination": {"total": len(rows)}}})
+            self.filters.append(fql)
+            facets = set(query.get("facet", []))
+            if facets:
+                assert facets == {"cve", "host_info", "remediation"}
+            else:  # the change list is read without facets
+                rows = [{k: v for k, v in r.items() if k not in ("cve", "host_info", "remediation")} for r in rows]
+            assert query["sort"] == ["created_timestamp|asc"]
             # Page size 2: the `after` token carries on to the rest.
             start = int(query.get("after", ["0"])[0])
-            page = ids[start:start + 2]
-            after = str(start + 2) if start + 2 < len(ids) else None
-            meta = {"pagination": {"total": len(ids), **({"after": after} if after else {})}}
+            page = rows[start:start + 2]
+            after = str(start + 2) if start + 2 < len(rows) else None
+            meta = {"pagination": {"total": len(rows), **({"after": after} if after else {})}}
             return httpx.Response(200, json={"resources": page, "meta": meta})
-        if path == spotlight.VULN_ENTITY_PATH:
-            wanted = query.get("ids", [])
-            return httpx.Response(200, json={"resources": [v for v in self.vulns if v["id"] in wanted]})
         return httpx.Response(404, json={"errors": [{"message": "no such path"}]})
 
 
@@ -195,8 +204,8 @@ def test_paging_follows_scroll_and_after_tokens(db, falcon):
         vulns = list(spotlight.iter_vulnerabilities(client))
     assert sorted(devices) == ["aid1", "aid2", "aid3"]
     assert [v["id"] for v in vulns] == ["aid1_v1", "aid2_v2", "aid2_v3"]
-    queries = [p for m, p in fake.calls if p == spotlight.VULN_QUERY_PATH]
-    assert len(queries) == 2  # two pages of ids
+    pages = [p for m, p in fake.calls if p == spotlight.VULN_COMBINED_PATH]
+    assert len(pages) == 2  # two pages of detections, facets included - no entities calls
     assert [p for m, p in fake.calls if p == spotlight.DEVICE_QUERY_PATH] == [spotlight.DEVICE_QUERY_PATH] * 2
 
 
