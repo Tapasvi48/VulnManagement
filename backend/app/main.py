@@ -144,14 +144,20 @@ def _fail_interrupted_jobs(db) -> None:
 
 
 _GROUPING_RULE_KEY = "grouping_rule_version"
-_GROUPING_RULE = 2  # 2 = a blank node type / OEM no longer splits a vulnerability per host
+_GROUPING_RULE = 3
+# 2 = a blank node type / OEM no longer splits a vulnerability per host.
+# 3 = dedup fields are the inventory template's fields (domain no longer falls back to the
+#     scanned FQDN; the default rule is node type + the template's OEM).
 
 
 def _regroup_once() -> None:
-    """Existing data was grouped with blank fields split per host, so nothing without an OEM
-    was ever deduplicated. Regroups every LOB once with the current rule (in place: status,
-    deadlines and history are kept) and rescores what changed. Background thread - a large
-    estate must not hold up startup."""
+    """Regroups every LOB once after the grouping rule's meaning changed (in place: status,
+    deadlines and history are kept). Runs as a rebuild job, so the console shows its progress
+    and imports of a LOB wait for it; the keys it changes wait for a prioritization run (or
+    are scored, with automatic prioritization on). Background thread - a large estate must not
+    hold up startup."""
+    import time
+
     db = SessionLocal()
     try:
         from app.models.app_setting import AppSetting
@@ -160,20 +166,32 @@ def _regroup_once() -> None:
         if row is not None and row.value == _GROUPING_RULE:
             return
         from app.grouping.pipeline import regroup_lob
-        from app.models.line_of_business import LineOfBusiness
-        from app.prioritization.pipeline import prioritize_dedup_keys
+        from app.grouping.rebuild import start_rebuild
+        from app.models.background_job import JOB_ACTIVE_STATUSES, BackgroundJob
+        from app.models.scan_import import ScanImport
+        from app.prioritization.queue import queue_keys
 
-        from app.prioritization.queue import auto_enabled, queue_keys
-
-        touched: set[str] = set()
-        for lob_id in [r[0] for r in db.query(LineOfBusiness.id).all()] + [None]:
-            touched |= regroup_lob(db, lob_id)
-        if touched and auto_enabled(db):
-            prioritize_dedup_keys(db, touched, session_factory=SessionLocal)
-        elif touched:
-            queue_keys(db, touched)  # manual prioritization: waits for a run
+        lob_ids = [r[0] for r in db.query(ScanImport.lob_id).filter(ScanImport.lob_id.isnot(None)).distinct()]
+        status = "complete"
+        if lob_ids:
+            job = start_rebuild(db, lob_ids)
+            job_id = job.id
+            while True:
+                db.expire_all()
+                current = db.get(BackgroundJob, job_id)
+                if current is None or current.status not in JOB_ACTIVE_STATUSES:
+                    status = current.status if current is not None else "failed"
+                    break
+                time.sleep(2)
+        # Scans imported before lines of business existed.
+        touched = regroup_lob(db, None)
+        if touched:
+            queue_keys(db, touched)
+        if status != "complete":
+            logger.warning("One-time regroup job ended %s; retried on the next start", status)
+            return
         set_setting(db, _GROUPING_RULE_KEY, _GROUPING_RULE)
-        logger.info("Regrouped vulnerabilities with grouping rule %s (%d keys)", _GROUPING_RULE, len(touched))
+        logger.info("Regrouped vulnerabilities with grouping rule %s", _GROUPING_RULE)
     except Exception:  # noqa: BLE001 - retried on the next start
         logger.exception("One-time regroup failed")
         db.rollback()

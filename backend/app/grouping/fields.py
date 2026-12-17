@@ -52,10 +52,16 @@ def attribute_headers(db: Session, lob_name: str | None = None) -> list[str]:
     return headers
 
 
-def available_fields(db: Session, lob_name: str | None = None) -> list[dict]:
+def available_fields(db: Session, lob_name: str | None = None, *, for_dedup: bool = False,
+                     keep: set[str] | frozenset = frozenset()) -> list[dict]:
+    """Every field. For dedup (``for_dedup``) only the inventory template's fields (built-in,
+    custom and extra columns): the scan-reported ones (OEM vendor / software product from the
+    scanner) are left out unless a saved rule still uses them (``keep``), so that rule shows."""
     labels = _template_labels(db)
     out: list[dict] = []
     for key in BUILTIN_KEYS + TEMPLATE_KEYS:
+        if for_dedup and FIELD_SOURCES[key] == "scan" and key not in keep:
+            continue
         out.append({"key": key, "label": labels.get(key) or FIELD_LABELS[key], "source": FIELD_SOURCES[key]})
     customs = custom_field_defs(db)
     custom_labels = set()
@@ -102,7 +108,8 @@ def host_field_sql(key: str, params: dict, alias: str = "h") -> str:
     if key == "node_type":
         expr = f"{h}.node_type"
     elif key == "domain_name":
-        expr = f"coalesce(nullif(btrim({h}.custom_fields ->> 'domain_name'), ''), {h}.host_fqdn)"
+        # The inventory template's Domain name only, as dedup reads it (rules.host_value).
+        expr = f"({h}.custom_fields ->> 'domain_name')"
     elif key.startswith(ATTR_PREFIX):
         name = f"p_{len(params)}"
         params[name] = key[len(ATTR_PREFIX):]

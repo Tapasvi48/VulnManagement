@@ -28,7 +28,10 @@ Field values (see :func:`host_value`):
 
 * ``node_type``                     the asset's node type column
 * ``oem_vendor``, ``software_product``  from the finding (what the scanner reported)
-* ``domain_name``                   the inventory's domain name, else the asset's FQDN
+* ``domain_name``                   the Domain name field of the inventory template (as
+                                    uploaded). A scanner's FQDN is not used: a host whose
+                                    inventory gave no domain has a blank domain, and the rule
+                                    falls back as for any other blank field.
 * ``oem``, ``msp``, ``os_version``  the inventory template fields (custom_fields, as
                                     apply_template_fields writes them, next to the asset's
                                     oem / support_org / software_version columns; edits and
@@ -110,9 +113,15 @@ def canonical_terms(rule: dict) -> tuple[tuple[str, ...], ...]:
     return tuple(sorted(tuple(t) for t in (rule or {}).get("terms") or []))
 
 
+# Bumped when what a field means changes, so every LOB built under the old meaning reads as
+# stale (needs a rebuild). 2: dedup fields are the inventory template's fields only (the
+# domain no longer falls back to the scanned FQDN).
+FIELD_SEMANTICS = 2
+
+
 def signature(rule: dict) -> str:
     """A stable text form of a rule (what a LOB was last regrouped with)."""
-    return json.dumps([list(t) for t in canonical_terms(rule)])
+    return f"v{FIELD_SEMANTICS}:" + json.dumps([list(t) for t in canonical_terms(rule)])
 
 
 def rule_fields(rule: dict) -> list[str]:
@@ -159,10 +168,7 @@ def host_value(field: str, *, node_type=None, custom: dict | None = None, host_f
         return node_type
     if is_attr(field):
         return (attributes or {}).get(field[len(ATTR_PREFIX):])
-    value = (custom or {}).get(field)
-    if value in (None, "") and field == "domain_name":
-        return host_fqdn
-    return value
+    return (custom or {}).get(field)
 
 
 class KeyBuilder:

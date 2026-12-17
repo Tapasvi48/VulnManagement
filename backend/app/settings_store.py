@@ -72,9 +72,10 @@ _DEFAULTS = {
 }
 
 DEDUP_FIELDS_KEY = "dedup_fields"
-# Matches the original hardcoded dedup identity (node_type + OEM); vulnerability_name is
-# always included and is not configurable. See app/grouping/pipeline.py::compute_dedup_key.
-DEFAULT_DEDUP_FIELDS = ["node_type", "oem_vendor"]
+# Node type + OEM, both from the inventory template (dedup fields are the template's fields);
+# vulnerability_name is always included and is not configurable. An install that saved its
+# own fields keeps them.
+DEFAULT_DEDUP_FIELDS = ["node_type", "oem"]
 # Always-available dedup segments, backed by first-class columns (node_type on HostAsset,
 # oem_vendor/software_product on NormalizedFinding/VulnerabilityGroup).
 BUILTIN_DEDUP_FIELDS = {"node_type", "oem_vendor", "software_product"}

@@ -136,7 +136,9 @@ def test_dedup_rules_api_validates_and_marks_lobs_stale(db, client, ingest):
     assert set(out) == {"default", "per_lob", "fields", "stale_lobs"}
     assert out["stale_lobs"] == []
     keys = {f["key"] for f in out["fields"]}
-    assert {"node_type", "oem_vendor", "domain_name", "oem", "msp", "os_version", "node_name"} <= keys
+    # Dedup offers the inventory template's fields; scan-reported ones only if a rule uses them.
+    assert {"node_type", "domain_name", "oem", "msp", "os_version", "node_name"} <= keys
+    assert "oem_vendor" not in keys and "software_product" not in keys
     bad = client.put("/api/settings/dedup-rules", json={"default": {"terms": [["nope"]]}, "per_lob": {}})
     assert bad.status_code == 400 and "nope" in bad.text
     empty = client.put("/api/settings/dedup-rules", json={"default": {"terms": [[]]}, "per_lob": {}})
@@ -378,3 +380,21 @@ def test_vulnerability_summary(db, client, ingest):
     assert all_rows[0]["open_instances"] == open_rows[0]["open_instances"] == 3
     assert db.query(VulnHostState).count() == 4
     assert job_out(None) is None
+
+
+def test_domain_is_the_template_value_not_the_scanned_fqdn():
+    from app.grouping.rules import KeyBuilder
+
+    builder = KeyBuilder({"terms": [["domain_name"], ["node_type"]]})
+    # The inventory gave a domain: it is used.
+    sig = builder.host_signature(node_type="AMF", custom={"domain_name": "Core-North"}, host_fqdn="amf1.example")
+    assert builder.key("CVE-X", sig) == "cve-x|core-north|amf"
+    # No inventory domain: blank, never the scanner's FQDN.
+    sig = builder.host_signature(node_type="AMF", custom={}, host_fqdn="amf1.example")
+    assert builder.key("CVE-X", sig) == "cve-x|-|amf"
+
+
+def test_rule_signature_carries_the_field_meaning_version():
+    from app.grouping.rules import FIELD_SEMANTICS, signature
+
+    assert signature({"terms": [["node_type"]]}).startswith(f"v{FIELD_SEMANTICS}:")

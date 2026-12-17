@@ -92,13 +92,17 @@ def _stale_lobs(db: Session, rules: dict | None = None) -> list[str]:
 
 def _dedup_rules_out(db: Session) -> dict:
     from app.grouping.fields import available_fields
+    from app.grouping.rules import rule_fields
     from app.settings_store import get_dedup_rules
 
     rules = get_dedup_rules(db)
+    used = set(rule_fields(rules["default"]))
+    for rule in rules["per_lob"].values():
+        used |= set(rule_fields(rule))
     return {
         "default": rules["default"],
         "per_lob": rules["per_lob"],
-        "fields": available_fields(db),
+        "fields": available_fields(db, for_dedup=True, keep=used),
         "stale_lobs": _stale_lobs(db, rules),
     }
 

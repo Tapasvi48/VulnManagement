@@ -639,10 +639,8 @@ def group_scan_findings(
     for r in host_q:
         builder = scan_builder or book.for_lob_name(r[2])
         custom = r[4]
-        # The domain name is a host column (host_fqdn), not a custom field; when it is a dedup
-        # field the group's template fields carry it too, so grouping by domain shows it.
-        if builder.by_domain and r[5] and not (custom or {}).get("domain_name"):
-            custom = {**(custom or {}), "domain_name": r[5]}
+        # The domain is the inventory template's Domain name (custom_fields), never the
+        # scanned FQDN: a host the inventory gave no domain has a blank one.
         sig = builder.host_signature(node_type=r[1], custom=custom, host_fqdn=r[5], attributes=r[6])
         hosts[r[0]] = (r[1], r[2], r[3], custom, builder, sig)
 
