@@ -48,7 +48,8 @@ class DashboardSummary(BaseModel):
     by_lob: list[CountBucket]
     by_node_type: list[CountBucket]
     by_solution_status: list[CountBucket]
-    conflicting_status: list[ConflictingGroupRow]
+    conflicting_status: list[ConflictingGroupRow]  # first `conflicting_limit` rows, by dedup key
+    conflicting_total: int = 0  # all rows in conflict (the list above may be cut)
 
 
 class DimensionOption(BaseModel):

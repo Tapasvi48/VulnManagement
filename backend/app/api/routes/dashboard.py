@@ -100,7 +100,9 @@ def _counts_by(db: Session, column, lob: str | None) -> list[CountBucket]:
 
 @router.get("/summary", response_model=DashboardSummary)
 def get_dashboard_summary(
-    lob: str | None = None, db: Session = Depends(get_db)
+    lob: str | None = None,
+    conflicting_limit: int = Query(1000, ge=0, le=100_000),
+    db: Session = Depends(get_db),
 ) -> DashboardSummary:
     base = db.query(VulnerabilityGroup)
     if lob is not None:
@@ -127,7 +129,9 @@ def get_dashboard_summary(
         conflicting, conflicting.c.dedup_key == G.dedup_key)
     if lob is not None:
         conflicting_query = conflicting_query.filter(G.lob == lob)
-    conflicting_rows = conflicting_query.order_by(G.dedup_key, G.id).all()
+    # Bounded: on a large estate this list ran to tens of thousands of rows (1.6 MB).
+    conflicting_total = conflicting_query.order_by(None).count()
+    conflicting_rows = conflicting_query.order_by(G.dedup_key, G.id).limit(conflicting_limit).all()
 
     return DashboardSummary(
         total_groups=total_groups,
@@ -149,6 +153,7 @@ def get_dashboard_summary(
             )
             for gid, key, name, g_lob, owner, status in conflicting_rows
         ],
+        conflicting_total=conflicting_total,
     )
 
 

@@ -188,3 +188,17 @@ def test_exception_register_counts_from_flags(client, db):
     db.flush()
     assert refresh_exception_flags(db, commit=False) == 2
     assert [g.exception_ref for g in groups] == [None, None, None]
+
+
+def test_dashboard_summary_conflict_list_is_bounded(client, db):
+    from app.models.vulnerability_group import VulnerabilityGroup as G
+
+    for i, status in enumerate(["Open", "Fixed", "Open", "Fixed"]):
+        db.add(G(group_key=f"conf-{i}", dedup_key="conf-key" if i < 2 else "conf-key-2",
+                 vulnerability_name=f"Conf {i}", lob="Core", node_type="router", max_severity="high",
+                 solution_status=status, host_count=1))
+    db.commit()
+    full = client.get("/api/dashboard/summary").json()
+    assert full["conflicting_total"] == 4 and len(full["conflicting_status"]) == 4
+    cut = client.get("/api/dashboard/summary", params={"conflicting_limit": 1}).json()
+    assert cut["conflicting_total"] == 4 and len(cut["conflicting_status"]) == 1

@@ -551,6 +551,7 @@ export interface DashboardSummary {
   by_node_type: CountBucket[];
   by_solution_status: CountBucket[];
   conflicting_status: ConflictingGroupRow[];
+  conflicting_total?: number;
 }
 
 export interface DashboardActivity {
