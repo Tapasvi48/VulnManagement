@@ -30,6 +30,7 @@ from sqlalchemy.dialects.postgresql import ARRAY as PG_ARRAY
 from sqlalchemy.dialects.postgresql import array as pg_array
 from sqlalchemy.orm import Session
 
+from app.cache import memo
 from app.models.solution_status import RESOLVED
 from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance
 
@@ -57,9 +58,14 @@ def _ts(value) -> datetime | None:
     return None
 
 
+@memo(namespaces=("data",), ttl=600, scoped=True, copy_result=False)
 def _estate_products(db: Session) -> tuple[dict, dict]:
     """(product key -> display name, product key -> {lob: hosts running it}). Keys are the
-    "vendor:product" and bare product forms (app/ingestion/tenable_scan.product_match_keys)."""
+    "vendor:product" and bare product forms (app/ingestion/tenable_scan.product_match_keys).
+
+    An aggregate over every (vulnerability, host) pair (about 1 s at 6 lakh pairs), so it is
+    cached per data version and shared by every page and filter of the "new" list. Read-only
+    for callers."""
     from app.ingestion.tenable_scan import product_match_keys
 
     from app.models.host_scan import VulnHostState
@@ -81,7 +87,7 @@ def _estate_products(db: Session) -> tuple[dict, dict]:
             names.setdefault(key, f"{vendor} {product}".strip() if vendor and vendor.lower() not in product.lower() else product)
             # Several groups of one product in a LOB share hosts: keep the largest count.
             hosts[key][lob] = max(hosts[key][lob], int(n or 0))
-    return names, hosts
+    return names, {k: dict(v) for k, v in hosts.items()}
 
 
 def _keys_of(vendor: str | None, product: str | None) -> set[str]:

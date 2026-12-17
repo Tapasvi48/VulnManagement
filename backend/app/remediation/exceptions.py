@@ -598,6 +598,11 @@ def refresh_exception_flags(db: Session, groups: list[VulnerabilityGroup] | None
         for i in range(0, len(writes), 5000):
             db.execute(stmt, writes[i:i + 5000])
         changed = len(writes)
+    # Rows this session already holds re-read the flag on next access (the UPDATEs bypass
+    # the identity map).
+    for obj in list(db.identity_map.values()):
+        if isinstance(obj, VulnerabilityGroup):
+            db.expire(obj, ["exception_ref", "exception_expires_at"])
     if commit:
         db.commit()
     return changed

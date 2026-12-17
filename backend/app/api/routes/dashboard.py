@@ -30,6 +30,11 @@ from app.schemas.dashboard import (
     LobNetPrioritization,
     NetPrioritization,
     PrioritizedVulnerability,
+    ScanAgeBucket,
+    ScanMetrics,
+    ScanSeverityRow,
+    ScanTopRow,
+    ScanTrendPoint,
 )
 
 router = APIRouter(prefix="/api/dashboard", tags=["dashboard"])
@@ -638,3 +643,173 @@ def remediation_aging(db: Session = Depends(get_db)) -> dict:
             "overdue": overdue, "recommendation": recommendation})
     tickets_out.sort(key=lambda t: (not t["overdue"], -(t["age_days"] or 0)))
     return {"buckets": buckets, "tickets": tickets_out}
+
+
+# --- Scan-dated posture -------------------------------------------------------------------
+
+_SEVERITIES = ("critical", "high", "medium", "low")
+_AGE_BUCKETS = (  # (key, label, lower bound in days, upper bound or None)
+    ("0-30", "Up to 30 days", 0, 30),
+    ("31-60", "31 to 60 days", 30, 60),
+    ("61-90", "61 to 90 days", 60, 90),
+    ("91-180", "91 to 180 days", 90, 180),
+    ("181+", "Over 180 days", 180, None),
+)
+
+
+@router.get("/scan-metrics", response_model=ScanMetrics)
+def get_scan_metrics(
+    lob: str | None = None,
+    days: int = Query(30, ge=1, le=365),
+    weeks: int = Query(12, ge=4, le=52),
+    top: int = Query(8, ge=1, le=50),
+    db: Session = Depends(get_db),
+) -> ScanMetrics:
+    """The estate by the scanner's own dates: per (vulnerability, host) pair, when a scan first
+    found it and when a later scan confirmed it gone (vuln_host_state, rebuilt from the scans'
+    own timestamps - app/remediation/lifecycle.py), never when a file was uploaded.
+
+    New / fixed in the last `days`, ageing of what is still open, mean time to remediate
+    (pairs fixed in the last 90 days), the weekly new / fixed / open trend and the OEMs and
+    node types carrying the most open critical findings. A handful of aggregates over the
+    pairs, whatever the estate's size; cached per data version like every dashboard."""
+    from sqlalchemy import Integer, cast, extract
+
+    from app.models.host_scan import VulnHostState
+
+    S, G, H = VulnHostState, VulnerabilityGroup, HostAsset
+    now = datetime.now(timezone.utc)
+    since = now - timedelta(days=days)
+    mttr_since = now - timedelta(days=90)
+    is_open = S.status == "open"
+    is_fixed = S.status == "fixed"
+    fixed_recent = and_(is_fixed, S.fixed_at.isnot(None), S.fixed_at >= mttr_since)
+    age_days = extract("epoch", now - S.first_seen_at) / 86400.0
+    fix_days = extract("epoch", S.fixed_at - S.first_seen_at) / 86400.0
+    severity = func.coalesce(G.max_severity, "low")
+
+    def scoped(query):
+        return query.filter(S.lob == lob) if lob is not None else query
+
+    # 1. Per severity: open, new, fixed, the ageing of what is open, time to fix - one pass.
+    age_cols = []
+    for _key, _label, low, high in _AGE_BUCKETS:
+        cond = and_(is_open, S.first_seen_at.isnot(None), age_days >= low)
+        if high is not None:
+            cond = and_(cond, age_days < high)
+        age_cols.append(func.count().filter(cond))
+    per_sev = scoped(
+        db.query(
+            severity,
+            func.count().filter(is_open),
+            func.count().filter(S.first_seen_at >= since),
+            func.count().filter(is_fixed, S.fixed_at >= since),
+            func.avg(fix_days).filter(fixed_recent),
+            func.count().filter(fixed_recent),
+            func.count().filter(is_open, S.times_reopened > 0),
+            *age_cols,
+        ).join(G, G.group_key == S.group_key)
+    ).group_by(severity).all()
+    by_sev = {row[0]: row for row in per_sev}
+    by_severity, ageing_sums = [], [[0, 0, 0] for _ in _AGE_BUCKETS]
+    for sev in _SEVERITIES:
+        row = by_sev.get(sev)
+        if row is None:
+            by_severity.append(ScanSeverityRow(severity=sev, open=0, new=0, fixed=0, mttr_days=None))
+            continue
+        by_severity.append(ScanSeverityRow(
+            severity=sev, open=row[1], new=row[2], fixed=row[3],
+            mttr_days=round(float(row[4]), 1) if row[4] is not None else None))
+        for i, n in enumerate(row[7:]):
+            ageing_sums[i][0] += n
+            if sev == "critical":
+                ageing_sums[i][1] += n
+            elif sev == "high":
+                ageing_sums[i][2] += n
+    totals = [sum(r[i] or 0 for r in per_sev) for i in (1, 2, 3, 5, 6)]
+    open_instances, new_instances, fixed_instances, fixed_90, reopened = totals
+    mttr = None
+    if fixed_90:
+        mttr = sum(float(r[4]) * r[5] for r in per_sev if r[4] is not None and r[5]) / fixed_90
+    median = scoped(db.query(func.percentile_cont(0.5).within_group(fix_days)).filter(fixed_recent)).scalar() \
+        if fixed_90 else None
+
+    # 2. Weekly trend by scan date: new and fixed per week, open at each week's end rebuilt
+    # from the pairs' first-found and fixed dates (counts before the window seed the total).
+    this_monday = (now - timedelta(days=now.weekday())).replace(hour=0, minute=0, second=0, microsecond=0)
+    first_week = this_monday - timedelta(weeks=weeks - 1)
+
+    def week_counts(col, *conds) -> tuple[list[int], int]:
+        idx = cast(func.floor(extract("epoch", col - first_week) / 604800), Integer)
+        idx = case((col < first_week, -1), else_=idx)
+        out, before = [0] * weeks, 0
+        for i, n in scoped(db.query(idx, func.count()).filter(col.isnot(None), *conds)).group_by(idx):
+            if i is None:
+                continue
+            if i < 0:
+                before += n
+            elif i < weeks:
+                out[i] += n
+        return out, before
+
+    new_w, new_before = week_counts(S.first_seen_at)
+    fixed_w, fixed_before = week_counts(S.fixed_at, is_fixed)
+    trend, running = [], new_before - fixed_before
+    for i in range(weeks):
+        running += new_w[i] - fixed_w[i]
+        trend.append(ScanTrendPoint(week_start=(first_week + timedelta(weeks=i)).date().isoformat(),
+                                    new=new_w[i], fixed=fixed_w[i], open=max(0, running)))
+
+    # 3. Where the open critical work sits: the hosts' OEM and node type (inventory values).
+    # Open pairs are counted per host first, then rolled up by (OEM, node type) in one pass.
+    per_host = scoped(
+        db.query(S.host_asset_id.label("host_id"), func.count().label("n"),
+                 func.count().filter(G.max_severity == "critical").label("c"),
+                 func.count().filter(G.max_severity == "high").label("h"))
+        .join(G, G.group_key == S.group_key).filter(is_open)
+    ).group_by(S.host_asset_id).subquery("per_host")
+    oem_key = func.coalesce(func.nullif(H.oem, ""), "Not set")
+    node_key = func.coalesce(func.nullif(H.node_type, ""), "Not set")
+    combos = db.query(oem_key, node_key, func.sum(per_host.c.n), func.sum(per_host.c.c), func.sum(per_host.c.h),
+                      func.count()).join(per_host, per_host.c.host_id == H.id).group_by(oem_key, node_key).all()
+    hosts_with_open = sum(int(r[5]) for r in combos)
+
+    def top_by(pos: int) -> list[ScanTopRow]:
+        acc: dict[str, list[int]] = {}
+        for row in combos:
+            a = acc.setdefault(row[pos], [0, 0, 0, 0])
+            for i in range(4):
+                a[i] += int(row[2 + i] or 0)
+        rows = sorted(acc.items(), key=lambda kv: (-kv[1][1], -kv[1][2], -kv[1][0], kv[0]))
+        return [ScanTopRow(key=k, open=v[0], critical=v[1], high=v[2], hosts=v[3]) for k, v in rows[:top]]
+
+    # Unique vulnerabilities: first found by a scan (the earliest of its pairs) / closed.
+    g_scope = (G.lob == lob) if lob is not None else true()
+    open_unique, new_unique, fixed_unique = db.query(
+        func.count().filter(_IS_OPEN),
+        func.count().filter(G.first_seen_at >= since),
+        func.count().filter(_IS_RESOLVED, G.resolved_at >= since),
+    ).filter(g_scope).one()
+
+    last_scan = db.query(func.max(func.coalesce(ScanImport.scan_timestamp, ScanImport.uploaded_at)))
+    if lob is not None:
+        last_scan = last_scan.join(LineOfBusiness, LineOfBusiness.id == ScanImport.lob_id).filter(LineOfBusiness.name == lob)
+
+    return ScanMetrics(
+        as_of=now, lob=lob, days=days, last_scan_at=last_scan.scalar(),
+        open_instances=open_instances,
+        open_critical=next((r.open for r in by_severity if r.severity == "critical"), 0),
+        open_high=next((r.open for r in by_severity if r.severity == "high"), 0),
+        new_instances=new_instances, fixed_instances=fixed_instances, reopened_open=reopened,
+        mttr_days=round(mttr, 1) if mttr is not None else None,
+        mttr_median_days=round(float(median), 1) if median is not None else None,
+        fixed_last_90d=fixed_90,
+        open_unique=open_unique or 0, new_unique=new_unique or 0, fixed_unique=fixed_unique or 0,
+        hosts_with_open=hosts_with_open,
+        by_severity=by_severity,
+        ageing=[ScanAgeBucket(key=k, label=label, open=s[0], critical=s[1], high=s[2])
+                for (k, label, _lo, _hi), s in zip(_AGE_BUCKETS, ageing_sums)],
+        trend=trend,
+        top_oem=top_by(0),
+        top_node_type=top_by(1),
+    )
