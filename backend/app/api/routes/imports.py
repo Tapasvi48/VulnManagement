@@ -34,6 +34,7 @@ import json
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from sqlalchemy.orm import Session
+from pydantic import BaseModel
 
 from app.api.deps import get_db
 from app.ingestion import import_mapping
@@ -141,7 +142,7 @@ def _mapping_preview(out: dict, kind: str, mapping: str | None, fields: str | No
                  "profile": scan_profile[0] if scan_profile else None,
                  "unmapped": [c for c in columns if not scan_map.get(c)]},
         "inventory": {"fields": inv_fields, "mapping": inv_map, "guessed": inv_guess, "problems": inv_problems,
-                      "template": template, "template_mapping": tmpl_map,
+                      "template": [f for f in template if not f.get("hidden")], "template_mapping": tmpl_map,
                       "template_guessed": tmpl_guess, "template_problems": tmpl_problems,
                       "profile": inv_profile[0] if inv_profile else None, "extra_columns": extra},
     }
@@ -337,6 +338,27 @@ def templates(db: Session = Depends(get_db)) -> dict:
         "scan": [{"key": f["key"], "label": f["label"], "builtin": True, "aliases": scan_aliases.get(f["key"], []),
                   "required": f.get("required")} for f in SCAN_FIELDS],
     }
+
+
+class TemplateFieldEdit(BaseModel):
+    label: str | None = None
+    hidden: bool | None = None
+
+
+@router.patch("/templates/inventory/fields/{key}")
+def patch_template_field(key: str, body: TemplateFieldEdit, db: Session = Depends(get_db)) -> dict:
+    """Relabels an inventory template field ({"label"}) or hides / shows it ({"hidden"}). A hidden
+    field is not offered or mapped on upload; IP, domain name and node name cannot be hidden.
+    A custom field's label is its definition's label. Returns the templates."""
+    _writer()
+    try:
+        import_mapping.save_template_field(db, key, label=body.label, hidden=body.hidden)
+    except KeyError:
+        raise HTTPException(status_code=404, detail=f"'{key}' is not an inventory template field.") from None
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    db.commit()
+    return templates(db)
 
 
 @router.put("/templates/{kind}")

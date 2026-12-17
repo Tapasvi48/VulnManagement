@@ -71,7 +71,11 @@ class HostListResponse(BaseModel):
 
 
 class HostUpdate(BaseModel):
-    """Editable per-asset fields. Any change rescores the vulnerabilities on the asset."""
+    """Editable per-asset fields. A change to what the asset's vulnerabilities are keyed on
+    (node type, or a template field its LOB's dedup rule uses) regroups the asset in a
+    background job; the vulnerabilities on it join the prioritization queue (or are rescored
+    with automatic prioritization on). custom_fields merges {template field key: value}
+    (null removes the value)."""
 
     criticality: str | None = None
     node_type: str | None = None
@@ -81,6 +85,12 @@ class HostUpdate(BaseModel):
     oem: str | None = None
     support_org: str | None = None
     software_version: str | None = None
+    custom_fields: dict[str, str | None] | None = None
+
+
+class HostUpdateOut(HostSummaryOut):
+    # The background job regrouping the asset, when the edit changed its identity.
+    regroup_job_id: str | None = None
 
 
 class HostDetailOut(HostSummaryOut):

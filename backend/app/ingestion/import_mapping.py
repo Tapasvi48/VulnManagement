@@ -120,11 +120,26 @@ def template_aliases(db: Session | None, kind: str) -> dict[str, list[str]]:
     return {str(k): [str(v) for v in vals if str(v).strip()] for k, vals in raw.items() if isinstance(vals, list)}
 
 
-def inventory_template(db: Session | None) -> list[dict]:
+def template_field_settings(db: Session | None) -> dict[str, dict]:
+    """Admin edits of the inventory template's fields: {key: {"label": str, "hidden": bool}}."""
+    raw = (_template_settings(db).get("inventory") or {}).get("fields") or {}
+    return {str(k): dict(v) for k, v in raw.items() if isinstance(v, dict)}
+
+
+def inventory_template(db: Session | None, include_hidden: bool = True) -> list[dict]:
     """The inventory template: built-in fields, then the custom inventory fields, each with the
-    column names it is looked for under."""
+    column names it is looked for under, its label (an admin may relabel a built-in; default_label
+    is the original), whether it can be hidden / removed (removable: not an identifier) and
+    whether it is hidden (a hidden field is not offered or mapped on upload)."""
     aliases = template_aliases(db, "inventory")
-    out = [{**f, "builtin": True, "aliases": aliases.get(f["key"], [])} for f in INVENTORY_TEMPLATE]
+    edits = template_field_settings(db)
+    out = []
+    for f in INVENTORY_TEMPLATE:
+        edit = edits.get(f["key"], {})
+        hidden = bool(edit.get("hidden")) and not f["identifier"]
+        out.append({**f, "label": str(edit.get("label") or f["label"]), "default_label": f["label"],
+                    "removable": not f["identifier"], "hidden": hidden, "builtin": True,
+                    "aliases": aliases.get(f["key"], [])})
     if db is not None:
         from app.models.template import VulnFieldDefinition
 
@@ -134,10 +149,59 @@ def inventory_template(db: Session | None) -> list[dict]:
             if d.field_key in seen or d.field_key in _SAME_AS_BUILTIN:
                 continue
             seen.add(d.field_key)
-            out.append({"key": d.field_key, "label": d.label, "target": "custom_fields", "identifier": False,
+            out.append({"key": d.field_key, "label": d.label, "default_label": d.label, "target": "custom_fields",
+                        "identifier": False, "removable": True,
+                        "hidden": bool(edits.get(d.field_key, {}).get("hidden")),
                         "hint": "Your own inventory field: kept on the asset and usable as a dedup field.",
                         "builtin": False, "aliases": aliases.get(d.field_key, [])})
+    if not include_hidden:
+        out = [f for f in out if not f.get("hidden")]
     return out
+
+
+def save_template_field(db: Session, key: str, label: str | None = None, hidden: bool | None = None) -> None:
+    """Relabels / hides one inventory template field. Built-in identifier fields (IP, domain
+    name, node name) cannot be hidden; a custom field's label is its definition's label."""
+    from app.settings_store import set_setting
+
+    fields = {f["key"]: f for f in inventory_template(db)}
+    field = fields.get(key)
+    if field is None:
+        raise KeyError(key)
+    if hidden and field.get("identifier"):
+        raise ValueError(f"'{field['label']}' identifies the asset and cannot be hidden.")
+    if label is not None:
+        label = re.sub(r"\s+", " ", str(label)).strip()[:120]
+        if not label:
+            raise ValueError("A field label cannot be empty.")
+    data = dict(_template_settings(db))
+    inv = dict(data.get("inventory") or {})
+    edits = dict(inv.get("fields") or {})
+    edit = dict(edits.get(key) or {})
+    if label is not None:
+        if field.get("builtin"):
+            if label == field["default_label"]:
+                edit.pop("label", None)
+            else:
+                edit["label"] = label
+        else:
+            from app.models.template import VulnFieldDefinition
+
+            definition = db.query(VulnFieldDefinition).filter(VulnFieldDefinition.field_key == key).one_or_none()
+            if definition is not None:
+                definition.label = label
+    if hidden is not None:
+        if hidden:
+            edit["hidden"] = True
+        else:
+            edit.pop("hidden", None)
+    if edit:
+        edits[key] = edit
+    else:
+        edits.pop(key, None)
+    inv["fields"] = edits
+    data["inventory"] = inv
+    set_setting(db, TEMPLATES_SETTING, data)
 
 
 def guess_template_mapping(columns: list[str], template: list[dict] | None = None) -> dict[str, str]:
@@ -159,6 +223,8 @@ def guess_template_mapping(columns: list[str], template: list[dict] | None = Non
                 return True
         return False
 
+    template = [f for f in template if not f.get("hidden")]
+    keys = [f["key"] for f in template]
     for f in template:
         if f.get("aliases"):
             take(f["key"], [norm(a) for a in f["aliases"]])
@@ -183,14 +249,15 @@ def check_template_mapping(columns: list[str], fields: dict, template: list[dict
     """The clean {field: column} for a template mapping and the problems that stop the import,
     each in words for the user. Empty / null / "" columns mean "not in this file"."""
     template = template if template is not None else INVENTORY_TEMPLATE
-    labels = {f["key"]: f["label"] for f in template}
+    hidden = {f["key"] for f in template if f.get("hidden")}
+    labels = {f["key"]: f["label"] for f in template if f["key"] not in hidden}
     problems: list[str] = []
     clean: dict[str, str] = {}
     if not isinstance(fields, dict):
         return {}, ["The field mapping must be a JSON object of {template field: column}."]
     for key, column in fields.items():
-        if column in (None, "", "ignore"):
-            continue
+        if column in (None, "", "ignore") or key in hidden:
+            continue  # a hidden field is never mapped
         if key not in labels:
             problems.append(f"'{key}' is not an inventory template field (fields: {', '.join(labels.values())}).")
             continue

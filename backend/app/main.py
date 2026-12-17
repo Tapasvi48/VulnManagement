@@ -113,6 +113,12 @@ def _fail_interrupted_jobs(db) -> None:
         if mark_interrupted(db):
             logger.warning("Marked interrupted scan imports as resumable")
 
+        # Background jobs (regroup, prioritization, rename) a stopped process left running.
+        from app.jobs import mark_interrupted as mark_jobs_interrupted
+
+        if mark_jobs_interrupted(db):
+            logger.warning("Marked interrupted background jobs as failed")
+
         # Staged uploads (POST /api/imports/uploads) nobody imported within a day.
         from app.ingestion import staging
 
@@ -157,11 +163,15 @@ def _regroup_once() -> None:
         from app.models.line_of_business import LineOfBusiness
         from app.prioritization.pipeline import prioritize_dedup_keys
 
+        from app.prioritization.queue import auto_enabled, queue_keys
+
         touched: set[str] = set()
         for lob_id in [r[0] for r in db.query(LineOfBusiness.id).all()] + [None]:
             touched |= regroup_lob(db, lob_id)
-        if touched:
+        if touched and auto_enabled(db):
             prioritize_dedup_keys(db, touched, session_factory=SessionLocal)
+        elif touched:
+            queue_keys(db, touched)  # manual prioritization: waits for a run
         set_setting(db, _GROUPING_RULE_KEY, _GROUPING_RULE)
         logger.info("Regrouped vulnerabilities with grouping rule %s (%d keys)", _GROUPING_RULE, len(touched))
     except Exception:  # noqa: BLE001 - retried on the next start
@@ -414,6 +424,18 @@ app.include_router(scans.router)
 app.include_router(findings.router)
 app.include_router(templates.router)
 app.include_router(sop_rules.router)
+# Core rework: background jobs, prioritization runs, inventory field values and summaries. The
+# summaries router goes before vulnerability_groups (its /api/vulnerabilities/{group_id}).
+from app.api.routes import (  # noqa: E402
+    inventory_fields as _inventory_field_routes,
+    jobs as _job_routes,
+    prioritization as _prioritization_routes,
+    summaries as _summary_routes,
+)
+app.include_router(_summary_routes.router)
+app.include_router(_job_routes.router)
+app.include_router(_prioritization_routes.router)
+app.include_router(_inventory_field_routes.router)
 app.include_router(vulnerability_groups.router)
 app.include_router(dashboard.router)
 app.include_router(lobs.router)

@@ -102,6 +102,42 @@ def delete_field(field_id: uuid.UUID, db: Session = Depends(get_db)) -> None:
     field = db.get(VulnFieldDefinition, field_id)
     if field is None:
         raise HTTPException(status_code=404, detail="Field not found")
+    in_rules = _dedup_rules_using(db, field.field_key)
+    if in_rules:
+        raise HTTPException(
+            status_code=409,
+            detail=f"'{field.label}' is used by the dedup rule of {', '.join(in_rules)}. Remove it from "
+                   "those rules (Settings > Deduplication) and rebuild, then delete the field.",
+        )
 
     db.delete(field)
     db.commit()
+
+
+def _dedup_rules_using(db: Session, key: str) -> list[str]:
+    """Where a custom field is used in a dedup rule: "the default rule" and / or "LOB <name>".
+    Built-in fields (node type, domain name...) work without their definition, so never block."""
+    from app.grouping.fields import BUILTIN_KEYS, TEMPLATE_KEYS
+    from app.grouping.rules import rule_fields
+    from app.models.line_of_business import LineOfBusiness
+    from app.settings_store import get_dedup_rules
+
+    if key in BUILTIN_KEYS or key in TEMPLATE_KEYS:
+        return []
+    rules = get_dedup_rules(db)
+    out = []
+    if key in rule_fields(rules["default"]):
+        out.append("the default rule")
+    for lob_id, rule in rules["per_lob"].items():
+        if key in rule_fields(rule):
+            lob = db.get(LineOfBusiness, uuid.UUID(lob_id)) if _is_uuid(lob_id) else None
+            out.append(f"LOB {lob.name if lob else lob_id}")
+    return out
+
+
+def _is_uuid(value: str) -> bool:
+    try:
+        uuid.UUID(str(value))
+        return True
+    except ValueError:
+        return False

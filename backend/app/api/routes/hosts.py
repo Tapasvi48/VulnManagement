@@ -9,7 +9,10 @@ from app.api.deps import get_db
 from app.models.host_asset import CRITICALITY_RANK, HostAsset
 from app.models.vulnerability_group import VulnerabilityGroup, VulnerabilityGroupInstance
 from app.schemas.dashboard import CountBucket
-from app.schemas.hosts import HostDetailOut, HostListResponse, HostScanOut, HostSummaryOut, HostUpdate
+from app.models.line_of_business import LineOfBusiness
+from app.schemas.hosts import (
+    HostDetailOut, HostListResponse, HostScanOut, HostSummaryOut, HostUpdate, HostUpdateOut,
+)
 from app.schemas.vulnerability_groups import VulnerabilityGroupOut
 from app.settings_store import get_criticality_rules, get_telecom_profile
 from app.vulnerability_groups.queries import get_severity_counts_by_host
@@ -456,14 +459,21 @@ def _worst_counts(db: Session) -> dict:
     return {r[0]: tuple(r[1:]) for r in rows}
 
 
-@router.patch("/{host_id}", response_model=HostSummaryOut)
+@router.patch("/{host_id}", response_model=HostUpdateOut)
 def update_host(
     host_id: uuid.UUID,
     body: HostUpdate,
     db: Session = Depends(get_db),
-) -> HostSummaryOut:
+) -> HostUpdateOut:
     """Updates the editable per-asset fields. criticality is validated against
-    CRITICALITY_RANK so a typo cannot poison the node_criticality signal."""
+    CRITICALITY_RANK so a typo cannot poison the node_criticality signal.
+
+    node_type may be set to null (unclassified). oem / support_org / software_version are
+    written to their template fields too (custom_fields oem / msp / os_version), which is
+    what dedup and the field summaries read. When the edit changes the asset's dedup identity
+    under its LOB's rule, the asset is regrouped in a background job (regroup_job_id);
+    nothing is scored here unless automatic prioritization is on."""
+    from app.grouping.pipeline import rulebook
 
     host = get_scoped(db, HostAsset, host_id)
     if host is None:
@@ -480,18 +490,54 @@ def update_host(
                 detail=f"Invalid criticality {criticality!r}; must be one of "
                 + ", ".join(CRITICALITY_RANK),
             )
-    regroup = "node_type" in data and (data["node_type"] or None) != host.node_type
+    lob = db.query(LineOfBusiness).filter(LineOfBusiness.name == host.lob).first() if host.lob else None
+    builder = rulebook(db).for_lob_id(lob.id if lob is not None else None)
+
+    def identity() -> tuple:
+        return builder.host_signature(node_type=host.node_type, custom=host.custom_fields, host_fqdn=host.host_fqdn,
+                                      attributes=host.inventory_attributes)
+
+    before = identity()
+    custom = dict(host.custom_fields or {})
     for key in ("criticality", "owner", "internet_exposed", "edr_installed", "node_type", "oem", "support_org",
                 "software_version"):
         if key in data:
             value = data[key]
-            setattr(host, key, value.strip() or None if isinstance(value, str) else value)
+            value = (" ".join(value.split()) or None) if isinstance(value, str) else value
+            setattr(host, key, value)
+            template_key = _TEMPLATE_KEY_OF.get(key)
+            if template_key is not None:
+                if value is None:
+                    custom.pop(template_key, None)
+                else:
+                    custom[template_key] = value
+    for key, value in (data.get("custom_fields") or {}).items():
+        key = str(key).strip()
+        if not key:
+            continue
+        value = " ".join(str(value).split()) if value is not None else ""
+        if value:
+            custom[key] = value
+        else:
+            custom.pop(key, None)
+        column = {"oem": "oem", "msp": "support_org", "os_version": "software_version"}.get(key)
+        if column:
+            setattr(host, column, value[:255] or None)
+    host.custom_fields = custom
+    regroup = identity() != before
     db.add(host)
     db.commit()
     db.refresh(host)
-    _rescore_host(db, host, regroup=regroup)
+    job_id = _rescore_host(db, host, regroup=regroup, lob=lob)
+    db.refresh(host)
 
-    return _summary(host, get_severity_counts_by_host(db, [host.id]).get(host.id, []), _criticality(db, host), ownership_rules(db))
+    summary = _summary(host, get_severity_counts_by_host(db, [host.id]).get(host.id, []), _criticality(db, host),
+                       ownership_rules(db))
+    return HostUpdateOut(**summary.model_dump(), regroup_job_id=job_id)
+
+
+# Asset columns that are also inventory template fields (custom_fields keys).
+_TEMPLATE_KEY_OF = {"oem": "oem", "support_org": "msp", "software_version": "os_version"}
 
 
 def _criticality(db: Session, host: HostAsset):
@@ -500,34 +546,34 @@ def _criticality(db: Session, host: HostAsset):
     return host_node_criticality(host, get_criticality_rules(db), telecom_catalog(db))
 
 
-def _rescore_host(db: Session, host: HostAsset, regroup: bool = False) -> None:
+def _rescore_host(db: Session, host: HostAsset, regroup: bool = False, lob=None) -> str | None:
     """Criticality, exposure, EDR and node type all feed the score of every vulnerability on
-    this asset; rescore them now so the list never shows a score built on the old values.
-    A node type change also moves the findings to the right group (node type is part of the
-    vulnerability's identity), so the asset's LOB is regrouped first."""
+    this asset. An identity change (node type, or a field of the LOB's dedup rule) moves its
+    findings to the right groups first - only this asset's (regroup_hosts), in a background
+    job whose id is returned. The vulnerabilities then go to the prioritization hand-off:
+    queued, or rescored with automatic prioritization on."""
     from app.ingestion.handoff import rescore_keys
 
     try:
-        touched: set[str] = set()
-        if regroup:
-            # Only this asset's findings move (regroup_hosts), not the whole LOB's.
-            from app.grouping.pipeline import regroup_hosts
-            from app.models.line_of_business import LineOfBusiness
-
-            lob = db.query(LineOfBusiness).filter(LineOfBusiness.name == host.lob).first() if host.lob else None
-            touched |= regroup_hosts(db, lob.id if lob is not None else None, [host.id])
-        touched |= {
+        keys = {
             r[0] for r in db.query(VulnerabilityGroup.dedup_key)
             .join(VulnerabilityGroupInstance, VulnerabilityGroupInstance.vulnerability_group_id == VulnerabilityGroup.id)
             .filter(VulnerabilityGroupInstance.host_asset_id == host.id).distinct().all()
         }
-        if touched:
-            rescore_keys(db, touched)
+        if regroup and keys:
+            from app.grouping.rebuild import start_host_regroup
+
+            label = f"Regrouping {host.host_fqdn or host.host_ip or host.host_key} after an edit"
+            job = start_host_regroup(db, lob.id if lob is not None else None, [host.id], label)
+            return str(job.id)
+        if keys:
+            rescore_keys(db, keys)
     except Exception:  # noqa: BLE001 - the edit itself is saved; the next rescore catches up
         import logging
 
         logging.getLogger(__name__).exception("Rescore after asset edit failed")
         db.rollback()
+    return None
 
 
 def _summary(h: HostAsset, severity_counts: list, crit=None, rules: list | None = None,
