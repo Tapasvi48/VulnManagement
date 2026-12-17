@@ -5,16 +5,19 @@
  * console's in-browser settings pages; these replace them when a backend is connected.
  */
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
-import { Badge, Field, Modal, PageHeader, Seg, Select, Toggle } from "../ui/kit";
+import { Badge, Field, Modal, PageHeader, Popover, Seg, Select, Toggle } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import { useToast, cx } from "../ui/kit";
 import { liveDataSlice, loadControls, loadTelecom, loadUsers } from "./sync";
 import {
-  liveDeleteControl, liveDeleteSop, liveReprioritize, liveSaveControl, liveSavePolicy, liveSaveScoring, liveSaveSop,
+  liveDeleteControl, liveDeleteSop, liveSaveControl, liveSavePolicy, liveSaveScoring, liveSaveSop,
   liveSaveStatusMap, liveSaveTelecom, reloadVulnData,
 } from "./writes";
 import * as api from "./api";
 import { useLiveSession } from "./ui";
+import { PrioritizationControls } from "./PrioritizeIndicator";
+import { JobProgress } from "./JobsUI";
+import { isActiveJob, trackJob, useActiveJob, useJob, useJobEnded } from "./jobs";
 import type { CompensatingControlInput, RemediationPolicy, ScoringConfig, SopRuleCreate, AuthUser } from "../../api/client";
 
 const msg = (e: unknown) => (e instanceof Error ? e.message : String(e));
@@ -71,7 +74,6 @@ const ReadOnlyNote = ({ role }: { role?: string }) => (role === "admin" ? null :
 export function LiveRiskPage() {
   const cfg = liveDataSlice.useSelect((d) => d.scoring);
   const counts = liveDataSlice.useSelect((d) => d.counts);
-  const run = liveDataSlice.useSelect((d) => d.reprioritize);
   const role = useRole();
   const admin = role === "admin";
   const { busy, run: save } = useSaver();
@@ -84,17 +86,17 @@ export function LiveRiskPage() {
   const setW = (k: string, n: number) => setDraft({ ...draft, weights: { ...draft.weights, [k]: n } });
   const setO = <K extends keyof ScoringConfig["options"]>(k: K, v: ScoringConfig["options"][K]) => setDraft({ ...draft, options: { ...draft.options, [k]: v } });
   const toggle = (k: string) => setO("enabled_signals", enabled.has(k) ? draft.options.enabled_signals.filter((x) => x !== k) : [...draft.options.enabled_signals, k]);
-  const running = run?.status === "running";
   return (
     <div className="page">
       <PageHeader title="Risk configuration" crumbs={SETTINGS_CRUMBS} actions={admin && <>
         <button className="btn" disabled={!dirty || !!busy} onClick={() => setDraft(structuredClone(cfg))}>Discard</button>
-        <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void save("save", () => liveSaveScoring({ weights: draft.weights, thresholds: draft.thresholds, options: draft.options }), "Scoring saved. Re-prioritize to apply it to every vulnerability.")}>{busy === "save" ? "Saving…" : "Save"}</button>
+        <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void save("save", () => liveSaveScoring({ weights: draft.weights, thresholds: draft.thresholds, options: draft.options }), "Scoring saved. Run “Reprioritize all” to apply it to every vulnerability.")}>{busy === "save" ? "Saving…" : "Save"}</button>
       </>} />
       <ReadOnlyNote role={role} />
-      <Panel title="Prioritization" sub="A unified vulnerability is prioritized when its risk score (0–100) is at or above the threshold, it is still open and no approved exception covers it."
-        actions={admin && <button className="btn" disabled={running || !!busy} onClick={() => void save("rp", () => liveReprioritize(), "Re-prioritization finished")}>
-          <Icon name="refresh" size={14} /> {running ? `Re-prioritizing ${run?.done ?? 0}/${run?.total ?? "…"}` : "Re-prioritize now"}</button>}>
+      <Panel title="Run prioritization" sub="Prioritization is manual: uploads, deduplication and field corrections queue vulnerabilities, and their scores change when you run it here (or from the Prioritize button in the top bar).">
+        <PrioritizationControls />
+      </Panel>
+      <Panel title="Prioritization" sub="A unified vulnerability is prioritized when its risk score (0–100) is at or above the threshold, it is still open and no approved exception covers it.">
         <div className="lv-grid">
           <Num label="Prioritize at score ≥" help="0–100" value={draft.options.prioritize_threshold} min={0} max={100} onChange={(n) => setO("prioritize_threshold", n)} disabled={!admin} />
           {BUCKETS.slice(0, 3).map((b) => <Num key={b} label={`${cap(b)} bucket from`} help="Score at or above" value={draft.thresholds[b] ?? NaN} min={0} max={100} onChange={(n) => setDraft({ ...draft, thresholds: { ...draft.thresholds, [b]: n } })} disabled={!admin} />)}
@@ -118,7 +120,7 @@ export function LiveRiskPage() {
             draft.options.score_caps_enabled !== false && v > 0 && v >= (draft.thresholds[bucket] ?? 100)
               ? <div key={l} className="small" style={{ color: "var(--high)" }}><Icon name="alert" size={12} /> With a cap of {v}, {l.toLowerCase()} threats can reach {name} (bucket starts at {draft.thresholds[bucket]}).</div> : null)}
         </div>
-        {counts && <div className="faint small">Now: {counts.prioritized.toLocaleString()} prioritized of {counts.ranked.toLocaleString()} unique vulnerabilities · {counts.unscored} not scored yet{run?.status === "failed" && run.error ? ` · last run failed: ${run.error}` : ""}</div>}
+        {counts && <div className="faint small">Now: {counts.prioritized.toLocaleString()} prioritized of {counts.ranked.toLocaleString()} unique vulnerabilities · {counts.unscored} not scored yet</div>}
       </Panel>
       <Panel title="Signal weights" sub={<>Each signal contributes weight × its normalized value; the weights of the signals in use add up to <b className={cx(Math.abs(total - 100) > 0.5 && "tone-crit")}>{Math.round(total * 10) / 10}</b> (the backend normalizes to 100).</>}>
         <table className="lv-table">
@@ -830,86 +832,221 @@ export function LiveUsersPage() {
   );
 }
 
-/* =================================================================== Unified rules (dedup fields) */
-interface DedupOption { key: string; label: string; custom: boolean; group: "inventory" | "scan" | "other"; hint?: string }
-/** Scan-side segments (columns of the vulnerability itself). */
-const DEDUP_BUILTINS: DedupOption[] = [
-  { key: "oem_vendor", label: "OEM from the scan", custom: false, group: "scan", hint: "The vendor the scanner reports for the vulnerable software." },
-  { key: "software_product", label: "Software product", custom: false, group: "scan", hint: "The product the scanner reports." },
+/* =================================================================== Unified rules (dedup rules per LOB) */
+/** The field picker's groups, in order (GET /api/settings/dedup-rules `fields[].source`). */
+const DEDUP_SOURCES: { source: string; label: string }[] = [
+  { source: "scan", label: "From the scan" },
+  { source: "inventory", label: "Inventory template" },
+  { source: "custom", label: "Your fields" },
+  { source: "attribute", label: "Extra inventory columns" },
 ];
-/** Inventory template fields that cannot be dedup segments: they identify one asset. */
-const NOT_DEDUP = new Set(["ip", "domain_name"]);
+const dedupSourceLabel = (src: string) => DEDUP_SOURCES.find((g) => g.source === src)?.label ?? "Other";
+/** Drop blank keys and empty terms (the backend refuses an empty term). */
+const cleanRule = (r: api.DedupRule): api.DedupRule => ({ terms: r.terms.map((t) => t.filter(Boolean)).filter((t) => t.length > 0) });
+const cleanPerLob = (m: Record<string, api.DedupRule>) => Object.fromEntries(Object.entries(m).map(([k, r]) => [k, cleanRule(r)]));
+/** Unsaved edits: the drafts (cleaned, keys sorted) differ from what the backend returned. */
+function rulesDirty(d: api.DedupRule, perLob: Record<string, api.DedupRule>, saved: api.DedupRules): boolean {
+  const norm = (def: api.DedupRule, m: Record<string, api.DedupRule>) => JSON.stringify([cleanRule(def), Object.keys(m).sort().map((k) => [k, cleanRule(m[k])])]);
+  return norm(d, perLob) !== norm(saved.default, saved.per_lob);
+}
+/** `vulnerability + domain AND (node type OR node type 2) AND (OEM vendor OR OEM application)` */
+export function rulePreview(rule: api.DedupRule, labelOf: (k: string) => string): string {
+  const terms = cleanRule(rule).terms;
+  if (!terms.length) return "vulnerability only";
+  return `vulnerability + ${terms.map((t) => (t.length > 1 ? `(${t.map(labelOf).join(" OR ")})` : labelOf(t[0]))).join(" AND ")}`;
+}
+
+/** A searchable list of fields grouped by where they come from; fields already in the rule are greyed out. */
+function DedupFieldPicker({ fields, used, label, icon = "plus", onPick, primary }: { fields: api.DedupFieldOption[]; used: Set<string>; label: string; icon?: string; onPick: (key: string) => void; primary?: boolean }) {
+  const [q, setQ] = useState("");
+  const match = (f: api.DedupFieldOption) => !q || `${f.label} ${f.key}`.toLowerCase().includes(q.toLowerCase());
+  const groups = [...DEDUP_SOURCES.map((g) => g.source), ...new Set(fields.map((f) => f.source).filter((s) => !DEDUP_SOURCES.some((g) => g.source === s)))];
+  return (
+    <Popover width={300} trigger={({ toggle }) => <button type="button" className={cx("btn xs", primary ? "" : "ghost", "dr-add")} onClick={toggle}><Icon name={icon} size={12} />{label}</button>}>
+      {(close) => (
+        <div className="dr-picker">
+          <input className="input sm" autoFocus placeholder="Find a field…" value={q} onChange={(e) => setQ(e.target.value)} aria-label="Find a field" />
+          {groups.map((src) => {
+            const list = fields.filter((f) => f.source === src && match(f));
+            if (!list.length) return null;
+            return (
+              <div key={src}>
+                <div className="section-label">{dedupSourceLabel(src)}</div>
+                {list.map((f) => (
+                  <button key={f.key} type="button" className="menu-item" disabled={used.has(f.key)} title={used.has(f.key) ? "Already in this rule" : f.key}
+                    onClick={() => { onPick(f.key); setQ(""); close(); }}>
+                    <span className="grow ellipsis">{f.label}</span>{used.has(f.key) && <span className="faint xs">in use</span>}
+                  </button>
+                ))}
+              </div>
+            );
+          })}
+          {!fields.some(match) && <div className="muted small" style={{ padding: "6px 8px" }}>No field matches.</div>}
+        </div>
+      )}
+    </Popover>
+  );
+}
+
+/** The expression: AND-ed terms, each an ordered "or, if blank" list of fields (chips: move, remove, add a fallback). */
+export function DedupRuleEditor({ rule, fields, onChange, readOnly }: { rule: api.DedupRule; fields: api.DedupFieldOption[]; onChange: (r: api.DedupRule) => void; readOnly?: boolean }) {
+  const byKey = new Map(fields.map((f) => [f.key, f]));
+  const used = new Set(rule.terms.flat());
+  const setTerms = (terms: string[][]) => onChange({ terms: terms.filter((t) => t.length > 0) });
+  const move = (ti: number, ki: number, d: -1 | 1) => setTerms(rule.terms.map((t, i) => {
+    if (i !== ti) return t;
+    const n = [...t]; [n[ki], n[ki + d]] = [n[ki + d], n[ki]]; return n;
+  }));
+  const remove = (ti: number, ki: number) => setTerms(rule.terms.map((t, i) => (i === ti ? t.filter((_, j) => j !== ki) : t)));
+  const addFallback = (ti: number, k: string) => setTerms(rule.terms.map((t, i) => (i === ti ? [...t, k] : t)));
+  const moveTerm = (ti: number, d: -1 | 1) => { const n = [...rule.terms]; [n[ti], n[ti + d]] = [n[ti + d], n[ti]]; setTerms(n); };
+  return (
+    <div className="dr-terms">
+      <div className="dr-term fixed"><span className="dr-term-n">Always</span><span className="dr-chip fixed">Vulnerability<small>name / plugin</small></span></div>
+      {rule.terms.map((term, ti) => (
+        <div key={ti} className="dr-term-wrap">
+          <div className="dr-and">AND</div>
+          <div className="dr-term">
+            <span className="dr-term-n">Term {ti + 1}</span>
+            {term.map((k, ki) => {
+              const f = byKey.get(k);
+              return (
+                <span key={k} className="dr-chip-wrap">
+                  {ki > 0 && <span className="dr-or" title="Used only when every field before it is blank">or, if blank</span>}
+                  <span className={cx("dr-chip", !f && "unknown")} title={f ? `${dedupSourceLabel(f.source)} · ${k}` : `${k} is not a known field any more: remove it`}>
+                    <span className="ellipsis">{f?.label ?? k}</span>
+                    <small>{f ? dedupSourceLabel(f.source) : "unknown"}</small>
+                    {!readOnly && <span className="dr-chip-acts">
+                      <button type="button" disabled={ki === 0} onClick={() => move(ti, ki, -1)} aria-label={`Try ${f?.label ?? k} earlier`} title="Try earlier"><Icon name="chevronLeft" size={12} /></button>
+                      <button type="button" disabled={ki === term.length - 1} onClick={() => move(ti, ki, 1)} aria-label={`Try ${f?.label ?? k} later`} title="Try later"><Icon name="chevronRight" size={12} /></button>
+                      <button type="button" onClick={() => remove(ti, ki)} aria-label={`Remove ${f?.label ?? k}`} title="Remove"><Icon name="x" size={12} /></button>
+                    </span>}
+                  </span>
+                </span>
+              );
+            })}
+            {!readOnly && <DedupFieldPicker fields={fields} used={used} label="or, if blank…" onPick={(k) => addFallback(ti, k)} />}
+            <span className="spacer" />
+            {!readOnly && <span className="dr-term-acts">
+              <button type="button" className="icon-btn sm" disabled={ti === 0} onClick={() => moveTerm(ti, -1)} aria-label={`Move term ${ti + 1} up`}><Icon name="chevronUp" size={13} /></button>
+              <button type="button" className="icon-btn sm" disabled={ti === rule.terms.length - 1} onClick={() => moveTerm(ti, 1)} aria-label={`Move term ${ti + 1} down`}><Icon name="chevronDown" size={13} /></button>
+              <button type="button" className="icon-btn sm" onClick={() => setTerms(rule.terms.filter((_, i) => i !== ti))} aria-label={`Remove term ${ti + 1}`}><Icon name="trash" size={13} /></button>
+            </span>}
+          </div>
+        </div>
+      ))}
+      {!readOnly && <div className="dr-term-wrap"><div className="dr-and muted">AND</div><DedupFieldPicker primary fields={fields} used={used} label="Add a term" onPick={(k) => setTerms([...rule.terms, [k]])} /></div>}
+    </div>
+  );
+}
+
 export function LiveUnifiedPage() {
   const role = useRole();
   const admin = role === "admin";
   const toast = useToast();
   const { busy, run } = useSaver();
-  const [selected, setSelected] = useState<string[] | null>(null);
-  const [saved, setSaved] = useState<string[]>([]);
-  const [custom, setCustom] = useState<DedupOption[]>([]);
+  const apiLobs = liveDataSlice.useSelect((d) => d.apiLobs) as api.LiveLob[] | undefined;
+  const [data, setData] = useState<api.DedupRules | null>(null);
+  const [draftDefault, setDraftDefault] = useState<api.DedupRule>({ terms: [] });
+  const [draftLob, setDraftLob] = useState<Record<string, api.DedupRule>>({});
+  const [scope, setScope] = useState<string>("default");
   const [error, setError] = useState<string | null>(null);
-  const [confirmRebuild, setConfirmRebuild] = useState(false);
   const [attempt, setAttempt] = useState(0);
+  const [rebuildAsk, setRebuildAsk] = useState<string[] | null | undefined>(undefined);
+  const [jobId, setJobId] = useState<string | null>(null);
+  const job = useJob(jobId);
+  const otherJob = useActiveJob(/^regroup/);
+  const fill = (d: api.DedupRules) => { setData(d); setDraftDefault(structuredClone(d.default)); setDraftLob(structuredClone(d.per_lob)); };
   useEffect(() => {
     let alive = true;
-    Promise.all([api.dedup.get(), api.imports.templates(), api.templates.list()])
-      .then(([cur, tpl, defs]) => {
-        if (!alive) return;
-        setSelected(cur); setSaved(cur); setError(null);
-        // The inventory upload template is the list to pick from: its built-in fields and your own.
-        const inv: DedupOption[] = tpl.inventory.filter((f) => !NOT_DEDUP.has(f.key))
-          .map((f) => ({ key: f.key, label: f.label, custom: !f.builtin, group: "inventory" as const, hint: f.hint }));
-        const known = new Set([...inv.map((o) => o.key), ...DEDUP_BUILTINS.map((o) => o.key)]);
-        // A key already in use that is no longer in either template stays visible so it can be unticked.
-        const other: DedupOption[] = cur.filter((k) => !known.has(k)).map((k) => ({ key: k, label: defs.find((d) => d.field_key === k)?.label ?? k, custom: true, group: "other" as const }));
-        setCustom([...inv, ...other]);
-      })
-      .catch((e) => { if (alive) setError(msg(e)); });
+    api.dedupRules.get().then((d) => { if (alive) { fill(d); setError(null); } }).catch((e) => { if (alive) setError(msg(e)); });
     return () => { alive = false; };
   }, [attempt]);
-  if (error) return <div className="page"><PageHeader title="Unified rules" crumbs={SETTINGS_CRUMBS} /><LoadError what="the deduplication keys" error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} /></div>;
-  if (selected === null) return <div className="page"><PageHeader title="Unified rules" crumbs={SETTINGS_CRUMBS} /><Loading what="the deduplication keys" /></div>;
-  const options = [...custom.filter((o) => o.group === "inventory"), ...DEDUP_BUILTINS, ...custom.filter((o) => o.group === "other")];
-  const dirty = JSON.stringify([...selected].sort()) !== JSON.stringify([...saved].sort());
-  const toggle = (k: string) => setSelected((s) => (s!.includes(k) ? s!.filter((x) => x !== k) : [...s!, k]));
-  const preview = ["vulnerability_name", ...selected].join(" :: ");
-  const save = () => void run("save", async () => { const next = await api.dedup.save(selected); setSaved(next); setSelected(next); }, "Deduplication keys saved");
-  const rebuild = () => void run("rebuild", async () => {
-    const next = await api.dedup.save(selected); setSaved(next); setSelected(next);
-    const r = await api.dedup.rebuild();
-    toast(`Rebuilt ${r.touched_dedup_keys.toLocaleString()} vulnerability key(s)`, "checkCircle");
-    setConfirmRebuild(false);
-  }, "Groups rebuilt");
+  // A rebuild that ended changes which LOBs are stale.
+  useJobEnded((j) => { if (/^regroup/.test(j.kind)) api.dedupRules.get().then((d) => setData((cur) => (cur ? { ...cur, stale_lobs: d.stale_lobs } : d))).catch(() => undefined); });
+
+  const head = <PageHeader title="Unified rules" crumbs={SETTINGS_CRUMBS} actions={admin && data && <>
+    <button className="btn" disabled={!!busy} onClick={() => { fill(data); }}>Discard</button>
+    <button className="btn primary" disabled={!!busy || !rulesDirty(draftDefault, draftLob, data)}
+      onClick={() => void run("save", async () => {
+        const next = await api.dedupRules.save({ default: cleanRule(draftDefault), per_lob: cleanPerLob(draftLob) });
+        fill(next);
+        if (next.stale_lobs.length) toast(`${next.stale_lobs.length} line${next.stale_lobs.length === 1 ? "" : "s"} of business need a rebuild to use the new rule`, "info");
+      }, "Deduplication rules saved")}>{busy === "save" ? "Saving…" : "Save rules"}</button>
+  </>} />;
+  if (error) return <div className="page">{head}<LoadError what="the deduplication rules" error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} /></div>;
+  if (!data) return <div className="page">{head}<Loading what="the deduplication rules" /></div>;
+
+  const fields = data.fields;
+  const labelOf = (k: string) => fields.find((f) => f.key === k)?.label ?? k;
+  const lobs = (apiLobs ?? []).filter((l) => l.is_active !== false);
+  const lobName = (id: string) => lobs.find((l) => l.id === id)?.name ?? apiLobs?.find((l) => l.id === id)?.name ?? "A line of business";
+  const dirty = rulesDirty(draftDefault, draftLob, data);
+  const isLob = scope !== "default";
+  const override = isLob ? draftLob[scope] : undefined;
+  const rule = isLob ? override ?? draftDefault : draftDefault;
+  const setRule = (r: api.DedupRule) => (isLob ? setDraftLob((m) => ({ ...m, [scope]: r })) : setDraftDefault(r));
+  const stale = data.stale_lobs;
+  const running = job && isActiveJob(job) ? job : otherJob;
+  const shownJob = running ?? job;
+  const startRebuild = (ids: string[] | null) => void run("rebuild", async () => {
+    const r = await api.dedupRules.rebuild(ids);
+    setJobId(r.job_id); trackJob(r.job_id); setRebuildAsk(undefined);
+  }, "Regrouping started");
+  const askLabel = (ids: string[] | null) => (ids === null ? (stale.length ? `the ${stale.length} line${stale.length === 1 ? "" : "s"} of business that need it` : "every line of business") : ids.length === 1 ? lobName(ids[0]) : `${ids.length} lines of business`);
+
   return (
     <div className="page">
-      <PageHeader title="Unified rules" crumbs={SETTINGS_CRUMBS} actions={admin && <>
-        <button className="btn" disabled={!!busy || (!dirty && saved.length === 0)} onClick={() => setConfirmRebuild(true)}><Icon name="refresh" size={15} /> Rebuild groups</button>
-        <button className="btn primary" disabled={!dirty || !!busy} onClick={save}>{busy === "save" ? "Saving…" : "Save keys"}</button>
-      </>} />
+      {head}
       <ReadOnlyNote role={role} />
-      <Panel title="Deduplication keys" sub="Which fields collapse raw scanner findings into one unified vulnerability. Vulnerability name is always part of the identity; everything you tick is appended to it.">
+      <Panel title="Deduplication rule" sub="Raw scanner findings with the same vulnerability and the same values of the rule's terms become one unified vulnerability. Each line of business uses the default rule unless it has its own."
+        actions={<Select<string> size="sm" ariaLabel="Rule for" value={scope} onChange={setScope} options={[
+          { value: "default", label: "Default rule (every line of business)" },
+          ...lobs.map((l) => ({ value: l.id, label: `${l.name} · ${draftLob[l.id] ? "own rule" : "uses default"}${stale.includes(l.id) ? " · needs rebuild" : ""}` })),
+        ]} />}>
         <div className="card flat pad col" style={{ gap: 6 }}>
-          <div className="section-label">Group identity</div>
-          <code style={{ fontFamily: "var(--font-mono, ui-monospace, monospace)", fontSize: 12.5, overflowWrap: "anywhere" }}>{preview}</code>
+          <div className="row" style={{ gap: 8 }}>
+            <div className="section-label grow" style={{ margin: 0 }}>{isLob ? `${lobName(scope)}: ${override ? "its own rule" : "uses the default rule"}` : "Default rule"}</div>
+            {isLob && stale.includes(scope) && <Badge tone="amber">Needs rebuild</Badge>}
+          </div>
+          <code className="dr-preview">{rulePreview(rule, labelOf)}</code>
+          <div className="faint xs">“OR” means fallback: the first field with a value is used, the next only when it is blank. When every field of a term is blank, the term is skipped, so the vulnerability still deduplicates on the terms that have values (and always on the vulnerability itself).</div>
         </div>
-        <div style={{ height: 12 }} />
-        <table className="lv-table">
-          <thead><tr><th style={{ width: 44 }}>Use</th><th>Field</th><th>From</th></tr></thead>
-          <tbody>
-            {options.map((o) => (
-              <tr key={o.key} style={{ cursor: admin ? "pointer" : undefined }} onClick={() => admin && toggle(o.key)}>
-                <td><input type="checkbox" aria-label={`Use ${o.label}`} checked={selected.includes(o.key)} disabled={!admin} onClick={(e) => e.stopPropagation()} onChange={() => toggle(o.key)} /></td>
-                <td><b>{o.label}</b>{o.hint && <div className="faint xs">{o.hint}</div>}</td>
-                <td>{o.group === "inventory" ? <Badge tone={o.custom ? "violet" : undefined}>{o.custom ? "Your inventory field" : "Inventory template"}</Badge> : o.group === "scan" ? <Badge>Scan</Badge> : <Badge tone="amber">Not in a template</Badge>}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        <div className="faint small" style={{ marginTop: 8 }}>These are the fields of your inventory upload template. Add a field to the inventory template in Template fields and it shows up here; its values come from the column you map to it on upload. Changing keys only affects new scans until you rebuild.</div>
+        {isLob && !override ? (
+          <div className="row wrap" style={{ gap: 10, alignItems: "center" }}>
+            <span className="muted small">{lobName(scope)} uses the default rule. Give it its own when its inventory fills different fields.</span>
+            {admin && <button className="btn sm" onClick={() => setDraftLob((m) => ({ ...m, [scope]: structuredClone(draftDefault) }))}><Icon name="plus" size={13} /> Give it its own rule</button>}
+          </div>
+        ) : (
+          <>
+            <DedupRuleEditor rule={rule} fields={fields} onChange={setRule} readOnly={!admin} />
+            {isLob && admin && <div><button className="btn sm ghost" onClick={() => setDraftLob((m) => { const n = { ...m }; delete n[scope]; return n; })}>Use the default rule instead</button></div>}
+          </>
+        )}
+        <div className="faint small">Saving changes the rule only; existing vulnerabilities are regrouped when you rebuild below, in the background. Rebuilding never changes scores: run prioritization afterwards.{dirty ? " You have unsaved changes." : ""}</div>
       </Panel>
-      <Modal open={confirmRebuild} onClose={() => setConfirmRebuild(false)} title="Rebuild groups?"
-        footer={<><span className="spacer" /><button className="btn" onClick={() => setConfirmRebuild(false)}>Cancel</button><button className="btn primary" disabled={!!busy} onClick={rebuild}>{busy === "rebuild" ? "Rebuilding…" : "Save & rebuild"}</button></>}>
-        <p className="muted" style={{ margin: 0 }}>Rebuilds every line of business's vulnerability groups against the current keys. This discards manually-set solution status on every existing group and runs platform-wide, so only do it when the key set is final.</p>
+
+      <Panel title="Rebuild" sub="Regroups the existing vulnerabilities of a line of business with its current rule."
+        actions={admin && <button className="btn" disabled={!!busy || dirty || !!(running && isActiveJob(running))} title={dirty ? "Save the rules first" : undefined} onClick={() => setRebuildAsk(null)}>
+          <Icon name="refresh" size={14} /> {stale.length ? `Rebuild ${stale.length} stale` : "Rebuild all"}</button>}>
+        {stale.length ? (
+          <table className="lv-table">
+            <thead><tr><th>Line of business</th><th>Rule</th><th style={{ width: 120 }} /></tr></thead>
+            <tbody>{stale.map((id) => (
+              <tr key={id}>
+                <td><b>{lobName(id)}</b> <Badge tone="amber">Needs rebuild</Badge></td>
+                <td className="small mono ellipsis" style={{ maxWidth: 480 }} title={rulePreview(data.per_lob[id] ?? data.default, labelOf)}>{rulePreview(data.per_lob[id] ?? data.default, labelOf)}</td>
+                <td style={{ textAlign: "right" }}>{admin && <button className="btn sm" disabled={!!busy || dirty || !!(running && isActiveJob(running))} onClick={() => setRebuildAsk([id])}>Rebuild</button>}</td>
+              </tr>
+            ))}</tbody>
+          </table>
+        ) : <div className="muted small"><Icon name="checkCircle" size={13} /> Every line of business is grouped with its current rule.</div>}
+        {shownJob && <JobProgress job={shownJob} canCancel={admin} />}
+      </Panel>
+
+      <Modal open={rebuildAsk !== undefined} onClose={() => setRebuildAsk(undefined)} title="Rebuild the vulnerability groups?"
+        footer={<><span className="spacer" /><button className="btn" onClick={() => setRebuildAsk(undefined)}>Cancel</button><button className="btn primary" disabled={!!busy} onClick={() => startRebuild(rebuildAsk ?? null)}>{busy === "rebuild" ? "Starting…" : "Rebuild"}</button></>}>
+        <p className="muted" style={{ margin: 0 }}>Regroups the vulnerabilities of {rebuildAsk !== undefined ? askLabel(rebuildAsk) : ""} with the saved rule, in the background (progress shows here and in the top bar). Scores are not recalculated: the regrouped vulnerabilities wait for the next prioritization run.</p>
       </Modal>
     </div>
   );
@@ -922,50 +1059,108 @@ const SOURCE_ORDER = ["scan", "inventory", "workflow", "legacy"];
 const slugify = (s: string) => s.toLowerCase().trim().replace(/[^a-z0-9]+/g, "_").replace(/^_+|_+$/g, "").slice(0, 40);
 
 /** The two upload templates (inventory and scan) an uploaded file is mapped against: each field
- *  with the column names it is looked for under, edited here and tried before the built-in guesses. */
-function UploadTemplatesPanel({ canEdit, onAddField, version }: { canEdit: boolean; onAddField: () => void; version: number }) {
+ *  with the column names it is looked for under, edited here and tried before the built-in guesses.
+ *  Inventory fields can also be renamed (built-ins reset to their default name), hidden (all but the
+ *  fields that identify an asset) and, for your own fields, removed. */
+function UploadTemplatesPanel({ canEdit, admin, onAddField, onRemoveField, version, defs, onChanged }: {
+  canEdit: boolean; admin: boolean; onAddField: () => void; onRemoveField: (d: api.VulnFieldDefinition) => void; version: number;
+  defs: api.VulnFieldDefinition[]; onChanged: () => void;
+}) {
   const { busy, run } = useSaver();
   const [kind, setKind] = useState<"inventory" | "scan">("inventory");
   const [tpl, setTpl] = useState<api.UploadTemplates | null>(null);
   const [draft, setDraft] = useState<Record<string, string>>({});
   const [error, setError] = useState<string | null>(null);
+  const [renaming, setRenaming] = useState<{ key: string; label: string } | null>(null);
   const fill = (t: api.UploadTemplates, k: "inventory" | "scan") => setDraft(Object.fromEntries(t[k].map((f) => [f.key, (f.aliases ?? []).join(", ")])));
   const [attempt, setAttempt] = useState(0);
   useEffect(() => { api.imports.templates().then((t) => { setTpl(t); fill(t, kind); setError(null); }).catch((e) => setError(msg(e))); }, [version, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
   if (error) return <Panel title="Upload templates"><LoadError what="the upload templates" error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} /></Panel>;
   if (!tpl) return <Panel title="Upload templates"><Loading what="the upload templates" /></Panel>;
   const rows = tpl[kind];
+  const inv = kind === "inventory";
   const split = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
   const dirty = rows.some((f) => (f.aliases ?? []).join(", ") !== split(draft[f.key] ?? "").join(", "));
+  const defOf = (key: string) => defs.find((d) => d.field_key === key && d.source === "inventory") ?? defs.find((d) => d.field_key === key && !d.is_system);
+  const custom = (f: api.UploadTemplateField) => f.removable ?? !f.builtin;
   const save = () => void run("tpl", async () => {
     const aliases = Object.fromEntries(rows.map((f) => [f.key, split(draft[f.key] ?? "")]).filter(([, v]) => (v as string[]).length));
     const t = await api.imports.saveTemplate(kind, aliases as Record<string, string[]>);
     setTpl(t); fill(t, kind);
-  }, `${kind === "inventory" ? "Inventory" : "Scan"} template saved`);
+  }, `${inv ? "Inventory" : "Scan"} template saved`);
+  /** Built-ins are renamed through the template; your own fields through their definition. */
+  const rename = (f: api.UploadTemplateField, label: string) => void run(`lbl-${f.key}`, async () => {
+    if (custom(f)) {
+      const d = defOf(f.key);
+      if (!d) throw new Error(`${f.label} has no field definition to rename; reload the page.`);
+      await api.templates.update(d.id, { label });
+      onChanged();
+    } else {
+      const t = await api.imports.patchInventoryField(f.key, { label });
+      setTpl(t);
+    }
+    setRenaming(null);
+  }, `Renamed to “${label}”`);
+  const setHidden = (f: api.UploadTemplateField, hidden: boolean) => void run(`hid-${f.key}`, async () => {
+    const t = await api.imports.patchInventoryField(f.key, { hidden });
+    setTpl(t);
+  }, `${f.label} ${hidden ? "hidden" : "shown"}`);
   return (
     <Panel title="Upload templates" sub="Every uploaded file is mapped against one of these. Type the column names your files use for each field (comma separated): they are matched first, then the usual names. You can still change any column on the upload screen."
       actions={<>
-        <Seg value={kind} onChange={(k) => { setKind(k); fill(tpl, k); }} options={[{ value: "inventory", label: `Inventory (${tpl.inventory.length})` }, { value: "scan", label: `Scan (${tpl.scan.length})` }]} />
-        {canEdit && kind === "inventory" && <button className="btn" onClick={onAddField}><Icon name="plus" size={15} /> Add field</button>}
+        <Seg value={kind} onChange={(k) => { setKind(k); fill(tpl, k); setRenaming(null); }} options={[{ value: "inventory", label: `Inventory (${tpl.inventory.length})` }, { value: "scan", label: `Scan (${tpl.scan.length})` }]} />
+        {admin && inv && <button className="btn" onClick={onAddField}><Icon name="plus" size={15} /> Add field</button>}
         {canEdit && <button className="btn primary" disabled={!dirty || !!busy} onClick={save}>{busy === "tpl" ? "Saving…" : "Save template"}</button>}
       </>}>
       <table className="lv-table">
-        <thead><tr><th style={{ width: "30%" }}>Field</th><th>Column names in your files</th><th style={{ width: 150 }}>Type</th></tr></thead>
+        <thead><tr>
+          <th style={{ width: "30%" }}>Field</th><th>Column names in your files</th><th style={{ width: 150 }}>Type</th>
+          {inv && <th style={{ width: 90 }}>Shown</th>}{inv && <th style={{ width: 70 }} />}
+        </tr></thead>
         <tbody>
-          {rows.map((f) => (
-            <tr key={f.key}>
-              <td><b>{f.label}</b>{f.hint && <div className="faint xs">{f.hint}</div>}</td>
-              <td>
-                <input className="input sm" style={{ width: "100%" }} disabled={!canEdit} aria-label={`Column names for ${f.label}`}
-                  placeholder={f.builtin ? "Usual names are already recognised" : `e.g. ${f.label}`}
-                  value={draft[f.key] ?? ""} onChange={(e) => setDraft((d) => ({ ...d, [f.key]: e.target.value }))} />
-              </td>
-              <td>{f.identifier ? <Badge tone="blue">Identifies the asset</Badge> : f.required ? <Badge tone="blue">Needed</Badge> : f.builtin ? <Badge>Built-in</Badge> : <Badge tone="violet">Your field</Badge>}</td>
-            </tr>
-          ))}
+          {rows.map((f) => {
+            const renamed = inv && !!f.default_label && f.label !== f.default_label;
+            const editing = renaming?.key === f.key;
+            const d = inv && custom(f) ? defOf(f.key) : undefined;
+            return (
+              <tr key={f.key} className={cx(f.hidden && "tf-hidden")}>
+                <td>
+                  {editing ? (
+                    <div className="row" style={{ gap: 6 }}>
+                      <input className="input sm" autoFocus value={renaming.label} aria-label={`New name for ${f.label}`} style={{ flex: 1, minWidth: 0 }}
+                        onChange={(e) => setRenaming({ key: f.key, label: e.target.value })}
+                        onKeyDown={(e) => { if (e.key === "Enter" && renaming.label.trim()) rename(f, renaming.label.trim()); if (e.key === "Escape") setRenaming(null); }} />
+                      <button className="btn sm primary" disabled={!renaming.label.trim() || renaming.label.trim() === f.label || !!busy} onClick={() => rename(f, renaming.label.trim())}>Save</button>
+                      <button className="btn sm ghost" onClick={() => setRenaming(null)}>Cancel</button>
+                    </div>
+                  ) : (
+                    <div className="tf-label">
+                      <b>{f.label}</b>
+                      {inv && admin && <button className="icon-btn sm" aria-label={`Rename ${f.label}`} title="Rename" onClick={() => setRenaming({ key: f.key, label: f.label })}><Icon name="pencil" size={13} /></button>}
+                      {f.hidden && <Badge>Hidden</Badge>}
+                    </div>
+                  )}
+                  {renamed && !editing && <div className="faint xs">Default name: {f.default_label}{admin && <> · <button className="link xs" disabled={!!busy} onClick={() => rename(f, f.default_label!)}>Reset</button></>}</div>}
+                  {f.hint && !editing && <div className="faint xs">{f.hint}</div>}
+                </td>
+                <td>
+                  <input className="input sm" style={{ width: "100%" }} disabled={!canEdit} aria-label={`Column names for ${f.label}`}
+                    placeholder={f.builtin ? "Usual names are already recognised" : `e.g. ${f.label}`}
+                    value={draft[f.key] ?? ""} onChange={(e) => setDraft((x) => ({ ...x, [f.key]: e.target.value }))} />
+                </td>
+                <td>{f.identifier ? <Badge tone="blue">Identifies the asset</Badge> : f.required ? <Badge tone="blue">Needed</Badge> : f.builtin ? <Badge>Built-in</Badge> : <Badge tone="violet">Your field</Badge>}</td>
+                {inv && <td>{f.identifier ? <span className="faint xs" title="Fields that identify an asset are always used">Always</span>
+                  : custom(f) ? <span className="faint xs" title="Remove your own field instead of hiding it">—</span>
+                    : <Toggle label={`Show ${f.label}`} on={!f.hidden} disabled={!admin || busy === `hid-${f.key}`} onChange={(v) => setHidden(f, !v)} />}</td>}
+                {inv && <td style={{ textAlign: "right" }}>{admin && custom(f) && (
+                  <button className="icon-btn sm" aria-label={`Remove ${f.label}`} title={d ? "Remove this field" : "No field definition found for it"} disabled={!d} onClick={() => d && onRemoveField(d)}><Icon name="trash" size={14} /></button>
+                )}</td>}
+              </tr>
+            );
+          })}
         </tbody>
       </table>
-      {kind === "inventory" && <div className="faint small" style={{ marginTop: 8 }}>Your own inventory fields are kept on each asset, shown in its details and can be picked as deduplication keys in Unified rules.</div>}
+      {inv && <div className="faint small" style={{ marginTop: 8 }}>Your own inventory fields are kept on each asset, shown in its details and can be used in deduplication rules and summaries. A hidden built-in field is left out of new uploads; values already on assets are kept. Renaming changes the name shown everywhere, not the stored values.</div>}
     </Panel>
   );
 }
@@ -989,7 +1184,7 @@ export function LiveTemplateFieldsPage() {
     <div className="page">
       <PageHeader title="Template fields" crumbs={SETTINGS_CRUMBS} actions={admin && <button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={15} /> New field</button>} />
       <ReadOnlyNote role={role} />
-      <UploadTemplatesPanel canEdit={role === "admin" || role === "analyst"} onAddField={() => setEdit("new")} version={tplVersion} />
+      <UploadTemplatesPanel canEdit={role === "admin" || role === "analyst"} admin={admin} onAddField={() => setEdit("new")} onRemoveField={setDel} version={tplVersion} defs={fields} onChanged={() => void load()} />
       <Panel title="All fields" sub="Nessus scan columns are fixed by the scanner export (names cannot be renamed) - reorder or hide them. Inventory fields are remapped on every upload and can be extended.">
         {groups.map((g) => (
           <div key={g.src} style={{ marginBottom: 18 }}>

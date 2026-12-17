@@ -290,3 +290,66 @@ button.et-card:disabled { cursor: default; }
 .fl-lv.on.fl-high { background: var(--high); color: #fff; border-color: var(--high); }
 .fl-lv.on.fl-crit { background: var(--crit); color: #fff; border-color: var(--crit); }
 .fl-custom { font-size: 12px; color: var(--ink-3); margin-left: 4px; }
+
+/* ------------------------------------------------------------------ background jobs (JobsUI.tsx) */
+.lv-job { display: flex; flex-direction: column; gap: 6px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface); }
+.lv-job.compact { padding: 8px 10px; }
+.lv-job-head { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 13px; }
+.lv-job-ico { flex: none; color: var(--accent); }
+.lv-job.failed .lv-job-ico { color: var(--crit); }
+.lv-job.cancelled .lv-job-ico { color: var(--ink-3); }
+.lv-job-sub { font-variant-numeric: tabular-nums; line-height: 1.45; }
+
+/* ------------------------------------------------------------------ prioritization controls */
+.lv-prio { display: flex; flex-direction: column; gap: 10px; }
+.lv-prio-num { display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap; }
+.lv-prio-num b { font-size: 22px; font-variant-numeric: tabular-nums; }
+.lv-prio-auto { display: flex; align-items: flex-start; gap: 10px; padding-top: 8px; border-top: 1px solid var(--line); }
+.lv-prio-bar { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 12px; border: 1px solid color-mix(in srgb, var(--accent) 30%, var(--line)); background: var(--accent-soft); border-radius: 10px; font-size: 13px; }
+
+/* ------------------------------------------------------------------ deduplication rule builder (Unified rules) */
+.dr-preview { font-family: var(--font-mono, ui-monospace, monospace); font-size: 12.5px; overflow-wrap: anywhere; color: var(--ink); }
+.dr-terms { display: flex; flex-direction: column; gap: 6px; }
+.dr-term-wrap { display: flex; flex-direction: column; gap: 6px; align-items: flex-start; }
+.dr-term-wrap > .dr-term { align-self: stretch; }
+.dr-and { font-size: 11px; font-weight: 700; letter-spacing: .06em; color: var(--accent); padding-left: 14px; }
+.dr-term { display: flex; align-items: center; flex-wrap: wrap; gap: 6px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 10px; background: var(--surface-2, var(--surface)); }
+.dr-term.fixed { opacity: .85; }
+.dr-term-n { font-size: 11px; font-weight: 600; color: var(--ink-3); text-transform: uppercase; letter-spacing: .03em; min-width: 52px; }
+.dr-term .spacer { flex: 1; }
+.dr-term-acts { display: inline-flex; gap: 2px; }
+.dr-chip-wrap { display: inline-flex; align-items: center; gap: 6px; }
+.dr-chip { display: inline-flex; align-items: center; gap: 6px; max-width: 320px; padding: 3px 4px 3px 10px; border: 1px solid color-mix(in srgb, var(--accent) 35%, var(--line)); border-radius: 999px; background: var(--accent-soft); font-size: 12.5px; font-weight: 550; }
+.dr-chip.fixed { padding-right: 10px; background: var(--surface); border-color: var(--line); }
+.dr-chip.unknown { border-color: color-mix(in srgb, var(--crit) 40%, var(--line)); background: var(--crit-soft); }
+.dr-chip small { font-weight: 400; color: var(--ink-3); font-size: 10.5px; white-space: nowrap; }
+.dr-chip-acts { display: inline-flex; }
+.dr-chip-acts button { border: 0; background: transparent; color: var(--ink-3); width: 20px; height: 20px; border-radius: 999px; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.dr-chip-acts button:hover:not(:disabled) { background: var(--surface); color: var(--ink); }
+.dr-chip-acts button:disabled { opacity: .3; cursor: default; }
+.dr-or { font-size: 11px; color: var(--ink-3); font-style: italic; white-space: nowrap; }
+.dr-picker { max-height: 360px; overflow: auto; }
+.dr-picker { display: flex; flex-direction: column; gap: 2px; padding: 8px; }
+.dr-picker .section-label { padding: 8px 8px 2px; }
+.dr-picker .input { margin-bottom: 4px; }
+.tf-hidden td { opacity: .55; }
+.tf-label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* ------------------------------------------------------------------ inventory corrections (InventoryFields.tsx) */
+.ife { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; }
+.ife-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ife-btn { opacity: 0; transition: opacity .12s; flex: none; }
+tr:hover .ife-btn, .ife-btn:focus-visible { opacity: 1; }
+.ife.editing .input { width: 150px; }
+.fv-scroll { max-height: 420px; overflow: auto; }
+.fv-scroll .lv-table th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.lv-table td.num, .lv-table th.num { text-align: right; }
+.lv-table tr.clickable { cursor: pointer; }
+.lv-table tr.clickable:hover td { background: var(--surface-2, transparent); }
+
+/* ------------------------------------------------------------------ summary by (Summary.tsx) */
+.sb-bar { display: inline-flex; width: 120px; height: 8px; border-radius: 999px; overflow: hidden; background: var(--line); gap: 1px; flex: none; }
+.sb-bar i { display: block; min-width: 2px; }
+.sb-val { max-width: 320px; }
+.sb-table td { white-space: nowrap; }
+.sb-table tbody.la-loading { opacity: .55; transition: opacity .2s; }

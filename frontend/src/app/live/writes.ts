@@ -6,6 +6,7 @@
  */
 import { assetsSlice, ticketsSlice, vulnsSlice, type Asset, type Ticket, type VulnStatus } from "../data/core";
 import { exceptionsSlice, type NewTicket, type RiskException } from "../data/remediation";
+import { refreshPrioritization, trackJob } from "./jobs";
 import * as api from "./api";
 import { LIVE_WORKFLOWS, mapAsset, mapTicket, mapVuln, orgName, PRIO_TO_API, solutionStatusFor, TICKET_TO_API } from "./map";
 import { isLive, liveDataSlice, loadDetails, notesOf, setNotes, loadExceptions, loadTicketDetails, loadTickets, refreshVulns, setLiveData, loadScans, loadControls, loadPolicy, loadSop, loadScoring, loadJira, loadTelecom, loadVulns, loadCounts, loadDashboard } from "./sync";
@@ -233,8 +234,9 @@ export function hostPatchOf(changes: Partial<Asset>): { patch: api.HostPatch; lo
   return { patch, localOnly };
 }
 /**
- * Save an asset edit (one asset or a selection) on the backend. The backend rescores the
- * vulnerabilities on those hosts, so the queue is re-read after it. Fields with no backend
+ * Save an asset edit (one asset or a selection) on the backend. A change to a deduplication field
+ * regroups the asset's vulnerabilities in a background job (followed in the top bar); their scores
+ * wait for the next prioritization run. The queue is re-read after it. Fields with no backend
  * column (LOB move, org unit, tags…) stay in this browser; the result names them.
  */
 export async function liveSaveAssets(ids: string[], changes: Partial<Asset>): Promise<{ saved: number; failed: number; localOnly: string[] }> {
@@ -243,7 +245,11 @@ export async function liveSaveAssets(ids: string[], changes: Partial<Asset>): Pr
   let saved = 0; let failed = 0; let lastErr: unknown;
   const updated = new Map<string, Asset>();
   for (const id of ids) {
-    try { const h = await api.hosts.update(id, patch); updated.set(id, mapAsset(h)); saved++; } catch (e) { failed++; lastErr = e; }
+    try {
+      const h = await api.hosts.update(id, patch);
+      updated.set(id, mapAsset(h)); saved++;
+      if (h.regroup_job_id) trackJob(h.regroup_job_id);
+    } catch (e) { failed++; lastErr = e; }
   }
   // Keep the local-only fields the edit (or earlier edits) set; take the backend's for the rest.
   // (hypervisorId is already resolved to an asset id on the loaded list, so it is kept as is.)
@@ -252,7 +258,7 @@ export async function liveSaveAssets(ids: string[], changes: Partial<Asset>): Pr
     return u ? { ...u, ou: a.ou, tags: a.tags, hypervisorId: a.hypervisorId } : a;
   }));
   if (failed) reportLiveError(`${failed} of ${ids.length} asset${ids.length === 1 ? "" : "s"} not saved`, lastErr);
-  if (saved) { await loadVulns(); void loadCounts(); void loadDashboard(); void loadDetails(); }
+  if (saved) { await loadVulns(); void loadCounts(); void loadDashboard(); void loadDetails(); void refreshPrioritization(); }
   return { saved, failed, localOnly };
 }
 

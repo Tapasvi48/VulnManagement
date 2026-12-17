@@ -54,7 +54,7 @@ export const SCAN_STAGES: { key: string; label: string }[] = [
   { key: "inserting", label: "Matching hosts, writing findings" },
   { key: "grouping", label: "Unifying findings into vulnerabilities" },
   { key: "lifecycle", label: "Updating open / fixed state" },
-  { key: "scoring", label: "Scoring" },
+  { key: "scoring", label: "Scoring (only with auto-prioritize on)" },
   { key: "done", label: "Done" },
 ];
 export const INVENTORY_STAGES: { key: string; label: string }[] = [
@@ -62,8 +62,8 @@ export const INVENTORY_STAGES: { key: string; label: string }[] = [
   { key: "reading", label: "Reading the file" },
   { key: "matching", label: "Matching rows to assets" },
   { key: "writing", label: "Saving assets and inventory rows" },
-  { key: "regrouping", label: "Regrouping vulnerabilities by node type" },
-  { key: "scoring", label: "Rescoring" },
+  { key: "regrouping", label: "Regrouping vulnerabilities" },
+  { key: "scoring", label: "Scoring (only with auto-prioritize on)" },
   { key: "done", label: "Done" },
 ];
 const WAITING = /^(queued|uploaded|pending)$/;
@@ -206,6 +206,9 @@ async function refreshAfter(kind: ImportKind) {
   const { loadScans } = await import("./sync");
   if (kind === "scan") void loadScans();
   const { reloadVulnData } = await import("./writes");
+  // An upload queues its vulnerabilities for prioritization (manual by default): show the new count.
+  const { refreshPrioritization } = await import("./jobs");
+  void refreshPrioritization();
   await reloadVulnData();
 }
 

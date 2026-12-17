@@ -15,6 +15,9 @@ import { Icon } from "../../ui/icons";
 import { Avatar, ConfirmDialog, copyText, CvssPill, DataTable, EmptyState, FilterChip, Kpi, Menu, PageHeader, Progress, SearchInput, Seg, Select, SeverityBadge, Tabs, toCsv, useToast, type Column } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { LiveAssets } from "../../live/LiveAssets";
+import { FieldValuesPanel } from "../../live/InventoryFields";
+import { SummaryBy } from "../../live/Summary";
+import { runPrioritization } from "../../live/PrioritizeIndicator";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
 import { SendEmailModal } from "../../components/SendEmailModal";
@@ -33,16 +36,17 @@ import { liveDeleteLob } from "../../live/writes";
 import * as liveApi from "../../live/api";
 import { TicketStatusBadge, Priority, TICKET_TONE } from "../remediation/shared";
 
-type TabKey = "overview" | "risks" | "vulnerabilities" | "assets" | "remediation" | "tickets" | "contacts" | "imports";
+type TabKey = "overview" | "risks" | "vulnerabilities" | "summary" | "assets" | "remediation" | "tickets" | "contacts" | "imports";
 type ImportView = "uploads" | "mapping" | "scans";
-const TABS: TabKey[] = ["overview", "risks", "vulnerabilities", "assets", "remediation", "tickets", "contacts", "imports"];
+const TABS: TabKey[] = ["overview", "risks", "vulnerabilities", "summary", "assets", "remediation", "tickets", "contacts", "imports"];
 const SEV_FILL: Record<Severity, string> = { Critical: "#dc2626", High: "#ea580c", Medium: "#eab308", Low: "#16a34a" };
 const DAY = 86_400_000;
 
 /** Older links: ?tab=uploads and ?tab=mapping open the imports tab on that view. */
 function readTab(raw: string | null): { tab: TabKey; view?: ImportView } {
   if (raw === "uploads" || raw === "mapping") return { tab: "imports", view: raw };
-  return { tab: TABS.includes(raw as TabKey) ? (raw as TabKey) : "overview" };
+  // The summary reads the backend: in demo mode the link opens the overview.
+  return { tab: TABS.includes(raw as TabKey) && (raw !== "summary" || isLive()) ? (raw as TabKey) : "overview" };
 }
 
 export function LobWorkspace() {
@@ -104,6 +108,7 @@ export function LobWorkspace() {
           { label: "Upload scan or inventory", icon: "upload", onClick: () => setTab("imports", { view: "uploads" }) },
           { label: "Open in asset explorer", icon: "compass", onClick: () => nav(`/assets?lob=${encodeURIComponent(s.lob.name)}`) },
           { label: "Open in vulnerabilities", icon: "bug", onClick: () => nav(`/vulnerabilities?lob=${encodeURIComponent(s.lob.id)}&status=unresolved`) },
+          ...(live ? [{ label: "Prioritize pending vulnerabilities here", icon: "target", onClick: () => void runPrioritization("pending", s.lob.id).then(() => toast(`Prioritizing the waiting vulnerabilities of ${s.lob.name}`, "checkCircle"), (e) => toast(e instanceof Error ? e.message : String(e), "alert")) }] : []),
           { sep: true, label: "" },
           { label: "Delete line of business", icon: "trash", danger: true, onClick: () => setDialog("delete") },
         ]} />
@@ -141,6 +146,7 @@ export function LobWorkspace() {
         { value: "overview", label: "Overview" },
         { value: "risks", label: "Top risks", count: s.top.length },
         { value: "vulnerabilities", label: "Vulnerabilities", count: s.open.length },
+        ...(live ? [{ value: "summary" as TabKey, label: "Summary by" }] : []),
         { value: "assets", label: "Assets", count: s.assets },
         { value: "remediation", label: "Remediation & SLA", count: s.overdue || undefined },
         { value: "tickets", label: "Tickets", count: s.openTickets || undefined },
@@ -156,6 +162,7 @@ export function LobWorkspace() {
       {tab === "overview" && <Overview s={s} stats={stats} onTab={setTab} />}
       {tab === "risks" && <TopRisksTab key={params.get("focus") ?? ""} s={s} initialFocus={(params.get("focus") as "Critical" | "High" | null) ?? "both"} />}
       {tab === "vulnerabilities" && <VulnsTab key={params.get("more") ?? ""} s={s} initialMore={params.get("more") ? [params.get("more")!] : []} />}
+      {tab === "summary" && live && <SummaryBy lob={{ id: s.lob.id, name: s.lob.name }} defaultGroupBy="node_type" />}
       {tab === "assets" && <AssetsTab s={s} />}
       {tab === "remediation" && <RemediationTab s={s} onTicket={() => setDialog("ticket")} onEmail={() => setDialog("email")} />}
       {tab === "tickets" && <TicketsTab s={s} onCreate={() => setDialog("ticket")} canCreate={seed.vulnIds.length > 0} />}
@@ -574,6 +581,17 @@ function AssetsTab({ s }: { s: LobStats }) {
   const keys = ["displayName", "nodeType", "oem", "edrInstalled", "hostType", "openVulnCount", "topVuln", "maxRisk", "ip", "osVersion", "environment", "criticality", "lastSeen"];
   const pick = (k: string) => { if (by === "nodeType") { setNt(nt.length === 1 && nt[0] === k ? [] : [k]); setOem([]); } else { setOem(oem.length === 1 && oem[0] === k ? [] : [k]); setNt([]); } };
   const active = by === "nodeType" ? nt : oem;
+  const [refresh, setRefresh] = useState(0);
+  const [pickNt, setPickNt] = useState<{ value: string; seq: number } | null>(null);
+  if (isLive()) {
+    // The backend's own values (every asset, not the ones held in the browser), correctable in place.
+    return (
+      <>
+        <FieldValuesPanel lobId={s.lob.id} lobName={s.lob.name} onChanged={() => setRefresh((n) => n + 1)} onPickNodeType={(v) => setPickNt((p) => ({ value: v, seq: (p?.seq ?? 0) + 1 }))} />
+        <LiveAssets lob={s.lob.name} title="Every asset in this line of business" refreshKey={refresh} nodeType={pickNt} />
+      </>
+    );
+  }
   const csv = () => rows.map((r) => ({ name: r.displayName, class: r._class, node_type: r.nodeType ?? "", oem: r.oem ?? "", edr: r.edrInstalled ? r.edrProduct ?? "yes" : r.edrInstalled === false ? "none" : "", host_type: r.hostType ?? "", ip: r.ip ?? "", os: r.osVersion ?? "", criticality: r.criticality, open_vulns: r.openVulnCount ?? "", critical_vulns: r.criticalVulnCount ?? "", risk_100: r.maxRisk !== undefined ? Math.round(Number(r.maxRisk)) : "" }));
   return (
     <>

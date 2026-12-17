@@ -170,7 +170,7 @@ export function LiveLobMapping({ lobId, lobName, initialId }: { lobId: string; l
       const r = await api.inventory.applyMapping(rec.id, { fields, sheet: rec.column_mapping?.sheet, header_row: rec.column_mapping?.header_row });
       trackInventory(r);
       setRec((x) => (x ? { ...x, status: r.status, column_mapping: r.column_mapping } : x));
-      setMsg("Applying the mapping. The assets, vulnerabilities and scores of this line of business update when it finishes; a notification follows.");
+      setMsg("Applying the mapping. The assets and vulnerability groups of this line of business update when it finishes (a notification follows); scores change when prioritization runs.");
     } catch (e) {
       if (e instanceof api.LiveError && e.status === 410) setRec((x) => x && { ...x, file_missing: true });
       setErr(errText(e));

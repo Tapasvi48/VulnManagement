@@ -81,10 +81,11 @@ function AssetDrawerBody({ asset: a, onClose, onOpenAsset, back }: { asset: Asse
     assetsSlice.set((l) => l.map((x) => (x.id === a.id ? { ...x, ...changes } : x)));
     logActivity(`${msg} on ${a.displayName}`, undefined, `/assets?id=${a.id}`);
     const text = msg.charAt(0).toUpperCase() + msg.slice(1);
-    // Live mode: criticality / owner / node type / exposure / EDR are saved on the backend, which rescores this asset's vulnerabilities.
+    // Live mode: criticality / owner / node type / exposure / EDR are saved on the backend; this asset's
+    // vulnerabilities are regrouped if needed and wait for the next prioritization run.
     if (isLive()) {
       void liveSaveAssets([a.id], changes).then((r) => {
-        if (r.saved) toast(`${text}: saved, vulnerabilities rescored`);
+        if (r.saved) toast(`${text}: saved; scores update at the next prioritization run`);
         else if (!r.failed) toast(`${text} (kept in this browser only: the backend has no field for it)`, "info");
       });
       return;
