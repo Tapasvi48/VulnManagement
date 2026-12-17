@@ -498,7 +498,7 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
         # Grouping runs in one transaction (a server-side cursor), so its progress is written
         # on a separate connection: "Unifying: N of M findings, K vulnerabilities".
         jobs.write_progress_side(scan_import_id, {
-            "grouped": rows, "vulnerabilities": vulns,
+            "grouped": rows, "vulnerabilities": vulns, "done": rows, "total": finding_count,
             "percent": round(70.0 + 10.0 * min(1.0, rows / finding_count), 1) if finding_count else 72.0,
         })
 
@@ -604,13 +604,41 @@ def _run_ingestion(db: Session, scan_import: ScanImport, file_path: str, resume:
     progress.stage_seconds.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
     # Vulnerabilities whose score stands as it is count as scored from the start.
     reused = len(touched_dedup_keys - rescore_keys)
-    progress.update("scoring", scored=0, to_score=len(rescore_keys), rescored=len(rescore_keys), unchanged=reused)
+    from app.prioritization.queue import auto_enabled, queue_keys
+
+    manual = not auto_enabled(db)
+    if not manual:
+        progress.update("scoring", scored=0, to_score=len(rescore_keys), rescored=len(rescore_keys), unchanged=reused)
     db.commit()
 
-    # Score at upload. This was disabled while scoring made one model call per
-    # vulnerability; the score is now arithmetic over cached intel, so a new scan is
-    # prioritized - and gets its deadlines - without anyone pressing Rescore.
+    # Score at upload - only with automatic prioritization on. Off (the default), the
+    # vulnerabilities this scan changed join the pending queue and keep the scores they have
+    # (new ones stay unscored) until an admin runs prioritization (app/prioritization/queue.py).
     prioritized = 0
+    if manual:
+        try:
+            queue_keys(db, rescore_keys)
+        except Exception:
+            logger.exception("Queueing for prioritization failed for scan_import=%s", scan_import_id)
+            db.rollback()
+            scan_import = db.get(ScanImport, scan_import_id)
+            progress.scan = scan_import
+        stages.mark("scoring")
+        scan_import.finding_count = finding_count
+        scan_import.groups_total = len(touched_dedup_keys)
+        scan_import.groups_prioritized = reused
+        scan_import.status = "complete"
+        scan_import.finished_at = datetime.now(timezone.utc)
+        progress.stage_seconds.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
+        progress.update("done", scored=0, to_score=0, rescored=0, unchanged=reused,
+                        queued_for_prioritization=len(rescore_keys), prioritization="manual")
+        db.commit()
+        LAST_STAGE_TIMINGS.clear()
+        LAST_STAGE_TIMINGS.update({k: v for k, v in stages.times.items() if not k.startswith("_")})
+        logger.info("Ingestion complete for scan_import=%s, %d findings, %d groups, %d queued for prioritization; "
+                    "stage seconds %s", scan_import_id, finding_count, len(touched_dedup_keys), len(rescore_keys),
+                    LAST_STAGE_TIMINGS)
+        return
     try:
         from app.db.session import SessionLocal
         from app.ingestion.handoff import rescore_keys as rescore_dedup_keys

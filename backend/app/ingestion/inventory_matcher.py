@@ -412,7 +412,7 @@ class _Light:
     def facts(self) -> tuple:
         """What grouping and scoring read (see _host_facts)."""
         return (self.node_type, self.owner, self.lob, self.criticality, self.internet_exposed, self.edr_installed,
-                self.custom_fields)
+                self.custom_fields, self.inventory_attributes)
 
 
 def _load_light_hosts(db: Session, lob_name: str) -> list[_Light]:
@@ -597,9 +597,15 @@ def _match_template(db: Session, inv: InventoryImport, columns: list[str], rows,
     if on_rows is not None:
         on_rows(n)
 
-    changed = {h.id for h in hosts if h.touched and ((h.scan_count or 0) > 0 or h.last_scanned_at)
-               and h.orig_facts is not None and h.facts() != h.orig_facts}
-    regroup = {h.id for h in hosts if h.id in changed and _identity(h.facts()) != _identity(h.orig_facts)}
+    # Scoring facts (attributes aside) changed: rescored. Identity changed: regrouped too (the
+    # extra inventory columns count only where this LOB's dedup rule uses one).
+    from app.grouping.pipeline import rulebook
+
+    by_attrs = rulebook(db).for_lob_id(inv.lob_id).uses_attributes
+    scanned = [h for h in hosts if h.touched and ((h.scan_count or 0) > 0 or h.last_scanned_at)
+               and h.orig_facts is not None]
+    regroup = {h.id for h in scanned if _identity(h.facts(), by_attrs) != _identity(h.orig_facts, by_attrs)}
+    changed = {h.id for h in scanned if h.facts()[:7] != h.orig_facts[:7]} | regroup
     if on_write:
         on_write(0, n)
     _write_light_hosts(db, hosts + created)
@@ -617,21 +623,26 @@ def _host_facts(db: Session, lob_name: str) -> dict:
     return {
         r[0]: tuple(r[1:])
         for r in db.query(HostAsset.id, HostAsset.node_type, HostAsset.owner, HostAsset.lob, HostAsset.criticality,
-                          HostAsset.internet_exposed, HostAsset.edr_installed, HostAsset.custom_fields)
+                          HostAsset.internet_exposed, HostAsset.edr_installed, HostAsset.custom_fields,
+                          HostAsset.inventory_attributes)
         .filter(or_(HostAsset.lob == lob_name, HostAsset.lob.is_(None)))
     }
 
 
-def _identity(facts: tuple | None) -> tuple | None:
+def _identity(facts: tuple | None, by_attributes: bool = False) -> tuple | None:
     """The part of _host_facts a host's groups are keyed on (node type, owner, LOB, template
-    fields); the rest (criticality, exposure, EDR) only changes scores."""
-    return None if facts is None else (facts[0], facts[1], facts[2], facts[6])
+    fields, and the extra inventory columns where the LOB's dedup rule uses one); the rest
+    (criticality, exposure, EDR) only changes scores."""
+    if facts is None:
+        return None
+    return (facts[0], facts[1], facts[2], facts[6], facts[7] if by_attributes and len(facts) > 7 else None)
 
 
-def _changed_hosts(before: dict, after: dict) -> set:
+def _changed_hosts(before: dict, after: dict, by_attributes: bool = False) -> set:
     """Hosts that existed before the run and whose grouping / scoring facts it changed (a host
     the run created has no findings yet, so it touches no vulnerability)."""
-    return {hid for hid, facts in after.items() if hid in before and before[hid] != facts}
+    return {hid for hid, facts in after.items() if hid in before and (
+        before[hid][:7] != facts[:7] or _identity(before[hid], by_attributes) != _identity(facts, by_attributes))}
 
 
 def _dedup_keys_of_hosts(db: Session, host_ids: set) -> set[str]:
@@ -715,6 +726,8 @@ class _Progress:
             data["rows"] = done
         if stage == "scoring" and done is not None:
             data["scored"], data["to_score"] = done, total
+        if stage == "regrouping" and done is not None:
+            data["done"], data["total"] = done, total
         self._published = data
         return data
 
@@ -937,9 +950,13 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     inv.error_message = " ".join(notes) or None
     db.flush()
     if before is not None:
+        from app.grouping.pipeline import rulebook
+
+        by_attrs = rulebook(db).for_lob_id(inv.lob_id).uses_attributes
         after = _host_facts(db, lob_name)
-        changed = _changed_hosts(before, after)
-        regroup = {h for h in changed if _identity(before.get(h)) != _identity(after.get(h))}
+        changed = _changed_hosts(before, after, by_attrs)
+        regroup = {h for h in changed
+                   if _identity(before.get(h), by_attrs) != _identity(after.get(h), by_attrs)}
     progress.update("regrouping", rows=total, rows_total=total, distinct_assets=distinct_hosts,
                     repeated_rows=linked - distinct_hosts, missing_ids=missing, ambiguous_rows=ambiguous,
                     applied_rows=linked)
@@ -965,11 +982,23 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     touched: set[str] = set()
     if before_keys:
         if regroup:
-            regroup_hosts(db, inv.lob_id, regroup)
+            def _regrouped(stage: str, done: int, total_steps: int) -> None:
+                # Regrouping runs in the job's transaction: published on a connection of its own.
+                progress.publish("regrouping", done, total_steps, regroup_stage=stage,
+                                 hosts_regrouping=len(regroup))
+
+            regroup_hosts(db, inv.lob_id, regroup, on_progress=_regrouped)
         touched = before_keys | _dedup_keys_of_hosts(db, changed)
-    progress.update("scoring", 0, len(touched))
+    from app.prioritization.queue import auto_enabled, queue_keys
+
+    manual = not auto_enabled(db)
+    if manual:
+        # Automatic prioritization is off: what this inventory changed waits for a manual run.
+        queued = queue_keys(db, touched, commit=False) if touched else 0
+    else:
+        progress.update("scoring", 0, len(touched))
     db.commit()
-    if touched:
+    if touched and not manual:
         try:
             from app.ingestion.handoff import rescore_keys
 
@@ -987,8 +1016,11 @@ def _run_inventory_match(db: Session, inv: InventoryImport, session_factory: Cal
     progress.inv = inv
     inv.status = "complete"
     inv.finished_at = datetime.now(timezone.utc)
-    progress.update("done", rows=total, rows_total=total, regrouped=bool(before_keys), rescored=len(touched), hosts_changed=len(changed),
-                    hosts_regrouped=len(regroup) if before_keys else 0)
+    progress.update("done", rows=total, rows_total=total, regrouped=bool(before_keys),
+                    rescored=0 if manual else len(touched), hosts_changed=len(changed),
+                    hosts_regrouped=len(regroup) if before_keys else 0,
+                    queued_for_prioritization=queued if manual else 0,
+                    prioritization="manual" if manual else "automatic")
     db.commit()
     logger.info(
         "Inventory match complete for import=%s: %d matched, %d unmatched, %d scanned host(s) changed, "

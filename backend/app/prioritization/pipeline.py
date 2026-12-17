@@ -2077,6 +2077,10 @@ def _score_chunk(
                     per_key.append(shared)
                 per_group.append({"id": group.id, "i": index, **{c: values[c] for c in _GROUP_COLUMNS}})
         written = write_chunk_scores(work, per_key, per_group)
+        # Scored (or gone): off the manual-prioritization queue, in the same transaction.
+        from app.prioritization.queue import clear_keys
+
+        clear_keys(work, chunk)
         work.commit()
         ctx.record_lookups(work)
         return written, len(per_group) - written, failed
@@ -2360,9 +2364,14 @@ def run_reprioritize_all(
 
 
 @unscoped_fn
-def score_unscored(db: Session, session_factory: Callable[[], Session] | None = None) -> int:
+def score_unscored(db: Session, session_factory: Callable[[], Session] | None = None, *, force: bool = False) -> int:
     """Scores every vulnerability that has no score yet (an upload whose scoring was
-    interrupted, a regroup, a restart). Every vulnerability should carry a rank."""
+    interrupted, a regroup, a restart). With automatic prioritization off (the default) this
+    does nothing unless forced: unscored vulnerabilities wait for a manual run."""
+    from app.prioritization.queue import auto_enabled
+
+    if not force and not auto_enabled(db):
+        return 0
     keys = {
         row[0] for row in db.query(VulnerabilityGroup.dedup_key)
         .filter(VulnerabilityGroup.risk_score.is_(None)).distinct().all()
@@ -2411,12 +2420,21 @@ def rescore_for_cves(
     open_only: bool = False,
     label: str = "Rescoring after CrowdStrike sync",
     enrich: bool = True,
+    force: bool = False,
 ) -> int:
     """Rescores the vulnerabilities carrying any of these CVEs - after a CrowdStrike sync
     brought new ratings for them, or a threat-intel refresh moved their KEV status / EPSS /
     CVSS (open_only=True: resolved vulnerabilities are left as they are). Returns how many
-    dedup keys were rescored."""
+    dedup keys were rescored - or, with automatic prioritization off, queued for the next
+    manual run (force=True scores anyway)."""
     keys = dedup_keys_for_cves(db, cve_ids, open_only=open_only)
+    if keys and not force:
+        from app.prioritization.queue import auto_enabled, queue_keys
+
+        if not auto_enabled(db):
+            # Manual prioritization: a feed refresh only queues what its new facts touch.
+            queue_keys(db, keys)
+            return len(keys)
     if keys:
         completed = prioritize_dedup_keys(db, keys, session_factory=session_factory, label=label,
                                           enrich=enrich, open_only=open_only)
@@ -2549,7 +2567,8 @@ def changed_rule_values(old: dict, new: dict) -> dict[str, set[str]]:
 RESCORE_INLINE_MAX = 3000
 
 
-def rescore_hosts(db: Session, host_ids, label: str = "Rescoring after a criticality change") -> dict:
+def rescore_hosts(db: Session, host_ids, label: str = "Rescoring after a criticality change", *,
+                  feed: bool = False) -> dict:
     """Rescores every vulnerability on these assets - after a criticality rule or the telecom
     catalog changed what they are worth. Inline for a few thousand vulnerabilities, else in
     the background (the scoring progress bar shows it). Returns {hosts, vulnerabilities,
@@ -2568,6 +2587,15 @@ def rescore_hosts(db: Session, host_ids, label: str = "Rescoring after a critica
     out = {"hosts": len(ids), "vulnerabilities": len(keys), "background": False}
     if not keys:
         return out
+    if feed:
+        # A feed refresh (CrowdStrike host coverage), not an admin's save: with automatic
+        # prioritization off the keys wait for the next manual run.
+        from app.prioritization.queue import auto_enabled, queue_keys
+
+        if not auto_enabled(db):
+            queue_keys(db, keys)
+            out["queued"] = True
+            return out
     if len(keys) <= RESCORE_INLINE_MAX or _background_jobs_disabled():
         prioritize_dedup_keys(db, keys, max_workers=1, label=label, enrich=False)
         return out
@@ -2747,10 +2775,30 @@ def queue_rescore(keys: set[str] | None, *, label: str) -> None:
                     return
             work = SessionLocal()
             try:
-                if everything:
-                    rescore_all(work, session_factory=SessionLocal, label=label_now)
-                else:
-                    prioritize_dedup_keys(work, keys_now, session_factory=SessionLocal, label=label_now, enrich=False)
+                # An admin's save: scored as a background job (GET /api/jobs shows it).
+                from app.jobs import start_job
+                from app.prioritization.runs import KIND, score_keys_in_job
+
+                def job_work(ctx, everything=everything, keys_now=keys_now, label_now=label_now):
+                    keys = keys_now
+                    if everything:
+                        keys = {r[0] for r in ctx.db.query(VulnerabilityGroup.dedup_key).distinct()}
+                    ctx.session_factory = SessionLocal
+                    return score_keys_in_job(ctx, keys, label_now, enrich=False)
+
+                try:
+                    start_job(work, KIND, label_now, job_work, inline=True)
+                except Exception:  # noqa: BLE001 - the job's own failures are caught inside it
+                    # No job row (the jobs table unreachable): score all the same, unrecorded.
+                    logger.warning("Rescore (%s) runs without a job row", label_now, exc_info=True)
+                    try:
+                        work.rollback()
+                    except Exception:  # noqa: BLE001
+                        pass
+                    if everything:
+                        keys_now = {r[0] for r in work.query(VulnerabilityGroup.dedup_key).distinct()}
+                    prioritize_dedup_keys(work, keys_now, session_factory=SessionLocal, label=label_now,
+                                          enrich=False)
             except Exception:  # noqa: BLE001 - the next save or scheduled run catches up
                 logger.exception("Background rescore (%s) failed", label_now)
             finally:
@@ -2879,8 +2927,13 @@ def enrich_public_intel(dedup_keys: set[str], session_factory, chunk: int = 25, 
             if any((c or "").upper() in changed for c in (cve_list or []))
         }
         if keys:
-            prioritize_dedup_keys(db, keys, session_factory=session_factory,
-                                  label="Rescoring with new exploit evidence", enrich=False)
+            from app.prioritization.queue import auto_enabled, queue_keys
+
+            if not auto_enabled(db):
+                queue_keys(db, keys)  # manual prioritization: new evidence waits for the next run
+            else:
+                prioritize_dedup_keys(db, keys, session_factory=session_factory,
+                                      label="Rescoring with new exploit evidence", enrich=False)
         return len(keys)
     finally:
         db.close()

@@ -585,7 +585,8 @@ def refresh_coverage(db: Session) -> dict:
             try:
                 from app.prioritization.pipeline import rescore_hosts
 
-                result["rescored"] = rescore_hosts(db, changed_ids, label="Rescoring after the CrowdStrike host refresh")
+                result["rescored"] = rescore_hosts(db, changed_ids, label="Rescoring after the CrowdStrike host refresh",
+                                                   feed=True)
             except Exception:  # noqa: BLE001 - coverage itself succeeded
                 logger.exception("Rescore after the CrowdStrike host refresh failed")
                 db.rollback()
