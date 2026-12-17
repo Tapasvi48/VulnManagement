@@ -33,9 +33,12 @@ from app.models.email_template import EmailTemplate
 from app.models.remediation import RemediationTicket, TicketStatusOption, TicketStatusHistory, MailIngest
 from app.models.risk_context import CompensatingControl, RiskException, TelecomIntelEntry
 from app.models.sandbox import SandboxBatch, SandboxVuln, RlsaCveCache
+from app.models.background_job import BackgroundJob, RescorePending
 from app.models.cache_version import CACHE_VERSION_SEQUENCES  # noqa: F401 - app/cache.py counters
 
 __all__ = [
+    "BackgroundJob",
+    "RescorePending",
     "SbomSnapshot",
     "ScanImport",
     "RawFinding",

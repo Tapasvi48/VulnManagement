@@ -67,6 +67,8 @@ NAMESPACES = ("data", "intel", "settings")
 # key, read from the signed-in user directly) and lookup telemetry written during scoring.
 _IGNORED_TABLES = frozenset({
     "app_user", "intel_lookup", "crowdstrike_lookup", "intel_miss", "alembic_version",
+    # Job progress rows and the manual-prioritization queue (app/jobs.py): no cached read uses them.
+    "background_job", "rescore_pending",
 })
 _INTEL_TABLES = frozenset({
     "epss_cache", "epss_history", "kev_entry", "exploit_ref", "greynoise_cache", "cve_enrichment",
