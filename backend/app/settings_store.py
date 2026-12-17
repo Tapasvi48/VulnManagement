@@ -164,6 +164,74 @@ def set_dedup_fields(db: Session, fields: list[str]) -> None:
     db.commit()
 
 
+# Per-LOB dedup rules (app/grouping/rules.py): {"default": Rule, "per_lob": {lob_id: Rule}}.
+# Absent: the default rule is the old dedup_fields list, one single-field term per field.
+DEDUP_RULES_KEY = "dedup_rules"
+# {lob_id: rule signature} - the rule each LOB's groups were last built with, so a rule saved
+# since then shows the LOB as stale (needs a rebuild). Written by app/grouping/pipeline.py.
+DEDUP_RULES_APPLIED_KEY = "dedup_rules_applied"
+
+
+def get_stored_dedup_rules(db: Session) -> dict | None:
+    row = db.get(AppSetting, DEDUP_RULES_KEY)
+    if row is not None and isinstance(row.value, dict) and row.value.get("default") is not None:
+        return dict(row.value)
+    return None
+
+
+# Read on every grouping run and the dedup settings page; cached per settings version.
+@memo(namespaces=("settings",))
+def get_dedup_rules(db: Session) -> dict:
+    """{"default": Rule, "per_lob": {lob_id (text): Rule}} - normalised."""
+    from app.grouping.rules import normalize_rule, rule_from_fields
+
+    stored = get_stored_dedup_rules(db)
+    if stored is None:
+        return {"default": rule_from_fields(get_dedup_fields(db)), "per_lob": {}}
+    per_lob = {}
+    for lob_id, rule in (stored.get("per_lob") or {}).items():
+        try:
+            per_lob[str(lob_id)] = normalize_rule(rule)
+        except ValueError:
+            continue
+    try:
+        default = normalize_rule(stored.get("default"))
+    except ValueError:
+        default = rule_from_fields(get_dedup_fields(db))
+    return {"default": default, "per_lob": per_lob}
+
+
+def set_dedup_rules(db: Session, default: dict, per_lob: dict) -> None:
+    """Saves the rules, and the default as the old dedup_fields list (for readers of that)."""
+    from app.grouping.rules import fields_of_rule_flat
+
+    set_setting(db, DEDUP_RULES_KEY, {"default": default, "per_lob": {str(k): v for k, v in per_lob.items()}})
+    set_dedup_fields(db, fields_of_rule_flat(default))
+
+
+def get_dedup_rules_applied(db: Session) -> dict[str, str]:
+    row = db.get(AppSetting, DEDUP_RULES_APPLIED_KEY)
+    return dict(row.value) if row is not None and isinstance(row.value, dict) else {}
+
+
+def set_dedup_rules_applied(db: Session, applied: dict[str, str]) -> None:
+    set_setting(db, DEDUP_RULES_APPLIED_KEY, applied)
+
+
+# Automatic prioritization: off by default - imports, edits, regroups and feed refreshes queue
+# what they touched (rescore_pending) and an admin runs prioritization when ready.
+AUTO_PRIORITIZE_KEY = "auto_prioritize"
+
+
+def get_auto_prioritize(db: Session) -> bool:
+    row = db.get(AppSetting, AUTO_PRIORITIZE_KEY)
+    return bool(row is not None and row.value is True)
+
+
+def set_auto_prioritize(db: Session, value: bool) -> None:
+    set_setting(db, AUTO_PRIORITIZE_KEY, bool(value))
+
+
 PRIORITIZATION_TIERS_KEY = "prioritization_tiers"
 DEFAULT_PRIORITIZATION_TIERS = {"sop": True, "public_exploit": True, "ai_reasoning": True}
 

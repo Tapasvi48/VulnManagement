@@ -3,7 +3,6 @@ from sqlalchemy import func, text
 from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
-from app.grouping.pipeline import rebuild_all_groups
 from app.models.host_asset import HostAsset
 from app.models.template import VulnFieldDefinition
 from app.prioritization.pipeline import (
@@ -11,7 +10,6 @@ from app.prioritization.pipeline import (
     changed_rule_values,
     hosts_matching_rule_values,
     normalized_rules,
-    prioritize_dedup_keys,
     rescore_hosts,
     rule_value_key,
 )
@@ -61,36 +59,184 @@ from app.settings_store import (
 router = APIRouter(prefix="/api/settings", tags=["settings"])
 
 
+# --- dedup rules (per LOB) -------------------------------------------------------------------
+# Rule = {"terms": [[field, ...], ...]}: an AND of OR-fallback terms (app/grouping/rules.py).
+
+
+def _lob_ids(db: Session) -> list:
+    from app.models.line_of_business import LineOfBusiness
+
+    return [r[0] for r in db.query(LineOfBusiness.id).order_by(LineOfBusiness.name).all()]
+
+
+def _effective(rules: dict, lob_id) -> dict:
+    return rules["per_lob"].get(str(lob_id)) or rules["default"]
+
+
+def _stale_lobs(db: Session, rules: dict | None = None) -> list[str]:
+    """LOBs with scans whose rule changed since their groups were last built."""
+    from app.grouping.rules import signature
+    from app.models.scan_import import ScanImport
+    from app.settings_store import get_dedup_rules, get_dedup_rules_applied
+
+    rules = rules or get_dedup_rules(db)
+    applied = get_dedup_rules_applied(db)
+    with_scans = {str(r[0]) for r in db.query(ScanImport.lob_id).filter(ScanImport.lob_id.isnot(None)).distinct()}
+    out = []
+    for lob_id in _lob_ids(db):
+        key = str(lob_id)
+        if key in with_scans and key in applied and applied[key] != signature(_effective(rules, lob_id)):
+            out.append(key)
+    return out
+
+
+def _dedup_rules_out(db: Session) -> dict:
+    from app.grouping.fields import available_fields
+    from app.settings_store import get_dedup_rules
+
+    rules = get_dedup_rules(db)
+    return {
+        "default": rules["default"],
+        "per_lob": rules["per_lob"],
+        "fields": available_fields(db),
+        "stale_lobs": _stale_lobs(db, rules),
+    }
+
+
+@router.get("/dedup-rules")
+def get_dedup_rules_setting(db: Session = Depends(get_db)) -> dict:
+    return _dedup_rules_out(db)
+
+
+def _save_dedup_rules(db: Session, default, per_lob: dict) -> None:
+    """Validates and saves; LOBs whose groups were never recorded as built with a rule are
+    recorded as built with the rule they had before this save (so the save, not the upgrade,
+    is what makes them stale)."""
+    from app.grouping.fields import valid_rule_fields
+    from app.grouping.rules import RuleError, normalize_rule, signature, validate_rule
+    from app.models.line_of_business import LineOfBusiness
+    from app.settings_store import (
+        get_dedup_rules,
+        get_dedup_rules_applied,
+        set_dedup_rules,
+        set_dedup_rules_applied,
+    )
+
+    valid = valid_rule_fields(db)
+    try:
+        clean_default = normalize_rule(default)
+        validate_rule(clean_default, valid)
+        clean_per_lob: dict = {}
+        known = {str(r[0]) for r in db.query(LineOfBusiness.id)}
+        for lob_id, rule in (per_lob or {}).items():
+            if str(lob_id) not in known:
+                raise RuleError(f"Unknown line of business {lob_id}")
+            if rule is None:
+                continue  # null = use the default
+            clean = normalize_rule(rule)
+            validate_rule(clean, valid)
+            clean_per_lob[str(lob_id)] = clean
+    except RuleError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    before = get_dedup_rules(db)
+    applied = get_dedup_rules_applied(db)
+    changed = False
+    for lob_id in _lob_ids(db):
+        if str(lob_id) not in applied:
+            applied[str(lob_id)] = signature(_effective(before, lob_id))
+            changed = True
+    if changed:
+        set_dedup_rules_applied(db, applied)
+    set_dedup_rules(db, clean_default, clean_per_lob)
+
+
+@router.put("/dedup-rules")
+def update_dedup_rules_setting(body: dict, db: Session = Depends(get_db)) -> dict:
+    """Body {"default": Rule, "per_lob": {lob_id: Rule}}; a LOB absent from per_lob uses the
+    default. Saving changes no group: the LOBs whose rule changed show as stale until rebuilt
+    (POST /dedup-rules/rebuild). 400 on unknown field keys or an empty term."""
+    if not isinstance(body, dict) or "default" not in body:
+        raise HTTPException(status_code=400, detail="Body is {\"default\": Rule, \"per_lob\": {lob_id: Rule}}.")
+    per_lob = body.get("per_lob") or {}
+    if not isinstance(per_lob, dict):
+        raise HTTPException(status_code=400, detail="per_lob is an object of {lob_id: Rule}.")
+    _save_dedup_rules(db, body["default"], per_lob)
+    return _dedup_rules_out(db)
+
+
+@router.post("/dedup-rules/rebuild")
+def rebuild_dedup_rules(body: dict | None = None, db: Session = Depends(get_db)) -> dict:
+    """Regroups LOBs with their current rule as a background job (progress on
+    GET /api/jobs/{id}); never scores - touched vulnerabilities join the prioritization queue.
+    lob_ids null = every stale LOB, or every LOB when none is stale."""
+    from app.grouping.rebuild import start_rebuild
+
+    lob_ids = (body or {}).get("lob_ids")
+    known = {str(i): i for i in _lob_ids(db)}
+    if lob_ids is None:
+        chosen = [known[i] for i in _stale_lobs(db)] or list(known.values())
+    else:
+        if not isinstance(lob_ids, list):
+            raise HTTPException(status_code=400, detail="lob_ids is a list of LOB ids or null.")
+        unknown = [str(i) for i in lob_ids if str(i) not in known]
+        if unknown:
+            raise HTTPException(status_code=404, detail=f"Unknown line(s) of business: {unknown}")
+        chosen = [known[str(i)] for i in lob_ids]
+    job = start_rebuild(db, chosen)
+    return {"job_id": str(job.id)}
+
+
+# --- the old single-list setting: the default rule as one single-field term per field ----------
+
+
 @router.get("/dedup-fields", response_model=DedupFieldsOut)
 def get_dedup_fields_setting(db: Session = Depends(get_db)) -> DedupFieldsOut:
-    return DedupFieldsOut(dedup_fields=get_dedup_fields(db))
+    from app.grouping.rules import fields_of_rule_flat
+    from app.settings_store import get_dedup_rules
+
+    return DedupFieldsOut(dedup_fields=fields_of_rule_flat(get_dedup_rules(db)["default"]))
 
 
 @router.put("/dedup-fields", response_model=DedupFieldsOut)
 def update_dedup_fields_setting(
     payload: DedupFieldsUpdate, db: Session = Depends(get_db)
 ) -> DedupFieldsOut:
-    invalid = set(payload.dedup_fields) - get_valid_dedup_fields(db)
+    from app.grouping.fields import valid_rule_fields
+    from app.grouping.rules import rule_from_fields
+    from app.settings_store import get_dedup_rules, get_stored_dedup_rules
+
+    invalid = {f for f in payload.dedup_fields if not f.startswith("attr:")} - valid_rule_fields(db)
     if invalid:
         raise HTTPException(
             status_code=400, detail=f"Unknown dedup field(s): {sorted(invalid)}"
         )
-    set_dedup_fields(db, payload.dedup_fields)
-    return DedupFieldsOut(dedup_fields=get_dedup_fields(db))
+    if get_stored_dedup_rules(db) is None:
+        # No per-LOB rules saved: the old setting is all there is (and stays byte-compatible).
+        from app.settings_store import get_dedup_rules_applied, set_dedup_rules_applied
+        from app.grouping.rules import signature
+
+        applied = get_dedup_rules_applied(db)
+        before = get_dedup_rules(db)
+        missing = {str(i): signature(_effective(before, i)) for i in _lob_ids(db) if str(i) not in applied}
+        if missing:
+            set_dedup_rules_applied(db, {**applied, **missing})
+        set_dedup_fields(db, payload.dedup_fields)
+    else:
+        _save_dedup_rules(db, rule_from_fields(payload.dedup_fields), get_dedup_rules(db)["per_lob"])
+    return get_dedup_fields_setting(db)
 
 
 @router.post("/dedup-fields/rebuild", response_model=RebuildGroupsResult)
 def rebuild_groups(db: Session = Depends(get_db)) -> RebuildGroupsResult:
-    """Rebuilds every LOB's VulnerabilityGroups against the current dedup_fields setting.
+    """Rebuilds every LOB's groups with its current rule - as a background job now (it used to
+    regroup the whole estate and score it inside the request: a timeout on a large estate).
+    Scoring is left to the prioritization queue. touched_dedup_keys is known only when the job
+    ran inline (background jobs disabled); job_id is the job to follow."""
+    from app.grouping.rebuild import start_rebuild
 
-    Synchronous and platform-wide: an explicit admin action (button click), not something
-    triggered implicitly, since it discards manual status/solution_status edits on every
-    existing group. See app/grouping/pipeline.py::rebuild_all_groups.
-    """
-    touched = rebuild_all_groups(db)
-    if touched:
-        prioritize_dedup_keys(db, touched)
-    return RebuildGroupsResult(touched_dedup_keys=len(touched))
+    job = start_rebuild(db, _lob_ids(db))
+    touched = int((job.result or {}).get("touched_dedup_keys") or 0) if job.status == "complete" else 0
+    return RebuildGroupsResult(touched_dedup_keys=touched, job_id=str(job.id))
 
 
 @router.get("/prioritization-tiers", response_model=PrioritizationTiersOut)

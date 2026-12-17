@@ -14,6 +14,7 @@ class DedupFieldsUpdate(BaseModel):
 
 class RebuildGroupsResult(BaseModel):
     touched_dedup_keys: int
+    job_id: str | None = None
 
 
 class PrioritizationTiersOut(BaseModel):

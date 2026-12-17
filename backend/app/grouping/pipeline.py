@@ -1,12 +1,13 @@
 """Rolls per-host NormalizedFindings into deduplicated VulnerabilityGroup rows.
 
-dedup_key = vulnerability_name + whichever fields are enabled via
-app/settings_store.py::get_dedup_fields (admin-configurable, default node_type+OEM - the
-original hardcoded spec). Enabled fields can be the built-ins (node_type/oem_vendor/
-software_product, backed by first-class columns) or any admin-defined custom template field
-(read from HostAsset.custom_fields, populated by inventory match - see
-app/settings_store.py::get_valid_dedup_fields). Software product/version are informational
-display fields unless explicitly enabled as dedup segments. group_key = dedup_key + "::" +
+dedup_key = vulnerability_name + the terms of the LOB's dedup rule (app/grouping/rules.py:
+an AND of OR-fallback terms over inventory / scan fields, one rule per LOB with a default,
+app/settings_store.py::get_dedup_rules). Without saved rules the default rule is the old
+global dedup_fields list (default node_type+OEM - the original hardcoded spec), which gives
+the same keys it always did. Fields can be the built-ins (node_type/oem_vendor/
+software_product/domain_name), the inventory template fields, any admin-defined custom
+template field (HostAsset.custom_fields, populated by inventory match) or an extra inventory
+column (attr:<header>, HostAsset.inventory_attributes). group_key = dedup_key + "::" +
 lob, where lob is the LOB the scan was uploaded into (scan_import.lob_id). The same
 vulnerability seen under two LOBs becomes two groups, each with its own owner/status, which is
 what makes the "same vulnerability, conflicting status across owners" view in the
@@ -15,6 +16,7 @@ vulnerabilities API possible (compare groups sharing a dedup_key).
 
 import uuid
 
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.finding import NormalizedFinding, RawFinding
@@ -51,40 +53,84 @@ def compute_dedup_key(
     node_type: str | None,
     oem_vendor: str | None,
     software_product: str | None,
-    host_id: uuid.UUID,
+    host_id: uuid.UUID | None = None,
     host_custom_fields: dict | None,
-    dedup_fields: list[str],
+    dedup_fields: list[str] | None = None,
+    rule: dict | None = None,
+    host_fqdn: str | None = None,
+    inventory_attributes: dict | None = None,
 ) -> str:
-    """dedup identity = vulnerability_name + whichever configured fields are enabled.
+    """dedup identity = vulnerability_name + the rule's terms (app/grouping/rules.py).
 
-    Built-in fields (node_type/oem_vendor/software_product) read from the arguments above;
-    any other configured field is read from host_custom_fields. Fields are processed in a
-    fixed (sorted) order regardless of how they're stored in settings, so the key is
-    deterministic.
+    `rule` is a dedup rule ({"terms": [[field, ...], ...]}); the older `dedup_fields` list is
+    the rule with one single-field term per field. Terms are processed in a fixed (sorted)
+    order regardless of how they're stored in settings, so the key is deterministic.
 
-    When an enabled field is blank (no inventory match yet, or no OEM could be read from the
-    scan - the usual case for CSV exports), the segment is a shared "-": the same plugin on
-    several unclassified hosts is ONE vulnerability, which is what deduplication is for.
-    (It used to fold in the host id, so a blank OEM meant one row per host and nothing was
-    ever deduplicated.) Once the field is populated, regroup_lob splits the group by the
-    real value.
+    When no field of a term has a value (no inventory match yet, or no OEM could be read from
+    the scan - the usual case for CSV exports), the segment is a shared "-": the same plugin on
+    several unclassified hosts is ONE vulnerability, which is what deduplication is for. Once
+    the field is populated, regroup_lob / regroup_hosts split the group by the real value.
     """
-    builtin_values = {
-        "node_type": node_type,
-        "oem_vendor": oem_vendor,
-        "software_product": software_product,
-    }
-    segments = [_norm(vulnerability_name, "unknown")]
-    for field in sorted(dedup_fields):
-        raw_value = (
-            builtin_values[field]
-            if field in builtin_values
-            else (host_custom_fields or {}).get(field)
-        )
-        normalized = _norm(raw_value, "")
-        is_blank = not normalized or (field == "node_type" and normalized == "unclassified")
-        segments.append("-" if is_blank else normalized)
-    return "|".join(segments)
+    from app.grouping.rules import KeyBuilder, rule_from_fields
+
+    builder = KeyBuilder(rule if rule is not None else rule_from_fields(dedup_fields or []))
+    sig = builder.host_signature(node_type=node_type, custom=host_custom_fields, host_fqdn=host_fqdn,
+                                 attributes=inventory_attributes)
+    return builder.key(vulnerability_name, sig, oem_vendor, software_product)
+
+
+class RuleBook:
+    """The dedup rule of every LOB (by name, as groups carry it), built once per run."""
+
+    def __init__(self, default: dict, per_lob: dict, lob_names: dict):
+        from app.grouping.rules import KeyBuilder
+
+        self.default = KeyBuilder(default)
+        self._by_id = {str(k): KeyBuilder(v) for k, v in (per_lob or {}).items()}
+        self._names = lob_names  # name -> id (text)
+        self._cache: dict = {}
+
+    def for_lob_id(self, lob_id):
+        return self._by_id.get(str(lob_id), self.default) if lob_id is not None else self.default
+
+    def for_lob_name(self, name):
+        hit = self._cache.get(name)
+        if hit is None:
+            lob_id = self._names.get(name)
+            hit = self._cache[name] = self.for_lob_id(lob_id) if lob_id is not None else self.default
+        return hit
+
+
+def rulebook(db: Session) -> RuleBook:
+    """Every LOB's dedup rule. With no rules saved yet, the default is the old dedup_fields
+    setting (read through this module's get_dedup_fields)."""
+    from app.grouping.rules import rule_from_fields
+    from app.settings_store import get_dedup_rules, get_stored_dedup_rules
+
+    if get_stored_dedup_rules(db) is None:
+        default, per_lob = rule_from_fields(get_dedup_fields(db)), {}
+    else:
+        rules = get_dedup_rules(db)
+        default, per_lob = rules["default"], rules["per_lob"]
+    names = {name: str(lob_id) for lob_id, name in db.query(LineOfBusiness.id, LineOfBusiness.name)} if per_lob else {}
+    return RuleBook(default, per_lob, names)
+
+
+def effective_rule(db: Session, lob_id) -> dict:
+    return rulebook(db).for_lob_id(lob_id).rule
+
+
+def mark_rule_applied(db: Session, lob_id) -> None:
+    """Records that this LOB's groups are built with its current rule (it is not stale)."""
+    from app.settings_store import get_dedup_rules_applied, set_dedup_rules_applied
+
+    if lob_id is None:
+        return
+    sig = rulebook(db).for_lob_id(lob_id).signature
+    applied = get_dedup_rules_applied(db)
+    if applied.get(str(lob_id)) != sig:
+        applied[str(lob_id)] = sig
+        set_dedup_rules_applied(db, applied)
 
 
 def compute_group_key(dedup_key: str, lob: str | None) -> str:
@@ -117,7 +163,7 @@ _SCORE_FIELDS = (
 
 
 @unscoped_fn
-def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
+def regroup_lob(db: Session, lob_id: uuid.UUID | None, on_progress=None, on_batch=None) -> set[str]:
     """Re-derive one LOB's vulnerability groups (or the pre-LOB "Unassigned" bucket) from its
     scans - after an inventory match changed node types, after a scan was deleted, or after
     the dedup fields changed.
@@ -130,6 +176,11 @@ def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
     Per-host open/fixed state is then replayed (app/remediation/lifecycle.py), so first-seen
     dates come from the scans themselves and deadlines do not restart. Returns touched
     dedup_keys.
+
+    `on_progress(stage, done, total)` reports the run (findings grouped of the LOB's
+    findings, then the hand-over and lifecycle stages); `on_batch()` is called between batches
+    (a job's cancel check raises there, before anything of the regroup is committed beyond
+    the unlinking, which a rerun repairs).
     """
     # The LOB's groups stay loaded across this function's commits: re-reading each one after
     # every commit (to check whether it is still used, a query per group) was most of a
@@ -137,12 +188,12 @@ def regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
     keep = db.expire_on_commit
     db.expire_on_commit = False
     try:
-        return _regroup_lob(db, lob_id)
+        return _regroup_lob(db, lob_id, on_progress, on_batch)
     finally:
         db.expire_on_commit = keep
 
 
-def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
+def _regroup_lob(db: Session, lob_id: uuid.UUID | None, on_progress=None, on_batch=None) -> set[str]:
     if lob_id is None:
         lob_name = "Unassigned"
         scan_ids = [
@@ -183,8 +234,23 @@ def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
         db.commit()
 
     touched: set[str] = set()
+    total = 0
+    if on_progress is not None and scan_ids:
+        total = int(db.query(func.coalesce(func.sum(ScanImport.finding_count), 0))
+                    .filter(_in_ids(ScanImport.id, scan_ids)).scalar() or 0)
+        on_progress("grouping", 0, total)
+    base = 0
     for scan_id in scan_ids:
-        touched |= group_scan_findings(db, scan_id, count_hosts=False)  # refresh_lob counts below
+        def grouped(rows: int, _vulns: int, _base=base) -> None:
+            if on_progress is not None:
+                on_progress("grouping", min(total, _base + rows) if total else _base + rows, total)
+
+        before = base
+        touched |= group_scan_findings(db, scan_id, count_hosts=False, on_batch=on_batch,  # refresh_lob counts below
+                                       on_progress=grouped if on_progress is not None else None)
+        if on_progress is not None:
+            base = before + int(db.query(ScanImport.finding_count).filter(ScanImport.id == scan_id).scalar() or 0)
+            on_progress("grouping", min(base, total) if total else base, total)
 
     if old_ids:
         # Where each finding landed now - one join, not an IN list of every finding id.
@@ -195,12 +261,17 @@ def _regroup_lob(db: Session, lob_id: uuid.UUID | None) -> set[str]:
             .filter(VulnerabilityGroup.lob == lob_name)
             .all()
         )
+        if on_progress is not None:
+            on_progress("handing over history", 0, 0)
         _hand_over(db, old_groups, finding_to_old, new_of)
         db.commit()
 
     from app.remediation.lifecycle import refresh_lob
 
+    if on_progress is not None:
+        on_progress("lifecycle", 0, 0)
     refresh_lob(db, lob_name)
+    mark_rule_applied(db, lob_id)
     return touched
 
 
@@ -329,7 +400,7 @@ def _hand_over(db: Session, old_groups: list, finding_to_old: dict, new_of: dict
     cache.mark_dirty(db, "data")
 
 
-def regroup_hosts(db: Session, lob_id: uuid.UUID | None, host_ids) -> set[str]:
+def regroup_hosts(db: Session, lob_id: uuid.UUID | None, host_ids, on_progress=None) -> set[str]:
     """regroup_lob for a few hosts: after an inventory changed these hosts' node type or
     template fields, move only THEIR findings of this LOB to the groups they belong in now.
 
@@ -341,21 +412,24 @@ def regroup_hosts(db: Session, lob_id: uuid.UUID | None, host_ids) -> set[str]:
     dedup_keys of every group they left or joined.
 
     A LOB-less inventory (the "Unassigned" bucket, whose groups take the host's own LOB)
-    falls back to the full regroup."""
+    falls back to the full regroup.
+
+    `on_progress(stage, done, total)` reports the run (scans of the LOB grouped, then the
+    aggregates, hand-over and lifecycle stages)."""
     host_ids = list(dict.fromkeys(host_ids or ()))
     if not host_ids:
         return set()
     if lob_id is None:
-        return regroup_lob(db, lob_id)
+        return regroup_lob(db, lob_id, on_progress=on_progress)
     keep = db.expire_on_commit
     db.expire_on_commit = False
     try:
-        return _regroup_hosts(db, lob_id, host_ids)
+        return _regroup_hosts(db, lob_id, host_ids, on_progress)
     finally:
         db.expire_on_commit = keep
 
 
-def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
+def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list, on_progress=None) -> set[str]:
     import logging
     import time
 
@@ -382,6 +456,10 @@ def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
         now = time.perf_counter()
         times[name] = round(now - t0, 2)
         t0 = now
+
+    def report(stage: str, done: int = 0, total: int = 0) -> None:
+        if on_progress is not None:
+            on_progress(stage, done, total)
 
     # The hosts' findings leave their groups: one DELETE ... RETURNING (it used to read every
     # placement, then delete them by id 20,000 at a time). Kept: which group each finding was
@@ -412,9 +490,12 @@ def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
     mark("unlink")
 
     scan_ids = [r[0] for r in db.query(ScanImport.id).filter(ScanImport.lob_id == lob_id)]
-    for scan_id in scan_ids:
+    report("grouping", 0, len(scan_ids))
+    for n, scan_id in enumerate(scan_ids, 1):
         touched_keys |= group_scan_findings(db, scan_id, host_ids=host_ids, count_hosts=False)  # refresh_hosts counts
+        report("grouping", n, len(scan_ids))
     mark("group")
+    report("aggregates")
 
     # The groups the hosts left: their aggregates from the findings that remain (a group
     # they also joined is recomputed too - merging only ever raises them).
@@ -454,6 +535,7 @@ def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
             group.host_count = counts[group.id]
 
     mark("aggregates")
+    report("handing over history")
     # Where the findings are now, and the groups the hosts are in now.
     new_of: dict = {}
     new_group_ids: set = set()
@@ -474,6 +556,7 @@ def _regroup_hosts(db: Session, lob_id: uuid.UUID, host_ids: list) -> set[str]:
     db.commit()
     mark("hand_over")
 
+    report("lifecycle")
     refresh_hosts(db, lob_name, host_ids, group_keys)
     mark("lifecycle")
     logging.getLogger(__name__).info("Regrouped %d host(s) of %s: %s", len(host_ids), lob_name, times)
@@ -535,28 +618,33 @@ def group_scan_findings(
     from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
 
     scan_lob = _resolve_scan_lob(db, scan_import_id)
-    dedup_fields = get_dedup_fields(db)
+    book = rulebook(db)
+    scan_builder = book.for_lob_name(scan_lob) if scan_lob else None
     VGI = VulnerabilityGroupInstance
 
     touched_dedup_keys: set[str] = set()
     only = bindparam("only_hosts", list(host_ids), type_=ARRAY(PG_UUID(as_uuid=True))) if host_ids is not None else None
     # The scan's hosts, once (a host carries ~50 findings; its columns were re-read per row).
     host_q = db.query(HostAsset.id, HostAsset.node_type, HostAsset.lob, HostAsset.owner, HostAsset.custom_fields,
-                      HostAsset.host_fqdn)
+                      HostAsset.host_fqdn, HostAsset.inventory_attributes)
     if only is not None:
         host_q = host_q.filter(HostAsset.id == any_(only))
     else:
         host_q = host_q.filter(
             HostAsset.id.in_(select(RawFinding.host_asset_id).where(RawFinding.scan_import_id == scan_import_id)))
-    # The domain name is a host column (host_fqdn), not a custom field; when it is a dedup
-    # field it is read like one, so grouping by domain works for hosts imported earlier too.
-    by_domain = "domain_name" in dedup_fields
+    # Each host's part of the key (its values of the rule's host-side fields) is worked out
+    # once here, under the rule of the LOB its groups go to (the scan's LOB; a pre-LOB scan
+    # takes the host's own).
     hosts = {}
     for r in host_q:
+        builder = scan_builder or book.for_lob_name(r[2])
         custom = r[4]
-        if by_domain and r[5] and not (custom or {}).get("domain_name"):
+        # The domain name is a host column (host_fqdn), not a custom field; when it is a dedup
+        # field the group's template fields carry it too, so grouping by domain shows it.
+        if builder.by_domain and r[5] and not (custom or {}).get("domain_name"):
             custom = {**(custom or {}), "domain_name": r[5]}
-        hosts[r[0]] = (r[1], r[2], r[3], custom)
+        sig = builder.host_signature(node_type=r[1], custom=custom, host_fqdn=r[5], attributes=r[6])
+        hosts[r[0]] = (r[1], r[2], r[3], custom, builder, sig)
 
     # Informational results (severity 0: scan information, service detection, OS
     # identification) are facts about the host, not vulnerabilities. They stay on the raw
@@ -599,21 +687,14 @@ def group_scan_findings(
             host = hosts.get(row[9])
             if host is None:
                 continue  # no asset (the old inner join to host_asset left these out too)
-            node_type, host_lob, owner, custom = host
+            _node_type, host_lob, _owner, _custom, builder, sig = host
             # The scan's LOB is the source of truth; host.lob (set by inventory) is a
             # fallback for pre-LOB scans that never carried a lob_id.
             lob = scan_lob or host_lob
-            custom_part = (
-                tuple((f, repr(custom.get(f))) for f in dedup_fields if f not in _BUILTIN_FIELDS)
-                if custom else ()
-            )
-            ck = (row[1], node_type, row[3], row[4], lob, custom_part)
+            ck = (row[1], row[3], row[4], lob, sig) if builder.uses_finding else (row[1], lob, sig)
             hit = key_cache.get(ck)
             if hit is None:
-                dedup_key = compute_dedup_key(
-                    vulnerability_name=row[1], node_type=node_type, oem_vendor=row[3], software_product=row[4],
-                    host_id=row[9], host_custom_fields=custom, dedup_fields=dedup_fields,
-                )
+                dedup_key = builder.key(row[1], sig, row[3], row[4])
                 hit = key_cache[ck] = (dedup_key, compute_group_key(dedup_key, lob), lob)
             keyed.append((hit, row, host))
 
@@ -635,7 +716,7 @@ def group_scan_findings(
         pending: dict[str, list] = {}  # group_key -> [severity rank, severity, max v3, max v2, CVEs]
         for (dedup_key, group_key, lob), row, host in keyed:
             (nf_id, name, severity, oem, product, version, cvss3, cvss2, cves, host_id, is_linked) = row
-            node_type, _host_lob, owner, custom = host
+            node_type, _host_lob, owner, custom = host[:4]
             touched_dedup_keys.add(dedup_key)
             if is_linked:
                 continue
