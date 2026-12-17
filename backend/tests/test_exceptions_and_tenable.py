@@ -16,6 +16,7 @@ from app.models.scan_import import ScanImport
 from app.models.vulnerability_group import VulnerabilityGroup
 from app.remediation import exceptions as exc_mod
 from app.settings_store import set_secret
+from tests.tsc_fake import FakeTenableSc
 
 NOW = datetime.now(timezone.utc)
 
@@ -136,48 +137,22 @@ NESSUS = ('<?xml version="1.0"?><NessusClientData_v2><Report name="r"><ReportHos
           '<ReportItem port="0" severity="2" pluginID="1" pluginName="Thing"/></ReportHost></Report></NessusClientData_v2>')
 
 
-class _FakeTsc:
-    def __init__(self, results):
-        self.results = results
-        self.downloads = []
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-    def get(self, path, params=None):
-        req = httpx.Request("GET", "https://sc" + path)
-        if path == "/rest/scanResult":
-            return httpx.Response(200, json={"response": {"usable": self.results, "manageable": []}}, request=req)
-        return httpx.Response(200, json={"response": []}, request=req)
-
-    def post(self, path, json=None):
-        self.downloads.append(path)
-        buf = io.BytesIO()
-        with zipfile.ZipFile(buf, "w") as zf:
-            zf.writestr("result.nessus", NESSUS)
-        return httpx.Response(200, content=buf.getvalue(), request=httpx.Request("POST", "https://sc" + path))
-
-
 def test_sync_imports_new_completed_results_once(db, monkeypatch, tmp_path):
     lob = LineOfBusiness(name="Core")
     db.add(lob)
     db.flush()
     tenable_sc.set_settings(db, {"base_url": "https://sc.example", "rules": [
         {"field": "repository", "value": "Core-Repo", "lob_id": str(lob.id)}]})
-    finished = int((NOW - timedelta(hours=2)).timestamp())
-    fake = _FakeTsc([
-        {"id": "11", "name": "Core weekly", "status": "Completed", "finishTime": str(finished), "repository": {"name": "Core-Repo"}},
-        {"id": "12", "name": "IT weekly", "status": "Completed", "finishTime": str(finished), "repository": {"name": "IT"}},
-        {"id": "13", "name": "Core running", "status": "Running", "finishTime": "0", "repository": {"name": "Core-Repo"}},
-    ])
+    finished = NOW - timedelta(hours=2)
+    fake = FakeTenableSc()
+    fake.add("11", "Core weekly", finished, NESSUS)
+    fake.add("12", "IT weekly", finished, NESSUS, repository="IT")
+    fake.add("13", "Core running", finished, NESSUS, status="Running")
     ingested = []
-    monkeypatch.setattr(tenable_sc, "_client", lambda _db: fake)
+    monkeypatch.setattr(tenable_sc, "_client", fake.client)
     monkeypatch.setattr(tenable_sc.settings, "upload_dir", str(tmp_path))
 
-    def fake_ingest(scan_id, path, factory):
+    def fake_ingest(scan_id, path, factory, resume=False):
         ingested.append(open(path).read())
         scan = db.get(ScanImport, scan_id)
         scan.status = "complete"
@@ -230,13 +205,12 @@ def test_sync_routes_by_ip_range_when_metadata_rules_do_not_match(db, monkeypatc
     db.flush()
     tenable_sc.set_settings(db, {"base_url": "https://sc.example", "rules": [
         {"field": "ip_range", "value": "10.1.0.0/16", "lob_id": str(lob.id)}]})
-    finished = int((NOW - timedelta(hours=1)).timestamp())
-    fake = _FakeTsc([{"id": "21", "name": "Weekly", "status": "Completed", "finishTime": str(finished),
-                      "repository": {"name": "Shared"}}])
-    monkeypatch.setattr(tenable_sc, "_client", lambda _db: fake)
+    fake = FakeTenableSc()
+    fake.add("21", "Weekly", NOW - timedelta(hours=1), NESSUS, repository="Shared")
+    monkeypatch.setattr(tenable_sc, "_client", fake.client)
     monkeypatch.setattr(tenable_sc.settings, "upload_dir", str(tmp_path))
 
-    def fake_ingest(scan_id, path, factory):
+    def fake_ingest(scan_id, path, factory, resume=False):
         db.get(ScanImport, scan_id).status = "complete"
         db.commit()
 
