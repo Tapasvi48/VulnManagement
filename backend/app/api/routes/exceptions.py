@@ -66,13 +66,9 @@ class ExceptionUpsert(BaseModel):
 
 def _out(db: Session, records: list[RiskException]) -> list[ExceptionOut]:
     now = datetime.now(timezone.utc)
-    index = exc_mod.ExceptionIndex(db, now)
-    covered: dict[uuid.UUID, int] = {}
-    if index.exceptions:
-        for g in db.query(VulnerabilityGroup).filter(VulnerabilityGroup.solution_status != RESOLVED).all():
-            hit = index.for_group(g)
-            if hit is not None:
-                covered[hit.id] = covered.get(hit.id, 0) + 1
+    # Read from the per-vulnerability flag (one aggregate) instead of matching every open
+    # vulnerability against every exception in Python - 36 s at a lakh of vulnerabilities.
+    covered_by_ref = exc_mod.covered_counts(db, now) if records else {}
     return [
         ExceptionOut(
             id=e.id, reference=e.reference, title=e.title, status=e.status, reason=e.reason,
@@ -80,7 +76,7 @@ def _out(db: Session, records: list[RiskException]) -> list[ExceptionOut]:
             valid_from=e.valid_from, expires_at=e.expires_at, scope=e.scope or {}, source=e.source,
             in_force=exc_mod.is_in_force(e, now),
             expiring_soon=bool(e.expires_at and now < e.expires_at <= now + timedelta(days=30)),
-            covered_vulnerabilities=covered.get(e.id, 0),
+            covered_vulnerabilities=covered_by_ref.get(e.reference, 0) if exc_mod.is_in_force(e, now) else 0,
             updated_at=e.updated_at,
         )
         for e in records

@@ -297,28 +297,55 @@ class ExceptionIndex:
             ):
                 self._hosts.setdefault(key, set()).update(v.lower() for v in (ip, fqdn, name) if v)
 
-    def for_group(self, group: VulnerabilityGroup) -> RiskException | None:
-        if not self.exceptions:
-            return None
-        facts = controls_mod.FindingFacts(
-            node_types={group.node_type} if group.node_type else set(),
-            lobs={group.lob} if group.lob else set(),
-            cves=set(group.cve_list or []),
-            plugin_ids=set(),
-            vulnerability_name=group.vulnerability_name,
-        )
+        # Each exception's scope split and normalised once (it was redone per vulnerability):
+        # (exception, group keys, hosts, the remaining scope normalised, its CVE set, its LOB set).
+        self._prepared = []
         for exc in self.exceptions:
             scope = dict(exc.scope or {})
             keys = scope.pop("group_keys", None)
             hosts = {h.lower() for h in scope.pop("hosts", None) or []}
+            rest = controls_mod.normalize_scope(scope)
+            if scope and not rest:
+                continue  # a scope with nothing usable in it matches nothing (as control_matches says)
+            self._prepared.append((
+                exc, set(keys) if keys else None, hosts, rest,
+                set(rest["cves"]) if "cves" in rest else None,
+                {v.lower() for v in rest["lobs"]} if "lobs" in rest else None,
+            ))
+
+    def for_group(self, group: VulnerabilityGroup) -> RiskException | None:
+        """The first in-force exception covering `group` (anything with group_key, node_type,
+        lob, cve_list and vulnerability_name - an ORM row or a plain result row)."""
+        if not self.exceptions:
+            return None
+        facts = None
+        group_cves = None
+        for exc, keys, hosts, rest, cves, lobs in self._prepared:
             if keys and group.group_key not in keys:
                 continue
             if hosts and not (hosts & self._hosts.get(group.group_key, set())):
                 continue
-            if scope and not controls_mod.control_matches(scope, facts, self.catalog):
+            if not (keys or hosts or rest):
                 continue
-            if not (keys or hosts or scope):
-                continue
+            if rest:
+                # Cheap rejections first (the same tests control_matches makes).
+                if cves is not None:
+                    if group_cves is None:
+                        group_cves = {c.upper() for c in group.cve_list or []}
+                    if not (cves & group_cves):
+                        continue
+                if lobs is not None and (group.lob or "").lower() not in lobs:
+                    continue
+                if facts is None:
+                    facts = controls_mod.FindingFacts(
+                        node_types={group.node_type} if group.node_type else set(),
+                        lobs={group.lob} if group.lob else set(),
+                        cves=set(group.cve_list or []),
+                        plugin_ids=set(),
+                        vulnerability_name=group.vulnerability_name,
+                    )
+                if not controls_mod.control_matches(rest, facts, self.catalog):
+                    continue
             return exc
         return None
 
@@ -524,18 +551,72 @@ def refresh_exception_flags(db: Session, groups: list[VulnerabilityGroup] | None
     columns, so accepted risk is left out of "prioritized" and SLA breaches in SQL.
 
     `groups` None = every vulnerability (after an exception was added, edited, imported,
-    synced or deleted). Returns how many rows changed."""
+    synced or deleted). Returns how many rows changed.
+
+    The whole-estate pass reads only the columns the matching needs (a lakh of full rows,
+    score breakdowns and all, took about a minute and a GB of memory) and writes only the
+    rows whose flag moved, in one batched UPDATE; with no exception in force it is a single
+    UPDATE that clears whatever is still set."""
     index = index or ExceptionIndex(db)
-    rows = groups if groups is not None else db.query(VulnerabilityGroup).all()
-    changed = 0
-    for group in rows:
-        exc = index.for_group(group)
-        ref = exc.reference if exc is not None else None
-        until = exc.expires_at if exc is not None else None
-        if group.exception_ref != ref or group.exception_expires_at != until:
-            group.exception_ref = ref
-            group.exception_expires_at = until
-            changed += 1
+    if groups is not None:
+        changed = 0
+        for group in groups:
+            exc = index.for_group(group)
+            ref = exc.reference if exc is not None else None
+            until = exc.expires_at if exc is not None else None
+            if group.exception_ref != ref or group.exception_expires_at != until:
+                group.exception_ref = ref
+                group.exception_expires_at = until
+                changed += 1
+        if commit:
+            db.commit()
+        return changed
+
+    from sqlalchemy import bindparam, or_, select, update
+
+    G = VulnerabilityGroup
+    table = G.__table__
+    if not index.exceptions:
+        changed = db.execute(
+            update(table).where(or_(table.c.exception_ref.isnot(None), table.c.exception_expires_at.isnot(None)))
+            .values(exception_ref=None, exception_expires_at=None)
+        ).rowcount or 0
+    else:
+        writes: list[dict] = []
+        rows = db.execute(
+            select(G.id, G.group_key, G.node_type, G.lob, G.cve_list, G.vulnerability_name,
+                   G.exception_ref, G.exception_expires_at).execution_options(yield_per=5000)
+        )
+        for row in rows:
+            exc = index.for_group(row)
+            ref = exc.reference if exc is not None else None
+            until = exc.expires_at if exc is not None else None
+            if row.exception_ref != ref or row.exception_expires_at != until:
+                writes.append({"_id": row.id, "_ref": ref, "_until": until})
+        stmt = update(table).where(table.c.id == bindparam("_id")).values(
+            exception_ref=bindparam("_ref"), exception_expires_at=bindparam("_until"))
+        for i in range(0, len(writes), 5000):
+            db.execute(stmt, writes[i:i + 5000])
+        changed = len(writes)
     if commit:
         db.commit()
     return changed
+
+
+def covered_counts(db: Session, now: datetime | None = None) -> dict[str, int]:
+    """Open vulnerabilities each in-force exception covers, by reference - read from the
+    flag refresh_exception_flags keeps on every vulnerability (the same flag the lists,
+    counts and deadline states read), as one aggregate."""
+    from sqlalchemy import func, or_
+
+    from app.models.solution_status import RESOLVED
+
+    now = now or datetime.now(timezone.utc)
+    G = VulnerabilityGroup
+    return dict(
+        db.query(G.exception_ref, func.count(G.id))
+        .filter(G.exception_ref.isnot(None), G.solution_status != RESOLVED,
+                or_(G.exception_expires_at.is_(None), G.exception_expires_at > now))
+        .group_by(G.exception_ref)
+        .all()
+    )
