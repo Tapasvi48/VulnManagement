@@ -100,6 +100,8 @@ export const vulns = {
   /** `tags` replaces the analyst's own tags (system tags such as KEV are kept by the backend). */
   update: (id: string, patch: { solution_status?: string; assignee?: string | null; tags?: string[] }) => call<UniqueVulnerability & LiveRowExtras>("PATCH", `/api/vulnerabilities/${id}`, { body: patch }),
   bulk: (ids: string[], patch: { solution_status?: string; assignee?: string | null }) => call<BulkResult>("POST", "/api/vulnerabilities/bulk", { body: { ids, ...patch } }),
+  /** Vulnerabilities summed by one field (LOB, node type, OEM, domain, severity, priority, status, your fields, `attr:<header>`), paged. */
+  summary: (q: SummaryQuery) => get<VulnSummary>("/api/vulnerabilities/summary", { ...q }),
   /** The current view as CSV text (same filters and tab as the table). */
   exportCsv: (f: UniqueVulnerabilityFilters = {}) => call<string>("GET", "/api/vulnerabilities/export.csv", { query: { ...f } }),
   reprioritize: (lob?: string) => call<ReprioritizeStatus>("POST", "/api/vulnerabilities/reprioritize", { query: { lob } }),
@@ -135,7 +137,15 @@ export interface HostQuery {
   lob?: string; search?: string; scanned?: "yes" | "no"; has_vulns?: "yes" | "no"; in_inventory?: "yes" | "no"; node_type?: string;
   cf?: string; sort?: string; dir?: "asc" | "desc"; attributes?: boolean;
 }
-export interface HostPatch { criticality?: string | null; node_type?: string | null; owner?: string | null; internet_exposed?: boolean | null; edr_installed?: boolean | null }
+export interface HostPatch {
+  criticality?: string | null; node_type?: string | null; owner?: string | null; internet_exposed?: boolean | null; edr_installed?: boolean | null;
+  /** Inventory template fields kept on the asset (blank = null). */
+  oem?: string | null; support_org?: string | null; software_version?: string | null;
+  /** Your own inventory fields (template field key → value; null clears it). */
+  custom_fields?: Record<string, string | null>;
+}
+/** PATCH /api/hosts/{id}: the host, and the background regroup it started when a dedup field changed. */
+export type HostPatchResult = LiveHost & { regroup_job_id?: string | null };
 export const hosts = {
   list: (f: Record<string, string> = {}, limit = 500, offset = 0) => get<{ total: number; items: AssetSummary[] }>("/api/hosts", { ...f, limit, offset }),
   all: (f: Record<string, string> = {}, cap = 20000) => allPages((l, o) => hosts.list(f, l, o), cap),
@@ -148,8 +158,9 @@ export const hosts = {
   liveDetail: (id: string) => get<LiveHost & { vulnerability_groups: UniqueVulnerability[] }>(`/api/hosts/${id}`),
   detail: (id: string) => get<AssetDetail>(`/api/hosts/${id}`),
   setCriticality: (id: string, criticality: string | null) => call<AssetSummary>("PATCH", `/api/hosts/${id}`, { body: { criticality } }),
-  /** Edit the asset context the score uses (criticality, node type, owner, exposure, EDR); the backend rescores its vulnerabilities. */
-  update: (id: string, p: HostPatch) => call<AssetSummary>("PATCH", `/api/hosts/${id}`, { body: p }),
+  /** Edit the asset's context and inventory fields (criticality, node type, OEM, MSP, version, your fields…). A change to a
+   *  deduplication field regroups the asset's vulnerabilities in a background job (`regroup_job_id`); nothing is rescored. */
+  update: (id: string, p: HostPatch) => call<HostPatchResult>("PATCH", `/api/hosts/${id}`, { body: p }),
   attackSurface: (id: string) => get<AttackSurface>(`/api/hosts/${id}/attack-surface`),
 };
 
@@ -269,11 +280,18 @@ async function callDetail<T>(method: string, path: string, body?: unknown, timeo
   return r.data as T;
 }
 /** A field of an upload template (GET /api/imports/templates) and the column names it is looked for under. */
-export interface UploadTemplateField { key: string; label: string; hint?: string; identifier?: boolean; builtin?: boolean; aliases?: string[]; required?: string | null }
+export interface UploadTemplateField {
+  key: string; label: string; hint?: string; identifier?: boolean; builtin?: boolean; aliases?: string[]; required?: string | null;
+  /** Inventory fields (newer backends): the built-in label, whether the field can be deleted (your own fields) and whether it is hidden. */
+  default_label?: string; removable?: boolean; hidden?: boolean;
+}
 export interface UploadTemplates { inventory: UploadTemplateField[]; scan: UploadTemplateField[] }
 export const imports = {
   templates: () => get<UploadTemplates>("/api/imports/templates"),
   saveTemplate: (kind: "scan" | "inventory", aliases: Record<string, string[]>) => callDetail<UploadTemplates>("PUT", `/api/imports/templates/${kind}`, { aliases }),
+  /** Rename a built-in inventory field or hide / show it (identifier fields cannot be hidden). Your own fields are renamed with templates.update. */
+  patchInventoryField: (key: string, p: { label?: string; hidden?: boolean }) =>
+    callDetail<UploadTemplates>("PATCH", `/api/imports/templates/inventory/fields/${encodeURIComponent(key)}`, p),
   /** Send a file once (raw body, real progress), stored by the backend for 24 h; the answer
    *  carries its preview. Preview again and import by `upload_id` - the file is not sent again. */
   stage: async (file: File, o: { kind?: "auto" | "scan" | "inventory"; sheet?: string | null; headerRow?: number | null } = {},
@@ -736,6 +754,79 @@ export const dedup = {
   /** Platform-wide regroup against the saved keys. Discards manual status edits on existing groups. */
   rebuild: () => call<{ touched_dedup_keys: number }>("POST", "/api/settings/dedup-fields/rebuild", { timeoutSec: 180 }),
 };
+
+/* ------------------------------------------------------------------ background jobs (regroup, prioritize, rename…) */
+export type JobStatus = "queued" | "running" | "complete" | "failed" | "cancelled";
+export interface JobProgress { stage: string; done: number; total: number; percent: number | null; detail: string | null }
+export interface Job {
+  id: string; kind: "regroup" | "prioritize" | "rename" | string; label: string; status: JobStatus; progress: JobProgress;
+  lob_id: string | null; created_at: string; started_at: string | null; finished_at: string | null; error: string | null;
+  result: Record<string, unknown> | null;
+}
+export const jobs = {
+  /** Newest first; `active` = queued or running only. */
+  list: (q: { active?: boolean; kind?: string; limit?: number } = {}) =>
+    get<{ items: Job[] }>("/api/jobs", { active: q.active ? 1 : undefined, kind: q.kind, limit: q.limit ?? 20 }),
+  get: (id: string) => get<Job>(`/api/jobs/${id}`),
+  /** Best effort: the job stops between batches. */
+  cancel: (id: string) => call<Job>("POST", `/api/jobs/${id}/cancel`),
+};
+
+/* ------------------------------------------------------------------ deduplication rules (per line of business) */
+/** AND of terms; each term is an ordered OR-fallback list of field keys (the first field with a value is used).
+ *  Vulnerability name is always part of the identity and is never listed. */
+export interface DedupRule { terms: string[][] }
+export type DedupFieldSource = "scan" | "inventory" | "custom" | "attribute";
+export interface DedupFieldOption { key: string; label: string; source: DedupFieldSource | string }
+export interface DedupRules {
+  default: DedupRule; per_lob: Record<string, DedupRule>; fields: DedupFieldOption[];
+  /** LOBs whose rule changed since they were last regrouped. */
+  stale_lobs: string[];
+}
+export const dedupRules = {
+  get: () => get<DedupRules>("/api/settings/dedup-rules"),
+  /** A LOB absent from `per_lob` uses the default. 400 on an unknown field or an empty term. Does not regroup. */
+  save: (p: { default: DedupRule; per_lob: Record<string, DedupRule> }) => callDetail<DedupRules>("PUT", "/api/settings/dedup-rules", p),
+  /** Regroup these LOBs (null = every stale one, or all when none is stale) in a background job; never scores. */
+  rebuild: (lobIds: string[] | null) => callDetail<{ job_id: string }>("POST", "/api/settings/dedup-rules/rebuild", { lob_ids: lobIds }),
+};
+
+/* ------------------------------------------------------------------ prioritization (manual by default) */
+export interface PrioritizationStatus {
+  auto_prioritize: boolean;
+  /** Vulnerabilities queued for scoring (new, regrouped or edited since the last run). */
+  pending_keys: number;
+  unscored_groups: number;
+  /** The running prioritization job, or the most recent one. */
+  job: Job | null;
+}
+export const prioritization = {
+  status: () => get<PrioritizationStatus>("/api/prioritization/status"),
+  setAuto: (auto_prioritize: boolean) => callDetail<PrioritizationStatus>("PUT", "/api/prioritization/settings", { auto_prioritize }),
+  run: (scope: "pending" | "all", lobId: string | null = null) => callDetail<{ job_id: string }>("POST", "/api/prioritization/run", { scope, lob_id: lobId }),
+};
+
+/* ------------------------------------------------------------------ inventory field values per LOB (summary + rename) */
+export interface FieldValueRow { value: string | null; hosts: number; open_vulnerabilities: number }
+export interface FieldValues { field: string; label: string; values: FieldValueRow[] }
+export const fieldValues = {
+  list: (lobId: string, field: string) => get<FieldValues>(`/api/lobs/${lobId}/field-values`, { field }),
+  /** `from: null` fills the blanks. The assets are regrouped in a background job (no scoring). */
+  rename: (lobId: string, p: { field: string; from: string | null; to: string }) =>
+    callDetail<{ hosts_changed: number; job_id: string | null }>("POST", `/api/lobs/${lobId}/field-values/rename`, p),
+};
+
+/* ------------------------------------------------------------------ summaries */
+export interface SummaryQuery { group_by: string; lob?: string; status?: "open" | "all"; limit?: number; offset?: number }
+export interface SummaryRow {
+  value: string | null;
+  /** Distinct unified vulnerabilities. */ vulnerabilities: number;
+  /** Open host × vulnerability pairs. */ open_instances: number;
+  hosts: number;
+  by_severity: { critical: number; high: number; medium: number; low: number };
+  by_priority: { critical: number; high: number; medium: number; low: number; unscored: number };
+}
+export interface VulnSummary { group_by: string; label: string; total_rows: number; rows: SummaryRow[]; fields: DedupFieldOption[] }
 
 /* ------------------------------------------------------------------ template fields */
 /** One column definition (GET /api/templates/fields). `source`: scan | inventory | workflow | legacy. */
