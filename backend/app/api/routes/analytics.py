@@ -25,8 +25,8 @@ from datetime import date, datetime, timedelta, timezone
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel
-from sqlalchemy import case, func
-from sqlalchemy.orm import Session, load_only
+from sqlalchemy import Date, case, cast, exists, func, literal
+from sqlalchemy.orm import Session
 
 from app.api.deps import get_db
 from app.models.host_scan import VulnHostState
@@ -70,20 +70,6 @@ class FilterOptions(BaseModel):
     node_type: list[str]
 
 
-def _attr(group: VulnerabilityGroup, split: str) -> str:
-    if split == "priority":
-        return group.priority_bucket or "unscored"
-    if split == "status":
-        return STATUS_LABELS.get(group.solution_status, group.solution_status)
-    if split == "lob":
-        return group.lob or "Unassigned"
-    if split == "oem_vendor":
-        return group.oem_vendor or "Unknown OEM"
-    if split == "node_type":
-        return group.node_type or "Unclassified"
-    return "All"
-
-
 def _periods(start: date, end: date, interval: str) -> list[tuple[date, date]]:
     out = []
     cursor = start
@@ -108,45 +94,146 @@ def _auto_interval(start: date, end: date) -> str:
     return "day" if days <= 31 else "week" if days <= 183 else "month"
 
 
-def _day(ts: datetime | None) -> date | None:
-    """The UTC date of a timestamp - all the period arithmetic needs (see analytics())."""
-    if ts is None:
-        return None
-    if ts.tzinfo is None:
-        ts = ts.replace(tzinfo=timezone.utc)
-    return ts.astimezone(timezone.utc).date()
-
-
-def _filtered_groups(db: Session, priority, status, lob, oem, node_type) -> list[VulnerabilityGroup]:
+def _split_expr(split: str):
+    """The series a vulnerability falls in, as SQL (the same values _attr gives; status is
+    grouped by its stored value and labelled afterwards)."""
     G = VulnerabilityGroup
-    # Only the columns the counts read: the full rows carry score breakdowns and text.
-    query = db.query(G).options(load_only(
-        G.id, G.group_key, G.priority_bucket, G.solution_status, G.lob, G.oem_vendor, G.node_type,
-        G.first_seen_at, G.resolved_at, G.host_count, G.cve_list,
-    ))
+
+    def named(col, default: str):
+        return func.coalesce(func.nullif(col, ""), default)
+
+    if split == "priority":
+        return named(G.priority_bucket, "unscored")
+    if split == "status":
+        return G.solution_status
+    if split == "lob":
+        return named(G.lob, "Unassigned")
+    if split == "oem_vendor":
+        return named(G.oem_vendor, "Unknown OEM")
+    if split == "node_type":
+        return named(G.node_type, "Unclassified")
+    return literal("All")
+
+
+def _label(split: str, value):
+    if split == "status":
+        return STATUS_LABELS.get(value, value)
+    return value
+
+
+def _utc_day(col):
+    return cast(func.timezone("UTC", col), Date)
+
+
+def _filtered_groups(db: Session, priority, status, lob, oem, node_type, split: str):
+    """The filtered vulnerabilities as a subquery: key, series, first-seen day, resolved day
+    (only when resolved), host count and CVEs - never loaded into Python."""
+    G = VulnerabilityGroup
+    query = db.query(
+        G.group_key.label("group_key"),
+        _split_expr(split).label("attr"),
+        _utc_day(G.first_seen_at).label("first_day"),
+        case((G.solution_status == RESOLVED, _utc_day(G.resolved_at)), else_=None).label("ended_day"),
+        G.host_count.label("host_count"),
+        G.cve_list.label("cve_list"),
+    )
     if lob:
-        query = query.filter(VulnerabilityGroup.lob.in_(lob))
+        query = query.filter(G.lob.in_(lob))
     if node_type:
-        query = query.filter(VulnerabilityGroup.node_type.in_(node_type))
+        query = query.filter(G.node_type.in_(node_type))
     if status:
-        query = query.filter(VulnerabilityGroup.solution_status.in_(status))
-    groups = query.all()
+        query = query.filter(G.solution_status.in_(status))
     if oem:
-        groups = [g for g in groups if (g.oem_vendor or "Unknown OEM") in oem]
+        query = query.filter(func.coalesce(func.nullif(G.oem_vendor, ""), "Unknown OEM").in_(oem))
     if priority:
-        groups = [g for g in groups if (g.priority_bucket or "unscored") in priority]
-    return groups
+        query = query.filter(func.coalesce(func.nullif(G.priority_bucket, ""), "unscored").in_(priority))
+    return query.subquery("fg")
+
+
+def _event_counts(db: Session, priority, status, lob, oem, node_type, split: str) -> tuple[Counter, Counter, Counter, Counter]:
+    """Per unit, {(series, started day, ended day or None): weight}, aggregated in SQL.
+
+    Folding by day is all the period arithmetic needs (every boundary is a UTC day), so lakhs
+    of host pairs and vulnerabilities come back as a few hundred rows; the previous version
+    loaded every vulnerability into Python (6 s at 1.15 lakh)."""
+    fg = _filtered_groups(db, priority, status, lob, oem, node_type, split)
+    S = VulnHostState
+
+    def fold(rows) -> Counter:
+        out: Counter = Counter()
+        for attr, began, ended, n in rows:
+            out[(_label(split, attr), began, ended)] += int(n or 0)
+        return out
+
+    # Host pairs: the per-host scan dates where the vulnerability has them ...
+    is_fixed = S.status == "fixed"
+    began = func.coalesce(_utc_day(S.first_seen_at), fg.c.first_day)
+    ended = case((is_fixed, _utc_day(S.fixed_at)), else_=fg.c.ended_day)
+    pair_q = db.query(fg.c.attr, began, ended, func.count()).join(S, S.group_key == fg.c.group_key)
+    if lob:
+        pair_q = pair_q.filter(S.lob.in_(lob))
+    pairs = fold(pair_q.group_by(fg.c.attr, began, ended))
+    # ... and its host count where it has no per-host history.
+    has_state = exists().where(S.group_key == fg.c.group_key)
+    if lob:
+        has_state = exists().where(S.group_key == fg.c.group_key, S.lob.in_(lob))
+    weight = func.greatest(1, func.coalesce(fg.c.host_count, 0))
+    pairs += fold(
+        db.query(fg.c.attr, fg.c.first_day, fg.c.ended_day, func.sum(weight)).filter(~has_state)
+        .group_by(fg.c.attr, fg.c.first_day, fg.c.ended_day)
+    )
+
+    uniques = fold(
+        db.query(fg.c.attr, fg.c.first_day, fg.c.ended_day, func.count())
+        .group_by(fg.c.attr, fg.c.first_day, fg.c.ended_day)
+    )
+
+    # CVEs: per (CVE, series) the earliest start and, when every vulnerability carrying it is
+    # closed, the latest close; then counted per (series, start, end). The unsplit headline
+    # treats a CVE once whatever series carry it.
+    cve_rows = (
+        db.query(fg.c.attr.label("attr"), func.upper(func.unnest(fg.c.cve_list)).label("cve"),
+                 fg.c.first_day.label("first_day"), fg.c.ended_day.label("ended_day"))
+        .subquery("cr")
+    )
+
+    def per_cve(by_attr: bool) -> Counter:
+        keys = [cve_rows.c.cve] + ([cve_rows.c.attr] if by_attr else [])
+        inner = (
+            db.query(
+                (cve_rows.c.attr if by_attr else literal("All")).label("attr"),
+                func.min(cve_rows.c.first_day).label("began"),
+                case((func.bool_or(cve_rows.c.ended_day.is_(None)), None),
+                     else_=func.max(cve_rows.c.ended_day)).label("ended"),
+            )
+            .group_by(*keys)
+            .subquery("pc")
+        )
+        rows = db.query(inner.c.attr, inner.c.began, inner.c.ended, func.count()).group_by(
+            inner.c.attr, inner.c.began, inner.c.ended)
+        if by_attr:
+            return fold(rows)
+        out: Counter = Counter()
+        for _attr, b, e, n in rows:
+            out[("All", b, e)] += int(n)
+        return out
+
+    return pairs, uniques, per_cve(True), per_cve(False)
 
 
 @router.get("/options", response_model=FilterOptions)
 def options(db: Session = Depends(get_db)) -> FilterOptions:
-    rows = db.query(VulnerabilityGroup.lob, VulnerabilityGroup.oem_vendor, VulnerabilityGroup.node_type).all()
+    G = VulnerabilityGroup
+
+    def values(col) -> list:
+        return [v for (v,) in db.query(col).distinct()]
+
     return FilterOptions(
         priority=PRIORITY_ORDER,
         status=[{"value": k, "label": v} for k, v in STATUS_LABELS.items()],
-        lob=sorted({r[0] for r in rows if r[0]}),
-        oem_vendor=sorted({r[1] or "Unknown OEM" for r in rows}),
-        node_type=sorted({r[2] for r in rows if r[2]}),
+        lob=sorted({v for v in values(G.lob) if v}),
+        oem_vendor=sorted({v or "Unknown OEM" for v in values(G.oem_vendor)}),
+        node_type=sorted({v for v in values(G.node_type) if v}),
     )
 
 
@@ -176,65 +263,10 @@ def analytics(
         interval = _auto_interval(date_from, date_to)
     periods = _periods(date_from, date_to, interval)
 
-    groups = _filtered_groups(db, priority, status, lob, oem_vendor, node_type)
-    by_key = {g.group_key: g for g in groups}
-
-    # Every boundary is a UTC day (a period runs from 00:00 to 23:59:59.999999), so each
-    # timestamp only matters by its UTC date: counting dates lets lakhs of host pairs - each
-    # host scanned at its own minute - fold into a few rows per vulnerability.
-    def resolved_at(g: VulnerabilityGroup):
-        return _day(g.resolved_at) if g.solution_status == RESOLVED else None
-
-    # Events per unit: (attribute, started, ended) where ended = remediated time or None,
-    # kept as a count per distinct event: host pairs share their scan times, so lakhs of
-    # pairs fold into a few rows per vulnerability (summed in SQL, never loaded one by one).
-    pairs: Counter = Counter()
-    seen_keys = set()
-    if by_key:
-        S = VulnHostState
-        is_fixed = S.status == "fixed"
-        first_day = func.date(func.timezone("UTC", S.first_seen_at))
-        fixed_day = case((is_fixed, func.date(func.timezone("UTC", S.fixed_at))), else_=None)
-        query = db.query(S.group_key, first_day, fixed_day, is_fixed, func.count(S.id))
-        if lob:
-            query = query.filter(S.lob.in_(lob))
-        for key, first, fixed_at, fixed, n in query.group_by(S.group_key, first_day, fixed_day, is_fixed):
-            g = by_key.get(key)
-            if g is None:
-                continue
-            seen_keys.add(key)
-            ended = fixed_at if fixed else resolved_at(g)
-            pairs[(_attr(g, split_by), first or _day(g.first_seen_at), ended)] += n
-    for g in groups:  # vulnerabilities with no per-host history: count their hosts
-        if g.group_key not in seen_keys:
-            pairs[(_attr(g, split_by), _day(g.first_seen_at), resolved_at(g))] += max(1, g.host_count or 0)
-
-    uniques = Counter((_attr(g, split_by), _day(g.first_seen_at), resolved_at(g)) for g in groups)
-
-    cve_groups: dict[tuple[str, str], list[VulnerabilityGroup]] = defaultdict(list)
-    for g in groups:
-        for cve in {c.upper() for c in (g.cve_list or [])}:
-            cve_groups[(cve, _attr(g, split_by))].append(g)
-    cves: Counter = Counter()
-    for (_cve, attr), gs in cve_groups.items():
-        starts = [_day(g.first_seen_at) for g in gs if g.first_seen_at]
-        ends = [resolved_at(g) for g in gs]
-        cves[(attr, min(starts) if starts else None, None if any(e is None for e in ends) else max(ends))] += 1
-
+    pairs, uniques, cves, unsplit_cves = _event_counts(db, priority, status, lob, oem_vendor, node_type, split_by)
     data = {"vulnerabilities": pairs, "unique": uniques, "cves": cves}
-
     # The headline totals never depend on the split: a CVE carried by a critical and a high
     # vulnerability is one CVE, even though the split chart shows it under both.
-    unsplit_cves: Counter = Counter()
-    cve_all: dict[str, list[VulnerabilityGroup]] = defaultdict(list)
-    for g in groups:
-        for cve in {c.upper() for c in (g.cve_list or [])}:
-            cve_all[cve].append(g)
-    for gs in cve_all.values():
-        starts = [_day(g.first_seen_at) for g in gs if g.first_seen_at]
-        ends = [resolved_at(g) for g in gs]
-        unsplit_cves[("All", min(starts) if starts else None,
-                      None if any(e is None for e in ends) else max(ends))] += 1
     totals_data = {"vulnerabilities": pairs, "unique": uniques, "cves": unsplit_cves}
 
     def count(items, start: date, end: date) -> dict[str, int]:

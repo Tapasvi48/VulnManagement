@@ -415,8 +415,22 @@ export const jira = {
 };
 
 /* ------------------------------------------------------------------ dashboard */
+/** GET /api/dashboard/scan-metrics: the estate by the scanner's own dates (first found / confirmed
+ *  fixed per vulnerability and host), never the upload time. */
+export interface ScanMetrics {
+  as_of: string; lob: string | null; days: number; last_scan_at: string | null;
+  open_instances: number; open_critical: number; open_high: number; new_instances: number; fixed_instances: number;
+  reopened_open: number; mttr_days: number | null; mttr_median_days: number | null; fixed_last_90d: number;
+  open_unique: number; new_unique: number; fixed_unique: number; hosts_with_open: number;
+  by_severity: { severity: string; open: number; new: number; fixed: number; mttr_days: number | null }[];
+  ageing: { key: string; label: string; open: number; critical: number; high: number }[];
+  trend: { week_start: string; new: number; fixed: number; open: number }[];
+  top_oem: { key: string; open: number; critical: number; high: number; hosts: number }[];
+  top_node_type: { key: string; open: number; critical: number; high: number; hosts: number }[];
+}
 export const dashboard = {
   metrics: (lob?: string) => get<DashboardMetrics>("/api/dashboard/metrics", { lob }),
+  scanMetrics: (days = 30, lob?: string) => get<ScanMetrics>("/api/dashboard/scan-metrics", { days, lob }),
   ciso: (by = "lob", lob?: string) => get<CisoOverview>("/api/dashboard/ciso", { by, lob }),
   notifications: () => get<SystemNotifications>("/api/system/notifications"),
 };

@@ -411,6 +411,35 @@ def stats() -> dict:
     }
 
 
+_inflight: dict[str, list] = {}
+_inflight_guard = threading.Lock()
+
+
+class _inflight_lock:
+    """A per-key lock shared by the threads computing that key, dropped when the last leaves."""
+
+    def __init__(self, key: str):
+        self.key = key
+
+    def __enter__(self):
+        with _inflight_guard:
+            entry = _inflight.get(self.key)
+            if entry is None:
+                entry = _inflight[self.key] = [threading.RLock(), 0]
+            entry[1] += 1
+        self.entry = entry
+        entry[0].acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self.entry[0].release()
+        with _inflight_guard:
+            self.entry[1] -= 1
+            if self.entry[1] == 0 and _inflight.get(self.key) is self.entry:
+                del _inflight[self.key]
+        return False
+
+
 def memo(
     namespaces: Iterable[str] = ("settings",),
     ttl: float = 300.0,
@@ -436,8 +465,14 @@ def memo(
                            _scope_key() if scoped else "")
             found, value = get(key)
             if not found:
-                value = fn(db, *args, **kwargs)
-                put(key, value, ttl)
+                # Single flight: concurrent callers of the same key (the console's parallel
+                # page requests right after an import) wait for the first one's result
+                # instead of each running the same expensive aggregate at once.
+                with _inflight_lock(key):
+                    found, value = get(key)
+                    if not found:
+                        value = fn(db, *args, **kwargs)
+                        put(key, value, ttl)
             return copy.deepcopy(value) if copy_result else value
 
         wrapper.uncached = fn  # type: ignore[attr-defined]

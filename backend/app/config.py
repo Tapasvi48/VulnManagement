@@ -28,6 +28,9 @@ class Settings(BaseSettings):
     # Per-transaction work_mem for API reads: the list filters' bitmap scans and the
     # dashboards' hash aggregates stay in memory instead of going lossy / spilling to disk.
     api_work_mem_mb: int = 32
+    # Requests slower than this are logged (method, path, status, seconds) as a warning, so the
+    # slow ones can be found in the logs of a deployment. 0 turns it off.
+    slow_request_log_seconds: float = 5.0
     # Postgres JIT compiles each query (~20 ms here) before running it - a loss for the
     # short, frequent queries of this app. Off for the app's connections unless set to true.
     db_jit: bool = False

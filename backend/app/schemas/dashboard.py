@@ -1,4 +1,5 @@
 import uuid
+from datetime import datetime
 
 from pydantic import BaseModel
 
@@ -47,7 +48,8 @@ class DashboardSummary(BaseModel):
     by_lob: list[CountBucket]
     by_node_type: list[CountBucket]
     by_solution_status: list[CountBucket]
-    conflicting_status: list[ConflictingGroupRow]
+    conflicting_status: list[ConflictingGroupRow]  # first `conflicting_limit` rows, by dedup key
+    conflicting_total: int = 0  # all rows in conflict (the list above may be cut)
 
 
 class DimensionOption(BaseModel):
@@ -167,3 +169,64 @@ class PrioritizedVulnerability(BaseModel):
 class NetPrioritization(BaseModel):
     lobs: list[LobNetPrioritization]
     top_vulnerabilities: list[PrioritizedVulnerability]
+
+
+# --- Scan-dated posture (GET /api/dashboard/scan-metrics) -------------------------------
+# Every date here is the scanner's: when a scan first found a (vulnerability, host) pair and
+# when a later scan confirmed it gone (vuln_host_state), never the upload time.
+
+
+class ScanSeverityRow(BaseModel):
+    severity: str
+    open: int
+    new: int  # pairs first found by a scan inside the window
+    fixed: int  # pairs a scan confirmed fixed inside the window
+    mttr_days: float | None  # mean days first found -> confirmed fixed, pairs fixed in the last 90 days
+
+
+class ScanAgeBucket(BaseModel):
+    key: str  # "0-30", "31-60", "61-90", "91-180", "181+"
+    label: str
+    open: int
+    critical: int
+    high: int
+
+
+class ScanTrendPoint(BaseModel):
+    week_start: str  # Monday (UTC), ISO date
+    new: int  # pairs first found that week
+    fixed: int  # pairs confirmed fixed that week
+    open: int  # pairs open at the end of that week (reconstructed from first-found / fixed dates)
+
+
+class ScanTopRow(BaseModel):
+    key: str
+    open: int
+    critical: int
+    high: int
+    hosts: int
+
+
+class ScanMetrics(BaseModel):
+    as_of: datetime
+    lob: str | None
+    days: int
+    last_scan_at: datetime | None
+    open_instances: int
+    open_critical: int
+    open_high: int
+    new_instances: int
+    fixed_instances: int
+    reopened_open: int  # open pairs a scan had confirmed fixed before (regressions)
+    mttr_days: float | None
+    mttr_median_days: float | None
+    fixed_last_90d: int
+    open_unique: int
+    new_unique: int  # vulnerabilities first found by a scan inside the window
+    fixed_unique: int  # vulnerabilities closed inside the window
+    hosts_with_open: int
+    by_severity: list[ScanSeverityRow]
+    ageing: list[ScanAgeBucket]
+    trend: list[ScanTrendPoint]
+    top_oem: list[ScanTopRow]
+    top_node_type: list[ScanTopRow]
