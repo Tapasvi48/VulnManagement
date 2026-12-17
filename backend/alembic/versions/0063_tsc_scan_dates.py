@@ -6,7 +6,7 @@ recomputes the per-host states, vulnerability and asset dates (one-off, see its 
 from alembic import op
 
 revision = "0063_tsc"
-down_revision = "0059_vm"
+down_revision = "0060_core"
 branch_labels = None
 depends_on = None
 

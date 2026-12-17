@@ -89,10 +89,14 @@ def test_later_syncs_list_from_the_last_listing_and_skip_imported_cheaply(db, lo
     fake.list_calls.clear()
     fake.downloads.clear()
     fake.add("2", "Core b", NOW - timedelta(hours=1), SMALL)
+    # NOW is fixed when this module is imported, and a long test run can start this test many
+    # minutes later, so measure against the clock around the first sync instead of NOW.
     state = tenable_sc.sync(db)
+    after_second = datetime.now(timezone.utc)
     # From the previous listing's end less lookback_days (14), not from the start of history.
     first_start = fake.list_calls[0][0]
-    assert abs(first_start - int((NOW - timedelta(days=14)).timestamp())) < 120
+    assert first_start <= int((after_second - timedelta(days=14)).timestamp()) + 1
+    assert first_start >= int((after_second - timedelta(days=14)).timestamp()) - 300
     assert len(fake.list_calls) == 1
     assert [c["ref"] for c in recorded] == ["tsc:1", "tsc:2"]
     assert fake.downloads == ["/rest/scanResult/2/download"]  # result 1 not fetched again

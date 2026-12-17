@@ -105,6 +105,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.ingestion.nessus_xml_parser import ParsedHostFinding
+from app.ingestion.scan_dates import parse_scan_date
 from app.models.app_setting import AppSetting
 from app.prioritization import crowdstrike_client as cs
 from app.settings_store import get_secret, set_setting
@@ -831,6 +832,10 @@ def finding_from_vulnerability(resource: dict, device: dict | None, host: dict |
         exploit_available=None if exploit is None else exploit >= cs.EXPLOIT_AVAILABLE,
         host_properties=host["host_properties"],
         raw_row={k: v for k, v in raw.items() if v is not None or k in ("port", "protocol")},
+        # Spotlight's own created / updated timestamps: the finding's first discovered / last
+        # observed, read by the lifecycle replay for first and last seen (as a Tenable.sc export's).
+        first_discovered=parse_scan_date(raw.get("first_discovered")),
+        last_observed=parse_scan_date(raw.get("last_observed")),
     )
 
 
@@ -880,7 +885,11 @@ def parse_spotlight_file(file_path: str) -> Iterator[ParsedHostFinding]:
             if not line:
                 continue
             data = json.loads(line)
-            yield ParsedHostFinding(**{k: v for k, v in data.items() if k in fields})
+            item = ParsedHostFinding(**{k: v for k, v in data.items() if k in fields})
+            # Dates come back from the JSON line as text.
+            item.first_discovered = parse_scan_date(item.first_discovered)
+            item.last_observed = parse_scan_date(item.last_observed)
+            yield item
 
 
 # ---------------------------------------------------------------------------
@@ -1424,7 +1433,8 @@ def ingest(db: Session, session_factory=None) -> dict:
             try:
                 from app.prioritization.pipeline import rescore_hosts
 
-                rescored_hosts = rescore_hosts(db, changed_assets, label="Rescoring after the CrowdStrike host facts changed")
+                rescored_hosts = rescore_hosts(db, changed_assets, label="Rescoring after the CrowdStrike host facts changed",
+                                               feed=True)
             except Exception:  # noqa: BLE001 - the ingestion itself succeeded
                 logger.exception("Rescore after the CrowdStrike host facts changed failed")
                 db.rollback()

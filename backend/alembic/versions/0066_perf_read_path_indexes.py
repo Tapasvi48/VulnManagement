@@ -12,7 +12,7 @@ index fewer to maintain on every grouping write.
 from alembic import op
 
 revision = "0066_perf"
-down_revision = "0059_vm"
+down_revision = "0065_cs"
 branch_labels = None
 depends_on = None
 

@@ -400,3 +400,15 @@ def test_sync_now_runs_hosts_cves_and_findings(monkeypatch, db):
     ran.clear()
     route._run_sync(False)
     assert ran == ["hosts", "cves", "findings"]
+
+
+def test_spotlight_dates_feed_first_and_last_seen(tmp_path):
+    """Spotlight's created / updated timestamps become the finding's first discovered / last
+    observed, which the lifecycle replay uses for first and last seen (not the import time)."""
+    resource = {**LOG4J, "created_timestamp": "2026-03-01T10:00:00Z", "updated_timestamp": "2026-11-20T08:30:00Z"}
+    item = spotlight.finding_from_vulnerability(resource, DEVICES["aid1"])
+    assert item.first_discovered.isoformat().startswith("2026-03-01T10:00")
+    assert item.last_observed.isoformat().startswith("2026-11-20T08:30")
+    path = tmp_path / "cs.jsonl"
+    spotlight.write_jsonl(path, [item])
+    assert list(spotlight.parse_spotlight_file(str(path))) == [item]
