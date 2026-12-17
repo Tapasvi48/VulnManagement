@@ -2669,20 +2669,48 @@ export interface TenableScSettings {
   verify_tls: boolean;
   enabled: boolean;
   interval_hours: number;
+  /** Later syncs re-list this many days before the previous listing's end. */
   lookback_days: number;
+  /** The first sync takes this many days of history; 0 = all of it. */
+  initial_history_days: number;
+  window_days: number;
+  max_concurrent_downloads: number;
   rules: TenableRule[];
   access_key: ApiKeyStatus;
   secret_key: ApiKeyStatus;
   state: {
     status: string;
+    /** The run is alive (status running with a recent heartbeat). */
+    running?: boolean;
+    stale?: boolean;
+    phase?: string;
     started_at?: string;
     finished_at?: string;
+    listed_through?: string;
+    total?: number;
+    done?: number;
     error?: string;
+    results?: TenableScResultProgress[];
+    current_import?: { id: string; name?: string; status: string; stage?: string; percent?: number; rows?: number; findings?: number };
     imported?: { id: string; name: string; lob: string; findings: number; hosts: number }[];
     skipped?: { id: string; name: string; reason: string }[];
     failed?: { id: string; name: string; error?: string }[];
   } | null;
   recent_imports: { id: string; name: string; status: string; findings: number; hosts: number; scan_time: string | null; imported_at: string | null }[];
+}
+
+export interface TenableScResultProgress {
+  id: string;
+  name?: string;
+  stage: "queued" | "downloading" | "downloaded" | "importing" | "complete" | "failed" | "skipped";
+  finish_time?: string | null;
+  bytes?: number;
+  findings?: number;
+  hosts?: number;
+  lob?: string;
+  error?: string;
+  reason?: string;
+  resumed?: boolean;
 }
 
 export async function getTenableSc(): Promise<TenableScSettings> {
@@ -2691,7 +2719,7 @@ export async function getTenableSc(): Promise<TenableScSettings> {
 }
 
 export async function saveTenableSc(
-  payload: Partial<Pick<TenableScSettings, "base_url" | "verify_tls" | "enabled" | "interval_hours" | "lookback_days" | "rules">> & {
+  payload: Partial<Pick<TenableScSettings, "base_url" | "verify_tls" | "enabled" | "interval_hours" | "lookback_days" | "initial_history_days" | "max_concurrent_downloads" | "rules">> & {
     access_key?: string;
     secret_key?: string;
     clear_keys?: boolean;

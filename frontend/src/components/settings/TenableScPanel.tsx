@@ -25,18 +25,18 @@ export function TenableScPanel() {
   const query = useQuery({
     queryKey: ["tenable-sc"],
     queryFn: getTenableSc,
-    refetchInterval: (q) => (q.state.data?.state?.status === "running" ? 3000 : false),
+    refetchInterval: (q) => (q.state.data?.state?.running ? 3000 : false),
   });
   const lobsQuery = useQuery({ queryKey: ["lobs"], queryFn: () => listLobs() });
   const s = query.data;
-  const [form, setForm] = useState({ base_url: "", access_key: "", secret_key: "", verify_tls: true, enabled: false, interval_hours: 6, lookback_days: 14 });
+  const [form, setForm] = useState({ base_url: "", access_key: "", secret_key: "", verify_tls: true, enabled: false, interval_hours: 6, lookback_days: 14, initial_history_days: 0, max_concurrent_downloads: 3 });
   const [rules, setRules] = useState<TenableRule[]>([]);
   const [message, setMessage] = useState<{ ok: boolean; text: string } | null>(null);
   const [opts, setOpts] = useState<{ repositories: { id: string; name: string }[]; recent_scans: string[] } | null>(null);
 
   useEffect(() => {
     if (!s) return;
-    setForm({ base_url: s.base_url, access_key: "", secret_key: "", verify_tls: s.verify_tls, enabled: s.enabled, interval_hours: s.interval_hours, lookback_days: s.lookback_days });
+    setForm({ base_url: s.base_url, access_key: "", secret_key: "", verify_tls: s.verify_tls, enabled: s.enabled, interval_hours: s.interval_hours, lookback_days: s.lookback_days, initial_history_days: s.initial_history_days ?? 0, max_concurrent_downloads: s.max_concurrent_downloads ?? 3 });
     setRules(s.rules);
   }, [s]);
 
@@ -53,7 +53,9 @@ export function TenableScPanel() {
 
   if (!s) return <div className="panel panel-p sub">Loading…</div>;
   const lobs = lobsQuery.data ?? [];
-  const running = s.state?.status === "running";
+  const running = !!s.state?.running;
+  const results = s.state?.results ?? [];
+  const firstSync = !s.state?.listed_through;
   const setRule = (i: number, patch: Partial<TenableRule>) => setRules(rules.map((r, j) => (j === i ? { ...r, ...patch } : r)));
 
   return (
@@ -73,9 +75,17 @@ export function TenableScPanel() {
         </div>
         <div className="row wrap">
           <label className="row" style={{ gap: 8, fontSize: 13 }}><Toggle checked={form.verify_tls} label="Verify TLS certificate" onChange={(v) => setForm({ ...form, verify_tls: v })} /> Verify TLS certificate</label>
-          <span className="sub right">Pull results finished in the last</span>
+          <span className="sub right">First sync: history of</span>
+          <input className="input input-sm num" style={{ width: 64 }} type="number" min={0} max={3650} aria-label="Initial history days" title="0 = every result Security Center holds" value={form.initial_history_days} onChange={(e) => setForm({ ...form, initial_history_days: Number(e.target.value) })} />
+          <span className="sub">days (0 = all) · later syncs re-check</span>
           <input className="input input-sm num" style={{ width: 64 }} type="number" min={1} max={365} aria-label="Lookback days" value={form.lookback_days} onChange={(e) => setForm({ ...form, lookback_days: Number(e.target.value) })} />
-          <span className="sub">days</span>
+          <span className="sub">days · parallel downloads</span>
+          <input className="input input-sm num" style={{ width: 52 }} type="number" min={1} max={8} aria-label="Parallel downloads" value={form.max_concurrent_downloads} onChange={(e) => setForm({ ...form, max_concurrent_downloads: Number(e.target.value) })} />
+        </div>
+        <div className="sub">
+          {firstSync
+            ? "The first sync imports every completed result in that history, oldest first; each host's open / fixed state is rebuilt in scan order."
+            : `Results listed up to ${new Date(s.state!.listed_through!).toLocaleString()}; the next sync takes everything after that not yet imported.`}
         </div>
       </div>
 
@@ -108,12 +118,32 @@ export function TenableScPanel() {
 
       <div className="panel panel-p row wrap">
         <span className="sub grow" style={{ color: message ? (message.ok ? "#5fae86" : "#fca5a5") : undefined }}>
-          {message?.text ?? (running ? "Sync running…" : s.state?.status === "failed" ? `Last sync failed: ${s.state.error}` : s.state?.finished_at ? `Last sync ${new Date(s.state.finished_at).toLocaleString()}: ${s.state.imported?.length ?? 0} imported, ${s.state.skipped?.length ?? 0} skipped` : "Never synced")}
+          {message?.text ?? (running ? `Sync running… ${s.state?.done ?? 0} of ${s.state?.total ?? "?"} result(s)${s.state?.current_import ? ` · importing ${s.state.current_import.name ?? s.state.current_import.id}${s.state.current_import.percent != null ? ` (${Math.round(s.state.current_import.percent)}%)` : ""}` : ""}` : s.state?.stale ? "The last sync stopped without finishing (restart) — Sync now continues it." : s.state?.status === "failed" ? `Last sync failed: ${s.state.error}` : s.state?.finished_at ? `Last sync ${new Date(s.state.finished_at).toLocaleString()}: ${s.state.imported?.length ?? 0} imported, ${s.state.skipped?.length ?? 0} skipped` : "Never synced")}
         </span>
         <button className="btn" disabled={test.isPending} onClick={() => test.mutate()}>{test.isPending ? "Testing…" : "Test"}</button>
         <button className="btn" disabled={running || sync.isPending} onClick={() => sync.mutate()}>{running ? "Syncing…" : "Sync now"}</button>
         <button className="btn btn-primary" disabled={save.isPending} onClick={() => save.mutate()}>Save</button>
       </div>
+
+      {results.length > 0 && (running || results.some((r) => r.stage === "failed")) && (
+        <div className="tablewrap">
+          <div className="tbar"><span className="h2 grow">This sync</span><span className="sub">{s.state?.done ?? 0} / {s.state?.total ?? results.length}</span></div>
+          <table>
+            <thead><tr><th style={{ textAlign: "left" }}>Result</th><th>Finished</th><th>Stage</th><th>Downloaded</th><th>Findings</th></tr></thead>
+            <tbody>
+              {results.slice(-50).map((r) => (
+                <tr key={r.id}>
+                  <td style={{ padding: "8px 14px" }}>{r.name ?? r.id}{r.resumed ? <span className="sub"> · resumed</span> : null}{r.error ? <div className="sub" style={{ color: "#fca5a5" }}>{r.error}</div> : null}</td>
+                  <td className="num" style={{ textAlign: "center" }}>{r.finish_time ? new Date(r.finish_time).toLocaleString() : "—"}</td>
+                  <td style={{ textAlign: "center" }}><Tone tone={r.stage === "complete" ? "low" : r.stage === "failed" ? "crit" : r.stage === "skipped" ? "med" : "info"}>{r.stage}</Tone></td>
+                  <td className="num" style={{ textAlign: "center" }}>{r.bytes ? `${(r.bytes / 1e6).toFixed(1)} MB` : "—"}</td>
+                  <td className="num" style={{ textAlign: "center" }}>{r.findings ?? "—"}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
 
       {(s.state?.skipped?.length ?? 0) > 0 && (
         <details className="fold">

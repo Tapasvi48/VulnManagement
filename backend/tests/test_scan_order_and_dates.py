@@ -216,3 +216,55 @@ def test_scan_date_parser_formats():
     assert parse_scan_date("not a date") is None
     assert parse_scan_date("Jan 1, 1970 00:00:00 UTC") is None  # an unset scanner date
     assert parse_scan_date("Jan 1, 2099 00:00:00 UTC") is None  # a clock error
+
+
+def test_backfill_recomputes_scan_dates_for_data_imported_before(db, ingest, tmp_path):
+    """Data as an older version left it (no raw dates, CSV hosts dated by the upload, group
+    dates = import time / now()) is put back to what a fresh import gives."""
+    from sqlalchemy import text
+    from sqlalchemy.orm import sessionmaker
+
+    from app.ingestion.pipeline import run_ingestion
+    from app.remediation.seen_backfill import backfill_scan_dates
+
+    ingest(SCANS[1], when=_t(1))
+    ingest(SCANS[3], when=_t(3))
+    path = tmp_path / "export.csv"
+    path.write_text(CSV)
+    scan = ScanImport(lob_id=ingest.lob.id, filename="export.csv", file_format="tenable_csv", storage_path=str(path))
+    db.add(scan)
+    db.commit()
+    factory = sessionmaker(bind=db.get_bind(), autoflush=False)
+    run_ingestion(scan.id, str(path), lambda: factory())
+    db.expire_all()
+
+    def snapshot():
+        db.expire_all()
+        return (
+            sorted((str(g.group_key), g.first_seen_at, g.last_seen_at, g.solution_status, g.host_count)
+                   for g in db.query(VulnerabilityGroup).all()),
+            sorted((str(s.group_key), str(s.host_asset_id), s.status, s.first_seen_at, s.last_seen_at)
+                   for s in db.query(VulnHostState).all()),
+            sorted((str(h.id), h.first_seen_at, h.last_seen_at) for h in db.query(HostAsset).all()),
+            sorted((str(s.id), s.scan_timestamp) for s in db.query(ScanImport).all()),
+        )
+
+    fresh = snapshot()
+    # What the previous version stored.
+    db.execute(text("UPDATE raw_finding SET first_discovered_at = NULL, last_observed_at = NULL"))
+    db.execute(text("UPDATE host_scan hs SET scan_started_at = s.uploaded_at, scan_ended_at = s.uploaded_at "
+                    "FROM scan_import s WHERE s.id = hs.scan_import_id AND s.file_format = 'tenable_csv'"))
+    db.execute(text("UPDATE scan_import SET scan_timestamp = NULL WHERE file_format = 'tenable_csv'"))
+    db.execute(text("UPDATE vulnerability_group SET first_seen_at = now(), last_seen_at = now()"))
+    db.execute(text("UPDATE vuln_host_state SET first_seen_at = now(), last_seen_at = now()"))
+    db.execute(text("UPDATE host_asset SET first_seen_at = now(), last_seen_at = now()"))
+    db.commit()
+    assert snapshot() != fresh
+
+    report = backfill_scan_dates(db, batch=1)
+    assert report["raw_finding_dates"]["result"] == 2
+    assert report["host_scan_times"]["result"] == 1 and report["scan_timestamps"]["result"] == 1
+    assert snapshot() == fresh
+    # Again: nothing left to change.
+    again = backfill_scan_dates(db)
+    assert again["raw_finding_dates"]["result"] == 0 and again["asset_dates"]["result"] == 0
