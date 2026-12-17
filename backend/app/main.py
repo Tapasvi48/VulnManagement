@@ -311,6 +311,39 @@ class _ApiReadTimeout:
         return await self.inner(scope, receive, send)
 
 
+class _SlowRequestLog:
+    """Logs every request slower than settings.slow_request_log_seconds (method, path, status,
+    seconds) - the first thing to read when users report timeouts."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    async def __call__(self, scope, receive, send):
+        from app.config import settings as _settings
+
+        limit = _settings.slow_request_log_seconds
+        if scope["type"] != "http" or limit <= 0:
+            return await self.inner(scope, receive, send)
+        import time
+
+        started = time.perf_counter()
+        status = {"code": 0}
+
+        async def send_wrapper(message):
+            if message["type"] == "http.response.start":
+                status["code"] = message["status"]
+            await send(message)
+
+        try:
+            return await self.inner(scope, receive, send_wrapper)
+        finally:
+            took = time.perf_counter() - started
+            if took >= limit:
+                query = scope.get("query_string", b"").decode("latin-1")
+                logger.warning("Slow request: %s %s%s -> %s in %.1f s", scope["method"], scope["path"],
+                               f"?{query}" if query else "", status["code"] or "no response", took)
+
+
 class _UploadLimit:
     """Refuse an upload whose declared size is over settings.max_upload_mb before reading it
     (Starlette spools a multipart body to a temp file before the route runs)."""
@@ -338,6 +371,7 @@ from app.cache import ResponseCacheMiddleware  # noqa: E402
 # Innermost first: the timeout wraps the routes, the response cache sits outside it (a hit
 # runs no query) and inside the sign-in middleware below (so it knows the user's LOB scope).
 app.add_middleware(_ApiReadTimeout)
+app.add_middleware(_SlowRequestLog)
 app.add_middleware(ResponseCacheMiddleware)
 app.add_middleware(_UploadLimit)
 # Compress JSON answers: the vulnerability list with its score breakdowns is ~5 KB a row and
@@ -359,6 +393,40 @@ app.add_middleware(
 
 from fastapi import Request  # noqa: E402
 from fastapi.responses import JSONResponse  # noqa: E402
+
+
+# A query that ran into the statement timeout, or no free database connection, is a clear
+# 503 the console shows as is - not a bare "Internal Server Error".
+from sqlalchemy.exc import OperationalError as _DbOperationalError  # noqa: E402
+from sqlalchemy.exc import TimeoutError as _DbPoolTimeout  # noqa: E402
+
+
+@app.exception_handler(_DbOperationalError)
+async def _database_operational_error(request: Request, exc: _DbOperationalError):
+    from psycopg import errors as pg_errors
+
+    from app.config import settings as _settings
+
+    if isinstance(getattr(exc, "orig", None), pg_errors.QueryCanceled):
+        seconds = round(_settings.api_statement_timeout_ms / 1000)
+        logger.warning("Statement timeout (%s s) on %s %s", seconds, request.method, request.url.path)
+        return JSONResponse(
+            {"detail": f"The database took longer than {seconds} s to answer this request, so it was "
+                       "stopped. Narrow the filter (line of business, severity, search) or try again in a "
+                       "minute - data still being imported or scored can slow it down.",
+             "error": "statement_timeout"},
+            status_code=503, headers={"Retry-After": "10"})
+    logger.exception("Database error on %s %s", request.method, request.url.path)
+    return JSONResponse({"detail": "The database could not be reached or refused the request. Try again shortly.",
+                         "error": "database_unavailable"}, status_code=503, headers={"Retry-After": "10"})
+
+
+@app.exception_handler(_DbPoolTimeout)
+async def _database_pool_timeout(request: Request, _exc: _DbPoolTimeout):
+    logger.warning("No free database connection for %s %s", request.method, request.url.path)
+    return JSONResponse({"detail": "The server is busy: every database connection is in use. Try again in a few "
+                                   "seconds.", "error": "database_busy"},
+                        status_code=503, headers={"Retry-After": "5"})
 
 
 @app.middleware("http")
