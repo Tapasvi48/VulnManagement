@@ -10,7 +10,8 @@ import { useNavigate } from "react-router-dom";
 import { ResponsiveContainer, AreaChart, Area, ComposedChart, Bar, Line, CartesianGrid, XAxis, YAxis, Tooltip, Legend } from "recharts";
 import type { ScanMetrics } from "./api";
 import { Icon } from "../ui/icons";
-import { liveDataSlice, isLive } from "./sync";
+import { liveDataSlice, liveStatusSlice, isLive } from "./sync";
+import { PageLoading } from "../ui/kit";
 import { LiveBadge } from "./ui";
 
 const n = (x: number | null | undefined) => (x === null || x === undefined ? "—" : x.toLocaleString());
@@ -52,7 +53,17 @@ export function LiveDashboard() {
   const c = liveDataSlice.useSelect((d) => d.ciso);
   const counts = liveDataSlice.useSelect((d) => d.counts);
   const sm = liveDataSlice.useSelect((d) => d.scanMetrics);
-  if (!isLive() || !m || !c) return null;
+  const st = liveStatusSlice.useSelect((s) => s.dashboard?.state);
+  if (!isLive()) return null;
+  // Until the first numbers arrive: a loading panel (a failed load shows in the route banner above).
+  if (!m || !c) {
+    return st === "error" ? null : (
+      <section className="lv-panel et" aria-label="Estate today">
+        <div className="lv-panel-head"><h3>Estate today</h3><LiveBadge title="Figures from the backend's dashboard endpoints" /></div>
+        <PageLoading label="Loading the dashboard figures from the backend…" />
+      </section>
+    );
+  }
   const trend = c.trend.map((t) => ({ week: new Date(t.week_start).toLocaleDateString(undefined, { day: "numeric", month: "short" }), Opened: t.opened, Closed: t.closed }));
   const sev = new Map(m.open_by_severity.map((b) => [b.key.toLowerCase(), b.count]));
   const sevParts = SEV.map((s) => ({ label: s.label, color: s.color, value: sev.get(s.key) ?? (s.key === "critical" ? m.open_critical : s.key === "high" ? m.open_high : 0) }));

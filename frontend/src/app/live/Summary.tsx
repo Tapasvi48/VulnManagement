@@ -12,7 +12,7 @@
  */
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
-import { Seg, cx } from "../ui/kit";
+import { PageLoading, Seg, Spinner, cx } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import * as api from "./api";
 import { FieldSelect } from "./InventoryFields";
@@ -120,12 +120,13 @@ export function SummaryBy({ lob, defaultGroupBy = "lob", title }: { lob?: { id: 
           <h3>{title ?? "Summary by"} {label.toLowerCase()}</h3>
           <div className="sub">{lob ? `Vulnerabilities of ${lob.name}` : "Every vulnerability"} summed by {label.toLowerCase()}{drillable ? " · click a row to list them" : ""}</div>
         </div>
+        {loading && data && <span className="inline-loading" role="status"><Spinner size="sm" />Updating…</span>}
         <FieldSelect fields={opts} value={groupBy} onChange={(k) => { setGroupBy(k); setOffset(0); setSort(null); }} ariaLabel="Summary by" />
         <Seg size="sm" value={status} onChange={(v) => { setStatus(v); setOffset(0); }} options={[{ value: "open", label: "Open" }, { value: "all", label: "All" }]} />
       </div>
       <div className="card-body">
         {error && <div className="lv-status error" role="alert"><Icon name="alert" size={15} className="lv-status-ico" /><span className="lv-status-msg"><b>Could not load the summary.</b> {error}</span><button className="btn sm" onClick={() => setTick((n) => n + 1)}><Icon name="refresh" size={14} /> Retry</button></div>}
-        {!error && !data && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Summing the vulnerabilities by {label.toLowerCase()}…</span></div>}
+        {!error && !data && <PageLoading compact label={`Summing the vulnerabilities by ${label.toLowerCase()}…`} />}
         {data && (
           <div className="tbl-wrap">
             <table className="lv-table sb-table" aria-busy={loading}>

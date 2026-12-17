@@ -12,7 +12,7 @@ import { NOW } from "../../data/rng";
 import { contactsSlice, contactTypesSlice } from "../../data/governance";
 import { inventoryMappingsSlice, uploadsSlice, type InventoryMapping, type UploadRecord } from "../../data/assets";
 import { Icon } from "../../ui/icons";
-import { Avatar, ConfirmDialog, copyText, CvssPill, DataTable, EmptyState, FilterChip, Kpi, Menu, PageHeader, Progress, SearchInput, Seg, Select, SeverityBadge, Tabs, toCsv, useToast, type Column } from "../../ui/kit";
+import { Avatar, ConfirmDialog, copyText, CvssPill, DataTable, EmptyState, FilterChip, Kpi, Menu, PageHeader, PageLoading, Progress, SearchInput, Seg, Select, SeverityBadge, Tabs, toCsv, useToast, type Column } from "../../ui/kit";
 import { AssetDrawer } from "../../components/AssetDrawer";
 import { LiveAssets } from "../../live/LiveAssets";
 import { FieldValuesPanel } from "../../live/InventoryFields";
@@ -69,7 +69,7 @@ export function LobWorkspace() {
     return (
       <div className="page"><PageHeader title="Line of business" back={{ label: "Lines of business", to: "/lobs" }} />
         <div className="card">{loading
-          ? <EmptyState icon="building" title="Loading the line of business…" />
+          ? <PageLoading label="Loading the line of business…" />
           : <EmptyState icon="building" title="This line of business no longer exists" body="It may have been deleted or renamed." action={<button className="btn" onClick={() => nav("/lobs")}>All lines of business</button>} />}</div>
       </div>
     );

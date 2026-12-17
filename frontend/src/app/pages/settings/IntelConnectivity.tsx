@@ -11,7 +11,7 @@ import { Fragment, useCallback, useEffect, useRef, useState } from "react";
 import { Link } from "react-router-dom";
 import { Icon } from "../../ui/icons";
 import { BrandIcon } from "../../ui/brands";
-import { Badge, Callout, useToast } from "../../ui/kit";
+import { Badge, Callout, PageLoading, Spinner, useToast } from "../../ui/kit";
 import { isLive, liveDataSlice } from "../../live/sync";
 import * as api from "../../live/api";
 import type { ConnOverview, ConnResult, ConnSource, CsStatus } from "../../live/api";
@@ -215,7 +215,7 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
           </span>
         ) : undefined}>
         {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the connectivity status: {err}</div>}
-        {!data && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+        {!data && !err && <PageLoading compact label="Loading the connectivity checks…" />}
         {data && (
           <div className="col" style={{ gap: 12 }}>
             {data.offline && <Callout tone="warn" title="Offline mode on">PUBLIC_INTEL_OFFLINE is set: public feeds are never contacted. Integrations are still tested.</Callout>}
@@ -231,7 +231,7 @@ export function ConnectivitySection({ admin, request }: { admin: boolean; reques
                 <span className="small">Extra root certificates: {t?.extra_certificates.length ? t.extra_certificates.join(", ") : "none"}</span>
                 {live && admin && <div className="row" style={{ gap: 8, alignItems: "center" }}>
                   <input ref={certInput} type="file" accept=".cer,.crt,.pem,.der" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) void addCert(f); }} />
-                  <button className="btn sm" disabled={addingCert || anyTesting} onClick={() => certInput.current?.click()}><Icon name="plus" size={13} /> {addingCert ? "Adding…" : "Add root certificate"}</button>
+                  <button className="btn sm" disabled={addingCert || anyTesting} onClick={() => certInput.current?.click()}>{addingCert ? <Spinner size="sm" /> : <Icon name="plus" size={13} />} {addingCert ? "Adding…" : "Add root certificate"}</button>
                   <span className="muted small">On Windows: certmgr.msc, Trusted Root Certification Authorities, right-click the Zscaler or VPN root, All Tasks, Export as .cer. Works at once, no restart.</span>
                 </div>}
                 {!!t?.skipped_files.length && <span className="small" style={{ color: "var(--crit)" }}>Not certificates, skipped: {t.skipped_files.join(", ")}</span>}
@@ -336,12 +336,12 @@ export function CrowdStrikeCard({ admin }: { admin: boolean }) {
       sub="The main threat source when connected: ExPRT rating, exploit status, actively exploited and actor / campaign context. CVEs it does not rate get a public rating from the inputs below."
       right={st?.configured && admin ? (
         <span className="row" style={{ gap: 6 }}>
-          <button className="btn sm" disabled={!!busy} onClick={() => void testConn()}><Icon name="activity" size={13} /> {busy === "test" ? "Testing…" : "Test connection"}</button>
-          <button className="btn sm primary" disabled={!!busy || running} onClick={() => void syncNow()}><Icon name="refresh" size={13} /> {running ? "Syncing…" : "Sync now"}</button>
+          <button className="btn sm" disabled={!!busy} onClick={() => void testConn()}>{busy === "test" ? <Spinner size="sm" /> : <Icon name="activity" size={13} />} {busy === "test" ? "Testing…" : "Test connection"}</button>
+          <button className="btn sm primary" disabled={!!busy || running} onClick={() => void syncNow()}>{running || busy === "sync" ? <Spinner size="sm" /> : <Icon name="refresh" size={13} />} {running ? "Syncing…" : "Sync now"}</button>
         </span>
       ) : undefined}>
       {err && <div className="small" style={{ color: "var(--crit)" }}><Icon name="alert" size={13} /> Could not load the CrowdStrike status: {err}</div>}
-      {!st && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading…</span></div>}
+      {!st && !err && <PageLoading compact label="Loading the CrowdStrike status…" />}
       {st && !st.configured && (
         <div className="row wrap" style={{ gap: 12, alignItems: "center" }}>
           <Badge>Not connected</Badge>

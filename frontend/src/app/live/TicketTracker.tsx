@@ -6,7 +6,7 @@ import { useState } from "react";
 import type { Ticket } from "../data/core";
 import { Icon } from "../ui/icons";
 import { BrandIcon } from "../ui/brands";
-import { useToast } from "../ui/kit";
+import { Spinner, useToast } from "../ui/kit";
 import { livePushTicket, liveSyncTicket } from "./writes";
 
 const NAME = { jira: "Jira", servicenow: "ServiceNow" } as const;
@@ -34,7 +34,7 @@ export function TicketTracker({ t }: { t: Ticket }) {
           if (x?.changed) return `Synced with ${NAME[sys] ?? sys}: ${t.id} moved from ${x.from.replace(/_/g, " ")} to ${x.to.replace(/_/g, " ")}${ext ? ` (${ext})` : ""}`;
           if (x?.outcome === "pushed") return `Synced: ${NAME[sys] ?? sys} now shows ${ext ?? "our status"}`;
           return `Synced with ${NAME[sys] ?? sys}${ext ? `: ${ext}` : ""}${x ? ", already in step" : ""}`;
-        })}><Icon name="refresh" size={14} /> {busy === "sync" ? "Syncing…" : "Sync status"}</button>
+        })}>{busy === "sync" ? <Spinner size="sm" /> : <Icon name="refresh" size={14} />} {busy === "sync" ? "Syncing…" : "Sync status"}</button>
       </>
     );
   }

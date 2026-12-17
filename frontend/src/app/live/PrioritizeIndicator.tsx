@@ -13,9 +13,10 @@
  * GET /api/system/scoring-progress.
  */
 import { useEffect, useRef, useState } from "react";
-import { ConfirmDialog, Popover, Toggle, cx, useToast } from "../ui/kit";
+import { ConfirmDialog, PageLoading, Popover, Spinner, Toggle, cx, useToast } from "../ui/kit";
 import { Icon } from "../ui/icons";
 import * as api from "./api";
+import { inBackground } from "../data/platform";
 import { isLive, loadCounts, loadDashboard, loadDetails, loadVulns } from "./sync";
 import { ProgressRing } from "./ImportIndicator";
 import { JobProgress } from "./JobsUI";
@@ -39,7 +40,7 @@ function useLegacyScoring(): api.ScoringProgress | null {
   useEffect(() => {
     if (!isLive()) return;
     let alive = true;
-    const read = () => api.vulns.scoringProgress().then((x) => { if (alive) setP(x); }).catch(() => undefined);
+    const read = () => inBackground(() => api.vulns.scoringProgress()).then((x) => { if (alive) setP(x); }).catch(() => undefined);
     void read();
     const t = setInterval(read, running ? 3000 : 30000);
     const poke = () => { void read(); setTimeout(read, 1500); };
@@ -86,7 +87,7 @@ export function PrioritizationControls({ lobId, lobName, compact }: { lobId?: st
   };
 
   if (error && !status) return <div className="lv-status error" role="alert"><Icon name="alert" size={15} className="lv-status-ico" /><span className="lv-status-msg"><b>Could not read the prioritization status.</b> {error}</span></div>;
-  if (!status) return <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Reading the prioritization status…</span></div>;
+  if (!status) return <PageLoading compact label="Reading the prioritization status…" />;
   return (
     <div className="lv-prio">
       <div className="lv-prio-num">
@@ -106,9 +107,9 @@ export function PrioritizationControls({ lobId, lobName, compact }: { lobId?: st
       {canRun(role) ? (
         <div className="row wrap" style={{ gap: 8 }}>
           <button className="btn sm primary" disabled={running || !!busy || pending === 0} onClick={() => void run("pending")} title={pending ? undefined : "Nothing is waiting"}>
-            <Icon name="target" size={13} />{busy === "pending" ? "Starting…" : lobName ? `Prioritize pending in ${lobName}` : "Prioritize pending"}
+            {busy === "pending" ? <><Spinner size="sm" />Starting…</> : <><Icon name="target" size={13} />{lobName ? `Prioritize pending in ${lobName}` : "Prioritize pending"}</>}
           </button>
-          <button className="btn sm" disabled={running || !!busy} onClick={() => setConfirmAll(true)}><Icon name="refresh" size={13} />{busy === "all" ? "Starting…" : "Reprioritize all"}</button>
+          <button className="btn sm" disabled={running || !!busy} onClick={() => setConfirmAll(true)}>{busy === "all" ? <><Spinner size="sm" />Starting…</> : <><Icon name="refresh" size={13} />Reprioritize all</>}</button>
         </div>
       ) : <div className="faint xs">An analyst or admin runs prioritization.</div>}
       <div className="lv-prio-auto">
@@ -146,7 +147,7 @@ export function PendingPrioritizationBar({ lobId, lobName }: { lobId?: string | 
       </span>
       {!running && canRun(role) && (
         <button className="btn sm primary" disabled={busy} onClick={async () => { setBusy(true); try { await runPrioritization("pending", lobId ?? null); } catch (e) { toast(msg(e), "alert"); } finally { setBusy(false); } }}>
-          <Icon name="target" size={13} />{busy ? "Starting…" : lobName ? `Prioritize pending in ${lobName}` : "Prioritize pending"}
+          {busy ? <><Spinner size="sm" />Starting…</> : <><Icon name="target" size={13} />{lobName ? `Prioritize pending in ${lobName}` : "Prioritize pending"}</>}
         </button>
       )}
     </div>

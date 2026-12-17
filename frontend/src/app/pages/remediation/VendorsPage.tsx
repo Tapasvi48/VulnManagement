@@ -13,7 +13,7 @@ import {
 } from "../../data/core";
 import { daysLeft, ticketProgress } from "../../data/remediation";
 import { usePartnerOrgs } from "../../data/partners";
-import { Callout, Card, DataTable, EmptyState, Kpi, PageHeader, SearchInput, Seg, Tag, cx, type Column } from "../../ui/kit";
+import { Callout, Card, DataTable, EmptyState, Kpi, PageHeader, PageLoading, SearchInput, Seg, Tag, cx, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { isLive } from "../../live/writes";
 import { consoleOrg, TICKET_FROM_API } from "../../live/map";
@@ -132,7 +132,7 @@ export function VendorsPage() {
         <span className="spacer" />
         <span className="faint xs">A case holds one ticket per vendor; each vendor works only on its own.</span>
       </div>
-      {live && liveRows === null && !err && <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading vendor buckets…</span></div>}
+      {live && liveRows === null && !err && <PageLoading label="Loading vendor buckets…" />}
       {(!live || liveRows !== null) && rows.length === 0 && <Card pad><EmptyState icon="building" title="No vendor holds a ticket yet" body="Split a case into vendor tickets and each OEM or MSP gets its bucket here." action={<Link className="btn" to="/remediation/cases">Open cases</Link>} /></Card>}
       <div className="col" style={{ gap: 10 }}>
         {rows.map((b) => {

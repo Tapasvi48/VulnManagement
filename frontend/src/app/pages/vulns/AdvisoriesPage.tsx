@@ -15,7 +15,7 @@ import { ADVISORY_SOURCE_LABEL, advisoriesSlice, type Advisory, type AdvisorySev
 import { NewCaseModal } from "../../components/NewCaseModal";
 import { TargetedScanModal } from "../../components/TargetedScanModal";
 import {
-  Callout, CvssPill, DataTable, Drawer, FilterChip, Kpi, PageHeader, SearchInput, SeverityBadge, Tag, useToast, type Column,
+  Callout, CvssPill, DataTable, Drawer, FilterChip, Kpi, PageHeader, PageLoading, SearchInput, SeverityBadge, Spinner, Tag, useToast, type Column,
 } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { isLive } from "../../live/sync";
@@ -164,7 +164,7 @@ export function AdvisoriesPage() {
   return (
     <div className="page">
       <PageHeader title="Vendor advisories" crumbs={[{ label: "Vulnerabilities", to: "/vulnerabilities" }, { label: "Advisories" }]}
-        actions={admin ? <button className="btn" disabled={syncing} onClick={() => void syncNow()}><Icon name="refresh" size={15} />{syncing ? "Starting…" : "Sync advisories"}</button> : undefined} />
+        actions={admin ? <button className="btn" disabled={syncing} onClick={() => void syncNow()}>{syncing ? <Spinner size="sm" /> : <Icon name="refresh" size={15} />}{syncing ? "Starting…" : "Sync advisories"}</button> : undefined} />
       {loadError && <Callout tone="warn" title="Could not load advisories">{loadError}</Callout>}
       <div className="grid g4" style={{ marginBottom: 16 }}>
         <Kpi value={kpi.total.toLocaleString()} label="Advisories" icon="file" />
@@ -174,7 +174,7 @@ export function AdvisoriesPage() {
       </div>
       <DataTable rows={filtered} columns={cols} rowKey={(r) => r.id} onRowClick={(r) => setOpenId(r.id)}
         initialSort={{ key: "published", dir: "desc" }}
-        empty={live && liveRows === null && !loadError ? <div className="lv-status"><span className="lv-spin" /><span className="lv-status-msg">Loading advisories…</span></div> : undefined}
+        empty={live && liveRows === null && !loadError ? <PageLoading compact label="Loading advisories…" /> : undefined}
         footerExtra={live && cursor ? <span className="row small muted" style={{ gap: 8 }}><span className="lv-spin" />Loading all advisories: {(liveRows?.length ?? 0).toLocaleString()}{total != null ? ` of ${total.toLocaleString()}` : ""}<button className="btn ghost sm" disabled={loadingMore} onClick={() => void loadMore()}>Next page</button></span> : undefined}
         toolbar={<>
           <SearchInput value={q} onChange={setQ} placeholder="Search title, CVE, product…" style={{ width: 260 }} />
@@ -248,7 +248,7 @@ function AdvisoryDrawer({ row, onClose, onCase }: { row: Row | null; onClose: ()
                 <tr key={i}><td className="strong">{p.product || "—"}</td><td className="small">{p.affected.join(", ") || "—"}</td><td className="small mono">{p.fixed.join(", ") || "—"}</td></tr>
               ))}</tbody>
             </table>
-          ) : <div className="muted small">{live && !detail ? "Loading…" : "The advisory lists no fixed versions."}</div>}
+          ) : <div className="muted small">{live && !detail ? <span className="inline-loading"><Spinner size="sm" />Loading…</span> : "The advisory lists no fixed versions."}</div>}
         </section>
 
         {(fix || workaround) && (
@@ -270,7 +270,7 @@ function AdvisoryDrawer({ row, onClose, onCase }: { row: Row | null; onClose: ()
                 </tr>
               ))}</tbody>
             </table>
-          ) : <div className="muted small">{live && !detail ? "Loading…" : "Nothing in the estate matches this advisory by CVE or vendor/product. A case can still watch its CVEs."}</div>}
+          ) : <div className="muted small">{live && !detail ? <span className="inline-loading"><Spinner size="sm" />Loading…</span> : "Nothing in the estate matches this advisory by CVE or vendor/product. A case can still watch its CVEs."}</div>}
           {matches.length > 25 && <div className="muted small" style={{ marginTop: 6 }}>Showing 25 of {matches.length}.</div>}
         </section>
 

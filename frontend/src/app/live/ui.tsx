@@ -6,7 +6,7 @@
 import { createContext, useContext, useEffect, useState, type ReactNode } from "react";
 import { Link, useLocation } from "react-router-dom";
 import { Icon } from "../ui/icons";
-import { useToast, cx } from "../ui/kit";
+import { Spinner, useToast, cx } from "../ui/kit";
 import { riskPct, type ScoredVuln } from "../data/core";
 import { liveDataSlice, liveStatusSlice, isLive, loadAll, type Resource, type LoadState } from "./sync";
 import { LIVE_ERROR_EVENT, LIVE_INFO_EVENT } from "./writes";
@@ -180,7 +180,7 @@ export function LiveScoreBreakdown({ v, compact }: { v: ScoredVuln; compact?: bo
         <span className="lv-score-num" style={{ color: score === null ? "var(--ink-3)" : tone(score / 100) }}>{score === null ? "—" : Math.round(score)}<small>/100</small></span>
         <span className={cx("badge", v.score.prioritized ? "tone-crit" : "tone-neutral")}>{score === null ? "Not scored yet" : v.score.prioritized ? `Prioritized · ≥ ${thr}` : live.exception ? `Excepted · ${live.exception.ref}` : v.status === "resolved" ? "Resolved" : `Below ${thr}`}</span>
         {td && <span className={cx("badge", RATING_TONE[td.rating] ?? "tone-neutral")} title={td.rule}>Threat {cap1(td.rating)}</span>}
-        {!live.hostsLoaded && !parts.length && <span className="faint xs">Loading the full breakdown…</span>}
+        {!live.hostsLoaded && !parts.length && <span className="inline-loading xs"><Spinner size="sm" />Loading the full breakdown…</span>}
       </div>
       <div className="lv-score-meter" title={`Prioritize threshold ${thr}`}>
         <span style={{ width: `${Math.max(0, Math.min(100, score ?? 0))}%`, background: score === null ? "var(--line)" : tone((score ?? 0) / 100) }} />

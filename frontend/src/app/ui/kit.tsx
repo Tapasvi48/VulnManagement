@@ -222,6 +222,24 @@ export function EmptyState({ icon = "search", title, body, action }: { icon?: st
   );
 }
 
+/** A small turning ring. Takes the text colour inside a button (so it reads on primary buttons too),
+ *  the accent elsewhere. Decorative: say what loads in text next to it (or use PageLoading). */
+export function Spinner({ size = "md", className, style }: { size?: "sm" | "md" | "lg"; className?: string; style?: CSSProperties }) {
+  return <span className={cx("spinner", size !== "md" && size, className)} style={style} aria-hidden />;
+}
+
+/** A page's (or a panel's) loading state: a centred spinner and a short line saying what loads.
+ *  Use it while there is nothing to show yet; when data is already on screen and only reloads,
+ *  keep the data and show an inline <Spinner size="sm" /> instead. `compact` for cards and panels. */
+export function PageLoading({ label = "Loading…", compact, className }: { label?: ReactNode; compact?: boolean; className?: string }) {
+  return (
+    <div className={cx("page-loading", compact && "compact", className)} role="status" aria-live="polite">
+      <Spinner size={compact ? "md" : "lg"} />
+      <span className="page-loading-label">{label}</span>
+    </div>
+  );
+}
+
 /** A progress bar. `indeterminate` shows a moving shimmer when no percent is known; `label` names it for screen readers. */
 export function Progress({ value, color, style, indeterminate, label }: { value: number; color?: string; style?: CSSProperties; indeterminate?: boolean; label?: string }) {
   const v = Math.max(0, Math.min(100, value));

@@ -1,6 +1,6 @@
 import { useMemo, useState } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
-import { PageHeader, Tabs, SearchInput, Card } from "../../ui/kit";
+import { PageHeader, Tabs, SearchInput, Card, PageLoading } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { isOpen, SEV_RANK, type AssetType } from "../../data/easm";
 import { EaFrame } from "./frame";
@@ -63,7 +63,7 @@ function Explorer() {
     go(n.type, n.id);
   };
   const list = useMemo(() => candidates(ea, q), [ea, q]);
-  if (!focus) return <Card><div className="ea-empty-sm">{ea.loading ? "Loading the inventory…" : "Nothing to draw yet. Assets appear here after the first discovery run."}</div></Card>;
+  if (!focus) return <Card>{ea.loading ? <PageLoading label="Loading the inventory…" /> : <div className="ea-empty-sm">Nothing to draw yet. Assets appear here after the first discovery run.</div>}</Card>;
   const info = resolveEntity(ea, focus.type, focus.id);
   const rel = relationsOf(ea, focus.type, focus.id);
   const nodes = rel.filter((n) => !hide.includes(n.type));

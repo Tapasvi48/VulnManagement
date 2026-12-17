@@ -16,7 +16,7 @@ import { completeStep } from "../../shell/onboarding";
 import { Icon } from "../../ui/icons";
 import {
   PageHeader, Kpi, Tabs, SearchInput, FilterChip, DataTable, CvssPill, SeverityBadge, Popover, Badge, Callout,
-  copyText, toCsv, cx, useToast, useLocalState, type Column,
+  PageLoading, copyText, toCsv, cx, useToast, useLocalState, type Column,
 } from "../../ui/kit";
 import { VulnDrawer } from "../../components/VulnDrawer";
 import { CreateTicketModal } from "../../components/CreateTicketModal";
@@ -26,7 +26,7 @@ import { Sankey, type SankeyData } from "./Sankey";
 import { BrandIcon, hasBrand } from "../../ui/brands";
 import { AssignPopover, Person, RiskMeter, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
 import { Trends } from "./Trends";
-import { isLive, liveDataSlice, loadMatchingVulns, VULN_CAP } from "../../live/sync";
+import { isLive, liveDataSlice, liveStatusSlice, loadMatchingVulns, VULN_CAP } from "../../live/sync";
 import { SummaryBy } from "../../live/Summary";
 import { PendingPrioritizationBar } from "../../live/PrioritizeIndicator";
 import * as liveApi from "../../live/api";
@@ -153,6 +153,10 @@ export function VulnsPage() {
   const vulnTotal = liveDataSlice.useSelect((d) => d.vulnTotal);
   const serverCounts = liveDataSlice.useSelect((d) => d.counts);
   const deadlines = liveDataSlice.useSelect((d) => d.deadlines);
+  // Live, first load: the tables say so instead of "Nothing matches" (a reload keeps the rows shown).
+  const vulnsState = liveStatusSlice.useSelect((s) => s.vulns?.state);
+  const firstLoad = isLive() && !scored.length && (!vulnsState || vulnsState === "idle" || vulnsState === "loading");
+  const loadingTable = firstLoad ? <PageLoading compact label="Loading vulnerabilities from the backend…" /> : undefined;
   const sla = slaSlice.use();
   const partial = isLive() && !!vulnTotal && vulnTotal > scored.length;
   const [lookup, setLookup] = useState<{ key: string; busy: boolean; total?: number; error?: string } | null>(null);
@@ -634,12 +638,12 @@ export function VulnsPage() {
         <div data-tour="table">
           {tab === "vulnerabilities" && (
             <DataTable key="f" rows={findingRows} columns={withHidden(findingCols)} rowKey={(r) => r.id} onRowClick={(r) => setDrawer(r.v.id)}
-              selectable selected={selected} onSelectedChange={setSelected} initialSort={{ key: "risk", dir: "desc" }} pageSize={25} />
+              selectable selected={selected} onSelectedChange={setSelected} initialSort={{ key: "risk", dir: "desc" }} pageSize={25} empty={loadingTable} />
           )}
           {(tab === "unified" || tab === "prioritized") && (
             <DataTable key={tab} rows={vulnRows} columns={withHidden(vulnCols)} rowKey={(v) => v.id} onRowClick={(v) => setDrawer(v.id)}
               selectable selected={selected} onSelectedChange={setSelected} initialSort={{ key: "risk", dir: "desc" }} pageSize={25}
-              empty={tab === "prioritized" && !filtersActive ? <div className="empty"><div className="strong" style={{ color: "var(--ink)" }}>Nothing above the threshold</div><div>No unresolved vulnerability has risk ≥ {thr} (out of 100).</div></div> : undefined} />
+              empty={loadingTable ?? (tab === "prioritized" && !filtersActive ? <div className="empty"><div className="strong" style={{ color: "var(--ink)" }}>Nothing above the threshold</div><div>No unresolved vulnerability has risk ≥ {thr} (out of 100).</div></div> : undefined)} />
           )}
           {tab === "remediation" && (
             <DataTable key="r" rows={caseRows} columns={caseCols} rowKey={(c) => c.id} onRowClick={(c) => nav(`/remediation/cases/${c.id}`)}

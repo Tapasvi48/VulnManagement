@@ -7,7 +7,7 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { Badge, Field, Modal, PageHeader, Popover, Seg, Select, Toggle } from "../ui/kit";
 import { Icon } from "../ui/icons";
-import { useToast, cx } from "../ui/kit";
+import { PageLoading, Spinner, useToast, cx } from "../ui/kit";
 import { liveDataSlice, loadControls, loadTelecom, loadUsers } from "./sync";
 import {
   liveDeleteControl, liveDeleteSop, liveSaveControl, liveSavePolicy, liveSaveScoring, liveSaveSop,
@@ -56,8 +56,8 @@ function Num({ label, help, value, onChange, min, max, step = 1, disabled }: { l
   );
 }
 /** A page's own load state: a spinner line while loading, the server's error with a Retry. */
-function Loading({ what }: { what: string }) {
-  return <div className="lv-status" aria-live="polite"><span className="lv-spin" /><span className="lv-status-msg">Loading {what} from the backend…</span></div>;
+function Loading({ what, compact }: { what: string; compact?: boolean }) {
+  return <PageLoading compact={compact} label={`Loading ${what} from the backend…`} />;
 }
 function LoadError({ what, error, retry }: { what: string; error: string; retry: () => void }) {
   return (
@@ -90,7 +90,7 @@ export function LiveRiskPage() {
     <div className="page">
       <PageHeader title="Risk configuration" crumbs={SETTINGS_CRUMBS} actions={admin && <>
         <button className="btn" disabled={!dirty || !!busy} onClick={() => setDraft(structuredClone(cfg))}>Discard</button>
-        <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void save("save", () => liveSaveScoring({ weights: draft.weights, thresholds: draft.thresholds, options: draft.options }), "Scoring saved. Run “Reprioritize all” to apply it to every vulnerability.")}>{busy === "save" ? "Saving…" : "Save"}</button>
+        <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void save("save", () => liveSaveScoring({ weights: draft.weights, thresholds: draft.thresholds, options: draft.options }), "Scoring saved. Run “Reprioritize all” to apply it to every vulnerability.")}>{busy === "save" ? <><Spinner size="sm" />Saving…</> : "Save"}</button>
       </>} />
       <ReadOnlyNote role={role} />
       <Panel title="Run prioritization" sub="Prioritization is manual: uploads, deduplication and field corrections queue vulnerabilities, and their scores change when you run it here (or from the Prioritize button in the top bar).">
@@ -174,7 +174,7 @@ export function LiveControlsPanel() {
           </div>
           <label className="small">Description<textarea className="textarea" style={{ minHeight: 60 }} value={c.description ?? ""} onChange={(e) => setC({ description: e.target.value })} /></label>
           <div className="row" style={{ gap: 8 }}>
-            <button className="btn primary sm" disabled={!c.name.trim() || !!busy} onClick={() => void run("save", () => liveSaveControl(c, edit.id), `Control ${c.name} saved`).then((ok) => ok && setEdit(null))}>{busy === "save" ? "Saving…" : "Save control"}</button>
+            <button className="btn primary sm" disabled={!c.name.trim() || !!busy} onClick={() => void run("save", () => liveSaveControl(c, edit.id), `Control ${c.name} saved`).then((ok) => ok && setEdit(null))}>{busy === "save" ? <><Spinner size="sm" />Saving…</> : "Save control"}</button>
             <button className="btn sm" onClick={() => setEdit(null)}>Cancel</button>
           </div>
         </div>
@@ -229,7 +229,7 @@ export function LiveSlaPage() {
     <div className="page">
       <PageHeader title="SLA policy" crumbs={SETTINGS_CRUMBS} actions={admin && <>
         {dirty && <button className="btn" disabled={!!busy} onClick={() => setD(structuredClone(policy))}>Discard changes</button>}
-        <button className="btn primary" disabled={!dirty || !!problem || !!busy} title={problem ?? undefined} onClick={() => void run("save", () => liveSavePolicy(d), "SLA policy saved")}>{busy ? "Saving…" : "Save"}</button>
+        <button className="btn primary" disabled={!dirty || !!problem || !!busy} title={problem ?? undefined} onClick={() => void run("save", () => liveSavePolicy(d), "SLA policy saved")}>{busy ? <><Spinner size="sm" />Saving…</> : "Save"}</button>
       </>} />
       <ReadOnlyNote role={role} />
       {dirty && problem && <div className="lv-status error" role="alert"><Icon name="alert" size={16} className="lv-status-ico" /><span className="lv-status-msg"><b>Not saved yet.</b> {problem}</span></div>}
@@ -289,7 +289,7 @@ export function LiveSopPage() {
             </div>
             <label className="small">Rationale<textarea className="textarea" style={{ minHeight: 60 }} value={r.rationale ?? ""} onChange={(e) => setR({ rationale: e.target.value })} /></label>
             <div className="row" style={{ gap: 8 }}>
-              <button className="btn primary sm" disabled={!r.name.trim() || !r.match_value.trim() || !!busy} onClick={() => void run("save", () => liveSaveSop(r, edit.id), `Rule ${r.name} saved`).then((ok) => ok && setEdit(null))}>{busy === "save" ? "Saving…" : "Save rule"}</button>
+              <button className="btn primary sm" disabled={!r.name.trim() || !r.match_value.trim() || !!busy} onClick={() => void run("save", () => liveSaveSop(r, edit.id), `Rule ${r.name} saved`).then((ok) => ok && setEdit(null))}>{busy === "save" ? <><Spinner size="sm" />Saving…</> : "Save rule"}</button>
               <button className="btn sm" onClick={() => setEdit(null)}>Cancel</button>
             </div>
           </div>
@@ -404,9 +404,9 @@ export function LiveNodeTypesPage() {
   return (
     <div className="page nt-page">
       <PageHeader title="Node types" crumbs={SETTINGS_CRUMBS} actions={<>
-        <button className="btn" disabled={!!busy} onClick={download}><Icon name="download" size={14} />{busy === "dl" ? "Preparing…" : "Download Excel"}</button>
+        <button className="btn" disabled={!!busy} onClick={download}>{busy === "dl" ? <><Spinner size="sm" />Preparing…</> : <><Icon name="download" size={14} />Download Excel</>}</button>
         {admin && <>
-          <button className="btn" disabled={!!busy} onClick={() => fileRef.current?.click()}><Icon name="upload" size={14} />{busy === "ul" ? "Applying…" : "Upload Excel"}</button>
+          <button className="btn" disabled={!!busy} onClick={() => fileRef.current?.click()}>{busy === "ul" ? <><Spinner size="sm" />Applying…</> : <><Icon name="upload" size={14} />Upload Excel</>}</button>
           <input ref={fileRef} type="file" accept=".xlsx" hidden onChange={(e) => { const f = e.target.files?.[0]; e.target.value = ""; if (f) uploadFile(f); }} />
           <button className="btn ghost" disabled={!!busy} onClick={() => void run("toggle", () => liveSaveTelecom({ enabled: !t.enabled }), t.enabled ? "Telecom criticality off" : "Telecom criticality on")}>{t.enabled ? "Turn off" : "Turn on"}</button>
         </>}
@@ -540,7 +540,7 @@ function FieldLevelsPanel({ profile, admin }: { profile: api.TelecomProfile; adm
       sub="Set a level for every asset with a given value. If several apply, the highest wins. A level set on the asset itself always wins."
       actions={admin && dirty && <div className="row" style={{ gap: 8 }}>
         <button className="btn sm ghost" disabled={!!busy} onClick={() => setEdits({})}>Discard</button>
-        <button className="btn primary sm" disabled={!!busy} onClick={save}>{busy === "fr" ? "Saving…" : `Save ${changed} change${changed === 1 ? "" : "s"}`}</button>
+        <button className="btn primary sm" disabled={!!busy} onClick={save}>{busy === "fr" ? <><Spinner size="sm" />Saving…</> : `Save ${changed} change${changed === 1 ? "" : "s"}`}</button>
       </div>}>
       {!field ? <div className="faint small">No OEM, MSP or line of business values yet. They come from the inventory upload.</div> : <>
         <div className="row wrap" style={{ gap: 10, marginBottom: 10 }}>
@@ -720,7 +720,7 @@ function NodeTypeEditor({ row, profile, admin, onSaved }: { row: InvRow; profile
           </div>
         )}
         {admin && <div className="row" style={{ gap: 8 }}>
-          <button className="btn primary" disabled={!!busy} onClick={save}>{busy === "save" ? "Saving…" : `Save for ${hosts.toLocaleString()} asset${hosts === 1 ? "" : "s"}`}</button>
+          <button className="btn primary" disabled={!!busy} onClick={save}>{busy === "save" ? <><Spinner size="sm" />Saving…</> : `Save for ${hosts.toLocaleString()} asset${hosts === 1 ? "" : "s"}`}</button>
           {(row.rated || row.match === "manual" || row.rule_weight != null) && <button className="btn" disabled={!!busy} onClick={reset}>Back to the catalog</button>}
         </div>}
       </div>
@@ -742,7 +742,7 @@ export function LiveJiraPage() {
   const dirty = JSON.stringify(clean) !== JSON.stringify(j.status_map);
   return (
     <div className="page">
-      <PageHeader title="Jira status mapping" crumbs={SETTINGS_CRUMBS} actions={admin && <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void run("save", () => liveSaveStatusMap(clean), "Status mapping saved")}>{busy ? "Saving…" : "Save mapping"}</button>} />
+      <PageHeader title="Jira status mapping" crumbs={SETTINGS_CRUMBS} actions={admin && <button className="btn primary" disabled={!dirty || !!busy} onClick={() => void run("save", () => liveSaveStatusMap(clean), "Status mapping saved")}>{busy ? <><Spinner size="sm" />Saving…</> : "Save mapping"}</button>} />
       <ReadOnlyNote role={role} />
       <Panel title="Connection" sub="The backend talks to Jira; the API token is set on the backend and never sent to the browser.">
         <div className="lv-grid">
@@ -806,13 +806,13 @@ export function LiveUsersPage() {
             <label>Temporary password<input className="input" type="password" autoComplete="new-password" value={add.password} onChange={(e) => setAdd({ ...add, password: e.target.value })} /><span className="help">Optional · at least 10 characters</span></label>
           </div>
           <div className="row" style={{ gap: 8 }}>
-            <button className="btn primary sm" disabled={!add.email.includes("@") || !!busy} onClick={() => void run("add", () => api.auth.createUser({ email: add.email, name: add.name || add.email, role: add.role, organization: add.organization || null, lob_scope: add.lob ? [add.lob] : null, password: add.password || undefined }).then(reload), `${add.email} added`).then((ok) => ok && setAdd(null))}>{busy === "add" ? "Adding…" : "Add user"}</button>
+            <button className="btn primary sm" disabled={!add.email.includes("@") || !!busy} onClick={() => void run("add", () => api.auth.createUser({ email: add.email, name: add.name || add.email, role: add.role, organization: add.organization || null, lob_scope: add.lob ? [add.lob] : null, password: add.password || undefined }).then(reload), `${add.email} added`).then((ok) => ok && setAdd(null))}>{busy === "add" ? <><Spinner size="sm" />Adding…</> : "Add user"}</button>
             <button className="btn sm" onClick={() => setAdd(null)}>Cancel</button>
           </div>
         </Panel>
       )}
       <Panel title="Accounts" sub="Admins manage everything; analysts work the queue; viewers read. OEM and MSP accounts see only the partner portal with the tickets assigned to their organization.">
-        {!users ? (error ? <div className="faint small">No accounts to show.</div> : <Loading what="users" />) : (
+        {!users ? (error ? <div className="faint small">No accounts to show.</div> : <Loading what="users" compact />) : (
           <table className="lv-table">
             <thead><tr><th>User</th><th>Role</th><th>Scope</th><th>Sign-in</th><th>Last sign-in</th><th>State</th></tr></thead>
             <tbody>{users.map((u) => (
@@ -972,7 +972,7 @@ export function LiveUnifiedPage() {
         const next = await api.dedupRules.save({ default: cleanRule(draftDefault), per_lob: cleanPerLob(draftLob) });
         fill(next);
         if (next.stale_lobs.length) toast(`${next.stale_lobs.length} line${next.stale_lobs.length === 1 ? "" : "s"} of business need a rebuild to use the new rule`, "info");
-      }, "Deduplication rules saved")}>{busy === "save" ? "Saving…" : "Save rules"}</button>
+      }, "Deduplication rules saved")}>{busy === "save" ? <><Spinner size="sm" />Saving…</> : "Save rules"}</button>
   </>} />;
   if (error) return <div className="page">{head}<LoadError what="the deduplication rules" error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} /></div>;
   if (!data) return <div className="page">{head}<Loading what="the deduplication rules" /></div>;
@@ -1028,7 +1028,7 @@ export function LiveUnifiedPage() {
 
       <Panel title="Rebuild" sub="Regroups the existing vulnerabilities of a line of business with its current rule."
         actions={admin && <button className="btn" disabled={!!busy || dirty || !!(running && isActiveJob(running))} title={dirty ? "Save the rules first" : undefined} onClick={() => setRebuildAsk(null)}>
-          <Icon name="refresh" size={14} /> {stale.length ? `Rebuild ${stale.length} stale` : "Rebuild all"}</button>}>
+          {busy === "rebuild" || (running && isActiveJob(running)) ? <Spinner size="sm" /> : <Icon name="refresh" size={14} />} {stale.length ? `Rebuild ${stale.length} stale` : "Rebuild all"}</button>}>
         {stale.length ? (
           <table className="lv-table">
             <thead><tr><th>Line of business</th><th>Rule</th><th style={{ width: 120 }} /></tr></thead>
@@ -1045,7 +1045,7 @@ export function LiveUnifiedPage() {
       </Panel>
 
       <Modal open={rebuildAsk !== undefined} onClose={() => setRebuildAsk(undefined)} title="Rebuild the vulnerability groups?"
-        footer={<><span className="spacer" /><button className="btn" onClick={() => setRebuildAsk(undefined)}>Cancel</button><button className="btn primary" disabled={!!busy} onClick={() => startRebuild(rebuildAsk ?? null)}>{busy === "rebuild" ? "Starting…" : "Rebuild"}</button></>}>
+        footer={<><span className="spacer" /><button className="btn" onClick={() => setRebuildAsk(undefined)}>Cancel</button><button className="btn primary" disabled={!!busy} onClick={() => startRebuild(rebuildAsk ?? null)}>{busy === "rebuild" ? <><Spinner size="sm" />Starting…</> : "Rebuild"}</button></>}>
         <p className="muted" style={{ margin: 0 }}>Regroups the vulnerabilities of {rebuildAsk !== undefined ? askLabel(rebuildAsk) : ""} with the saved rule, in the background (progress shows here and in the top bar). Scores are not recalculated: the regrouped vulnerabilities wait for the next prioritization run.</p>
       </Modal>
     </div>
@@ -1076,7 +1076,7 @@ function UploadTemplatesPanel({ canEdit, admin, onAddField, onRemoveField, versi
   const [attempt, setAttempt] = useState(0);
   useEffect(() => { api.imports.templates().then((t) => { setTpl(t); fill(t, kind); setError(null); }).catch((e) => setError(msg(e))); }, [version, attempt]); // eslint-disable-line react-hooks/exhaustive-deps
   if (error) return <Panel title="Upload templates"><LoadError what="the upload templates" error={error} retry={() => { setError(null); setAttempt((n) => n + 1); }} /></Panel>;
-  if (!tpl) return <Panel title="Upload templates"><Loading what="the upload templates" /></Panel>;
+  if (!tpl) return <Panel title="Upload templates"><Loading what="the upload templates" compact /></Panel>;
   const rows = tpl[kind];
   const inv = kind === "inventory";
   const split = (v: string) => v.split(",").map((x) => x.trim()).filter(Boolean);
@@ -1110,7 +1110,7 @@ function UploadTemplatesPanel({ canEdit, admin, onAddField, onRemoveField, versi
       actions={<>
         <Seg value={kind} onChange={(k) => { setKind(k); fill(tpl, k); setRenaming(null); }} options={[{ value: "inventory", label: `Inventory (${tpl.inventory.length})` }, { value: "scan", label: `Scan (${tpl.scan.length})` }]} />
         {admin && inv && <button className="btn" onClick={onAddField}><Icon name="plus" size={15} /> Add field</button>}
-        {canEdit && <button className="btn primary" disabled={!dirty || !!busy} onClick={save}>{busy === "tpl" ? "Saving…" : "Save template"}</button>}
+        {canEdit && <button className="btn primary" disabled={!dirty || !!busy} onClick={save}>{busy === "tpl" ? <><Spinner size="sm" />Saving…</> : "Save template"}</button>}
       </>}>
       <table className="lv-table">
         <thead><tr>
