@@ -27,10 +27,34 @@ KIND_REGROUP = "regroup"
 
 
 def _hand_off(db: Session, keys: set[str]) -> None:
+    """Queues the keys that still have a vulnerability somewhere (a key the rule change
+    retired everywhere has nothing left to score)."""
+    from sqlalchemy import String, bindparam, text
+    from sqlalchemy.dialects.postgresql import ARRAY
+
     from app.prioritization.queue import queue_keys
 
-    if keys:
-        queue_keys(db, keys)
+    ordered = sorted(keys or ())
+    live: set[str] = set()
+    stmt = text("SELECT DISTINCT dedup_key FROM vulnerability_group WHERE dedup_key = ANY(:keys)").bindparams(
+        bindparam("keys", type_=ARRAY(String)))
+    for start in range(0, len(ordered), 20000):
+        live |= {r[0] for r in db.execute(stmt, {"keys": ordered[start:start + 20000]})}
+    if live:
+        queue_keys(db, live)
+
+
+def _fingerprints(db: Session, lob_name: str) -> dict[str, frozenset]:
+    """{dedup_key: what its groups of this LOB are made of} - to queue for scoring only the
+    keys a regroup actually changed (a rebuild under the same rule changes none)."""
+    from sqlalchemy import text
+
+    out: dict[str, set] = {}
+    for key, group_key, hosts, severity, cves in db.execute(text(
+            "SELECT dedup_key, group_key, host_count, max_severity, cve_list FROM vulnerability_group "
+            "WHERE lob = :lob"), {"lob": lob_name}):
+        out.setdefault(key, set()).add((group_key, hosts, severity, tuple(cves or ())))
+    return {k: frozenset(v) for k, v in out.items()}
 
 
 def start_rebuild(db: Session, lob_ids: list) -> BackgroundJob:
@@ -71,7 +95,12 @@ def start_rebuild(db: Session, lob_ids: list) -> BackgroundJob:
                              force=True)
 
             with lob_job_lock(ctx.db, str(lob_id), on_wait=queued):
+                before = _fingerprints(ctx.db, name)
                 touched = regroup_lob(ctx.db, lob_id, on_progress=report)
+                after = _fingerprints(ctx.db, name)
+            # Only what changed waits for scoring: a key that appeared, went or whose groups
+            # changed (hosts, severity, CVEs). A rebuild under an unchanged rule queues nothing.
+            touched = {k for k in touched | set(before) | set(after) if before.get(k) != after.get(k)}
             _hand_off(ctx.db, touched)
             touched_all |= touched
             base += lob_total

@@ -58,9 +58,9 @@ def field_values(lob_id: uuid.UUID, field: str = Query(...), db: Session = Depen
     params: dict = {"lob": lob.name}
     expr = host_field_sql(field, params)
     rows = db.execute(text(
-        f"WITH v AS (SELECT h.id, {expr} AS value FROM host_asset h WHERE h.lob = :lob) "
+        # A plain SELECT (a WITH statement reads to app/cache.py as a possible write).
         "SELECT v.value, count(DISTINCT v.id) AS hosts, count(DISTINCT s.group_key) AS open_vulns "
-        "FROM v LEFT JOIN vuln_host_state s ON s.host_asset_id = v.id AND s.status = 'open' AND s.lob = :lob "
+        f"FROM (SELECT h.id, {expr} AS value FROM host_asset h WHERE h.lob = :lob) v LEFT JOIN vuln_host_state s ON s.host_asset_id = v.id AND s.status = 'open' AND s.lob = :lob "
         "GROUP BY v.value ORDER BY count(DISTINCT v.id) DESC, v.value NULLS FIRST"
     ), params).all()
     return {

@@ -98,13 +98,9 @@ def _rollup(db: Session, group_by: str, lob_name: str | None, status: str, scope
         f"count(DISTINCT p.group_key) FILTER (WHERE g.max_severity = '{s}') AS sev_{s}" for s in SEVERITIES)
     pri = ", ".join(
         f"count(DISTINCT p.group_key) FILTER (WHERE g.priority_bucket = '{b}') AS pri_{b}" for b in PRIORITIES)
-    sql = f"""
-        WITH p AS (
-            SELECT s.group_key, s.host_asset_id, s.status, s.lob
-            FROM vuln_host_state s
-            {"WHERE " + " AND ".join(where) if where else ""}
-        )
-        SELECT {value} AS value,
+    # Starts with SELECT (not WITH): app/cache.py takes a text statement that does not as a
+    # possible write and would drop the cache on every read.
+    sql = f"""SELECT {value} AS value,
                count(DISTINCT p.group_key) AS vulnerabilities,
                count(*) FILTER (WHERE p.status = 'open') AS open_instances,
                count(DISTINCT p.host_asset_id) AS hosts,
@@ -112,7 +108,11 @@ def _rollup(db: Session, group_by: str, lob_name: str | None, status: str, scope
                count(DISTINCT p.group_key) FILTER (
                    WHERE g.priority_bucket IS NULL OR g.priority_bucket NOT IN ('critical', 'high', 'medium', 'low')
                ) AS pri_unscored
-        FROM p
+        FROM (
+            SELECT s.group_key, s.host_asset_id, s.status, s.lob
+            FROM vuln_host_state s
+            {"WHERE " + " AND ".join(where) if where else ""}
+        ) p
         JOIN vulnerability_group g ON g.group_key = p.group_key
         {join_host}
         GROUP BY 1
