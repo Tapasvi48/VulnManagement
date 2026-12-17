@@ -771,7 +771,17 @@ export const AI_PLATFORMS = ["Anthropic", "AWS SageMaker", "Foqal Agent", "Inter
    sign-out. No credential is seeded.
    ========================================================================================= */
 export interface BackendConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string }; /** Ignore VITE_API_BASE_URL and stay on demo data. */ forceDemo?: boolean }
-export const backendSlice = createSlice<BackendConn>("platform.backend", () => ({ baseUrl: "", timeoutSec: 15 }), { live: "shared" });
+/** Seconds a request waits for the backend. Above the backend's own statement timeout (30 s), so a
+ *  slow read ends with the server's explanation (a 503) rather than a bare client-side timeout. */
+export const DEFAULT_BACKEND_TIMEOUT_SEC = 45;
+/** The default before it was raised: a stored 15 was never chosen by anyone, so it reads as the new default. */
+const OLD_DEFAULT_TIMEOUT_SEC = 15;
+export const backendSlice = createSlice<BackendConn>("platform.backend", () => ({ baseUrl: "", timeoutSec: DEFAULT_BACKEND_TIMEOUT_SEC }), { live: "shared" });
+/** The configured request timeout (seconds). */
+export function backendTimeoutSec(): number {
+  const t = backendSlice.get().timeoutSec;
+  return !t || t === OLD_DEFAULT_TIMEOUT_SEC ? DEFAULT_BACKEND_TIMEOUT_SEC : t;
+}
 const TOKEN_KEY = "tsuvm.live.token";
 let backendToken = (() => { try { return window.localStorage.getItem(TOKEN_KEY) ?? ""; } catch { return ""; } })();
 export function setBackendToken(t: string) {
@@ -802,10 +812,20 @@ function fmtDetail(d: unknown): string {
 }
 /** Call the backend with a timeout. Never throws; `error` holds the real failure text. */
 export async function backendFetch<T = unknown>(path: string, init: { method?: string; body?: unknown; timeoutSec?: number } = {}): Promise<BackendResult<T>> {
+  const first = await backendFetchOnce<T>(path, init);
+  // A read the server turned away because every database connection was busy is tried once
+  // more after the wait it asks for (a burst of page loads right after an import).
+  const busy = first.status === 503 && (init.method ?? "GET") === "GET" && !!first.data && typeof first.data === "object"
+    && (first.data as { error?: string }).error === "database_busy";
+  if (!busy) return first;
+  await new Promise((r) => setTimeout(r, 3000));
+  return backendFetchOnce<T>(path, init);
+}
+async function backendFetchOnce<T = unknown>(path: string, init: { method?: string; body?: unknown; timeoutSec?: number } = {}): Promise<BackendResult<T>> {
   const base = backendBase();
   if (!base) return { ok: false, status: 0, demo: true, error: DEMO_NOTE };
   if (!isBackendUrl(base)) return { ok: false, status: 0, error: `"${base}" is not an http(s) URL` };
-  const timeoutSec = init.timeoutSec ?? backendSlice.get().timeoutSec;
+  const timeoutSec = init.timeoutSec ?? backendTimeoutSec();
   const ctrl = new AbortController();
   const started = Date.now();
   const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutSec) * 1000);

@@ -63,6 +63,8 @@ export interface LiveData {
   exceptions?: api.RiskExceptionRecord[];
   metrics?: api.DashboardMetrics;
   ciso?: api.CisoOverview;
+  /** Scan-dated posture (newer backends; absent on older ones). */
+  scanMetrics?: api.ScanMetrics;
   scans?: api.ScanImport[];
   counts?: api.VulnerabilityCounts;
   rawFindings?: { total: number; items: api.ApiFinding[] };
@@ -263,8 +265,10 @@ export const loadScans = () => track("scans", async () => {
   return s.length;
 }, (x) => x);
 export const loadDashboard = () => track("dashboard", async () => {
-  const [metrics, ciso] = await Promise.all([api.dashboard.metrics(), api.dashboard.ciso("lob")]);
-  setLiveData({ metrics, ciso });
+  const [metrics, ciso, scanMetrics] = await Promise.all([api.dashboard.metrics(), api.dashboard.ciso("lob"),
+    // An older backend has no scan-dated metrics: the panel is simply left out.
+    api.dashboard.scanMetrics().catch((e) => { if (e instanceof api.LiveError && e.status === 404) return undefined; throw e; })]);
+  setLiveData({ metrics, ciso, scanMetrics });
   return metrics;
 });
 export const loadUsers = () => track("users", async () => {

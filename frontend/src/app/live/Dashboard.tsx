@@ -1,10 +1,14 @@
 /**
  * Live mode: the backend's own dashboard numbers (GET /api/dashboard/metrics and /api/dashboard/ciso)
  * on Home, so the headline figures match what the API reports: open, prioritized, SLA state,
- * this week / month, the weekly opened-vs-closed trend and the per-LOB rows.
+ * this week / month, the weekly opened-vs-closed trend and the per-LOB rows. Below them, "By scan
+ * date" (GET /api/dashboard/scan-metrics): new / fixed / ageing / time to fix and the weekly trend,
+ * dated by when the scans found and stopped finding each vulnerability on each host - not when a
+ * file was uploaded.
  */
 import { useNavigate } from "react-router-dom";
-import { ResponsiveContainer, AreaChart, Area, CartesianGrid, XAxis, YAxis, Tooltip, Legend } from "recharts";
+import { ResponsiveContainer, AreaChart, Area, ComposedChart, Bar, Line, CartesianGrid, XAxis, YAxis, Tooltip, Legend } from "recharts";
+import type { ScanMetrics } from "./api";
 import { Icon } from "../ui/icons";
 import { liveDataSlice, isLive } from "./sync";
 import { LiveBadge } from "./ui";
@@ -47,12 +51,14 @@ export function LiveDashboard() {
   const m = liveDataSlice.useSelect((d) => d.metrics);
   const c = liveDataSlice.useSelect((d) => d.ciso);
   const counts = liveDataSlice.useSelect((d) => d.counts);
+  const sm = liveDataSlice.useSelect((d) => d.scanMetrics);
   if (!isLive() || !m || !c) return null;
   const trend = c.trend.map((t) => ({ week: new Date(t.week_start).toLocaleDateString(undefined, { day: "numeric", month: "short" }), Opened: t.opened, Closed: t.closed }));
   const sev = new Map(m.open_by_severity.map((b) => [b.key.toLowerCase(), b.count]));
   const sevParts = SEV.map((s) => ({ label: s.label, color: s.color, value: sev.get(s.key) ?? (s.key === "critical" ? m.open_critical : s.key === "high" ? m.open_high : 0) }));
   const slaTotal = c.overdue + c.due_soon + c.within_sla;
-  const rate = c.remediation_rate === null ? null : Math.round(c.remediation_rate * 100);
+  // remediation_rate is already a percentage (0-100).
+  const rate = c.remediation_rate === null ? null : Math.round(c.remediation_rate);
   const excepted = (counts as { excepted?: number } | undefined)?.excepted;
   const maxOpen = Math.max(1, ...m.lob_rows.map((r) => r.open));
   const go = (to: string) => () => nav(to);
@@ -162,6 +168,113 @@ export function LiveDashboard() {
           </div>
         </div>
       </div>
+      {sm && <ScanDated m={sm} go={go} />}
     </section>
+  );
+}
+
+const days = (x: number | null | undefined) => (x === null || x === undefined ? "—" : `${x.toLocaleString()} d`);
+
+/** Tops: the OEMs / node types holding the most open critical (then high) findings. */
+function TopList({ title, rows }: { title: string; rows: ScanMetrics["top_oem"] }) {
+  const max = Math.max(1, ...rows.map((r) => r.open));
+  return (
+    <div className="et-sub">
+      <div className="et-sub-h"><span className="strong">{title}</span><span className="faint xs">open findings · critical and high</span></div>
+      {!rows.length && <div className="faint small">Nothing open.</div>}
+      <div className="et-lobs">
+        {rows.map((r) => (
+          <div key={r.key} className="et-lob" title={`${r.hosts.toLocaleString()} hosts with open findings`}>
+            <span className="nm ellipsis" title={r.key}>{r.key}</span>
+            <span className="et-lob-bar" style={{ width: `${Math.max(4, (r.open / max) * 100)}%` }}>
+              <span style={{ flex: r.critical, background: "var(--crit)" }} />
+              <span style={{ flex: r.high, background: "var(--high)" }} />
+              <span style={{ flex: Math.max(0, r.open - r.critical - r.high), background: "var(--surface-3)" }} />
+            </span>
+            <span className="num mono">{n(r.critical)}</span>
+            <span className="faint xs fixed">{n(r.open)} open</span>
+          </div>
+        ))}
+      </div>
+    </div>
+  );
+}
+
+/** The scan-dated posture: every date is when a scan found / stopped finding it on a host. */
+function ScanDated({ m, go }: { m: ScanMetrics; go: (to: string) => () => void }) {
+  const trend = m.trend.map((t) => ({ week: new Date(t.week_start).toLocaleDateString(undefined, { day: "numeric", month: "short" }), New: t.new, Fixed: t.fixed, Open: t.open }));
+  const old = m.ageing.filter((a) => a.key === "91-180" || a.key === "181+").reduce((x, a) => x + a.open, 0);
+  const ageMax = Math.max(1, ...m.ageing.map((a) => a.open));
+  return (
+    <>
+      <div className="lv-panel-head" style={{ marginTop: 18 }}>
+        <h3>By scan date</h3>
+        <span className="faint xs">findings per host, dated by the scans themselves{m.last_scan_at ? ` · last scan ${new Date(m.last_scan_at).toLocaleString()}` : ""}</span>
+      </div>
+      <div className="et-grid">
+        <div className="et-card">
+          <div className="et-top"><span className="et-ico high"><Icon name="alert" size={16} /></span><span className="et-l">New in {m.days} days</span></div>
+          <div className="et-v">{n(m.new_instances)}</div>
+          <div className="et-m">{n(m.new_unique)} new vulnerabilities</div>
+        </div>
+        <div className="et-card">
+          <div className="et-top"><span className="et-ico low"><Icon name="checkCircle" size={16} /></span><span className="et-l">Fixed in {m.days} days</span></div>
+          <div className="et-v">{n(m.fixed_instances)}</div>
+          <div className="et-m">{n(m.fixed_unique)} vulnerabilities closed</div>
+        </div>
+        <div className="et-card">
+          <div className="et-top"><span className="et-ico accent"><Icon name="clock" size={16} /></span><span className="et-l">Mean time to fix</span></div>
+          <div className="et-v">{days(m.mttr_days)}</div>
+          <div className="et-m">median {days(m.mttr_median_days)} · {n(m.fixed_last_90d)} fixed in 90 days</div>
+        </div>
+        <button className="et-card" onClick={go("/vulnerabilities?tab=unified")}>
+          <div className="et-top"><span className="et-ico crit"><Icon name="shield" size={16} /></span><span className="et-l">Open over 90 days</span></div>
+          <div className="et-v">{n(old)}</div>
+          <div className="et-m">{n(m.reopened_open)} found again after a fix</div>
+        </button>
+      </div>
+      <div className="lv-dash">
+        <div className="et-sub">
+          <div className="et-sub-h"><span className="strong">New vs fixed</span><span className="faint xs">by scan week · open at week end</span></div>
+          <div style={{ height: 200 }}>
+            <ResponsiveContainer width="100%" height="100%">
+              <ComposedChart data={trend} margin={{ top: 8, right: 6, left: -12, bottom: 0 }}>
+                <CartesianGrid strokeDasharray="3 3" vertical={false} stroke="var(--line)" />
+                <XAxis dataKey="week" tick={{ fontSize: 11 }} tickLine={false} axisLine={false} />
+                <YAxis yAxisId="l" tick={{ fontSize: 11 }} allowDecimals={false} tickLine={false} axisLine={false} />
+                <YAxis yAxisId="r" orientation="right" tick={{ fontSize: 11 }} allowDecimals={false} tickLine={false} axisLine={false} />
+                <Tooltip />
+                <Legend wrapperStyle={{ fontSize: 12 }} iconType="circle" />
+                <Bar yAxisId="l" dataKey="New" fill="var(--high)" isAnimationActive={false} />
+                <Bar yAxisId="l" dataKey="Fixed" fill="var(--low)" isAnimationActive={false} />
+                <Line yAxisId="r" type="monotone" dataKey="Open" stroke="var(--accent)" strokeWidth={2} dot={false} isAnimationActive={false} />
+              </ComposedChart>
+            </ResponsiveContainer>
+          </div>
+        </div>
+        <div className="et-sub">
+          <div className="et-sub-h"><span className="strong">Age of open findings</span><span className="faint xs">since first found by a scan</span></div>
+          <div className="et-lobs">
+            {m.ageing.map((a) => (
+              <div key={a.key} className="et-lob" title={a.label}>
+                <span className="nm ellipsis">{a.label}</span>
+                <span className="et-lob-bar" style={{ width: `${Math.max(4, (a.open / ageMax) * 100)}%` }}>
+                  <span style={{ flex: a.critical, background: "var(--crit)" }} />
+                  <span style={{ flex: a.high, background: "var(--high)" }} />
+                  <span style={{ flex: Math.max(0, a.open - a.critical - a.high), background: "var(--surface-3)" }} />
+                </span>
+                <span className="num mono">{n(a.open)}</span>
+                <span className="faint xs fixed">{n(a.critical)} critical</span>
+              </div>
+            ))}
+          </div>
+          <div className="faint xs">Time to fix by severity: {m.by_severity.map((r) => `${r.severity} ${days(r.mttr_days)}`).join(" · ")}</div>
+        </div>
+      </div>
+      <div className="lv-dash" style={{ marginTop: 18 }}>
+        <TopList title="OEMs by open critical" rows={m.top_oem} />
+        <TopList title="Node types by open critical" rows={m.top_node_type} />
+      </div>
+    </>
   );
 }

@@ -11,7 +11,7 @@ import { Icon } from "../../ui/icons";
 import { assetsSlice, casesSlice, ousSlice, ticketsSlice, useScoredVulns, useAssetMap, ago, fmtDate, personName, riskPct, type CasePriority } from "../../data/core";
 import { uid } from "../../data/store";
 import {
-  backendSlice, backendFetch, backendBase, checkBackend, setBackendToken, hasBackendToken, isBackendUrl, DEMO_NOTE,
+  backendSlice, backendFetch, backendTimeoutSec, DEFAULT_BACKEND_TIMEOUT_SEC, backendBase, checkBackend, setBackendToken, hasBackendToken, isBackendUrl, DEMO_NOTE,
   focusConfigSlice, patchFocus, setPendingSecret, peekPendingSecret, takePendingSecret, maskHint, jiraPayload, snowPayload, csPayload,
   BACKEND_ROUTES, summarizeSync, patchIntegration, CS_CLOUDS, JIRA_PRIORITIES, CASE_PRIORITIES, JIRA_SOURCE_FIELDS, JIRA_TARGET_FIELDS, JIRA_STATUS_FALLBACK, SNOW_VULN_STATUS,
   type FocusId, type FocusConfigs, type SecretStatus, type JiraConfig, type SnowConfig, type CsConfig, type CsCloud, type TeamsConfig, type TeamsEvents, type SyncJob, type SnowTable,
@@ -33,13 +33,13 @@ export function BackendModal({ open, onClose }: { open: boolean; onClose: () => 
   const b = backendSlice.use();
   const toast = useToast();
   const [url, setUrl] = useState(b.baseUrl);
-  const [timeout, setTimeoutSec] = useState(String(b.timeoutSec));
+  const [timeout, setTimeoutSec] = useState(String(backendTimeoutSec()));
   const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
   const [res, setRes] = useState<{ ok: boolean; detail: string } | null>(null);
-  useEffect(() => { if (open) { setUrl(b.baseUrl); setTimeoutSec(String(b.timeoutSec)); setRes(null); setToken(""); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (open) { setUrl(b.baseUrl); setTimeoutSec(String(backendTimeoutSec())); setRes(null); setToken(""); } }, [open]); // eslint-disable-line react-hooks/exhaustive-deps
   const bad = url.trim() && !isBackendUrl(url);
-  const apply = () => { backendSlice.set((x) => ({ ...x, baseUrl: url.trim().replace(/\/+$/, ""), forceDemo: url.trim() ? false : x.forceDemo, timeoutSec: Math.min(120, Math.max(2, Number(timeout) || 15)) })); if (token.trim()) setBackendToken(token); };
+  const apply = () => { backendSlice.set((x) => ({ ...x, baseUrl: url.trim().replace(/\/+$/, ""), forceDemo: url.trim() ? false : x.forceDemo, timeoutSec: Math.min(300, Math.max(2, Number(timeout) || DEFAULT_BACKEND_TIMEOUT_SEC)) })); if (token.trim()) setBackendToken(token); };
   /** Switching between demo and live data (or to another backend) starts the console over. */
   const restartIfModeChanged = (before: string) => { if (backendBase() !== before) setTimeout(() => { try { window.location.reload(); } catch { /* not in a browser */ } }, 600); };
   const check = async () => {
@@ -60,7 +60,7 @@ export function BackendModal({ open, onClose }: { open: boolean; onClose: () => 
         <input className="input mono" value={url} placeholder="http://localhost:8000" onChange={(e) => setUrl(e.target.value)} spellCheck={false} />
       </Field>
       <div className="grid g2">
-        <Field label="Request timeout (seconds)"><input className="input" type="number" min={2} max={120} value={timeout} onChange={(e) => setTimeoutSec(e.target.value)} /></Field>
+        <Field label="Request timeout (seconds)"><input className="input" type="number" min={2} max={300} value={timeout} onChange={(e) => setTimeoutSec(e.target.value)} /></Field>
         <Field label="Session token (optional)" hint={hasBackendToken() ? "A token is set for this browser session." : "Not needed: the console signs in itself. Kept in this browser until sign-out."}>
           <input className="input mono" type="password" autoComplete="off" value={token} placeholder={hasBackendToken() ? "••••••••" : "Bearer token"} onChange={(e) => setToken(e.target.value)} />
         </Field>
