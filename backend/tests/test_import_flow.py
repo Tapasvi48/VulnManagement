@@ -173,6 +173,7 @@ def test_parse_errors_name_the_problem(client, env):
 # --- mapping override, progress, scan-only listing ------------------------------------------------
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_custom_mapping_is_honoured_and_progress_is_reported(client, db, env, monkeypatch):
     lob = env["lob"]
     seen: list[dict] = []
@@ -209,6 +210,7 @@ def test_custom_mapping_is_honoured_and_progress_is_reported(client, db, env, mo
     assert by_name[("10.20.0.4", "Apache httpd outdated")].severity == 4
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_scan_only_upload_lists_vulnerabilities_and_inventory_enriches_the_same_hosts(client, db, env):
     lob = env["lob"]
     content = _csv(["Plugin ID", "Name", "Host", "DNS Name", "Risk", "CVE", "Port"],

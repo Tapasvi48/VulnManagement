@@ -2,6 +2,8 @@
 groups handed over and deleted in bulk, the lifecycle replay written with COPY and applied
 with one UPDATE."""
 
+import pytest
+
 from app.grouping.pipeline import regroup_lob
 from app.models.contact import Contact
 from app.models.host_scan import VulnHostState
@@ -105,6 +107,7 @@ def test_apply_lifecycle_writes_counts_closes_and_reopens(db, ingest):
     assert db.query(VulnEvent).filter_by(vulnerability_group_id=group.id, kind="reopened").count() == 1
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_rescore_hand_off_is_split_into_calls_and_reports_progress_as_one_run(db, monkeypatch):
     import app.prioritization.pipeline as prio
     from app.ingestion import handoff

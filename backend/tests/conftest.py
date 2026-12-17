@@ -115,3 +115,14 @@ def _no_rescore_threads(monkeypatch):
     """A CrowdStrike sync rescores what it touched on worker threads with the app's own
     session factory - outside the test transaction. Tests that need it call it directly."""
     monkeypatch.setattr("app.prioritization.pipeline.rescore_for_cves", lambda *a, **k: 0)
+
+
+@pytest.fixture()
+def auto_prioritize(db):
+    """Automatic prioritization on: imports, edits, regroups and feed refreshes score what they
+    touched, as before the manual-only default (off: they queue it in rescore_pending and an
+    admin runs prioritization). Tests of the automatic flows use this explicitly."""
+    from app.settings_store import set_auto_prioritize
+
+    set_auto_prioritize(db, True)
+    yield

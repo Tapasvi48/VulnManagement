@@ -292,6 +292,7 @@ def seeded(db, tmp_path, monkeypatch):
     return seed, factory, counts
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_demo_seed_to_dashboard_end_to_end(client, db, seeded):
     from app.models.host_asset import HostAsset
     from app.models.vulnerability_group import VulnerabilityGroup

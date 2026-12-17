@@ -486,6 +486,7 @@ def _feeds_answering(feeds, kev_cves, epss_scores):
     feeds.on(EPSS_HOST, epss_handler(epss_scores))
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_refresh_rescores_exactly_the_open_vulnerabilities_whose_intel_moved(db, feeds, estate, monkeypatch):
     a, b, c = estate
     assert not a.is_kev and a.priority_bucket != "critical"
@@ -524,6 +525,7 @@ def test_refresh_rescores_exactly_the_open_vulnerabilities_whose_intel_moved(db,
     assert job["status"] == "complete" and job["trigger"] == "manual" and job["summary"]["vulns_rescored"] == 1
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_epss_jump_and_threshold_crossing_trigger_a_rescore(db, feeds, estate):
     a, b, c = estate
     assert intel_refresh.epss_changed(0.01, 0.06) and intel_refresh.epss_changed(0.08, 0.11)  # crosses 0.10
@@ -537,6 +539,7 @@ def test_epss_jump_and_threshold_crossing_trigger_a_rescore(db, feeds, estate):
     assert db.get(IntelFeedStatus, "epss").vulns_rescored == 1
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_new_nvd_cvss_triggers_a_rescore(db, feeds, estate):
     a, b, c = estate
     d = _vuln(db, "Legacy daemon", ["CVE-2009-0042"], cvss=None, dedup="legacy")
@@ -598,6 +601,7 @@ def test_offline_mode_does_nothing(db, feeds, estate, monkeypatch):
     assert status["offline"] is True and status["next_run_at"] is None
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_teams_announces_a_vulnerability_newly_kev_listed_by_the_refresh(db, feeds, estate, monkeypatch):
     from app.notifications import teams
     from app.settings_store import set_secret

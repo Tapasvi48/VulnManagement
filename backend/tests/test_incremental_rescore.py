@@ -102,6 +102,7 @@ def _full(db, lob) -> dict:
     return _snapshot(db)
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_inventory_and_rescan_touch_only_what_changed_and_match_a_full_rebuild(client, db, env):
     lob = env
     # Scan 1: ten hosts, four plugins each.

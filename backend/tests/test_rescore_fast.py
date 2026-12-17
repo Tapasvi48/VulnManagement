@@ -142,6 +142,7 @@ def test_watch_list_change_rescores_only_cves_of_the_changed_actor(client, db, e
     assert asked == [{"gw-rce"}]  # unchanged list: nothing
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_background_rescores_are_coalesced(monkeypatch):
     runs = []
     gate = __import__("threading").Event()

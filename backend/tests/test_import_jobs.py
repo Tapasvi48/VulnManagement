@@ -137,6 +137,7 @@ def _assert_end_state(client, db, lob):
     assert all(j["lob_name"] == lob.name for j in jobs_list)
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_inventory_then_scan(client, db, env):
     lob = env["lob"]
     inv_id = _upload_inventory(client, lob)
@@ -150,6 +151,7 @@ def test_inventory_then_scan(client, db, env):
     _assert_end_state(client, db, lob)
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_scan_then_inventory_and_reapplying_it_changes_nothing(client, db, env):
     lob = env["lob"]
     _upload_scan(client, lob)
@@ -177,6 +179,7 @@ def test_scan_then_inventory_and_reapplying_it_changes_nothing(client, db, env):
     _assert_end_state(client, db, lob)
 
 
+@pytest.mark.usefixtures("auto_prioritize")  # scores as it goes: automatic mode
 def test_scan_and_inventory_at_the_same_time_run_one_after_the_other(db, env, monkeypatch):
     """Both uploaded together: the inventory waits (queued) for the scan's job instead of
     resolving hosts against a half-imported LOB - interleaved, the scan and the inventory each
