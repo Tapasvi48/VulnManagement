@@ -27,10 +27,12 @@ import { BrandIcon, hasBrand } from "../../ui/brands";
 import { AssignPopover, Person, RiskMeter, SourceList, SourceTag, StatusBadge, StatusModal, VulnIcon } from "./shared";
 import { Trends } from "./Trends";
 import { isLive, liveDataSlice, loadMatchingVulns, VULN_CAP } from "../../live/sync";
+import { SummaryBy } from "../../live/Summary";
+import { PendingPrioritizationBar } from "../../live/PrioritizeIndicator";
 import * as liveApi from "../../live/api";
 
-type Tab = "vulnerabilities" | "unified" | "prioritized" | "remediation" | "trends";
-const TABS: Tab[] = ["vulnerabilities", "unified", "prioritized", "remediation", "trends"];
+type Tab = "vulnerabilities" | "unified" | "prioritized" | "remediation" | "trends" | "summary";
+const TABS: Tab[] = ["vulnerabilities", "unified", "prioritized", "remediation", "trends", "summary"];
 
 interface Filters {
   search: string; source: string[]; cvss: string[]; severity: string[]; status: string[]; kev: string[]; lob: string[]; assignee: string[];
@@ -489,10 +491,12 @@ export function VulnsPage() {
         <button className="btn" onClick={() => nav("/vulnerabilities/new")}><Icon name="zap" size={15} />New this week</button>
         <button className="btn" onClick={() => nav("/vulnerabilities/advisories")}><Icon name="file" size={15} />Advisories</button>
         {live && <button className="btn" onClick={() => nav("/vulnerabilities/imports")}><Icon name="upload" size={15} />Scan imports</button>}
-        {live && tab !== "trends" && <button className="btn" onClick={() => void exportLive()} title="Download the unified vulnerabilities of this tab from the backend (CSV)"><Icon name="download" size={15} />Export CSV</button>}
-        {tab !== "trends" && <button className="btn" onClick={copyCsv}><Icon name="copy" size={15} />Copy as CSV</button>}
+        {live && tab !== "trends" && tab !== "summary" && <button className="btn" onClick={() => void exportLive()} title="Download the unified vulnerabilities of this tab from the backend (CSV)"><Icon name="download" size={15} />Export CSV</button>}
+        {tab !== "trends" && tab !== "summary" && <button className="btn" onClick={copyCsv}><Icon name="copy" size={15} />Copy as CSV</button>}
         <button className="btn" onClick={() => nav("/configure/risk")}><Icon name="sliders" size={15} />Risk settings</button>
       </>} />
+
+      {live && <PendingPrioritizationBar />}
 
       <div className="grid g4" data-tour="kpis">
         <Kpi value={<span className="vx-kpi-risk">{risk}<span className="of"> /100</span></span>} label="Overall risk score" icon="hash" tone="neutral" editable onEdit={() => nav("/configure/risk")}
@@ -545,10 +549,11 @@ export function VulnsPage() {
             { value: "prioritized", label: "Prioritized", count: compact(tabCounts.prioritized) },
             { value: "remediation", label: "Remediation", count: compact(tabCounts.remediation) },
             { value: "trends", label: <span className="row" style={{ gap: 6 }}><Icon name="activity" size={14} />Trends</span> },
+            ...(live ? [{ value: "summary" as Tab, label: <span className="row" style={{ gap: 6 }}><Icon name="table" size={14} />Summary by</span> }] : []),
           ]} />
         </div>
 
-        {tab === "trends" ? <Trends onOpenVuln={(id) => setDrawer(id)} /> : <>
+        {tab === "trends" ? <Trends onOpenVuln={(id) => setDrawer(id)} /> : tab === "summary" ? (live ? <SummaryBy /> : null) : <>
         <div className="row wrap vx-filters" data-tour="filters" style={{ gap: 8 }}>
           <SearchInput value={f.search} onChange={(s) => setF({ ...f, search: s })} placeholder={tab === "remediation" ? "Search plans, products, tickets" : "Search CVE, title, product…"} />
           {tab !== "remediation" ? (

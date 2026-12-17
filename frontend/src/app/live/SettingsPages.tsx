@@ -889,7 +889,7 @@ function DedupFieldPicker({ fields, used, label, icon = "plus", onPick, primary 
 }
 
 /** The expression: AND-ed terms, each an ordered "or, if blank" list of fields (chips: move, remove, add a fallback). */
-function DedupRuleEditor({ rule, fields, onChange, readOnly }: { rule: api.DedupRule; fields: api.DedupFieldOption[]; onChange: (r: api.DedupRule) => void; readOnly?: boolean }) {
+export function DedupRuleEditor({ rule, fields, onChange, readOnly }: { rule: api.DedupRule; fields: api.DedupFieldOption[]; onChange: (r: api.DedupRule) => void; readOnly?: boolean }) {
   const byKey = new Map(fields.map((f) => [f.key, f]));
   const used = new Set(rule.terms.flat());
   const setTerms = (terms: string[][]) => onChange({ terms: terms.filter((t) => t.length > 0) });

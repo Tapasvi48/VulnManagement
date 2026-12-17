@@ -334,3 +334,22 @@ button.et-card:disabled { cursor: default; }
 .dr-picker .input { margin-bottom: 4px; }
 .tf-hidden td { opacity: .55; }
 .tf-label { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+
+/* ------------------------------------------------------------------ inventory corrections (InventoryFields.tsx) */
+.ife { display: inline-flex; align-items: center; gap: 4px; max-width: 100%; min-width: 0; }
+.ife-v { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.ife-btn { opacity: 0; transition: opacity .12s; flex: none; }
+tr:hover .ife-btn, .ife-btn:focus-visible { opacity: 1; }
+.ife.editing .input { width: 150px; }
+.fv-scroll { max-height: 420px; overflow: auto; }
+.fv-scroll .lv-table th { position: sticky; top: 0; background: var(--surface); z-index: 1; }
+.lv-table td.num, .lv-table th.num { text-align: right; }
+.lv-table tr.clickable { cursor: pointer; }
+.lv-table tr.clickable:hover td { background: var(--surface-2, transparent); }
+
+/* ------------------------------------------------------------------ summary by (Summary.tsx) */
+.sb-bar { display: inline-flex; width: 120px; height: 8px; border-radius: 999px; overflow: hidden; background: var(--line); gap: 1px; flex: none; }
+.sb-bar i { display: block; min-width: 2px; }
+.sb-val { max-width: 320px; }
+.sb-table td { white-space: nowrap; }
+.sb-table tbody.la-loading { opacity: .55; transition: opacity .2s; }

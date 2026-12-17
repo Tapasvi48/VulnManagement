@@ -12,3 +12,4 @@
 .la-cols { display: flex; flex-direction: column; gap: 2px; padding: 8px; max-height: 420px; overflow: auto; }
 .la-cols .section-label { padding: 8px 8px 2px; }
 .la-cols .input { margin-bottom: 4px; }
+.la-act { width: 36px; text-align: right; }

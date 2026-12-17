@@ -29,6 +29,8 @@ export const isActiveJob = (j: api.Job | null | undefined) => !!j && (j.status =
 const RELOADS = /^(regroup|rename|prioritize|rebuild|dedup)/;
 const JOBS_EVENT = "vx:jobs-changed";
 
+/** Jobs started from this console: their end reloads the data on screen even when no poll saw them running. */
+const watched = new Set<string>();
 let timer: number | null = null;
 let users = 0;
 let inflight = false;
@@ -71,10 +73,13 @@ export async function refreshJob(id: string): Promise<api.Job | null> {
       ? (state.active.some((x) => x.id === id) ? state.active.map((x) => (x.id === id ? j : x)) : [j, ...state.active])
       : state.active.filter((x) => x.id !== id);
     set({ byId, finished, active });
-    if ((!prev || isActiveJob(prev)) && j.status === "complete" && RELOADS.test(j.kind)) {
-      void loadVulns(); void loadCounts(); void loadDashboard(); void loadDetails();
+    // It ended while we followed it (seen running, or started here): not an old job read for display.
+    const justEnded = !isActiveJob(j) && (prev ? isActiveJob(prev) : watched.has(id));
+    if (justEnded) {
+      watched.delete(id);
+      if (j.status === "complete" && RELOADS.test(j.kind)) { void loadVulns(); void loadCounts(); void loadDashboard(); void loadDetails(); }
+      window.dispatchEvent(new CustomEvent(JOBS_EVENT, { detail: j }));
     }
-    if ((!prev || isActiveJob(prev)) && !isActiveJob(j)) window.dispatchEvent(new CustomEvent(JOBS_EVENT, { detail: j }));
     return j;
   } catch {
     return null;
@@ -84,6 +89,7 @@ export async function refreshJob(id: string): Promise<api.Job | null> {
 /** Follow a job the console just started (the id a POST returned); polling speeds up at once. */
 export function trackJob(id: string | null | undefined) {
   if (!id) return;
+  watched.add(id);
   void refreshJob(id).then(() => schedule());
 }
 
@@ -108,12 +114,12 @@ const snapshot = () => state;
 
 /** Every job the console knows: the active ones (newest first) and those that ended this session. */
 export function useJobs(): JobsState {
-  return useSyncExternalStore(subscribe, snapshot);
+  return useSyncExternalStore(subscribe, snapshot, snapshot);
 }
-/** One job by id (null until read). Starts following it. */
+/** One job by id (null until read); a running one is followed by the poll. */
 export function useJob(id: string | null | undefined): api.Job | null {
   const s = useJobs();
-  useEffect(() => { if (id && !s.byId[id]) trackJob(id); }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (id && !s.byId[id]) void refreshJob(id).then(() => schedule()); }, [id]); // eslint-disable-line react-hooks/exhaustive-deps
   return id ? s.byId[id] ?? null : null;
 }
 /** The newest active job of these kinds (optionally of one LOB), else null. */
@@ -186,7 +192,7 @@ function subscribePrio(l: Listener) {
 }
 const prioSnapshot = () => prio;
 export function usePrioritizationStatus(): PrioState {
-  return useSyncExternalStore(subscribePrio, prioSnapshot);
+  return useSyncExternalStore(subscribePrio, prioSnapshot, prioSnapshot);
 }
 /** Start a prioritization run and follow its job. */
 export async function startPrioritization(scope: "pending" | "all", lobId: string | null = null) {

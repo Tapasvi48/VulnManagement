@@ -14,16 +14,22 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { assetsSlice } from "../data/core";
 import { Icon } from "../ui/icons";
-import { cx, EmptyState, FilterChip, Popover, SearchInput, useLocalState } from "../ui/kit";
+import { cx, EmptyState, FilterChip, Popover, SearchInput, useLocalState, useToast } from "../ui/kit";
 import { AssetDrawer } from "../components/AssetDrawer";
 import * as api from "./api";
 import { mapAsset } from "./map";
 import { importJobsSlice } from "./imports";
 import { liveDataSlice, setLiveData } from "./sync";
+import { canEditInventory, HostFieldsModal, InlineFieldEdit, saveHostFields } from "./InventoryFields";
+import { useLiveSession } from "./ui";
 import "./liveAssets.css";
 
 type YesNo = "" | "yes" | "no";
-interface Col { key: string; header: string; sort?: string; render: (h: api.LiveHost) => ReactNode; attr?: boolean }
+interface Col {
+  key: string; header: string; sort?: string; render: (h: api.LiveHost) => ReactNode; attr?: boolean;
+  /** Editable in place (inventory corrections): the host field PATCH /api/hosts/{id} sets. */
+  edit?: "node_type" | "oem" | "support_org" | "software_version";
+}
 
 const sevCount = (h: api.LiveHost, k: string) => h.severity_counts?.find((c) => c.key === k)?.count ?? 0;
 const nameOf = (h: api.LiveHost) => (h.custom_fields?.node_name as string | undefined) ?? h.host_fqdn ?? h.netbios_name ?? h.host_ip ?? h.id;
@@ -34,10 +40,10 @@ const BASE_COLS: Col[] = [
   { key: "name", header: "Node name", sort: "name", render: (h) => <span className="strong ellipsis" title={nameOf(h)}>{nameOf(h)}</span> },
   { key: "ip", header: "IP", sort: "ip", render: (h) => <span className="mono small">{txt(h.host_ip)}</span> },
   { key: "fqdn", header: "Domain name", sort: "host", render: (h) => <span className="ellipsis small">{txt(h.host_fqdn)}</span> },
-  { key: "node_type", header: "Node type", sort: "node_type", render: (h) => txt(h.node_type) },
-  { key: "oem", header: "OEM", sort: "oem", render: (h) => txt(h.oem) },
-  { key: "msp", header: "MSP", sort: "support_org", render: (h) => txt(h.support_org) },
-  { key: "os_version", header: "OS / software version", sort: "software_version", render: (h) => txt(h.software_version) },
+  { key: "node_type", header: "Node type", sort: "node_type", edit: "node_type", render: (h) => txt(h.node_type) },
+  { key: "oem", header: "OEM", sort: "oem", edit: "oem", render: (h) => txt(h.oem) },
+  { key: "msp", header: "MSP", sort: "support_org", edit: "support_org", render: (h) => txt(h.support_org) },
+  { key: "os_version", header: "OS / software version", sort: "software_version", edit: "software_version", render: (h) => txt(h.software_version) },
   { key: "lob", header: "Line of business", sort: "lob", render: (h) => txt(h.lob) },
   {
     key: "vulns", header: "Vulnerabilities", sort: "vulns", render: (h) => {
@@ -55,7 +61,15 @@ const BASE_COLS: Col[] = [
 const DEFAULT_COLS = ["name", "ip", "node_type", "oem", "msp", "os_version", "lob", "vulns", "last_scanned", "inventory"];
 const PAGE = 50;
 
-export function LiveAssets({ lob, title }: { lob?: string; title?: string }) {
+/**
+ * `refreshKey`: bump to read the page again (after a field value rename). `nodeType`: a node type
+ * picked elsewhere (the field values panel) to filter the table by; `nodeType.seq` re-applies it.
+ */
+export function LiveAssets({ lob, title, refreshKey = 0, nodeType }: { lob?: string; title?: string; refreshKey?: number; nodeType?: { value: string; seq: number } | null }) {
+  const role = useLiveSession()?.user?.role;
+  const canEdit = canEditInventory(role);
+  const toast = useToast();
+  const [editHost, setEditHost] = useState<api.LiveHost | null>(null);
   const [search, setSearch] = useState("");
   const [q, setQ] = useState("");
   const [scanned, setScanned] = useState<YesNo>("");
@@ -74,6 +88,7 @@ export function LiveAssets({ lob, title }: { lob?: string; title?: string }) {
   const [ntOptions, setNtOptions] = useState<{ value: string; label: string; count: number }[]>([]);
   const [assetId, setAssetId] = useState<string | null>(null);
   const seq = useRef(0);
+  useEffect(() => { if (nodeType) { setNodeTypes([nodeType.value]); setPage(0); } }, [nodeType?.seq]); // eslint-disable-line react-hooks/exhaustive-deps
   // Re-read when an import ends (new assets, new columns).
   const doneImports = importJobsSlice.useSelect((l) => l.filter((j) => j.phase === "done").length);
 
@@ -93,21 +108,21 @@ export function LiveAssets({ lob, title }: { lob?: string; title?: string }) {
       .then((r) => { if (my === seq.current) { setRows(r.items); setTotal(r.total); } })
       .catch((e) => { if (my === seq.current) setError(e instanceof Error ? e.message : String(e)); })
       .finally(() => { if (my === seq.current) setLoading(false); });
-  }, [query, page, doneImports]);
+  }, [query, page, doneImports, refreshKey]);
 
   useEffect(() => {
     let off = false;
     api.hosts.counts(lob).then((c) => { if (off) return; setCounts(c); if (!lob) setLiveData({ hostCounts: c }); }).catch(() => undefined);
     api.hosts.attributeColumns(lob).then((c) => { if (!off) setAttrCols(c); }).catch(() => undefined);
     return () => { off = true; };
-  }, [lob, doneImports]);
+  }, [lob, doneImports, refreshKey]);
 
   useEffect(() => {
     let off = false;
     api.hosts.facets("node_type", { lob, scanned: scanned || undefined, in_inventory: inInv || undefined, has_vulns: hasVulns || undefined, search: q || undefined })
       .then((f) => { if (!off) setNtOptions(f.map((x) => ({ value: x.value, label: x.value, count: x.count }))); }).catch(() => undefined);
     return () => { off = true; };
-  }, [lob, scanned, inInv, hasVulns, q, doneImports]);
+  }, [lob, scanned, inInv, hasVulns, q, doneImports, refreshKey]);
 
   const columns: Col[] = useMemo(() => [
     ...BASE_COLS,
@@ -127,6 +142,16 @@ export function LiveAssets({ lob, title }: { lob?: string; title?: string }) {
     </button>
   );
   const anyFilter = !!(q || scanned || inInv || hasVulns || nodeTypes.length);
+  /** Values already on this page, as suggestions while editing a field. */
+  const suggest = (k: "oem" | "support_org" | "software_version" | "node_type") => [...new Set(rows.map((r) => r[k]).filter((x): x is string => !!x))].sort();
+  const applyHost = (r: api.HostPatchResult) => setRows((l) => l.map((x) => (x.id === r.id ? { ...x, ...r } : x)));
+  const saveField = async (h: api.LiveHost, k: NonNullable<Col["edit"]>, v: string | null) => {
+    try {
+      const r = await saveHostFields(h.id, { [k]: v });
+      applyHost(r);
+      toast(r.regroup_job_id ? "Saved; regrouping this asset's vulnerabilities" : "Saved", "checkCircle");
+    } catch (e) { toast(e instanceof Error ? e.message : String(e), "alert"); throw e; }
+  };
 
   return (
     <div className="la">
@@ -163,12 +188,17 @@ export function LiveAssets({ lob, title }: { lob?: string; title?: string }) {
                     </th>
                   );
                 })}
+                {canEdit && <th className="la-act" aria-label="Edit" />}
               </tr>
             </thead>
             <tbody className={cx(loading && "la-loading")}>
               {rows.map((h) => (
                 <tr key={h.id} className="clickable" onClick={() => open(h)}>
-                  {visible.map((c) => <td key={c.key}>{c.render(h)}</td>)}
+                  {visible.map((c) => <td key={c.key}>{canEdit && c.edit
+                    ? <InlineFieldEdit value={(h[c.edit] as string | null | undefined) ?? null} label={`${c.header} of ${nameOf(h)}`} display={c.render(h)}
+                      suggestions={c.edit === "node_type" ? ntOptions.map((o) => o.value) : suggest(c.edit)} onSave={(v) => saveField(h, c.edit!, v)} />
+                    : c.render(h)}</td>)}
+                  {canEdit && <td className="la-act"><button className="icon-btn sm" aria-label={`Edit the inventory fields of ${nameOf(h)}`} title="Edit inventory fields" onClick={(e) => { e.stopPropagation(); setEditHost(h); }}><Icon name="pencil" size={13} /></button></td>}
                 </tr>
               ))}
             </tbody>
@@ -188,6 +218,7 @@ export function LiveAssets({ lob, title }: { lob?: string; title?: string }) {
         </div>
       </div>
       <AssetDrawer assetId={assetId} onClose={() => setAssetId(null)} />
+      {editHost && <HostFieldsModal host={editHost} onClose={() => setEditHost(null)} onSaved={applyHost} />}
     </div>
   );
 }

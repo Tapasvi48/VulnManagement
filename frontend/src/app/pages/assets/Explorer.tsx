@@ -217,7 +217,7 @@ function EntityExplorer({ view, modeSwitch }: { view: ExplorerView; modeSwitch?:
   const patchAssets = (fn: (a: ReturnType<typeof assetsSlice.get>[number]) => typeof a, live?: Parameters<typeof liveSaveAssets>[1]) => {
     const ids = new Set(selected);
     assetsSlice.set((list) => list.map((a) => (ids.has(a.id) ? fn(a) : a)));
-    // Live mode: fields the backend stores are saved there (it rescores the vulnerabilities on those hosts).
+    // Live mode: fields the backend stores are saved there (scores follow at the next prioritization run).
     if (live && isLive()) void liveSaveAssets([...ids], live);
   };
 
