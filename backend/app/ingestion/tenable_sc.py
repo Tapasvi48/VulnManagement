@@ -720,6 +720,28 @@ def get_state(db: Session) -> dict | None:
 STALE_AFTER = timedelta(minutes=30)
 
 
+def sync_in_progress(db: Session) -> bool:
+    """A sync holds the lock right now (this process, or another through the advisory lock).
+    A state left "running" by a stopped process does not count."""
+    from sqlalchemy import text
+    from sqlalchemy.engine import Engine
+
+    if _LOCAL_LOCK.locked():
+        return True
+    bind = db.get_bind()
+    if not isinstance(bind, Engine):
+        return False
+    try:
+        with bind.connect() as conn:
+            got = conn.execute(text("SELECT pg_try_advisory_lock(hashtextextended('tenable_sc_sync', 0))")).scalar()
+            if got:
+                conn.execute(text("SELECT pg_advisory_unlock(hashtextextended('tenable_sc_sync', 0))"))
+            conn.commit()
+            return not got
+    except Exception:  # noqa: BLE001
+        return is_running(get_state(db))
+
+
 def is_running(state: dict | None) -> bool:
     if not state or state.get("status") != "running":
         return False
@@ -736,7 +758,7 @@ def sync_if_due(db: Session) -> dict | None:
     if not cfg["enabled"]:
         return None
     state = get_state(db) or {}
-    if is_running(state):
+    if sync_in_progress(db):
         return None
     last = state.get("finished_at")
     if last and state.get("status") != "running":

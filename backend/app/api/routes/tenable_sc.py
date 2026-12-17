@@ -2,6 +2,7 @@
 
 import threading
 import uuid
+from datetime import datetime, timezone
 
 from fastapi import APIRouter, Depends, HTTPException
 from pydantic import BaseModel
@@ -68,6 +69,11 @@ def _state(db: Session) -> dict | None:
     if not state:
         return state
     state["running"] = tenable_sc.is_running(state)
+    if state["running"] and not tenable_sc.sync_in_progress(db):
+        # Nothing holds the sync lock: the run stopped (a restart) unless it is just starting.
+        beat = state.get("heartbeat_at") or state.get("started_at")
+        if beat and (datetime.now(timezone.utc) - datetime.fromisoformat(beat)).total_seconds() > 60:
+            state["running"] = False
     if state.get("status") == "running" and not state["running"]:
         state["stale"] = True
     current = next((r for r in state.get("results") or [] if r.get("stage") == "importing"), None)
@@ -130,7 +136,7 @@ def _run() -> None:
 
 @router.post("/sync", status_code=202)
 def sync(db: Session = Depends(get_db)) -> dict:
-    if tenable_sc.is_running(tenable_sc.get_state(db)):
+    if tenable_sc.sync_in_progress(db):
         raise HTTPException(status_code=409, detail="A sync is already running.")
     threading.Thread(target=_run, name="tenable-sc-sync", daemon=True).start()
     return {"status": "started"}
