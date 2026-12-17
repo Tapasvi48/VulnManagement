@@ -60,7 +60,7 @@ function parseParams(search: string, lobs: Lob[]): { tab?: Tab; filters: Filters
   const t = p.get("tab");
   const list = (k: string) => (p.get(k) ?? "").split(",").map((s) => s.trim()).filter(Boolean);
   return {
-    tab: t && TABS.includes(t as Tab) ? (t as Tab) : undefined,
+    tab: t && TABS.includes(t as Tab) && (t !== "summary" || isLive()) ? (t as Tab) : undefined,
     filters: {
       ...EMPTY,
       search: p.get("search") ?? p.get("q") ?? "",

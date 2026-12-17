@@ -45,7 +45,8 @@ const DAY = 86_400_000;
 /** Older links: ?tab=uploads and ?tab=mapping open the imports tab on that view. */
 function readTab(raw: string | null): { tab: TabKey; view?: ImportView } {
   if (raw === "uploads" || raw === "mapping") return { tab: "imports", view: raw };
-  return { tab: TABS.includes(raw as TabKey) ? (raw as TabKey) : "overview" };
+  // The summary reads the backend: in demo mode the link opens the overview.
+  return { tab: TABS.includes(raw as TabKey) && (raw !== "summary" || isLive()) ? (raw as TabKey) : "overview" };
 }
 
 export function LobWorkspace() {
