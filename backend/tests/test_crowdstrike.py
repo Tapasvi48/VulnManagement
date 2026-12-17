@@ -204,8 +204,8 @@ def test_sync_looks_up_scan_cves_only_and_records_misses(db, monkeypatch):
 
 
 def test_full_sync_resumes_after_a_broken_connection(db, monkeypatch):
-    """100 CVEs, connection drops after the first batch: the next Full sync continues with
-    the rest instead of starting again."""
+    """100 CVEs, the connection to CrowdStrike is lost after the first batch (and stays lost
+    through every retry): the next Full sync continues with the rest instead of starting again."""
     cves = [f"CVE-2024-{n:05d}" for n in range(1, 301)]  # two batches of 200 and 100
     monkeypatch.setattr(cs, "scan_cves", lambda _db: cves)
     monkeypatch.setattr(cs, "_collect_intel", lambda *a: 0)
@@ -216,15 +216,18 @@ def test_full_sync_resumes_after_a_broken_connection(db, monkeypatch):
             fql = dict(params)["filter"]
             batch = fql[len("cve.id:["):-1].replace("'", "").split(",")
             asked.append(batch)
-            if len(asked) == 2 and self.fail:
+            if batch[0] == cves[200] and self.fail:
                 raise httpx.ConnectError("connection reset")
             return super().request(method, path, params=params, **kw)
 
     fake = Flaky({})
     fake.fail = True
     monkeypatch.setattr(cs, "_open_client", lambda _db: fake)
+    sleeps: list[float] = []
+    monkeypatch.setattr("time.sleep", sleeps.append)
     first = cs.sync(db, full=True)
     assert first["status"] == "failed" and first["looked_up"] == 200
+    assert len(sleeps) == cs._RETRIES  # retried with backoff before giving up
 
     fake.fail = False
     asked.clear()
