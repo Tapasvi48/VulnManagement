@@ -78,6 +78,10 @@ class HostAsset(Base):
     last_credentialed: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     scan_count: Mapped[int] = mapped_column(Integer, default=0)
 
+    # When scans saw the asset: the earliest / latest host_scan time of its scans (HOST_START /
+    # HOST_END, a CSV's "Last Observed", else the scan's own time) - written at ingestion
+    # (asset_identity.HostScanRecorder.flush). An asset only the inventory knows keeps the
+    # time it was created.
     first_seen_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now()
     )

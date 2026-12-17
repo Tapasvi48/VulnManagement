@@ -22,10 +22,22 @@ A vulnerability is then:
   * reopened when a scan after its closure reports it on any host,
   * dated from its earliest detection (first_seen_at) - so regrouping or a re-import never
     restarts its deadline,
+  * last seen at its latest detection on any host (last_seen_at),
   * counted on its open hosts only (host_count).
 
 Replaying is deterministic, so it is also how state survives a regroup: rebuild_lob() can be
 run at any time and gives the same answer.
+
+Dates come from the scan data, never from the upload or "now":
+  * a host's place in its timeline is when the scanner was on it (host_scan: HOST_START /
+    HOST_END, a CSV's latest "Last Observed", else the scan's own time) - so a result
+    imported out of order (older than results already imported) is replayed in its place:
+    it cannot reopen what a later scan fixed, nor move last seen backwards;
+  * a pair's first_seen_at = the earliest of the scanner's "First Discovered" for it and the
+    first scan that reported it; last_seen_at = the latest of the scanner's "Last Observed"
+    (else that scan's time) over the scans that reported it; fixed_at / fixed_by_scan_id =
+    the scan that no longer reported it;
+  * a vulnerability's first_seen_at / last_seen_at = min / max over its pairs (apply_lifecycle).
 """
 
 import logging
@@ -107,7 +119,8 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
     # string kept once: a LOB's replay reads lakhs of rows, and an ORM row plus a fresh string
     # per row was most of a large regroup's lifecycle time and peak memory.
     rows_sql = (
-        "SELECT r.host_asset_id, r.scan_import_id, g.group_key FROM raw_finding r "
+        "SELECT r.host_asset_id, r.scan_import_id, g.group_key, r.first_discovered_at, r.last_observed_at "
+        "FROM raw_finding r "
         "JOIN normalized_finding n ON n.raw_finding_id = r.id "
         "JOIN vulnerability_group_instance i ON i.normalized_finding_id = n.id "
         "JOIN vulnerability_group g ON g.id = i.vulnerability_group_id "
@@ -120,7 +133,7 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
     reader.itersize = 50000
     reader.execute(rows_sql, {"scans": list(scan_by_id), "lob": lob_name,
                               "hosts": list(host_ids) if host_ids is not None else None})
-    for host_id, scan_id, group_key in reader:
+    for host_id, scan_id, group_key, discovered, observed in reader:
         group_key = interned.setdefault(group_key, group_key)
         obs = observations.get((host_id, scan_id))
         if obs is None:
@@ -131,6 +144,14 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
                 "credentialed": None, "policy": scan_by_id[scan_id].policy_name, "found": set(),
             }
         obs["found"].add(group_key)
+        if discovered is not None or observed is not None:
+            # The scanner's own dates (sparse: a .nessus has none), earliest / latest per pair.
+            dates = obs.setdefault("dates", {})
+            prev = dates.get(group_key)
+            if prev is not None:
+                discovered = min((d for d in (prev[0], discovered) if d is not None), default=None)
+                observed = max((d for d in (prev[1], observed) if d is not None), default=None)
+            dates[group_key] = (discovered, observed)
 
     reader.close()
     by_host: dict = {}
@@ -142,18 +163,24 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
         timeline.sort(key=lambda t: (t[0], t[1]))
         host_states: dict[str, dict] = {}  # this host's pairs only - no estate-wide scan
         for when, _sid, scan_id, obs in timeline:
+            dates = obs.get("dates") or {}
             for key in obs["found"]:
+                discovered, observed = dates.get(key, (None, None))
+                first = min(when, discovered) if discovered is not None else when
+                last = observed if observed is not None else when
                 st = host_states.get(key)
                 if st is None:
+                    # "seen" (the detecting scan's time) orders the replay; "last" is the date shown.
                     host_states[key] = {
-                        "status": OPEN, "first": when, "last": when, "fixed": None,
+                        "status": OPEN, "first": first, "last": last, "seen": when, "fixed": None,
                         "fixed_by": None, "cred": obs["credentialed"], "reopened": 0,
                         "policy": obs["policy"],
                     }
                     continue
                 if st["status"] == FIXED:
                     st["reopened"] += 1
-                st.update(status=OPEN, last=max(st["last"], when), fixed=None, fixed_by=None)
+                st.update(status=OPEN, first=min(st["first"], first), last=max(st["last"], last),
+                          seen=max(st["seen"], when), fixed=None, fixed_by=None)
                 if obs["credentialed"] is not None:
                     st["cred"] = obs["credentialed"]
                 if obs["policy"]:
@@ -161,7 +188,7 @@ def rebuild_lob(db: Session, lob_name: str, host_ids: list | None = None) -> dic
             if not obs["complete"]:
                 continue
             for key, st in host_states.items():
-                if st["status"] != OPEN or key in obs["found"] or when < st["last"]:
+                if st["status"] != OPEN or key in obs["found"] or when < st["seen"]:
                     continue
                 if st["cred"] is True and obs["credentialed"] is False:
                     continue  # an unauthenticated look cannot confirm a local-check fix
@@ -242,14 +269,19 @@ def apply_lifecycle(db: Session, lob_name: str, *, auto_close: bool | None = Non
         bind = [bindparam("only_keys", type_=ARRAY(_Str))]
     agg = (
         "SELECT group_key, count(*) AS n_all, count(*) FILTER (WHERE status = 'open') AS n_open, "
-        "min(first_seen_at) AS first, max(last_seen_at) FILTER (WHERE status = 'open') AS latest_open, "
+        "min(first_seen_at) AS first, max(last_seen_at) AS last, "
+        "max(last_seen_at) FILTER (WHERE status = 'open') AS latest_open, "
         "max(fixed_at) AS latest_fixed FROM vuln_host_state WHERE lob = :lob" + only + " GROUP BY group_key"
     )
+    # Dates are the per-host states' (scan-derived), never now(): a rescan that did not
+    # report it leaves last seen where the last report put it.
     updated = db.execute(text(
         "UPDATE vulnerability_group g SET first_seen_at = coalesce(a.first, g.first_seen_at), "
-        "host_count = CASE WHEN a.n_open > 0 THEN a.n_open ELSE a.n_all END, last_seen_at = now() "
+        "host_count = CASE WHEN a.n_open > 0 THEN a.n_open ELSE a.n_all END, "
+        "last_seen_at = coalesce(a.last, g.last_seen_at) "
         f"FROM ({agg}) a WHERE g.lob = :lob AND g.group_key = a.group_key "
         "AND ((a.first IS NOT NULL AND g.first_seen_at IS DISTINCT FROM a.first) "
+        "     OR (a.last IS NOT NULL AND g.last_seen_at IS DISTINCT FROM a.last) "
         "     OR g.host_count IS DISTINCT FROM CASE WHEN a.n_open > 0 THEN a.n_open ELSE a.n_all END) "
         "RETURNING g.id"
     ).bindparams(*bind), params).all()
@@ -334,7 +366,7 @@ def _incremental_blocker(db: Session, scan: ScanImport, lob_name: str, lob_scan_
         .first()
     )
     if later is not None:
-        return "a host has a later scan"
+        return LATER_SCAN
     # Scans from before host_scan existed are only known through their findings.
     legacy = (
         db.query(RawFinding.id)
@@ -347,6 +379,48 @@ def _incremental_blocker(db: Session, scan: ScanImport, lob_name: str, lob_scan_
     if legacy is not None:
         return "a host was seen by a scan without host records"
     return None
+
+
+LATER_SCAN = "a host has a later scan"
+
+
+def _scan_host_ids(db: Session, scan_id) -> list:
+    """The hosts a scan covered: its host_scan records, and any host it reported findings on."""
+    from sqlalchemy import text
+
+    return [r[0] for r in db.execute(text(
+        "SELECT host_asset_id FROM host_scan WHERE scan_import_id = :s "
+        "UNION SELECT DISTINCT host_asset_id FROM raw_finding WHERE scan_import_id = :s "
+        "AND host_asset_id IS NOT NULL"), {"s": scan_id})]
+
+
+def replay_scan_hosts(db: Session, scan: ScanImport, lob_name: str) -> dict:
+    """A scan that is not the newest look at its hosts (a result imported out of order) is
+    put in its place in time by replaying the timelines of the hosts it covered - only those:
+    each host's timeline is independent, so the rest of the LOB is already right. Returns the
+    group_keys whose open host set changed."""
+    from sqlalchemy import bindparam, text
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
+    hosts = _scan_host_ids(db, scan.id)
+    if not hosts:
+        return {"hosts": 0, "changed": set()}
+    open_pairs = (
+        "SELECT group_key, host_asset_id FROM vuln_host_state "
+        "WHERE lob = :lob AND status = 'open' AND host_asset_id = ANY(:hosts)"
+    )
+    bind = bindparam("hosts", type_=ARRAY(PG_UUID(as_uuid=True)))
+    params = {"lob": lob_name, "hosts": hosts}
+    db.flush()
+    db.execute(text("DROP TABLE IF EXISTS _replay_before"))
+    db.execute(text(f"CREATE TEMP TABLE _replay_before ON COMMIT DROP AS {open_pairs}").bindparams(bind), params)
+    rebuild_lob(db, lob_name, host_ids=hosts)
+    changed = {r[0] for r in db.execute(text(
+        f"SELECT DISTINCT coalesce(a.group_key, b.group_key) FROM ({open_pairs}) a "
+        "FULL JOIN _replay_before b ON b.group_key = a.group_key AND b.host_asset_id = a.host_asset_id "
+        "WHERE a.group_key IS NULL OR b.group_key IS NULL").bindparams(bind), params)}
+    db.execute(text("DROP TABLE IF EXISTS _replay_before"))
+    return {"hosts": len(hosts), "changed": changed}
 
 
 def _sql_scan_time(scan_table):
@@ -382,11 +456,12 @@ def apply_scan(db: Session, scan: ScanImport, lob_name: str) -> dict:
     db.execute(text("ALTER TABLE _scan_obs ADD PRIMARY KEY (host_asset_id)"))
     db.execute(text(
         "CREATE TEMP TABLE _scan_found ON COMMIT DROP AS "
-        "SELECT DISTINCT g.group_key, r.host_asset_id FROM raw_finding r "
+        "SELECT g.group_key, r.host_asset_id, min(r.first_discovered_at) AS discovered, "
+        "max(r.last_observed_at) AS observed FROM raw_finding r "
         "JOIN normalized_finding n ON n.raw_finding_id = r.id "
         "JOIN vulnerability_group_instance i ON i.normalized_finding_id = n.id "
         "JOIN vulnerability_group g ON g.id = i.vulnerability_group_id "
-        "WHERE r.scan_import_id = :scan AND g.lob = :lob"
+        "WHERE r.scan_import_id = :scan AND g.lob = :lob GROUP BY g.group_key, r.host_asset_id"
     ), params)
     db.execute(text("ALTER TABLE _scan_found ADD PRIMARY KEY (group_key, host_asset_id)"))
     # A host this scan reported without a host record is a partial look (as in rebuild_lob):
@@ -407,15 +482,18 @@ def apply_scan(db: Session, scan: ScanImport, lob_name: str) -> dict:
         "INSERT INTO vuln_host_state AS v (id, lob, group_key, host_asset_id, status, first_seen_at, "
         "last_seen_at, fixed_at, fixed_by_scan_id, times_reopened, last_credentialed, last_policy, replayed, "
         "updated_at) "
-        "SELECT gen_random_uuid(), :lob, f.group_key, f.host_asset_id, 'open', o.t, o.t, NULL, NULL, 0, o.cred, "
+        "SELECT gen_random_uuid(), :lob, f.group_key, f.host_asset_id, 'open', least(o.t, f.discovered), "
+        "coalesce(f.observed, o.t), NULL, NULL, 0, o.cred, "
         "CAST(:policy AS varchar), true, now() FROM _scan_found f JOIN _scan_obs o USING (host_asset_id) "
         "ON CONFLICT (group_key, host_asset_id) DO UPDATE SET "
         "times_reopened = v.times_reopened + CASE WHEN v.status = 'fixed' THEN 1 ELSE 0 END, "
         "status = 'open', last_seen_at = greatest(v.last_seen_at, excluded.last_seen_at), "
+        "first_seen_at = least(v.first_seen_at, excluded.first_seen_at), "
         "fixed_at = NULL, fixed_by_scan_id = NULL, "
         "last_credentialed = coalesce(excluded.last_credentialed, v.last_credentialed), "
         "last_policy = coalesce(nullif(excluded.last_policy, ''), v.last_policy), updated_at = now() "
         "WHERE v.status <> 'open' OR v.last_seen_at IS NULL OR v.last_seen_at < excluded.last_seen_at "
+        "OR v.first_seen_at IS NULL OR v.first_seen_at > excluded.first_seen_at "
         "OR (excluded.last_credentialed IS NOT NULL AND v.last_credentialed IS DISTINCT FROM excluded.last_credentialed) "
         "OR (nullif(excluded.last_policy, '') IS NOT NULL AND v.last_policy IS DISTINCT FROM excluded.last_policy) "
         "RETURNING v.group_key, (xmax = 0) AS inserted"
@@ -459,6 +537,14 @@ def refresh_after_scan(db: Session, scan_import_id, *, before_full_replay=None, 
         changed = applied["changed"]
         logger.info("Scan %s applied incrementally to %s: %d pair(s) written, %d fixed",
                     scan_import_id, lob, applied["pairs_written"], applied["closed_pairs"])
+    elif blocker == LATER_SCAN:
+        # Imported out of order: older than a look some of its hosts already have. Their
+        # timelines are replayed by scan time, so it neither reopens what a later scan
+        # fixed nor moves last seen back.
+        replayed = replay_scan_hosts(db, scan, lob)
+        changed = replayed["changed"]
+        logger.info("Scan %s is older than later scans of its hosts: replayed %d host(s) of %s",
+                    scan_import_id, replayed["hosts"], lob)
     else:
         logger.info("Replaying %s in full after scan %s (%s)", lob, scan_import_id, blocker)
         before = before_full_replay() if before_full_replay is not None else None

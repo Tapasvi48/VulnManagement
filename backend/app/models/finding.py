@@ -1,6 +1,7 @@
 import uuid
+from datetime import datetime
 
-from sqlalchemy import ARRAY, Boolean, Float, ForeignKey, Integer, String, Text
+from sqlalchemy import ARRAY, Boolean, DateTime, Float, ForeignKey, Integer, String, Text
 from sqlalchemy.dialects.postgresql import JSONB, UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -46,6 +47,12 @@ class RawFinding(Base):
     exploit_available: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
 
     raw_row: Mapped[dict] = mapped_column(JSONB, default=dict)
+
+    # The scanner's own dates for this finding (Tenable.sc "First Discovered" / "Last
+    # Observed"; None when the file has none, e.g. a .nessus). Read by the per-host replay
+    # (app/remediation/lifecycle.py) so first / last seen are the scanner's, not the upload's.
+    first_discovered_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_observed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
     normalized: Mapped["NormalizedFinding"] = relationship(
         back_populates="raw_finding", uselist=False

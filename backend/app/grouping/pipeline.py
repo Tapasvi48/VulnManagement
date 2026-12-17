@@ -264,7 +264,7 @@ def _hand_over(db: Session, old_groups: list, finding_to_old: dict, new_of: dict
         ):
             sets = ", ".join(f"{f} = o.{f}" for f in fields)
             db.execute(
-                text(f"UPDATE vulnerability_group n SET {sets}, last_seen_at = now() {mapping}{condition}")
+                text(f"UPDATE vulnerability_group n SET {sets} {mapping}{condition}")
                 .bindparams(bindparam("olds", type_=uuids), bindparam("news", type_=uuids)),
                 pairs,
             )
@@ -819,8 +819,8 @@ _GROUP_COLUMNS = (
 
 
 def _write_group_changes(db: Session, changed_groups: list) -> None:
-    """The aggregates grouping changed, in one UPDATE per 5,000 groups (last_seen_at moves as
-    the model's onupdate would move it). A VulnerabilityGroup of these the session already
+    """The aggregates grouping changed, in one UPDATE per 5,000 groups (last_seen_at is not
+    touched: it is the scan-derived date the lifecycle writes). A VulnerabilityGroup of these the session already
     holds (regroup_lob keeps the LOB's loaded) gets the written values as its committed state,
     so a later flush neither reverts nor re-reads them."""
     import json
@@ -832,7 +832,7 @@ def _write_group_changes(db: Session, changed_groups: list) -> None:
     stmt = text(
         "UPDATE vulnerability_group g SET max_severity = u.max_severity, max_cvss_v3 = u.max_cvss_v3, "
         "max_cvss_v2 = u.max_cvss_v2, cve_list = u.cve_list, owner = u.owner, custom_fields = u.custom_fields, "
-        "host_count = u.host_count, last_seen_at = now() "
+        "host_count = u.host_count "
         "FROM jsonb_to_recordset(CAST(:rows AS jsonb)) AS u(id uuid, max_severity varchar, max_cvss_v3 float8, "
         "max_cvss_v2 float8, cve_list varchar[], owner varchar, custom_fields jsonb, host_count int) "
         "WHERE g.id = u.id"
@@ -844,7 +844,7 @@ def _write_group_changes(db: Session, changed_groups: list) -> None:
         from sqlalchemy.dialects.postgresql import ARRAY, INTEGER, UUID as PG_UUID
 
         narrow = text(
-            "UPDATE vulnerability_group g SET host_count = u.n, last_seen_at = now() "
+            "UPDATE vulnerability_group g SET host_count = u.n "
             "FROM unnest(:ids, :counts) AS u(id, n) WHERE g.id = u.id"
         ).bindparams(bindparam("ids", type_=ARRAY(PG_UUID(as_uuid=True))), bindparam("counts", type_=ARRAY(INTEGER)))
         for start in range(0, len(counts_only), 20000):

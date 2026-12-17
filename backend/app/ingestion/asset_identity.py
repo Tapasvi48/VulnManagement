@@ -303,24 +303,41 @@ def _cred(value) -> bool | None:
 
 
 class HostScanRecorder:
-    """Collects one host_scan row per (host, scan) during ingestion and writes them at the end."""
+    """Collects one host_scan row per (host, scan) during ingestion and writes them at the end.
 
-    def __init__(self, scan_import_id, scan_time: datetime | None, complete_by_default: bool):
+    When the scanner was on a host is taken from the scan data, in this order:
+      1. HOST_START / HOST_END of the host (.nessus);
+      2. the latest "Last Observed" among the host's rows (a Tenable.sc CSV / Excel export);
+      3. the scan's own time (scan_import.scan_timestamp: a Tenable.sc result's finish time,
+         or what the uploader gave);
+      4. the upload time - only when the file says nothing at all.
+    latest_file_time is the newest time read from the file itself (1 or 2), for a scan whose
+    scan_timestamp is missing."""
+
+    def __init__(self, scan_import_id, scan_time: datetime | None, complete_by_default: bool,
+                 fallback_time: datetime | None = None):
         self.scan_import_id = scan_import_id
         self.scan_time = scan_time
+        self.fallback_time = fallback_time
         self.complete_by_default = complete_by_default
         self.rows: dict = {}
+        self._observed: dict = {}  # host id -> latest Last Observed among its rows
+        self._from_file: set = set()  # hosts whose window came from HOST_START / HOST_END
+        self.latest_file_time: datetime | None = None
 
     def observe(self, host: HostAsset, item: ParsedHostFinding) -> None:
         row = self.rows.get(host.id)
         if row is None:
             props = item.host_properties or {}
             ids = HostIds.from_item(item)
+            started, ended = _parse_time(props, "HOST_START"), _parse_time(props, "HOST_END")
+            if started or ended:
+                self._from_file.add(host.id)
             row = HostScan(
                 host_asset_id=host.id,
                 scan_import_id=self.scan_import_id,
-                scan_started_at=_parse_time(props, "HOST_START") or self.scan_time,
-                scan_ended_at=_parse_time(props, "HOST_END") or self.scan_time,
+                scan_started_at=started or ended,
+                scan_ended_at=ended or started,
                 credentialed=_cred(props.get("Credentialed_Scan")),
                 complete=self.complete_by_default,
                 ip=item.host_ip,
@@ -333,6 +350,11 @@ class HostScanRecorder:
                 properties=props,
             )
             self.rows[host.id] = row
+        observed = item.last_observed
+        if observed is not None:
+            prev = self._observed.get(host.id)
+            if prev is None or observed > prev:
+                self._observed[host.id] = observed
         if item.host_only:
             return
         row.finding_count += 1
@@ -345,7 +367,22 @@ class HostScanRecorder:
             if match and row.credentialed is None:
                 row.credentialed = match.group(1).lower() == "yes"
 
+    def _settle_times(self) -> None:
+        default = self.scan_time or self.fallback_time
+        for host_id, row in self.rows.items():
+            if host_id in self._from_file:
+                when = row.scan_ended_at or row.scan_started_at
+            else:
+                when = self._observed.get(host_id)
+                if when is None:
+                    row.scan_started_at = row.scan_ended_at = default
+                    continue
+                row.scan_started_at = row.scan_ended_at = when
+            if when is not None and (self.latest_file_time is None or when > self.latest_file_time):
+                self.latest_file_time = when
+
     def flush(self, db: Session, hosts: dict) -> int:
+        self._settle_times()
         for host_id, row in self.rows.items():
             db.add(row)
             host = hosts.get(host_id)
@@ -359,7 +396,34 @@ class HostScanRecorder:
             if host is not None:
                 host.scan_count = (host.scan_count or 0) + 1
         db.flush()
+        refresh_asset_seen_dates(db, list(self.rows), hosts)
         return len(self.rows)
 
 
-__all__ = ["AssetResolver", "HostIds", "HostScanRecorder", "SCAN_INFO_PLUGIN", "UUID_TAGS"]
+def refresh_asset_seen_dates(db: Session, host_ids: list, held: dict | None = None) -> int:
+    """host_asset.first_seen_at / last_seen_at = the earliest / latest of its host_scan times,
+    in one set-based UPDATE per 20,000 hosts (order-independent, so a scan imported late moves
+    first seen back and never moves last seen back). Assets the session holds re-read them."""
+    from sqlalchemy import bindparam, text
+    from sqlalchemy.dialects.postgresql import ARRAY, UUID as PG_UUID
+
+    stmt = text(
+        "UPDATE host_asset h SET first_seen_at = a.f, last_seen_at = a.l FROM ("
+        "  SELECT host_asset_id, min(coalesce(scan_started_at, scan_ended_at)) AS f, "
+        "         max(coalesce(scan_ended_at, scan_started_at)) AS l "
+        "  FROM host_scan WHERE host_asset_id = ANY(:ids) GROUP BY host_asset_id) a "
+        "WHERE h.id = a.host_asset_id AND a.f IS NOT NULL "
+        "AND (h.first_seen_at IS DISTINCT FROM a.f OR h.last_seen_at IS DISTINCT FROM a.l)"
+    ).bindparams(bindparam("ids", type_=ARRAY(PG_UUID(as_uuid=True))))
+    written = 0
+    for start in range(0, len(host_ids), 20000):
+        written += db.execute(stmt, {"ids": host_ids[start:start + 20000]}).rowcount or 0
+    if held and written:
+        for host_id in host_ids:
+            host = held.get(host_id)
+            if host is not None:
+                db.expire(host, ["first_seen_at", "last_seen_at"])
+    return written
+
+
+__all__ = ["AssetResolver", "HostIds", "HostScanRecorder", "SCAN_INFO_PLUGIN", "UUID_TAGS", "refresh_asset_seen_dates"]
