@@ -7,6 +7,7 @@ import { eaUi, openEntity } from "./common";
 import { AssetLayer } from "./drawers";
 import { EntityDrawer, FindingDrawer } from "./entity";
 import { useEaMode, type EaMode } from "./store";
+import { startConfigSync } from "../../live/easm-config";
 
 const TYPES: AssetType[] = ["domain", "subdomain", "ip", "netblock", "asn", "cloud", "webapp", "service", "technology", "certificate"];
 
@@ -52,6 +53,7 @@ export function ModeBar() {
 export function EaFrame({ children, wide }: { children: ReactNode; wide?: boolean }) {
   const mode = useEaMode();
   useScanTicker(mode);
+  useEffect(() => { if (mode === "remote") void startConfigSync(); }, [mode]);
   const [sp] = useSearchParams();
   const ent = sp.get("entity") ?? (sp.get("host") ? `ip:${sp.get("host")}` : null), fp = sp.get("finding");
   useEffect(() => {

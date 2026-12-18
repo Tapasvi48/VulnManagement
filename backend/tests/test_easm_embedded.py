@@ -3,6 +3,8 @@ reads asset context (LOB, owner, EDR, open findings) from the console inventory.
 
 import pytest
 
+from tests import easm_offline  # noqa: F401  (EASM code never reaches the internet in tests)
+
 from app.easm import console_link, embedded
 from app.models.host_asset import HostAsset
 from app.models.vulnerability_group import VulnerabilityGroup
@@ -127,3 +129,90 @@ def test_console_inventory_is_the_asset_context(db, console_ctx):
     assert console_link.PROVIDER.known_ips(["203.0.113.10", "198.51.100.7"]) == {"203.0.113.10"}
     assert console_link.PROVIDER.summary()["counts"]["assets"]["n"] >= 1
 
+
+
+# ------------------------------------------------------------------ External ASM -> Vulnerability Management
+@pytest.fixture()
+def easm_seeded():
+    from app.easm import db as edb
+
+    c = edb.get_conn()
+    for t in ("vulns", "ports", "hosts", "targets"):
+        c.execute(f"DELETE FROM {t}")
+    c.execute("INSERT INTO targets(id, label, kind, value, lob) VALUES (901, 'Edge', 'cidr', '198.51.100.0/24', 'Retail')")
+    rows = [("198.51.100.10", 901, None), ("198.51.100.11", 901, None), ("198.51.100.12", None, None)]
+    for ip, tid, lob in rows:
+        c.execute("INSERT INTO hosts(ip, target_id, hostname, up, lob) VALUES (?,?,?,1,?)", (ip, tid, f"h{ip[-2:]}.example.net", lob))
+    c.execute("INSERT INTO ports(ip, port, proto, service, state) VALUES ('198.51.100.10', 443, 'tcp', 'https', 'open')")
+    vulns = [("198.51.100.10", 443, "CVE-2023-4966", "Citrix Bleed", "critical", 9.4, "open", 1),
+             ("198.51.100.10", 443, "weak-tls", "Weak TLS ciphers", "low", None, "open", 0),
+             ("198.51.100.11", 22, "CVE-2024-6387", "regreSSHion", "high", 8.1, "open", 0),
+             ("198.51.100.11", 80, "fixed-one", "Old issue", "high", None, "fixed", 0),
+             ("198.51.100.12", 80, "CVE-2021-41773", "Apache path traversal", "critical", 9.8, "open", 0)]
+    for ip, port, vid, name, sev, cvss, st, kev in vulns:
+        c.execute("INSERT INTO vulns(ip, port, vuln_id, name, severity, cvss, source, status, kev, first_seen, last_seen) "
+                  "VALUES (?,?,?,?,?,?,'nuclei',?,?,'2026-12-01','2026-12-17')", (ip, port, vid, name, sev, cvss, st, kev))
+    yield
+    for t in ("vulns", "ports", "hosts", "targets"):
+        c.execute(f"DELETE FROM {t}")
+
+
+@pytest.fixture()
+def vm_pipeline(db, monkeypatch, tmp_path):
+    from sqlalchemy.orm import sessionmaker
+
+    from app.config import settings as app_settings
+    from app.easm import vm_link
+    import app.prioritization.pipeline as prio
+
+    monkeypatch.setattr(prio, "prioritize_dedup_keys", lambda *a, **k: True)
+    monkeypatch.setattr("app.grouping.pipeline.get_dedup_fields", lambda _db: [])
+    monkeypatch.setattr(app_settings, "upload_dir", str(tmp_path))
+    factory = sessionmaker(bind=db.get_bind(), autoflush=False)
+    monkeypatch.setattr(vm_link, "SESSION_FACTORY", lambda: factory())
+    yield
+
+
+def test_easm_findings_push_into_vulnerability_management(client, db, easm_seeded, vm_pipeline):
+    from app.models.finding import NormalizedFinding
+    from app.models.line_of_business import LineOfBusiness
+    from app.models.scan_import import ScanImport
+
+    retail, core = LineOfBusiness(name="Retail"), LineOfBusiness(name="Core")
+    db.add_all([retail, core])
+    db.flush()
+    # .11 is in the console inventory under Core: the inventory wins over the seed's LOB
+    db.add(HostAsset(lob="Core", host_ip="198.51.100.11", host_key="198.51.100.11"))
+    db.commit()
+
+    # off by default
+    assert client.post("/api/easm/vm/push").status_code == 409
+    prev = client.get("/api/easm/vm/preview").json()
+    assert prev["findings"] == 2 and prev["unmatched"] == 1  # .12 has no LOB; the low and the fixed one are left out
+    lobs = {x["lob"]: x for x in prev["lobs"]}
+    assert lobs["Retail"]["findings"] == 1 and lobs["Core"]["findings"] == 1
+    assert prev["via"]["inventory"] == 1
+
+    r = client.put("/api/easm/vm/push", json={"enabled": True, "min_severity": "high", "default_lob": str(retail.id)})
+    assert r.status_code == 200, r.text
+    prev = client.get("/api/easm/vm/preview").json()
+    assert prev["unmatched"] == 0 and prev["findings"] == 3
+
+    r = client.post("/api/easm/vm/push")
+    assert r.status_code == 200, r.text
+    job = r.json()["job"]
+    assert job["status"] == "complete", job
+    assert job["result"]["findings"] == 3 and len(job["result"]["imports"]) == 2
+    imports = db.query(ScanImport).filter(ScanImport.source == "easm").all()
+    assert len(imports) == 2 and all(i.status == "complete" for i in imports), [(i.status, i.error_message) for i in imports]
+    names = {f.vulnerability_name for f in db.query(NormalizedFinding).all()}
+    assert any("Citrix Bleed" in (n or "") for n in names)
+    assert client.get("/api/easm/vm/push").json()["config"]["last"]["findings"] == 3
+
+
+def test_shared_easm_configuration_round_trips(client):
+    r = client.put("/api/easm/config/queries", json={"value": [{"id": "q1", "name": "Open RDP"}]})
+    assert r.status_code == 200, r.text
+    got = client.get("/api/easm/config").json()["values"]["queries"]
+    assert got["value"] == [{"id": "q1", "name": "Open RDP"}]
+    assert client.put("/api/easm/config/nope", json={"value": 1}).status_code == 404

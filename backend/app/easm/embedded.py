@@ -38,6 +38,7 @@ _ANALYST_DENY = [
     (None, re.compile(r"^/api/easm/(settings|connectors|notify|policies|nodes)(/|$)")),
     (None, re.compile(r"^/api/easm/nessus/test/?$")),
     (None, re.compile(r"^/api/easm/audit(/|$)")),
+    ("PUT", re.compile(r"^/api/easm/vm/push/?$")),
     ("DELETE", re.compile(r"^/api/easm/targets/[^/]+/?$")),
     ("DELETE", re.compile(r"^/api/easm/scan/artifacts(/|$)")),
     ("DELETE", re.compile(r"^/api/easm/scan/data/?$")),
@@ -95,7 +96,10 @@ def api_routes() -> list[APIRoute]:
 
 def include(app) -> None:
     """Add External ASM to the console app: the console-side routes below, then its own API."""
+    from . import vm_link
+
     app.include_router(router)
+    app.include_router(vm_link.router)
     easm_api = APIRouter()
     easm_api.routes.extend(api_routes())
     app.include_router(easm_api)
@@ -295,3 +299,12 @@ def startup(background: bool = True) -> None:
     threading.Thread(target=lambda: (server._quiet(server.scanner.merge_duplicate_findings),
                                      server._quiet(server.sources.backfill_cves)),
                      daemon=True, name="easm-findings-upkeep").start()
+
+    def _auto_push_loop():
+        from . import vm_link
+        import time
+        while True:
+            time.sleep(120)
+            vm_link.auto_push_tick()
+
+    threading.Thread(target=_auto_push_loop, daemon=True, name="easm-vm-auto-push").start()
