@@ -548,7 +548,9 @@ def _kev_feed(s):
                 return cves
         except Exception:  # noqa: BLE001
             pass
-        return _KEV_CACHE["data"] or set()
+        # Unreachable feed: keep what we had and try again in an hour, not on every page load.
+        _KEV_CACHE.update(at=now - 86400 + 3600, data=_KEV_CACHE["data"] if _KEV_CACHE["data"] is not None else set())
+        return _KEV_CACHE["data"]
 
 
 def _epss_lookup(cve):

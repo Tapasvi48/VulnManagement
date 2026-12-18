@@ -1,160 +1,270 @@
-import { useMemo, useState } from "react";
-import { useNavigate } from "react-router-dom";
-import { PageHeader, Card, Seg, EmptyState, PageLoading } from "../../ui/kit";
-import { SeriesChart, HBars, Donut } from "../insights/widgets";
-import { eaLobs } from "../../data/easm";
-import { isOpen, daysLeft, scoreBreakdown, lobColor, SEVS, type EaSev } from "../../data/easm";
+import { useMemo, useState, type ReactNode } from "react";
+import { useNavigate, useSearchParams } from "react-router-dom";
+import { PageHeader, Tabs, Card, PageLoading, SearchInput, DataTable, type Column } from "../../ui/kit";
+import { Icon } from "../../ui/icons";
+import { SeriesChart, Donut } from "../insights/widgets";
 import { EaFrame } from "./frame";
 import { useEa } from "./store";
-import { SEV_COLOR, cap, fmtN } from "./common";
+import { Sev, Kev, Epss, fmtN, CopyMenu } from "./common";
+import { TrendsTab } from "./insightsTrends";
+import {
+  useEaGet, EaStat, EaStatStrip, Panel, Updated, ErrNote, DemoNote, RiskBarV, openIp, demoDashboards, demoPriorities, demoInsights, insightLink, dayLabel, n0, asSev, SEV_VAR,
+  type SrvDashboards, type Series, type AiPriority, type AiInsight,
+} from "./dashkit";
 
-const SLA: Record<EaSev, number> = { critical: 7, high: 30, medium: 90, low: 180, info: 365 };
-const age = (iso: string) => Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 864e5));
+type Tab = "summary" | "vulns" | "risky" | "apps" | "fix" | "ai" | "trends";
+const TABS: Tab[] = ["summary", "vulns", "risky", "apps", "fix", "ai", "trends"];
+const PAL = ["var(--accent)", "var(--high)", "var(--info)", "var(--crit)", "var(--violet)", "var(--low)", "var(--pink)", "var(--ink-4)"];
+const svcLink = (port: number | string) => `/easm/assets?type=service&q=${encodeURIComponent(`port:${port}`)}`;
 
 export function InsightsPage() {
   const ea = useEa();
-  const nav = useNavigate();
-  const [range, setRange] = useState<"30" | "90">("90");
-  const daily = ea.daily.slice(-Number(range));
-  const open = ea.findings.filter(isOpen);
-  const ext = new Set(ea.hosts.filter((h) => h.surface === "external").map((h) => h.id));
-
-  const byLob = useMemo(() => eaLobs().map((l) => {
-    const hs = ea.hosts.filter((h) => ea.lobOf(h) === l.id);
-    const ids = new Set(hs.map((h) => h.id));
-    const sc = scoreBreakdown(ea.findings.filter((f) => ids.has(f.hostId)), ea.certs.filter((c) => ids.has(c.hostId)), [], ea.ports.filter((p) => ids.has(p.hostId)), hs, []);
-    return { l, hosts: hs.length, score: sc.score, open: ea.findings.filter((f) => ids.has(f.hostId) && isOpen(f)).length };
-  }).filter((x) => x.hosts), [ea]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  const aging = [
-    { name: "≤ 7 days", value: open.filter((f) => age(f.firstSeen) <= 7).length, color: "var(--low)" },
-    { name: "8–30 days", value: open.filter((f) => age(f.firstSeen) > 7 && age(f.firstSeen) <= 30).length, color: "var(--med)" },
-    { name: "31–90 days", value: open.filter((f) => age(f.firstSeen) > 30 && age(f.firstSeen) <= 90).length, color: "var(--high)" },
-    { name: "> 90 days", value: open.filter((f) => age(f.firstSeen) > 90).length, color: "var(--crit)" },
-  ];
-  const sla = SEVS.filter((s) => s !== "info").map((s) => {
-    const l = open.filter((f) => f.severity === s);
-    const late = l.filter((f) => age(f.firstSeen) > SLA[s]).length;
-    return { s, total: l.length, late, pct: l.length ? Math.round(((l.length - late) / l.length) * 100) : 100 };
-  });
-  const risky = useMemo(() => {
-    const extOpen = ea.ports.filter((p) => p.state === "open" && ext.has(p.hostId));
-    const q = (ports: number[]) => `/easm/assets?type=service&q=${encodeURIComponent("port:" + ports.join(","))}`;
-    const DB = [6379, 9200, 3306, 5432, 27017, 1433, 11211], ADMIN = [3389, 23, 5900, 5985];
-    return [
-      { l: "Risk 70 or more", n: extOpen.filter((p) => p.risk >= 70).length, to: "/easm/assets?type=service&risky=1", hint: "Services scored 70+ by port, product and exposure" },
-      { l: "Risky, not SSH", n: extOpen.filter((p) => p.risk >= 70 && p.port !== 22).length, to: "/easm/assets?type=service&risky=1", hint: "Risky services other than SSH" },
-      { l: "Databases", n: extOpen.filter((p) => DB.includes(p.port)).length, to: q(DB), hint: "Redis, Elasticsearch, MySQL, PostgreSQL, MongoDB, SQL Server, Memcached" },
-      { l: "Remote admin", n: extOpen.filter((p) => ADMIN.includes(p.port)).length, to: q(ADMIN), hint: "RDP, Telnet, VNC, WinRM" },
-    ];
-  }, [ea.ports, ext]); // eslint-disable-line react-hooks/exhaustive-deps
-  const coverage = useMemo(() => {
-    const hs = ea.hosts.filter((h) => h.surface === "external");
-    const withPorts = new Set(ea.ports.map((p) => p.hostId)), withWeb = new Set(ea.web.map((w) => w.hostId));
-    const webPorts = new Set(ea.ports.filter((p) => [80, 443, 8080, 8443].includes(p.port)).map((p) => p.hostId));
-    return { total: hs.length, rows: [
-      { l: "Port scanned", n: hs.filter((h) => withPorts.has(h.id)).length, t: hs.length, to: "/easm/assets?type=ip" },
-      { l: "Web servers fingerprinted", n: hs.filter((h) => webPorts.has(h.id) && withWeb.has(h.id)).length, t: hs.filter((h) => webPorts.has(h.id)).length, to: "/easm/assets?type=webapp" },
-      { l: "Reverse DNS name", n: hs.filter((h) => !!h.hostname).length, t: hs.length, to: "/easm/assets?type=ip" },
-      { l: "Line of business known", n: hs.filter((h) => !!ea.lobOf(h)).length, t: hs.length, to: "/easm/assets?type=ip" },
-      { l: "Owner assigned", n: hs.filter((h) => !!ea.ownerOf(h)).length, t: hs.length, to: "/easm/assets?type=ip" },
-    ] };
-  }, [ea]); // eslint-disable-line react-hooks/exhaustive-deps
-  const ports = useMemo(() => {
-    const m = new Map<string, number>();
-    ea.ports.filter((p) => p.state === "open" && ext.has(p.hostId)).forEach((p) => m.set(`${p.port}/${p.proto}`, (m.get(`${p.port}/${p.proto}`) ?? 0) + 1));
-    return [...m.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10);
-  }, [ea.ports, ext]); // eslint-disable-line react-hooks/exhaustive-deps
-  const cats = useMemo(() => {
-    const m = new Map<string, number>(); open.forEach((f) => m.set(f.category, (m.get(f.category) ?? 0) + 1));
-    return [...m.entries()].sort((a, b) => b[1] - a[1]);
-  }, [open]);
-  const vulnTech = ea.techs.filter((t) => t.findings > 0).sort((a, b) => b.kev - a.kev || b.findings - a.findings).slice(0, 8);
-  const providers = useMemo(() => {
-    const m = new Map<string, number>(); ea.hosts.filter((h) => h.surface === "external").forEach((h) => { const k = h.cloud || h.cdn || "On-premises / ISP"; m.set(k, (m.get(k) ?? 0) + 1); });
-    return [...m.entries()].sort((a, b) => b[1] - a[1]);
-  }, [ea.hosts]);
-  const fixedRecent = daily.reduce((s, d) => s + d.fixed, 0);
-  const newRecent = daily.reduce((s, d) => s + d.newAssets, 0);
-  const pal = ["var(--accent)", "var(--violet)", "var(--info)", "var(--pink)", "var(--med)", "var(--low)", "var(--ink-3)"];
-
-  if (!ea.hosts.length) return <EaFrame><PageHeader title="Insights" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Insights" }]} /><Card>{ea.loading ? <PageLoading label="Loading the trends from the EASM server…" /> : <EmptyState icon="trending" title="No data yet" body="Trends appear after the first discovery run." />}</Card></EaFrame>;
+  const [sp, setSp] = useSearchParams();
+  const tab: Tab = TABS.includes(sp.get("tab") as Tab) ? (sp.get("tab") as Tab) : "summary";
+  const setTab = (t: Tab) => { const n = new URLSearchParams(sp); if (t === "summary") n.delete("tab"); else n.set("tab", t); setSp(n, { replace: true }); };
+  const remote = ea.mode === "remote";
+  const srv = useEaGet<SrvDashboards>("/dashboards");
+  const demo = useMemo(() => (remote ? undefined : demoDashboards(ea)), [remote, ea]);
+  const d = remote ? srv.data : demo;
+  const S = d?.summary ?? {}, V = d?.vuln ?? {}, R = d?.risky ?? {};
+  const loading = remote && !srv.data && srv.loading;
+  const dashTab = tab === "summary" || tab === "vulns" || tab === "risky" || tab === "apps";
   return (
     <EaFrame wide>
-      <PageHeader title="Insights" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Insights" }]} actions={<Seg size="sm" value={range} onChange={setRange} options={[{ value: "30", label: "30 days" }, { value: "90", label: "90 days" }]} />} />
-      {daily.length < 2 && <div className="callout info small">History builds up one point per day. {ea.mode === "remote" ? "The EASM server keeps no daily snapshots, so trends start today." : ""}</div>}
-      <div className="ea-grid-2-1">
-        <Card title="Exposure score" sub="0–100, higher is safer. Known-exploited and telecom exposures weigh most">
-          <SeriesChart data={daily.map((d) => ({ d: d.at.slice(5, 10), score: d.score }))} xKey="d" yMax={100} height={220} series={[{ key: "score", label: "Exposure score", color: "var(--accent)", as: "area" }]} />
-        </Card>
-        <Card title="Service levels" sub="Open exposures inside their fix window">
-          <div className="col" style={{ gap: 12 }}>
-            {sla.map((x) => (
-              <button key={x.s} className="ea-sla" onClick={() => nav(`/easm/exposures?sev=${x.s}&overdue=1`)} title="Show overdue exposures">
-                <span className="row" style={{ gap: 8 }}><span className="status-dot" style={{ background: SEV_COLOR[x.s] }} /><span className="small strong">{cap(x.s)}</span><span className="xs muted">within {SLA[x.s]} days</span><span className="spacer" /><span className="mono small">{x.pct}%</span></span>
-                <span className="ea-sla-bar"><span style={{ width: `${x.pct}%`, background: x.pct >= 90 ? "var(--low)" : x.pct >= 70 ? "var(--med)" : "var(--crit)" }} /></span>
-                <span className="xs muted">{x.late} of {x.total} past due</span>
-              </button>
-            ))}
-          </div>
-        </Card>
+      <PageHeader title="Insights" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Insights" }]} actions={<>
+        {remote && <Updated at={d?.generated_at ?? srv.at} onReload={srv.reload} loading={srv.loading} />}
+        <button className="btn" onClick={() => setTab("fix")}><Icon name="list" size={14} />What to fix first</button>
+      </>} />
+      <div className="ea-dash">
+        {!remote && <DemoNote />}
+        <EaStatStrip>
+          <EaStat icon="cpu" label="External IPs" value={loading ? "…" : fmtN(n0(S.external_ips))} sub="Live hosts" onClick={() => setTab("summary")} active={tab === "summary"} />
+          <EaStat icon="plug" label="Network services" value={loading ? "…" : fmtN(n0(S.network_services))} sub="Open ports" onClick={() => setTab("summary")} />
+          <EaStat icon="globe" label="Domains and sub-domains" value={loading ? "…" : fmtN(n0(S.domains) + n0(S.subdomains))} sub={`${fmtN(n0(S.certs))} certificates`} onClick={() => setTab("apps")} active={tab === "apps"} />
+          <EaStat icon="bug" label="CVEs on services" value={loading ? "…" : fmtN(n0(V.total_cves))} sub={`${fmtN(n0(V.non_std))} off ports 80 and 443`} tone={n0(V.total_cves) ? "high" : "ok"} onClick={() => setTab("vulns")} active={tab === "vulns"} />
+          <EaStat icon="zap" label="Known exploited" value={loading ? "…" : fmtN(n0(V.kev))} sub="Open KEV findings" tone={n0(V.kev) ? "crit" : "ok"} onClick={() => setTab("vulns")} />
+          <EaStat icon="shield" label="Risky services" value={loading ? "…" : fmtN(n0(R.total))} sub={`${fmtN(n0(R.non_ssh))} not SSH`} tone={n0(R.total) ? "high" : "ok"} onClick={() => setTab("risky")} active={tab === "risky"} />
+        </EaStatStrip>
+        <Tabs value={tab} onChange={setTab} tabs={[
+          { value: "summary", label: "Summary" }, { value: "vulns", label: "Vulnerabilities" }, { value: "risky", label: "Risky services" }, { value: "apps", label: "Applications" },
+          { value: "fix", label: "What to fix first" }, { value: "ai", label: "Insights" }, { value: "trends", label: "Trends and service levels" },
+        ]} />
+        {dashTab && remote && srv.error && !srv.data && <ErrNote error={srv.error} onRetry={srv.reload} />}
+        {dashTab && loading ? <Card><PageLoading label="Loading the dashboards…" /></Card>
+          : tab === "summary" ? <SummaryTab d={d} />
+          : tab === "vulns" ? <VulnTab d={d} />
+          : tab === "risky" ? <RiskyTab d={d} />
+          : tab === "apps" ? <AppsTab d={d} />
+          : tab === "fix" ? <FixTab />
+          : tab === "ai" ? <AiInsightsTab />
+          : <TrendsTab />}
+        {dashTab && d?.generated_at && <div className="xs faint">Generated from passive intelligence and active scans{remote ? "" : " (sample data)"}.</div>}
       </div>
-      <div className="ea-grid-1-1">
-        <Card title="Open exposures" sub={`${fmtN(fixedRecent)} fixed in the last ${range} days`}>
-          <SeriesChart data={daily.map((d) => ({ d: d.at.slice(5, 10), exposures: d.exposures, critical: d.critical, kev: d.kev }))} xKey="d" height={220} series={[
-            { key: "exposures", label: "All open", color: "var(--ink-3)", as: "line" }, { key: "critical", label: "Critical", color: "var(--crit)", as: "line" }, { key: "kev", label: "KEV", color: "var(--high)", as: "line", dashed: true },
-          ]} />
-        </Card>
-        <Card title="Attack surface size" sub={`${fmtN(newRecent)} new assets in the last ${range} days`}>
-          <SeriesChart data={daily.map((d) => ({ d: d.at.slice(5, 10), assets: d.assets, added: d.newAssets }))} xKey="d" height={220} series={[
-            { key: "assets", label: "Assets", color: "var(--violet)", as: "area" }, { key: "added", label: "Added that day", color: "var(--info)", as: "bar" },
-          ]} />
-        </Card>
-      </div>
-      <div className="ea-grid-3">
-        <Card title="By line of business" sub="Exposure score per LOB">
-          <HBars items={byLob.sort((a, b) => b.score - a.score).map((x) => ({ name: x.l.name, value: x.score, color: lobColor(x.l.id), display: `${x.score} · ${x.open} open`, link: `/easm/exposures?lob=${x.l.id}` }))} max={100} onPick={nav} />
-        </Card>
-        <Card title="Exposure age" sub="How long open exposures have been seen">
-          <Donut items={aging} center={{ value: fmtN(open.length), label: "open" }} size={150} />
-        </Card>
-        <Card title="Where the surface is hosted">
-          <Donut items={providers.slice(0, 6).map(([k, v], i) => ({ name: k, value: v, color: pal[i % pal.length] }))} center={{ value: fmtN(ext.size), label: "external IPs" }} size={150} />
-        </Card>
-      </div>
-      <div className="ea-grid-3">
-        <Card title="Exposures by category">
-          <HBars items={cats.map(([c, n]) => ({ name: c, value: n, color: "var(--accent)" }))} onPick={nav} compact />
-        </Card>
-        <Card title="Most exposed ports" sub="External, open">
-          <HBars items={ports.map(([p, n]) => ({ name: p, value: n, color: "var(--info)", link: `/easm/assets?type=service&q=${encodeURIComponent("port:" + p.split("/")[0])}` }))} onPick={nav} compact />
-        </Card>
-        <Card title="Vulnerable technologies" sub="Ranked by KEV, then exposures">
-          <HBars brands items={vulnTech.map((t) => ({ name: t.name, value: t.findings, color: t.kev ? "var(--crit)" : "var(--high)", display: `${t.findings}${t.kev ? ` · ${t.kev} KEV` : ""}`, link: `/easm/assets?type=technology&entity=technology:${encodeURIComponent(t.id)}` }))} onPick={nav} compact empty="No technology carries an open exposure." />
-        </Card>
-      </div>
-      <div className="ea-grid-3">
-        <Card title="Certificates by days left" sub="Public TLS certificates">
-          <div className="ea-certbars">{([["Expired", (d: number) => d < 0, "var(--crit)", "expired"], ["≤ 30 days", (d: number) => d >= 0 && d <= 30, "var(--high)", "30"], ["31–90 days", (d: number) => d > 30 && d <= 90, "var(--med)", "90"], ["Later", (d: number) => d > 90, "var(--low)", "later"]] as [string, (d: number) => boolean, string, string][]).map(([l, f, c, q]) => {
-            const n = ea.certs.filter((x) => ext.has(x.hostId) && f(daysLeft(x.notAfter))).length;
-            return <button key={l} className="ea-certbar" onClick={() => nav(`/easm/assets?type=certificate&expiry=${q}`)}><span className="n" style={{ color: c }}>{n}</span><span className="l">{l}</span></button>;
-          })}</div>
-        </Card>
-        <Card title="Risky services" sub="Internet-facing services that should not be public">
-          <div className="ea-certbars">{risky.map((r) => (
-            <button key={r.l} className="ea-certbar" onClick={() => nav(r.to)} title={r.hint}><span className="n" style={{ color: r.n ? "var(--crit)" : "var(--low)" }}>{r.n}</span><span className="l">{r.l}</span></button>
-          ))}</div>
-        </Card>
-        <Card title="Data coverage" sub="How complete the inventory is for external hosts">
-          {coverage.total ? <div className="col" style={{ gap: 10 }}>{coverage.rows.filter((r) => r.t).map((r) => { const pct = r.n / r.t; return (
-            <button key={r.l} className="ea-sla" onClick={() => nav(r.to)} title={`${r.n} of ${r.t} external hosts`}>
-              <span className="row" style={{ gap: 8 }}><span className="small grow">{r.l}</span><span className="xs muted mono">{r.n}/{r.t}</span></span>
-              <span className="ea-sla-bar"><span style={{ width: `${Math.round(pct * 100)}%`, background: pct >= 0.9 ? "var(--low)" : pct >= 0.6 ? "var(--med)" : "var(--high)" }} /></span>
-            </button>
-          ); })}</div> : <div className="ea-empty-sm">No external hosts yet.</div>}
-        </Card>
-      </div>
-      {eaLobs().length > byLob.length && <div className="xs faint">{eaLobs().length - byLob.length} line(s) of business have no host in the inventory and are not shown.</div>}
     </EaFrame>
+  );
+}
+
+/* ---------------------------------------------------------------- dashboard tabs */
+function Trend({ s, label, color = "var(--accent)" }: { s?: Series; label: string; color?: string }) {
+  const data = (s?.labels ?? []).map((l, i) => ({ d: dayLabel(l), v: s?.values[i] ?? 0 }));
+  if (!data.length || data.every((x) => !x.v)) return <div className="ea-empty-sm">Nothing first seen in the last 30 days.</div>;
+  return <SeriesChart data={data} xKey="d" height={240} legend={false} series={[{ key: "v", label, color, as: "line" }]} />;
+}
+function BigTile({ label, value, to, tone }: { label: string; value: number | undefined; to: string; tone?: "crit" | "high" | "info" }) {
+  const nav = useNavigate();
+  return <button className={`ea-btile${tone ? ` t-${tone}` : ""}`} onClick={() => nav(to)}><span className="l">{label}</span><span className="v">{fmtN(n0(value))}</span></button>;
+}
+
+function SummaryTab({ d }: { d?: SrvDashboards }) {
+  const S = d?.summary ?? {};
+  return (
+    <div className="ea-g12">
+      <div className="ea-btiles">
+        <BigTile label="Total external IPs" value={S.external_ips} to="/easm/assets?type=ip" />
+        <BigTile label="Total network services" value={S.network_services} to="/easm/assets?type=service" />
+        <BigTile label="Total certificates" value={S.certs} to="/easm/assets?type=certificate" />
+        <BigTile label="Domains and sub-domains" value={n0(S.domains) + n0(S.subdomains)} to="/easm/assets?type=subdomain" />
+      </div>
+      <Panel title="Network services trend" sub="Services first seen, cumulative over 30 days"><Trend s={S.trend_network_services} label="Network services" /></Panel>
+    </div>
+  );
+}
+
+function VulnTab({ d }: { d?: SrvDashboards }) {
+  const nav = useNavigate();
+  const V = d?.vuln ?? {};
+  const rows = V.critical_services ?? [];
+  return (
+    <div className="ea-dash">
+      <div className="ea-g12">
+        <div className="ea-btiles">
+          <BigTile label="CVEs on network services" value={V.total_cves} to="/easm/exposures?q=CVE-" tone="info" />
+          <BigTile label="Services with CISA KEV" value={V.kev} to="/easm/exposures?kev=1" tone="crit" />
+          <BigTile label="Off ports 80 and 443" value={V.non_std} to="/easm/exposures?q=CVE-" tone="high" />
+          <BigTile label={rows.length >= 10 ? "Critical CVE services (top 10)" : "Services with critical CVEs"} value={rows.length} to="/easm/exposures?sev=critical" tone="crit" />
+        </div>
+        <Panel title="CVEs on services trend" sub="Findings first seen, cumulative over 30 days"><Trend s={V.trend_cves} label="CVEs" color="var(--high)" /></Panel>
+      </div>
+      <Panel title="Services with critical CVEs" sub="Confirmed by an active engine, highest CVSS first" pad={false}>
+        {rows.length ? (
+          <table className="ea-mtbl">
+            <thead><tr><th style={{ paddingLeft: 18 }}>Service</th><th>CVE</th><th className="r" style={{ paddingRight: 18 }}>Max CVSS</th></tr></thead>
+            <tbody>{rows.map((r, i) => {
+              const ip = r.name.split("-")[0];
+              return (
+                <tr key={`${r.name}-${r.id}-${i}`} className="click" onClick={() => openIp(ip)}>
+                  <td style={{ paddingLeft: 18 }} className="mono">{ip}{r.name.includes("-") ? <span className="muted">:{r.name.split("-").slice(1).join("-")}</span> : null}</td>
+                  <td><button className="ea-ipl" onClick={(e) => { e.stopPropagation(); nav(`/easm/exposures?q=${encodeURIComponent(r.id)}`); }}>{r.id}</button></td>
+                  <td className="r mono" style={{ paddingRight: 18, color: "var(--crit)", fontWeight: 600 }}>{n0(r.cvss).toFixed(1)}</td>
+                </tr>
+              );
+            })}</tbody>
+          </table>
+        ) : <div className="ea-empty-sm">No critical CVE on an exposed service.</div>}
+      </Panel>
+    </div>
+  );
+}
+
+function RiskyTab({ d }: { d?: SrvDashboards }) {
+  const nav = useNavigate();
+  const R = d?.risky ?? {};
+  const ports = R.by_port ?? [];
+  return (
+    <div className="ea-dash">
+      <div className="ea-g4">
+        <BigTile label="Total risky services" value={R.total} to="/easm/assets?type=service&risky=1" tone="crit" />
+        <BigTile label="Risky services, not SSH" value={R.non_ssh} to="/easm/assets?type=service&risky=1" tone="high" />
+        <BigTile label="Database services" value={R.database} to={svcLink("3306,1433,5432,1521,6379,27017,11211")} tone="crit" />
+        <BigTile label="Remote desktop services" value={R.rdp} to={svcLink("3389,5900,6000")} tone="high" />
+      </div>
+      <div className="ea-g2">
+        <Panel title="Risky services by port" sub="Open services scored 75 or more">
+          {ports.length ? (
+            <div className="col" style={{ gap: 12 }}>
+              <Donut items={ports.map((p, i) => ({ name: String(p.port), value: p.n, color: PAL[i % PAL.length], link: svcLink(p.port) }))} center={{ value: fmtN(n0(R.total)), label: "risky" }} size={170} onPick={nav} />
+              <div className="ea-chiprow">{ports.map((p, i) => <button key={p.port} className="ea-chip" style={{ cursor: "pointer" }} onClick={() => nav(svcLink(p.port))}><span className="ea-dot" style={{ background: PAL[i % PAL.length], marginRight: 5 }} />{p.port}<span className="muted" style={{ marginLeft: 5 }}>{fmtN(p.n)}</span></button>)}</div>
+            </div>
+          ) : <div className="ea-empty-sm">No risky service is exposed.</div>}
+        </Panel>
+        <Panel title="Risky services trend" sub="Open services first seen, cumulative over 30 days"><Trend s={R.trend} label="Services" color="var(--crit)" /></Panel>
+      </div>
+    </div>
+  );
+}
+
+function VersionBars({ title, rows }: { title: string; rows?: { label: string; n: number }[] }) {
+  return (
+    <Panel title={title} sub="From the HTTP server header">
+      {rows?.length ? <SeriesChart data={rows.map((r) => ({ v: r.label || "unknown", n: r.n }))} xKey="v" height={190} legend={false} series={[{ key: "n", label: "Servers", color: "var(--info)", as: "bar" }]} /> : <div className="ea-empty-sm">No version seen.</div>}
+    </Panel>
+  );
+}
+function AppsTab({ d }: { d?: SrvDashboards }) {
+  const nav = useNavigate();
+  const A = d?.applications ?? {};
+  const vs = A.version_series ?? {};
+  const prov = A.providers ?? [];
+  return (
+    <div className="ea-dash">
+      <div className="ea-g3">
+        <VersionBars title="nginx versions" rows={vs.nginx} />
+        <VersionBars title="Apache versions" rows={vs.apache} />
+        <VersionBars title="IIS versions" rows={vs.iis} />
+      </div>
+      <div className="ea-g2">
+        <Panel title="Server types" sub="Web servers by product" pad={false}>
+          {A.server_types?.length ? (
+            <table className="ea-mtbl"><thead><tr><th style={{ paddingLeft: 18 }}>Server</th><th className="r" style={{ paddingRight: 18 }}>Web apps</th></tr></thead>
+              <tbody>{A.server_types.map((s) => (
+                <tr key={s.name} className="click" onClick={() => nav(`/easm/assets?type=webapp&q=${encodeURIComponent(s.name)}`)}><td style={{ paddingLeft: 18 }}>{s.name}</td><td className="r" style={{ paddingRight: 18 }}>{fmtN(s.n)}</td></tr>
+              ))}</tbody></table>
+          ) : <div className="ea-empty-sm">No HTTP server header captured yet. Run an active scan.</div>}
+        </Panel>
+        <Panel title="Hosting providers" sub="Live hosts by network owner">
+          {prov.length ? <Donut items={prov.map((p, i) => ({ name: p.name, value: p.n, color: PAL[i % PAL.length] }))} center={{ value: fmtN(prov.reduce((s, p) => s + p.n, 0)), label: "hosts" }} size={170} /> : <div className="ea-empty-sm">No network owner recorded.</div>}
+        </Panel>
+      </div>
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- what to fix first */
+function FixTab() {
+  const ea = useEa();
+  const remote = ea.mode === "remote";
+  const srv = useEaGet<{ rows?: AiPriority[] }>("/ai/priorities?limit=200");
+  const rows = useMemo(() => (remote ? (srv.data?.rows ?? []) : demoPriorities(ea, 200)), [remote, srv.data, ea]);
+  const [q, setQ] = useState("");
+  const [sev, setSev] = useState("");
+  const shown = useMemo(() => {
+    const s = q.trim().toLowerCase();
+    return rows.filter((r) => (!s || `${r.ip} ${r.hostname} ${r.org} ${(r.drivers ?? []).join(" ")}`.toLowerCase().includes(s)) && (!sev || (sev === "kev" ? r.kev : r.max_severity === sev)));
+  }, [rows, q, sev]);
+  const cols: Column<AiPriority>[] = [
+    { key: "rank", header: "#", width: 44, render: (r) => <span className="muted mono small">{rows.indexOf(r) + 1}</span> },
+    { key: "ip", header: "Asset", sort: (r) => r.ip, render: (r) => <span className="ea-cell2"><span className="mono small strong">{r.ip}</span><span className="s ellipsis">{r.hostname || r.org || "—"}</span></span> },
+    { key: "score", header: "Score", width: 120, sort: (r) => r.score, render: (r) => <RiskBarV v={r.score} w={56} /> },
+    { key: "why", header: "Why it ranks", render: (r) => <span className="ea-chiprow">{(r.drivers ?? []).map((x) => <span key={x} className="ea-chip" title={x}>{x}</span>)}</span> },
+    { key: "sev", header: "Worst", width: 96, sort: (r) => ["info", "low", "medium", "high", "critical"].indexOf(r.max_severity ?? "info"), render: (r) => (r.max_severity ? <Sev s={asSev(r.max_severity)} /> : <span className="faint">—</span>) },
+    { key: "kev", header: "KEV", width: 60, sort: (r) => Number(r.kev), render: (r) => (r.kev ? <Kev /> : <span className="faint">—</span>) },
+    { key: "epss", header: "EPSS", width: 64, sort: (r) => r.epss, render: (r) => <Epss v={r.epss} /> },
+    { key: "ports", header: "Open", width: 64, align: "right", sort: (r) => r.open_ports, render: (r) => fmtN(r.open_ports) },
+    { key: "risky", header: "Risky", width: 64, align: "right", sort: (r) => r.risky_ports, render: (r) => <span style={{ color: r.risky_ports ? "var(--high)" : undefined }}>{fmtN(r.risky_ports)}</span> },
+  ];
+  const counts = { kev: rows.filter((r) => r.kev).length, critical: rows.filter((r) => r.max_severity === "critical").length, high: rows.filter((r) => r.max_severity === "high").length };
+  return (
+    <div className="ea-dash">
+      <div className="callout info small">Each live host gets an explainable 0 to 100 exploitability score: worst open severity, CVSS, KEV listing, EPSS, the riskiest open service, how many ports are open, internet reachability and a missing reverse DNS name. The reasons show the three biggest contributions.</div>
+      {remote && srv.error && <ErrNote error={srv.error} onRetry={srv.reload} />}
+      <DataTable<AiPriority>
+        rows={shown} columns={cols} rowKey={(r) => r.ip} onRowClick={(r) => openIp(r.ip, ea)} pageSize={50} dense
+        toolbar={<div className="ea-filters" style={{ width: "100%" }}>
+          <SearchInput value={q} onChange={setQ} placeholder="Search IP, name or reason" style={{ width: 260 }} />
+          {([["", `All · ${rows.length}`], ["kev", `KEV · ${counts.kev}`], ["critical", `Critical · ${counts.critical}`], ["high", `High · ${counts.high}`]] as const).map(([v, l]) => (
+            <button key={v || "all"} className={`fchip${sev === v ? " active" : ""}`} onClick={() => setSev(v)}>{l}</button>
+          ))}
+          <span className="spacer" />
+          <CopyMenu what="assets" rows={() => shown.map((r, i) => ({ rank: i + 1, ip: r.ip, hostname: r.hostname, org: r.org, score: r.score, worst: r.max_severity ?? "", kev: r.kev ? "yes" : "no", epss: r.epss, open_ports: r.open_ports, risky_ports: r.risky_ports, reasons: (r.drivers ?? []).join("; ") }))} />
+        </div>}
+        empty={<div className="ea-empty-sm">{remote && srv.loading ? "Loading…" : rows.length ? "No asset matches." : "No live host to rank yet."}</div>}
+      />
+    </div>
+  );
+}
+
+/* ---------------------------------------------------------------- generated insights */
+function AiInsightsTab() {
+  const ea = useEa();
+  const nav = useNavigate();
+  const remote = ea.mode === "remote";
+  const srv = useEaGet<{ rows?: AiInsight[] }>("/ai/insights");
+  const rows = useMemo(() => (remote ? (srv.data?.rows ?? []) : demoInsights(ea)), [remote, srv.data, ea]);
+  let body: ReactNode;
+  if (remote && srv.loading && !srv.data) body = <Card><PageLoading label="Reading the surface…" /></Card>;
+  else if (!rows.length) body = <Card><div className="ea-empty-big"><Icon name="sparkle" size={26} /><h3>No insights yet</h3><p className="muted">Insights appear when a scan finds something worth acting on. Every number comes from a real query, so an empty surface gives no card.</p></div></Card>;
+  else body = (
+    <div className="ea-insgrid">
+      {rows.map((it, i) => {
+        const s = asSev(it.severity);
+        return (
+          <button key={`${it.title}-${i}`} className="ea-ins" style={{ borderLeftColor: SEV_VAR[s] }} onClick={() => nav(insightLink(it.href))}>
+            <span className="h"><Sev s={s} /><span className="t" title={it.title}>{it.title}</span>{it.metric ? <span className="m" style={{ color: SEV_VAR[s] }}>{fmtN(it.metric)}</span> : null}</span>
+            <span className="b">{it.body}</span>
+          </button>
+        );
+      })}
+    </div>
+  );
+  return (
+    <div className="ea-dash">
+      <div className="row wrap" style={{ gap: 8 }}>
+        <span className="small muted grow">Generated from the current scan data, most severe first. Click a card to open the matching list.</span>
+        <button className="btn sm" onClick={() => nav("/easm/anomalies")}><Icon name="activity" size={13} />Anomalies</button>
+        <button className="btn sm" onClick={() => nav("/easm/ai")}><Icon name="sparkle" size={13} />Ask the surface</button>
+      </div>
+      {remote && srv.error && <ErrNote error={srv.error} onRetry={srv.reload} />}
+      {body}
+    </div>
   );
 }

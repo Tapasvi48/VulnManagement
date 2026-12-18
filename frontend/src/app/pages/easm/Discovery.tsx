@@ -8,36 +8,53 @@ import { useColl, useEaMode } from "./store";
 import { fmtN } from "./common";
 import { saveSettings } from "./actions";
 import { SeedsTab } from "./seeds";
-import { AttributionTab, AsnTab, DnsTab } from "./intel";
+import { AttributionTab, AsnTab, DnsTab, ReconTab } from "./intel";
+import { useEaGet, StatStrip, Stat } from "./inv";
 
-type Tab = "seeds" | "review" | "exclusions" | "asn" | "dns";
+type Tab = "seeds" | "review" | "recon" | "exclusions" | "asn" | "dns";
 
 export function DiscoveryPage() {
   const [sp, setSp] = useSearchParams();
-  const tab = ((["seeds", "review", "exclusions", "asn", "dns"] as Tab[]).find((t) => t === sp.get("tab")) ?? "seeds") as Tab;
+  const tab = ((["seeds", "review", "recon", "exclusions", "asn", "dns"] as Tab[]).find((t) => t === sp.get("tab")) ?? "seeds") as Tab;
   const mode = useEaMode();
   const targets = useColl("targets").rows;
   const cands = useColl("candidates").rows;
   const dns = dnsSlice.use();
   const excl = String(settingsSlice.use().scan_exclusions ?? "");
-  const pending = cands.filter((c) => c.status === "pending").length;
+  const recon = useColl("recon").rows;
+  const remote = mode === "remote";
+  const candCounts = useEaGet<{ counts: Record<string, number> }>(remote ? "/attribution/candidates?status=pending&min_score=101" : null, 30_000);
+  const reconTotal = useEaGet<{ total: number }>(remote ? "/recon/events?size=1" : null, 60_000);
+  const pending = remote ? candCounts.data?.counts?.pending ?? cands.filter((c) => c.status === "pending").length : cands.filter((c) => c.status === "pending").length;
+  const owned = remote ? candCounts.data?.counts?.owned ?? 0 : cands.filter((c) => c.status === "accepted").length;
+  const leads = remote ? reconTotal.data?.total ?? recon.length : recon.length;
+  const blocked = targets.filter((t) => t.status === "blocked").length;
+  const exclN = excl.split(/[,\n]/).filter((x) => x.trim()).length;
+  const go = (t: Tab) => setSp(t === "seeds" ? {} : { tab: t });
   return (
     <EaFrame wide>
       <PageHeader title="Discovery & scope" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Discovery" }]} />
-      <Tabs value={tab} onChange={(t) => setSp(t === "seeds" ? {} : { tab: t })} tabs={[
+      <StatStrip>
+        <Stat label="Seeds" icon="target" value={fmtN(targets.length)} sub={blocked ? `${fmtN(blocked)} blocked from active scans` : "all allowed"} onClick={() => go("seeds")} active={tab === "seeds"} />
+        <Stat label="Waiting for review" icon="checkSquare" value={fmtN(pending)} tone={pending ? "accent" : undefined} sub="attribution candidates" onClick={() => go("review")} active={tab === "review"} />
+        <Stat label="Confirmed owned" icon="checkCircle" value={fmtN(owned)} tone={owned ? "good" : undefined} sub="from attribution review" onClick={() => go("review")} />
+        <Stat label="Recon leads" icon="bot" value={fmtN(leads)} sub="repositories, buckets, tenants, apps" onClick={() => go("recon")} active={tab === "recon"} />
+        <Stat label="Exclusions" icon="minus" value={fmtN(exclN)} sub="never receive packets" onClick={() => go("exclusions")} active={tab === "exclusions"} />
+      </StatStrip>
+      <Tabs value={tab} onChange={go} tabs={[
         { value: "seeds", label: "Seeds", count: targets.length },
         { value: "review", label: "Attribution review", count: pending },
-        { value: "exclusions", label: "Exclusions", count: excl.split(/[,\n]/).filter((x) => x.trim()).length },
+        { value: "recon", label: "Recon intelligence", count: leads },
+        { value: "exclusions", label: "Exclusions", count: exclN },
         { value: "asn", label: "ASN lookup" },
-        { value: "dns", label: "DNS & mail", count: mode === "remote" ? undefined : dns.length },
+        { value: "dns", label: "DNS & mail", count: remote ? undefined : dns.length },
       ]} />
       {tab === "seeds" && <SeedsTab />}
       {tab === "review" && <AttributionTab />}
+      {tab === "recon" && <ReconTab />}
       {tab === "exclusions" && <Exclusions />}
       {tab === "asn" && <AsnTab />}
-      {tab === "dns" && (mode === "remote" && !dns.length
-        ? <div className="card"><div className="ea-empty-sm">The EASM server keeps DNS records per sub-domain. Open a sub-domain in Assets to see its records.</div></div>
-        : <DnsTab />)}
+      {tab === "dns" && <DnsTab />}
     </EaFrame>
   );
 }

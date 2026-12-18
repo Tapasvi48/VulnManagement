@@ -4,22 +4,37 @@ import { SubnavPanel, type SubnavGroup } from "../../shell/area";
 import { isOpen } from "../../data/easm";
 import "./easm.css";
 import { useColl, useEaMode } from "./store";
-import { OverviewPage } from "./Overview";
-import { InsightsPage } from "./Insights";
-import { AssetsPage } from "./Assets";
-import { GraphPage } from "./Graph";
-import { ExposuresPage } from "./Exposures";
-import { ChangesPage } from "./Changes";
-import { ShadowPage } from "./Shadow";
-import { RedTeamPage } from "./RedTeam";
-import { DiscoveryPage } from "./Discovery";
-import { ScansPage } from "./Scans";
-import { ScannersPage } from "./Scanners";
-import { QueryPage } from "./Query";
-import { AlertsPage } from "./Alerts";
-import { ReportsPage } from "./Reports";
-import { IntegrationsPage } from "./Integrations";
-import { SettingsPage } from "./Settings";
+import { lazy, Suspense, type ComponentType } from "react";
+import { PageLoading } from "../../ui/kit";
+
+/** Each page loads on first visit, so the rest of the console does not download External ASM up front. */
+function lazyPage<K extends string>(load: () => Promise<Record<K, ComponentType>>, name: K) {
+  const Lazy = lazy(async () => ({ default: (await load())[name] as ComponentType }));
+  return function Page() {
+    return <Suspense fallback={<PageLoading label="Loading External ASM…" />}><Lazy /></Suspense>;
+  };
+}
+
+const OverviewPage = lazyPage(() => import("./Overview"), "OverviewPage");
+const InsightsPage = lazyPage(() => import("./Insights"), "InsightsPage");
+const AssetsPage = lazyPage(() => import("./Assets"), "AssetsPage");
+const GraphPage = lazyPage(() => import("./Graph"), "GraphPage");
+const ExposuresPage = lazyPage(() => import("./Exposures"), "ExposuresPage");
+const ChangesPage = lazyPage(() => import("./Changes"), "ChangesPage");
+const ShadowPage = lazyPage(() => import("./Shadow"), "ShadowPage");
+const RedTeamPage = lazyPage(() => import("./RedTeam"), "RedTeamPage");
+const DiscoveryPage = lazyPage(() => import("./Discovery"), "DiscoveryPage");
+const ScansPage = lazyPage(() => import("./Scans"), "ScansPage");
+const ScannersPage = lazyPage(() => import("./Scanners"), "ScannersPage");
+const QueryPage = lazyPage(() => import("./Query"), "QueryPage");
+const AlertsPage = lazyPage(() => import("./Alerts"), "AlertsPage");
+const ReportsPage = lazyPage(() => import("./Reports"), "ReportsPage");
+const IntegrationsPage = lazyPage(() => import("./Integrations"), "IntegrationsPage");
+const SettingsPage = lazyPage(() => import("./Settings"), "SettingsPage");
+const AnomaliesPage = lazyPage(() => import("./Anomalies"), "AnomaliesPage");
+const AiCenterPage = lazyPage(() => import("./AiCenter"), "AiCenterPage");
+const ScreenshotsPage = lazyPage(() => import("./Screenshots"), "ScreenshotsPage");
+const ImportPage = lazyPage(() => import("./Import"), "ImportPage");
 
 const n = (v: number) => (v > 999 ? `${Math.round(v / 100) / 10}k` : v || undefined);
 
@@ -45,14 +60,17 @@ function EasmSubnav() {
     { items: [
       { label: "Overview", to: "/easm", icon: "compass" },
       { label: "Insights", to: "/easm/insights", icon: "trending" },
+      { label: "AI center", to: "/easm/ai", icon: "sparkle" },
     ] },
     { label: "Inventory", items: [
       { label: "Assets", to: "/easm/assets", icon: "layers", count: off ? undefined : n(hosts.length + subs.length + web.length) },
       { label: "Graph", to: "/easm/graph", icon: "graph" },
+      { label: "Screenshots", to: "/easm/screenshots", icon: "eye" },
     ] },
     { label: "Risk", items: [
       { label: "Exposures", to: "/easm/exposures", icon: "bug", count: off ? undefined : n(findings.filter(isOpen).length) },
       { label: "Changes", to: "/easm/changes", icon: "activity", count: off ? undefined : n(changes.filter((c) => !c.acknowledged).length) },
+      { label: "Anomalies", to: "/easm/anomalies", icon: "activity" },
       { label: "Shadow IT & leaks", to: "/easm/shadow", icon: "eye", count: off ? undefined : n(leaked.filter((l) => (l.status ?? "new") === "new").length) },
       { label: "Red team", to: "/easm/redteam", icon: "target", count: running ? `${running} running` : undefined },
     ] },
@@ -65,6 +83,7 @@ function EasmSubnav() {
       { label: "Query", to: "/easm/query", icon: "terminal" },
       { label: "Alerts & policies", to: "/easm/alerts", icon: "bell", count: off ? undefined : n(alerts.filter((a) => a.status === "open").length) },
       { label: "Reports", to: "/easm/reports", icon: "file" },
+      { label: "Import feeds", to: "/easm/import", icon: "upload" },
       { label: "Integrations", to: "/easm/integrations", icon: "plug" },
       { label: "Settings", to: "/easm/settings", icon: "settings" },
     ] },
@@ -104,6 +123,10 @@ export const area: Area = {
       <Route path="/easm/reports" element={<ReportsPage />} />
       <Route path="/easm/integrations" element={<IntegrationsPage />} />
       <Route path="/easm/settings" element={<SettingsPage />} />
+      <Route path="/easm/ai" element={<AiCenterPage />} />
+      <Route path="/easm/anomalies" element={<AnomaliesPage />} />
+      <Route path="/easm/screenshots" element={<ScreenshotsPage />} />
+      <Route path="/easm/import" element={<ImportPage />} />
       {/* previous information architecture */}
       <Route path="/easm/hosts" element={<Moved to="/easm/assets?type=ip" />} />
       <Route path="/easm/services" element={<Moved to="/easm/assets?type=service" />} />

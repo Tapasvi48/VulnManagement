@@ -5,6 +5,7 @@ real pipeline, sensor coverage, and the cloud / ingest settings API.
 The Falcon API is faked with httpx.MockTransport behind the real client (cs._open_client),
 the same pattern as tests/test_crowdstrike.py."""
 
+from datetime import datetime as _dt, timedelta as _td, timezone as _tz
 from types import SimpleNamespace
 from urllib.parse import parse_qs
 
@@ -17,6 +18,9 @@ from app.config import settings as app_settings
 from app.ingestion import crowdstrike_spotlight as spotlight
 from app.models.host_asset import HostAsset
 from app.models.line_of_business import LineOfBusiness
+
+# A sensor seen yesterday counts as current; a fixed date would go stale as the calendar moves on.
+_RECENT = (_dt.now(_tz.utc) - _td(days=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
 from app.models.scan_import import ScanImport
 from app.models.vulnerability_group import VulnerabilityGroup
 from app.prioritization import crowdstrike_client as cs
@@ -25,9 +29,9 @@ from app.settings_store import set_secret
 DEVICES = {
     "aid1": {"device_id": "aid1", "hostname": "web01", "machine_domain": "corp.example",
              "local_ip": "10.0.0.1", "mac_address": "AA-BB-CC-00-00-01", "platform_name": "Linux",
-             "os_version": "RHEL 9.2", "last_seen": "2026-12-11T10:00:00Z"},
+             "os_version": "RHEL 9.2", "last_seen": _RECENT},
     "aid2": {"device_id": "aid2", "hostname": "db01", "local_ip": "10.0.0.2", "platform_name": "Linux",
-             "mac_address": "aa:bb:cc:00:00:02", "last_seen": "2026-12-11T10:00:00Z"},
+             "mac_address": "aa:bb:cc:00:00:02", "last_seen": _RECENT},
     "aid3": {"device_id": "aid3", "hostname": "app03", "local_ip": "10.0.0.3", "platform_name": "Windows",
              "last_seen": "2025-01-01T00:00:00Z"},
 }

@@ -1,6 +1,6 @@
 import { useMemo, useState, type ReactNode } from "react";
 import { useSearchParams, useNavigate } from "react-router-dom";
-import { PageHeader, Tabs, DataTable, Modal, Field, Toggle, ConfirmDialog, useToast, type Column } from "../../ui/kit";
+import { PageHeader, Tabs, DataTable, Modal, Field, Toggle, ConfirmDialog, SearchInput, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { uid } from "../../data/store";
 import { personName, currentUser } from "../../data/core";
@@ -10,6 +10,7 @@ import { assetsSlice } from "../../data/core";
 import { EaFrame } from "./frame";
 import { ESelect, EaMenu, CopyMenu, Cell, agoShort, fmtN, openHost, openFinding, hostLob } from "./common";
 import { startScan } from "./actions";
+import { OpsStats, SharedNote } from "./opsKit";
 
 type Tab = "query" | "saved" | "lists" | "workflows";
 type Row = Record<string, string | number | boolean>;
@@ -106,10 +107,20 @@ export function QueryPage() {
   const saved = savedQueriesSlice.use();
   const lists = refListsSlice.use();
   const wfs = workflowsSlice.use();
+  const go = (t: Tab) => setSp(t === "query" ? {} : { tab: t });
+  const day = Date.now() - 864e5;
+  const runs24 = wfs.reduce((n, w) => n + w.runs.filter((r) => new Date(r.at).getTime() > day).length, 0);
   return (
     <EaFrame wide>
-      <PageHeader title="Query & automation" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Query" }]} />
-      <Tabs value={tab} onChange={(t) => setSp(t === "query" ? {} : { tab: t })} tabs={[
+      <PageHeader title="Query and automation" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Query" }]} />
+      <OpsStats items={[
+        { key: "saved", label: "Saved queries", value: saved.length, sub: `${saved.filter((q) => !q.shipped).length} made by your team`, icon: "bookmark", active: tab === "saved", onClick: () => go("saved") },
+        { key: "lists", label: "Reference lists", value: lists.length, sub: `${fmtN(lists.reduce((n, l) => n + l.values.length, 0))} values`, icon: "list", active: tab === "lists", onClick: () => go("lists") },
+        { key: "wf", label: "Workflows on", value: wfs.filter((w) => w.enabled).length, sub: `of ${wfs.length}`, icon: "flow", tone: "accent", active: tab === "workflows", onClick: () => go("workflows") },
+        { key: "runs", label: "Workflow runs, 24 h", value: runs24, sub: wfs.some((w) => w.runs[0]) ? "latest " + agoShort([...wfs].flatMap((w) => w.runs.map((r) => r.at)).sort().pop()) : "none yet", icon: "activity" },
+      ]} />
+      <SharedNote keys={["queries", "reflists", "workflows"]} what="saved queries, reference lists and workflows" />
+      <Tabs value={tab} onChange={go} tabs={[
         { value: "query", label: "Query builder" }, { value: "saved", label: "Saved queries", count: saved.length },
         { value: "lists", label: "Reference lists", count: lists.length }, { value: "workflows", label: "Workflows", count: wfs.filter((w) => w.enabled).length },
       ]} />
@@ -139,6 +150,14 @@ function QueryBuilder() {
   const cols: Column<Row & { _id: string; _host?: string; _finding?: string }>[] = fields.map((f) => ({ key: f, header: f.replace(/_/g, " "), sort: (r) => (typeof r[f] === "number" ? (r[f] as number) : String(r[f] ?? "")), render: (r) => <Cell mono={["ip", "port", "cvss", "risk", "days_left", "epss", "url", "cn", "host"].includes(f)}>{f === "lob" ? lobName(String(r[f]) || undefined) : String(r[f] ?? "")}</Cell> }));
   const setCond = (i: number, c: Partial<QueryCond>) => setConds((l) => l.map((x, j) => (j === i ? { ...x, ...c } : x)));
   const ask = () => { const p = parseNl(nl); setType(p.type); setConds(p.conds); setNote(p.note); };
+  const canUpdate = savedQ && !savedQ.shipped;
+  const dupName = (n: string, except: string) => savedQueriesSlice.get().some((q) => q.id !== except && q.name.toLowerCase() === n.trim().toLowerCase());
+  const saveQuery = (update: boolean) => {
+    const clean = conds.filter((c) => c.field);
+    if (update && savedQ) savedQueriesSlice.set((l) => l.map((q) => (q.id === savedQ.id ? { ...q, name: name.trim(), type, conditions: clean, lastRun: new Date().toISOString() } : q)));
+    else savedQueriesSlice.set((l) => [...l, { id: uid("q"), name: name.trim(), type, conditions: clean, by: currentUser(), lastRun: new Date().toISOString() }]);
+    logEa(update ? "Updated saved query" : "Saved query", name.trim()); toast(update ? "Query updated" : "Query saved", "bookmark"); setSaveOpen(false);
+  };
   return (
     <>
       <div className="card"><div className="card-body col" style={{ gap: 12 }}>
@@ -171,13 +190,12 @@ function QueryBuilder() {
         </div>
       </div></div>
       <DataTable rows={rows} columns={cols} rowKey={(r) => r._id} onRowClick={(r) => (r._finding ? openFinding(r._finding) : r._host ? openHost(r._host) : undefined)} empty={<div className="ea-empty-sm">No rows match all conditions.</div>} />
-      {saveOpen && <Modal open onClose={() => setSaveOpen(false)} title="Save query" size="small" footer={<><div className="spacer" /><button className="btn" onClick={() => setSaveOpen(false)}>Cancel</button>
-        <button className="btn primary" disabled={!name.trim()} onClick={() => {
-          if (savedQ && !savedQ.shipped && savedQ.name === name.trim()) savedQueriesSlice.set((l) => l.map((q) => (q.id === savedQ.id ? { ...q, type, conditions: conds } : q)));
-          else savedQueriesSlice.set((l) => [...l, { id: uid("q"), name: name.trim(), type, conditions: conds, by: currentUser(), lastRun: new Date().toISOString() }]);
-          logEa("Saved query", name.trim()); toast("Query saved", "bookmark"); setSaveOpen(false);
-        }}>Save</button></>}>
-        <Field label="Name"><input className="input" value={name} maxLength={120} onChange={(e) => setName(e.target.value)} autoFocus /></Field>
+      {saveOpen && <Modal open onClose={() => setSaveOpen(false)} title={canUpdate ? `Save “${savedQ?.name}”` : "Save query"} size="small" footer={<><div className="spacer" /><button className="btn" onClick={() => setSaveOpen(false)}>Cancel</button>
+        {canUpdate && <button className="btn" disabled={!name.trim() || dupName(name, "")} onClick={() => saveQuery(false)}>Save as new</button>}
+        <button className="btn primary" disabled={!name.trim() || dupName(name, canUpdate ? savedQ!.id : "")} onClick={() => saveQuery(!!canUpdate)}>{canUpdate ? "Update query" : "Save"}</button></>}>
+        <Field label="Name" hint={name.trim() && dupName(name, canUpdate ? savedQ!.id : "") ? "Another saved query has this name" : undefined}><input className="input" value={name} maxLength={120} onChange={(e) => setName(e.target.value)} autoFocus /></Field>
+        <div className="small muted">{type} where {conds.length ? conds.map((c) => `${c.field} ${c.op} ${c.value || "(empty)"}`).join(" and ") : "anything"}.</div>
+        <SharedNote keys={["queries"]} what="saved queries" />
       </Modal>}
     </>
   );
@@ -191,6 +209,10 @@ function Saved() {
   const lists = refListsSlice.use();
   const all = useRows();
   const [del, setDel] = useState<SavedQuery | null>(null);
+  const [ren, setRen] = useState<SavedQuery | null>(null);
+  const [newName, setNewName] = useState("");
+  const [q, setQ] = useState("");
+  const shown = saved.filter((x) => !q || `${x.name} ${x.type} ${x.conditions.map((c) => `${c.field} ${c.value}`).join(" ")}`.toLowerCase().includes(q.toLowerCase()));
   const cols: Column<SavedQuery>[] = [
     { key: "n", header: "Name", sort: (q) => q.name, render: (q) => <Cell sub={q.conditions.map((c) => `${c.field} ${c.op} ${c.value}`).join(" · ")}>{q.name}</Cell>, width: 420 },
     { key: "t", header: "Type", sort: (q) => q.type, render: (q) => <span className="tag">{q.type}</span> },
@@ -198,16 +220,27 @@ function Saved() {
     { key: "by", header: "Owner", render: (q) => q.shipped ? <span className="ea-pill">built-in</span> : <span className="small">{personName(q.by)}</span> },
     { key: "act", header: "", width: 44, render: (q) => <EaMenu items={[
       { label: "Open in builder", icon: "terminal", onClick: () => nav(`/easm/query?q=${q.id}`) },
-      { label: "Duplicate", icon: "copy", onClick: () => { savedQueriesSlice.set((l) => [...l, { ...q, id: uid("q"), name: `${q.name} (copy)`, shipped: false, by: currentUser() }]); toast("Query duplicated"); } },
+      { label: "Rename", icon: "pencil", disabled: q.shipped, onClick: () => { setRen(q); setNewName(q.name); } },
+      { label: "Duplicate", icon: "copy", onClick: () => { savedQueriesSlice.set((l) => [...l, { ...q, id: uid("q"), name: `${q.name} (copy)`, shipped: false, by: currentUser() }]); toast("Query duplicated", "copy"); } },
       { sep: true, label: "" },
       { label: "Delete", icon: "trash", danger: true, disabled: q.shipped, onClick: () => setDel(q) },
     ]} /> },
   ];
   return (
     <>
-      <DataTable rows={saved} columns={cols} rowKey={(q) => q.id} onRowClick={(q) => nav(`/easm/query?q=${q.id}`)} />
+      <div className="ea-filters">
+        <SearchInput value={q} onChange={setQ} placeholder="Search saved queries" />
+        <span className="spacer" />
+        <CopyMenu what="saved queries" rows={() => shown.map((x) => ({ name: x.name, type: x.type, conditions: x.conditions.map((c) => `${c.field} ${c.op} ${c.value}`).join(" and "), results: runQuery(all, x.type, x.conditions, lists).length, owner: x.shipped ? "built-in" : x.by }))} />
+        <button className="btn sm primary" onClick={() => nav("/easm/query")}><Icon name="plus" size={13} />New query</button>
+      </div>
+      <DataTable rows={shown} columns={cols} rowKey={(q) => q.id} onRowClick={(q) => nav(`/easm/query?q=${q.id}`)} empty={<div className="ea-empty-sm">{saved.length ? "No saved query matches." : "No saved queries yet. Build one and press Save query."}</div>} />
+      {ren && <Modal open onClose={() => setRen(null)} title="Rename saved query" size="small" footer={<><div className="spacer" /><button className="btn" onClick={() => setRen(null)}>Cancel</button>
+        <button className="btn primary" disabled={!newName.trim() || saved.some((x) => x.id !== ren.id && x.name.toLowerCase() === newName.trim().toLowerCase())} onClick={() => { savedQueriesSlice.set((l) => l.map((x) => (x.id === ren.id ? { ...x, name: newName.trim() } : x))); logEa("Renamed saved query", newName.trim()); toast("Query renamed", "check"); setRen(null); }}>Rename</button></>}>
+        <Field label="Name"><input className="input" value={newName} maxLength={120} autoFocus onChange={(e) => setNewName(e.target.value)} /></Field>
+      </Modal>}
       <ConfirmDialog open={!!del} danger title="Delete saved query?" confirmLabel="Delete" body={`“${del?.name}” is removed for everyone. Workflows that used it keep running on their own copy.`} onClose={() => setDel(null)}
-        onConfirm={() => { savedQueriesSlice.set((l) => l.filter((x) => x.id !== del?.id)); toast("Query deleted", "trash"); }} />
+        onConfirm={() => { savedQueriesSlice.set((l) => l.filter((x) => x.id !== del?.id)); logEa("Deleted saved query", del?.name ?? ""); toast("Query deleted", "trash"); }} />
     </>
   );
 }
@@ -233,7 +266,7 @@ function Lists() {
       </div>
       {edit && <ListModal list={edit === "new" ? null : edit} onClose={() => setEdit(null)} onSaved={(n) => toast(`List “${n}” saved`, "check")} />}
       <ConfirmDialog open={!!del} danger title="Delete reference list?" confirmLabel="Delete" body={`Queries that use “${del?.name}” will match nothing for that condition.`} onClose={() => setDel(null)}
-        onConfirm={() => { refListsSlice.set((x) => x.filter((l) => l.id !== del?.id)); toast("List deleted", "trash"); }} />
+        onConfirm={() => { refListsSlice.set((x) => x.filter((l) => l.id !== del?.id)); logEa("Deleted reference list", del?.name ?? ""); toast("List deleted", "trash"); }} />
     </>
   );
 }
@@ -244,14 +277,15 @@ function ListModal({ list, onClose, onSaved }: { list: RefList | null; onClose: 
   const [vals, setVals] = useState((list?.values ?? []).join("\n"));
   const values = [...new Set(vals.split(/[\n,]+/).map((v) => v.trim()).filter(Boolean))];
   const bad = type === "IP" ? values.filter((v) => !/^(\d{1,3}\.){3}\d{1,3}(\/\d{1,2})?$/.test(v)) : type === "Port" ? values.filter((v) => !/^\d{1,5}$/.test(v) || Number(v) > 65535) : [];
+  const dup = refListsSlice.get().some((x) => x.id !== list?.id && x.name.toLowerCase() === name.trim().toLowerCase());
   const save = () => {
     const item: RefList = { id: list?.id ?? uid("rl"), name: name.trim(), type, description: desc.trim(), values, updatedAt: new Date().toISOString() };
     refListsSlice.set((l) => (list ? l.map((x) => (x.id === list.id ? item : x)) : [...l, item]));
     logEa(list ? "Edited reference list" : "Created reference list", item.name); onSaved(item.name); onClose();
   };
   return (
-    <Modal open onClose={onClose} title={list ? "Edit reference list" : "New reference list"} footer={<><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!name.trim() || !values.length || bad.length > 0} onClick={save}>Save</button></>}>
-      <div className="grid g2"><Field label="Name"><input className="input" value={name} maxLength={80} onChange={(e) => setName(e.target.value)} /></Field>
+    <Modal open onClose={onClose} title={list ? "Edit reference list" : "New reference list"} footer={<><div className="spacer" /><button className="btn" onClick={onClose}>Cancel</button><button className="btn primary" disabled={!name.trim() || !values.length || bad.length > 0 || dup} onClick={save}>Save</button></>}>
+      <div className="grid g2"><Field label="Name" hint={dup ? "Another list has this name" : undefined}><input className="input" value={name} maxLength={80} onChange={(e) => setName(e.target.value)} /></Field>
         <Field label="Type"><ESelect value={type} onChange={(v) => setType(v as RefList["type"])} options={["IP", "Port", "Domain", "Text"]} /></Field></div>
       <Field label="Description"><input className="input" value={desc} maxLength={200} onChange={(e) => setDesc(e.target.value)} /></Field>
       <Field label="Values" hint="One per line or comma-separated."><textarea className="textarea mono" rows={8} value={vals} onChange={(e) => setVals(e.target.value)} /></Field>
@@ -299,7 +333,7 @@ function Workflows() {
   };
   return (
     <>
-      <div className="row"><span className="small muted">Automations that act on query results. Enabled workflows run after each completed scan on the EASM server; Run now runs one immediately.</span><span className="spacer" /><button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={14} />New workflow</button></div>
+      <div className="row"><span className="small muted">Automations that act on query results. Run now applies one immediately from this console; the server keeps the definitions for your team but does not run them on its own schedule.</span><span className="spacer" /><button className="btn primary" onClick={() => setEdit("new")}><Icon name="plus" size={14} />New workflow</button></div>
       <div className="ea-steps">
         {wfs.map((w) => (
           <div key={w.id} className={`ea-flow-step ${w.enabled ? "" : "off"}`}>
@@ -317,7 +351,7 @@ function Workflows() {
         {!wfs.length && <div className="card"><div className="ea-empty-sm">No workflows yet.</div></div>}
       </div>
       {edit && <WorkflowModal wf={edit === "new" ? null : edit} onClose={() => setEdit(null)} />}
-      <ConfirmDialog open={!!del} danger title="Delete workflow?" confirmLabel="Delete" body={`“${del?.name}” stops running. Its history is removed.`} onClose={() => setDel(null)} onConfirm={() => { workflowsSlice.set((l) => l.filter((x) => x.id !== del?.id)); toast("Workflow deleted", "trash"); }} />
+      <ConfirmDialog open={!!del} danger title="Delete workflow?" confirmLabel="Delete" body={`“${del?.name}” stops running. Its history is removed.`} onClose={() => setDel(null)} onConfirm={() => { workflowsSlice.set((l) => l.filter((x) => x.id !== del?.id)); logEa("Deleted workflow", del?.name ?? ""); toast("Workflow deleted", "trash"); }} />
     </>
   );
 }
@@ -338,7 +372,7 @@ function WorkflowModal({ wf, onClose }: { wf: Workflow | null; onClose: () => vo
       <button className="btn primary" disabled={!name.trim() || (action === "notify" && !param)} onClick={() => {
         const item: Workflow = { id: wf?.id ?? uid("wf"), name: name.trim(), description: desc.trim(), types: [type], action, param, enabled: wf?.enabled ?? true, shipped: wf?.shipped, runs: wf?.runs ?? [] };
         workflowsSlice.set((l) => (wf ? l.map((x) => (x.id === wf.id ? item : x)) : [...l, item]));
-        toast("Workflow saved", "check"); onClose();
+        logEa(wf ? "Edited workflow" : "Created workflow", item.name); toast("Workflow saved", "check"); onClose();
       }}>Save</button></>}>
       <Field label="Name"><input className="input" value={name} maxLength={100} onChange={(e) => setName(e.target.value)} /></Field>
       <Field label="Description"><input className="input" value={desc} maxLength={240} onChange={(e) => setDesc(e.target.value)} /></Field>

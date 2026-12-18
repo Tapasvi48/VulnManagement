@@ -8,6 +8,7 @@ import { useEa, type Ea } from "./store";
 import { RelGraph, GraphLegend, relationsOf, resolveEntity, findingsOf, hostsOf, type Node } from "./entity";
 import { openEntity, openFinding, ASSET_LABEL, ASSET_ICON, SevStack, sevCounts, fmtN } from "./common";
 import { SeedMap } from "./Query";
+import { SurfaceMap } from "./SurfaceMap";
 
 const TYPES: AssetType[] = ["ip", "domain", "subdomain", "webapp", "service", "certificate", "technology", "netblock", "asn", "cloud"];
 
@@ -31,12 +32,18 @@ function candidates(ea: Ea, q: string) {
 
 export function GraphPage() {
   const [sp, setSp] = useSearchParams();
-  const view = sp.get("view") === "seed" ? "seed" : "entity";
+  const raw = sp.get("view");
+  // ?focus=type:id (links from the entity drawer) opens the relationship explorer; the surface map is the default
+  const view = raw === "seed" ? "seed" : raw === "entity" || (!raw && sp.get("focus")) ? "entity" : "map";
+  const change = (v: string) => {
+    if (v === "map") return setSp({ view: "map" });
+    const n = new URLSearchParams(sp); n.set("view", v); if (v === "seed") n.delete("focus"); setSp(n);
+  };
   return (
     <EaFrame wide>
       <PageHeader title="Asset graph" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Graph" }]} />
-      <Tabs value={view} onChange={(v) => setSp(v === "seed" ? { view: "seed" } : {})} tabs={[{ value: "entity", label: "Explore relationships" }, { value: "seed", label: "Seed map" }]} />
-      {view === "entity" ? <Explorer /> : <SeedMap />}
+      <Tabs value={view} onChange={change} tabs={[{ value: "map", label: "Surface map" }, { value: "entity", label: "Explore relationships" }, { value: "seed", label: "Seed map" }]} />
+      {view === "map" ? <SurfaceMap /> : view === "entity" ? <Explorer /> : <SeedMap />}
     </EaFrame>
   );
 }

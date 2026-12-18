@@ -1,0 +1,67 @@
+/* Inventory pages (Assets, entity drawer, Screenshots, Discovery, Shadow IT). Theme variables only. */
+
+/* ---------------------------------------------------------------- KPI tiles */
+.ea-ist-strip { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin: 0 0 12px; }
+.ea-ist { display: flex; flex-direction: column; gap: 4px; padding: 12px 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); color: var(--ink); font: inherit; text-align: left; min-width: 0; }
+button.ea-ist { cursor: pointer; transition: border-color .12s, box-shadow .12s; }
+button.ea-ist:hover { border-color: var(--line-2); box-shadow: var(--shadow-sm); }
+.ea-ist.on { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent) inset; }
+.ea-ist .l { display: inline-flex; align-items: center; gap: 6px; font-size: 12.5px; color: var(--ink-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ea-ist .v { font-family: var(--mono); font-size: 24px; font-weight: 700; letter-spacing: -.02em; line-height: 1.15; }
+.ea-ist .s { font-size: 11.5px; color: var(--ink-3); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.ea-ist .s .up { color: var(--high); }
+.ea-ist .s .info { color: var(--accent); }
+.ea-ist.crit .v { color: var(--crit); }
+.ea-ist.high .v { color: var(--high); }
+.ea-ist.good .v { color: var(--low); }
+.ea-ist.accent .v { color: var(--accent); }
+
+/* ---------------------------------------------------------------- console context block */
+.ea-ctx { display: grid; grid-template-columns: repeat(auto-fill, minmax(150px, 1fr)); gap: 10px; padding: 12px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); }
+.ea-ctx .k { font-size: 11.5px; color: var(--ink-3); display: block; margin-bottom: 2px; }
+.ea-ctx .v { font-size: 13px; color: var(--ink); overflow-wrap: anywhere; }
+.ea-ctx-head { display: flex; align-items: center; gap: 8px; margin-bottom: 8px; }
+
+/* ---------------------------------------------------------------- inline tag editor */
+.ea-tagedit { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.ea-tagedit .tag button { border: 0; background: none; color: inherit; padding: 0 0 0 2px; cursor: pointer; display: inline-flex; }
+.ea-tagedit input { height: 26px; width: 140px; }
+
+/* ---------------------------------------------------------------- screenshots */
+.ea-sg-host { overflow: hidden; }
+.ea-sg-hosthead { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 10px 14px; background: var(--surface-2); border-bottom: 1px solid var(--line); }
+.ea-sg-svc { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; padding: 9px 14px; border-bottom: 1px solid var(--line); }
+.ea-sg { display: grid; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); gap: 12px; padding: 12px 14px 16px; }
+.ea-sg-card { display: flex; flex-direction: column; min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); overflow: hidden; }
+.ea-sg-card:hover { border-color: var(--line-2); box-shadow: var(--shadow-sm); }
+.ea-sg-card.stale { opacity: .72; }
+.ea-sg-thumb { aspect-ratio: 16 / 10; width: 100%; padding: 0; border: 0; border-bottom: 1px solid var(--line); background: var(--surface-2); color: var(--ink-3); cursor: pointer; display: grid; place-items: center; overflow: hidden; font: inherit; }
+.ea-sg-thumb img { width: 100%; height: 100%; object-fit: cover; object-position: top; display: block; }
+.ea-sg-thumb .none { display: flex; flex-direction: column; align-items: center; gap: 6px; padding: 0 12px; font-size: 11.5px; text-align: center; }
+.ea-sg-meta { padding: 8px 10px 10px; display: flex; flex-direction: column; gap: 4px; min-width: 0; }
+.ea-sg-meta .p { font-family: var(--mono); font-size: 12.5px; font-weight: 600; }
+.ea-sg-meta .acts { display: flex; align-items: center; gap: 6px; margin-top: 2px; font-size: 11px; color: var(--ink-3); }
+
+/* ---------------------------------------------------------------- page viewer */
+.ea-lb { position: fixed; inset: 0; z-index: var(--z-modal); background: var(--backdrop); display: flex; padding: 20px; }
+.ea-lb-panel { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; background: var(--surface); color: var(--ink); border: 1px solid var(--line); border-radius: var(--radius-lg); box-shadow: var(--shadow-lg); overflow: hidden; }
+.ea-lb-head { display: flex; align-items: center; gap: 10px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.ea-lb-tabs { padding: 0 14px; }
+.ea-lb-body { flex: 1; min-height: 0; overflow: auto; padding: 14px; display: flex; align-items: flex-start; justify-content: stretch; background: var(--surface-2); }
+.ea-lb-body.center { align-items: center; justify-content: center; }
+.ea-lb-body img { max-width: 100%; max-height: calc(100vh - 220px); object-fit: contain; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); box-shadow: var(--shadow); }
+.ea-lb-foot { display: flex; align-items: center; gap: 10px; padding: 8px 14px; border-top: 1px solid var(--line); }
+.ea-html-frame { width: 100%; border: 1px solid var(--line); border-radius: var(--radius); color-scheme: light; background: Canvas; }
+.ea-html-src { white-space: pre-wrap; word-break: break-all; overflow: auto; margin: 0; width: 100%; }
+
+/* ---------------------------------------------------------------- attribution reasons, recon */
+.ea-reasons { list-style: none; margin: 6px 0 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.ea-reasons li { display: flex; gap: 8px; align-items: flex-start; font-size: 12.5px; }
+.ea-reasons .w { font-family: var(--mono); font-size: 11px; color: var(--ink-3); }
+.ea-conf { display: inline-flex; align-items: center; gap: 6px; }
+.ea-conf .bar { width: 64px; height: 6px; border-radius: 6px; background: var(--surface-3); overflow: hidden; }
+.ea-conf .bar > span { display: block; height: 100%; }
+.ea-typechips { display: flex; flex-wrap: wrap; gap: 6px; }
+.ea-inv-panel { border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface); }
+.ea-inv-panel-h { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 10px 14px; border-bottom: 1px solid var(--line); }
+.ea-inv-note { font-size: 12px; color: var(--ink-3); padding: 6px 2px; }

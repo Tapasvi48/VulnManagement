@@ -197,7 +197,7 @@ export async function setTakeoverState(id: string, state: EaTakeover["state"]): 
   return ok(`Takeover candidate ${state}`);
 }
 export async function decideCandidate(id: string, status: "accepted" | "rejected"): Promise<Outcome> {
-  if (isRemote()) { const r = await easmFetch(`/attribution/candidates/${encodeURIComponent(id)}`, { method: "POST", body: { status } }); if (!r.ok) return fail(r.error ?? "Failed"); }
+  if (isRemote()) { const r = await easmFetch(`/attribution/candidates/${encodeURIComponent(id)}`, { method: "POST", body: { status: status === "accepted" ? "owned" : "out-of-scope" } }); if (!r.ok) return fail(r.error ?? "Failed"); }
   candidatesSlice.set((l) => l.map((c) => (c.id === id ? { ...c, status } : c)));
   return ok(status === "accepted" ? "Accepted — added to the inventory for the next scan" : "Rejected");
 }
@@ -371,7 +371,7 @@ export async function importLeaked(text: string): Promise<Outcome> {
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   const recs = lines.map((l) => l.split(/[,;:\t]/)[0].trim()).filter((a) => /@/.test(a));
   if (!recs.length) return fail("No e-mail accounts found. One account per line; anything after the first comma or colon is ignored (passwords are never stored).");
-  if (isRemote()) { const r = await easmFetch<{ imported?: number }>("/leaked/import", { method: "POST", body: { format: "lines", text: recs.join("\n") } }); if (!r.ok) return fail(r.error ?? "Import failed"); reload("leaked"); return ok(`${r.data?.imported ?? recs.length} account(s) imported`); }
+  if (isRemote()) { const r = await easmFetch<{ imported?: number }>("/leaked/import", { method: "POST", body: { csv: recs.join("\n") } }); if (!r.ok) return fail(r.error ?? "Import failed"); reload("leaked"); return ok(`${r.data?.imported ?? recs.length} account(s) imported`); }
   const now = new Date().toISOString();
   leakedSlice.set((l) => [...recs.filter((a) => !l.some((x) => x.account === a)).map((a): LeakedCred => ({ id: uid("lc"), account: a, domain: a.split("@")[1], source: "Manual import", breachDate: now.slice(0, 10), firstSeen: now, status: "new", privileged: /admin|root|svc|devops|noc/.test(a), exposure: "unknown" })), ...l]);
   return ok(`${recs.length} account(s) imported — passwords were discarded`);

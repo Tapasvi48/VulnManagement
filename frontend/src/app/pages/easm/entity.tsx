@@ -1,23 +1,26 @@
 /**
  * The entity drawer: one panel for every asset type (IP, domain, sub-domain, web app, service, certificate, technology,
  * netblock, ASN, cloud resource) with Overview · Exposures · Relationships (graph) · History · Intel, plus the finding drawer.
+ * An IP adds Services · Web · Certificates · Changes, and with the console backend reads GET /host/{ip}, /page-shots,
+ * /intel/{ip} and (domains) /whois and /dns through ./hosttabs.
  */
 import { useMemo, useState, type ReactNode } from "react";
 import { useNavigate } from "react-router-dom";
 import { Drawer, Tabs, useToast, copyText, ConfirmDialog } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
-import { assetsSlice, personName } from "../../data/core";
+import { personName } from "../../data/core";
 import { SendEmailModal } from "../../components/SendEmailModal";
 import {
-  linkAssets, telcoClassify, daysLeft, isOpen, findingPriority, SEV_RANK, TELCO,
+  telcoClassify, daysLeft, isOpen, findingPriority, SEV_RANK, TELCO,
   type AssetType, type EaHost, type EaFinding, type TestingStatus, type Triage, type Validation,
 } from "../../data/easm";
 import {
   eaUi, openEntity, openFinding, closeEntity, backEntity, Sev, Kev, Cvss, Epss, GradeBadge, RiskMeter, TriagePill, LobTag, TelcoTag, Shot, EaMenu, Brand, vendorOf, cap,
   dateShort, dateTime, agoShort, sevCounts, SevStack, TestingPill, ValidationPill, PriorityPill, ASSET_ICON, TESTING_LABEL, SEV_COLOR,
 } from "./common";
-import { AssetContext, OwnerModal, TagsModal, SnapshotModal, RemarkModal } from "./drawers";
+import { OwnerModal, TagsModal, SnapshotModal, RemarkModal } from "./drawers";
 import { useEa, type Ea } from "./store";
+import { HostConsole, HostServices, HostWeb, HostCerts, HostChanges, HostHistory, HostIntel, DomainServer } from "./hosttabs";
 import {
   setHostWatch, refreshIntel, startScan, setFindingStatus, setAttribution, overlaySlice, testingOf, validationOf, setTesting, validateFindings, setValidation, createTickets, pushToVm, setCloudSanctioned,
 } from "./actions";
@@ -198,7 +201,7 @@ function EntityDrawerInner({ type, id, canBack }: { type: AssetType; id: string;
   const nav = useNavigate();
   const toast = useToast();
   const ov = overlaySlice.use();
-  const [tab, setTab] = useState<"overview" | "exposures" | "relations" | "history" | "intel">("overview");
+  const [tab, setTab] = useState<"overview" | "services" | "web" | "certs" | "exposures" | "changes" | "relations" | "history" | "intel">("overview");
   const [modal, setModal] = useState<"owner" | "tags" | "snapshot" | "email" | "rescan" | null>(null);
   const info = resolveEntity(ea, type, id);
   const hosts = useMemo(() => hostsOf(ea, type, id), [ea, type, id]);
@@ -234,13 +237,21 @@ function EntityDrawerInner({ type, id, canBack }: { type: AssetType; id: string;
       ]} />
     </>
   );
+  const ext = !!h && h.surface === "external";
   const tabs = [
     { value: "overview" as const, label: "Overview" },
-    { value: "exposures" as const, label: "Exposures", count: open.length },
+    ...(h ? [
+      { value: "services" as const, label: "Services", count: ea.ports.filter((p) => p.hostId === h.id && p.state === "open").length },
+      { value: "web" as const, label: "Web", count: ea.web.filter((w) => w.hostId === h.id).length },
+      { value: "certs" as const, label: "Certificates", count: ea.certs.filter((c) => c.hostId === h.id).length },
+    ] : []),
+    { value: "exposures" as const, label: h ? "Findings" : "Exposures", count: open.length },
+    ...(h ? [{ value: "changes" as const, label: "Changes" }] : []),
     { value: "relations" as const, label: "Relationships", count: rel.length },
     { value: "history" as const, label: "History" },
-    ...(h && h.surface === "external" ? [{ value: "intel" as const, label: "Intel" }] : []),
+    ...(ext ? [{ value: "intel" as const, label: "Intel" }] : []),
   ];
+  const shownTab = tabs.some((t) => t.value === tab) ? tab : "overview";
   return (
     <Drawer open onClose={closeEntity} wide title={<span className="row" style={{ gap: 8 }}><Icon name={ASSET_ICON[type]} size={18} /><span className="ellipsis">{info.title}</span></span>} sub={info.sub} actions={actions}>
       <div className="ea-ent-head">
@@ -251,11 +262,15 @@ function EntityDrawerInner({ type, id, canBack }: { type: AssetType; id: string;
         <span className="grow" />
         {open.length ? <span className="row" style={{ gap: 6 }}><span style={{ width: 90 }}><SevStack counts={counts} /></span><span className="small mono">{open.length} open</span></span> : <span className="ea-pill live">No open exposures</span>}
       </div>
-      <Tabs value={tab} onChange={setTab} tabs={tabs} />
+      <Tabs value={shownTab} onChange={setTab} tabs={tabs} />
       <div className="ea-ent-body">
-        {tab === "overview" && <Overview ea={ea} type={type} id={id} hosts={hosts} onSnapshot={() => setModal("snapshot")} run={run} />}
-        {tab === "exposures" && <FindingList list={fs} />}
-        {tab === "relations" && (
+        {shownTab === "overview" && <Overview ea={ea} type={type} id={id} hosts={hosts} onSnapshot={() => setModal("snapshot")} run={run} />}
+        {shownTab === "services" && h && <HostServices h={h} />}
+        {shownTab === "web" && h && <HostWeb h={h} />}
+        {shownTab === "certs" && h && <HostCerts h={h} />}
+        {shownTab === "exposures" && <FindingList list={fs} />}
+        {shownTab === "changes" && h && <HostChanges h={h} />}
+        {shownTab === "relations" && (
           <>
             <RelGraph center={{ label: info.title, type }} nodes={rel} onPick={pick} />
             <GraphLegend types={[...new Set(rel.map((n) => n.type))]} />
@@ -271,17 +286,18 @@ function EntityDrawerInner({ type, id, canBack }: { type: AssetType; id: string;
             </div>
           </>
         )}
-        {tab === "history" && (
+        {shownTab === "history" && h && <HostHistory h={h} />}
+        {shownTab === "history" && !h && (
           <>
-            <KV rows={[["First seen", dateShort(h?.firstSeen ?? hosts.map((x) => x.firstSeen).sort()[0])], ["Last seen", agoShort(h?.lastSeen ?? hosts.map((x) => x.lastSeen).sort().reverse()[0])]]} />
+            <KV rows={[["First seen", dateShort(hosts.map((x) => x.firstSeen).sort()[0])], ["Last seen", agoShort(hosts.map((x) => x.lastSeen).sort().reverse()[0])]]} />
             <HistoryList ea={ea} hosts={hosts} />
           </>
         )}
-        {tab === "intel" && h && <Intel h={h} />}
+        {shownTab === "intel" && h && <HostIntel h={h} fallback={<Intel h={h} />} />}
       </div>
       {modal === "owner" && h && <OwnerModal host={h} target={ea.targetById.get(h.targetId)} onClose={() => setModal(null)} />}
       {modal === "tags" && h && <TagsModal host={h} onClose={() => setModal(null)} />}
-      {modal === "snapshot" && (() => { const w = ea.web.find((x) => x.id === id) ?? ea.web.find((x) => x.hostId === h?.id); return w ? <SnapshotModal url={w.url} title={w.title} server={w.server} onClose={() => setModal(null)} /> : null; })()}
+      {modal === "snapshot" && (() => { const w = ea.web.find((x) => x.id === id) ?? ea.web.find((x) => x.hostId === h?.id); return w ? <SnapshotModal url={w.url} title={w.title} server={w.server} ip={w.ip} port={w.port} onClose={() => setModal(null)} /> : null; })()}
       <SendEmailModal open={modal === "email"} onClose={() => setModal(null)} defaultTo={owner ? [owner] : []} />
       <ConfirmDialog open={modal === "rescan"} title={`Re-scan ${hosts.length === 1 ? hosts[0].ip : `${hosts.length} hosts`}?`} confirmLabel="Start scan"
         body={<>A full scan of {hosts.slice(0, 5).map((x) => x.ip).join(", ")}{hosts.length > 5 ? ` and ${hosts.length - 5} more` : ""} is queued on the seed's scanner. Only addresses inside an allowed seed receive packets.</>}
@@ -291,7 +307,6 @@ function EntityDrawerInner({ type, id, canBack }: { type: AssetType; id: string;
 }
 
 function Overview({ ea, type, id, hosts, onSnapshot, run }: { ea: Ea; type: AssetType; id: string; hosts: EaHost[]; onSnapshot: () => void; run: (p: Promise<{ ok: boolean; message: string }> | { ok: boolean; message: string }) => void }) {
-  const assets = assetsSlice.use();
   const nav = useNavigate();
   if (type === "ip") {
     const h = hosts[0]; const t = ea.targetById.get(h.targetId);
@@ -300,7 +315,7 @@ function Overview({ ea, type, id, hosts, onSnapshot, run }: { ea: Ea; type: Asse
       <>
         <KV rows={[["Hostname", h.hostname || "—"], ["Seed", t ? <a className="link" onClick={() => nav(`/easm/discovery?seed=${t.id}`)}>{t.label}</a> : "—"], ["Surface", cap(h.surface)], ["State", h.up ? "Up" : "Not answering"], ["OS / device", h.os || "—"],
           ["Network", `${h.asn} · ${h.asnHolder}`], ["Netname", h.netname], ["Country", h.country], ["CDN / cloud", [h.cdn, h.cloud].filter(Boolean).join(" · ") || "—"], ["Attribution", cap(h.attribution.replace("-", " "))], ["Criticality", h.criticality ? `${h.criticality}/5` : undefined], ["Tags", h.tags.length ? h.tags.map((x) => <span key={x} className="tag" style={{ marginRight: 4 }}>{x}</span>) : "—"], ["First seen", dateShort(h.firstSeen)], ["Last seen", agoShort(h.lastSeen)]]} />
-        <Sec title="Console asset"><AssetContext link={linkAssets(h, ea.lobOf(h), assets)} /></Sec>
+        <Sec title="Console context"><HostConsole h={h} /></Sec>
         <Sec title={`Open services (${ports.length})`}>
           <div className="ea-list">{ports.map((p) => (
             <button key={p.id} className="ea-li" onClick={() => openEntity("service", p.id)}>
@@ -355,6 +370,7 @@ function Overview({ ea, type, id, hosts, onSnapshot, run }: { ea: Ea; type: Asse
     return (
       <>
         <KV rows={[["Registrar", d.registrar], ["Registrant", d.registrant ?? "—"], ["Created", dateShort(d.created)], ["Expires", <span key="x" style={{ color: daysLeft(d.expires) < 30 ? "var(--crit)" : undefined }}>{dateShort(d.expires)} ({daysLeft(d.expires) < 0 ? "lapsed" : `${daysLeft(d.expires)} days`})</span>], ["Name servers", d.nameservers.join(", ") || "—"], ["DNSSEC", d.dnssec ? "Signed" : "Not signed"], ["SPF", d.spf ?? "—"], ["DMARC", d.dmarc ?? "—"], ["Status", d.status.join(", ") || "—"], ["LOB", <LobTag key="l" id={d.lob} />], ["Sub-domains", subs.length]]} />
+        <DomainServer domain={d.domain} />
         {recs.length > 0 && <Sec title="DNS records"><div className="ea-list">{recs.slice(0, 40).map((r) => <div key={r.id} className="ea-li"><span className="mono small" style={{ width: 54 }}>{r.type}</span><span className="mono small ellipsis" style={{ width: 220 }}>{r.host}</span><span className="mono small grow ellipsis">{r.value}</span></div>)}</div></Sec>}
       </>
     );
