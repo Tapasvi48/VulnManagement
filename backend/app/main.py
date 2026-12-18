@@ -300,6 +300,10 @@ async def lifespan(application: FastAPI):
         _backfill_scan_history(db)
         _clear_ai_state(db)
     background = os.environ.get("DISABLE_BACKGROUND_JOBS", "").lower() not in ("1", "true", "yes")
+    # External ASM (app/easm): its SQLite schema, and its scan / connector schedulers when background work is on
+    from app.easm import embedded as _easm
+
+    _easm.startup(background=background)
     if background:  # tests turn these off: they would run against the real DB and network
         threading.Thread(target=_startup_scoring, name="startup-scoring", daemon=True).start()
         start_scheduler()
@@ -467,6 +471,12 @@ async def require_sign_in(request: Request, call_next):
     if (request.method == "OPTIONS" or not path.startswith("/api/") or path == "/api/health"
             or path.startswith("/api/auth/") and not path.startswith("/api/auth/ldap")):
         return await call_next(request)
+    easm = path.startswith("/api/easm/")
+    if easm:
+        from app.easm import embedded as _easm
+
+        if _easm.is_public(request.method, path):   # health probe and scanner nodes (own token)
+            return await call_next(request)
     import inspect
 
     from app.api.deps import get_db
@@ -477,7 +487,7 @@ async def require_sign_in(request: Request, call_next):
     db = next(gen) if gen is not None else provided
     try:
         if not auth.auth_enabled(db):
-            return await call_next(request)
+            return await (_easm.guard(request, call_next, None) if easm else call_next(request))
         header = request.headers.get("authorization", "")
         token = header[7:] if header.lower().startswith("bearer ") else request.query_params.get("token", "")
         user = auth.user_from_token(db, token) if token else None
@@ -496,6 +506,8 @@ async def require_sign_in(request: Request, call_next):
         return JSONResponse({"detail": "Read-only account"}, status_code=403)
     reset = auth.current_user.set(user)
     try:
+        if easm:
+            return await _easm.guard(request, call_next, user)
         return await call_next(request)
     finally:
         auth.current_user.reset(reset)
@@ -554,6 +566,10 @@ app.include_router(analytics.router)
 app.include_router(cves.router)
 # Integrations: Jira remediation channel, ServiceNow ticketing, Microsoft Teams notifications.
 app.include_router(jira_settings.router)
+# External ASM runs in this process: its /api/easm/* routes, guarded by require_sign_in above
+from app.easm import embedded as _easm_embedded  # noqa: E402
+
+_easm_embedded.include(app)
 app.include_router(servicenow.router)
 app.include_router(teams.router)
 from app.api.routes import intel as _intel_routes  # noqa: E402

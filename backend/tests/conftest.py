@@ -14,6 +14,10 @@ os.environ.setdefault("AUTH_DISABLED", "1")  # auth has its own tests; the rest 
 # One process, one rolled-back transaction per test: the cache's per-process counters are all
 # it needs (the shared counters live in the application database, which tests never touch).
 os.environ.setdefault("CACHE_SHARED_VERSION", "0")
+# External ASM (app/easm) keeps its own SQLite file: tests get a throw-away one
+import tempfile as _tempfile  # noqa: E402
+
+os.environ.setdefault("EASM_DB_PATH", os.path.join(_tempfile.mkdtemp(prefix="easm-tests-"), "easm.db"))
 
 
 import os

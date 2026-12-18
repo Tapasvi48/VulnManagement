@@ -20,10 +20,16 @@ services:
     volumes:
       - ./backend:/app
       - ./data/uploads:/data/uploads
+      - ./data/easm:/data/easm  # External ASM's own database, screenshots and scan evidence
       - ./certs:/certs:ro  # extra root CAs, e.g. Zscaler (see certs/README.md)
     environment:
       DATABASE_URL: postgresql+psycopg://vuln:vuln@db:5432/vuln_platform
       UPLOAD_DIR: /data/uploads
+      EASM_DB_PATH: /data/easm/easm.db
+      # local = scans run in this container (only the passive sources: it has no nmap / nuclei);
+      # remote = scans are queued for the easm-scanner service below (see docs/easm.md)
+      EASM_SCAN_MODE: ${EASM_SCAN_MODE:-local}
+      EASM_PUBLIC_URL: ${EASM_PUBLIC_URL:-}
       PUBLIC_SSL_VERIFY: ${PUBLIC_SSL_VERIFY:-0}
       OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434}
       AI_MODEL: ${AI_MODEL:-llama3.1}
@@ -61,5 +67,27 @@ services:
     depends_on:
       - backend
 
+  # External ASM scan worker with the full tool chain (nmap, masscan, nuclei, httpx, testssl.sh, Chromium ...).
+  # Optional: `docker compose --profile easm up -d` after creating a scanner in External ASM > Scanners and saving
+  # its env text as data/easm-scanner.env (see docs/easm.md). Set EASM_SCAN_MODE=remote for the backend too.
+  easm-scanner:
+    profiles: ["easm"]
+    build:
+      context: ./backend
+      dockerfile: Dockerfile.easm-scanner
+    env_file: ./data/easm-scanner.env
+    environment:
+      EASM_DB_PATH: /data/agent.db
+    shm_size: "1gb"
+    cap_add: [NET_RAW, NET_ADMIN]
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    volumes:
+      - easm_scanner_data:/data
+    depends_on:
+      - backend
+    restart: unless-stopped
+
 volumes:
   db_data:
+  easm_scanner_data:

@@ -17,3 +17,7 @@ pytest>=8.3
 reportlab>=4.0
 ldap3>=2.9
 truststore>=0.10  # optional but recommended: trust the OS certificate store (Zscaler and other TLS-inspecting proxies)
+# External ASM (app/easm) runs in this process
+requests>=2.31            # its connectors and passive lookups (RDAP, BGP, certificate transparency)
+cryptography>=42          # API keys it stores are sealed at rest
+# optional for External ASM, install when used: redis>=5.0 (shared cache), python-gvm>=24.0 (OpenVAS connector)
