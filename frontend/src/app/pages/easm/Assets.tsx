@@ -316,7 +316,7 @@ export function AssetsPage() {
           <div className="ea-gallery">
             {rows.slice(0, 120).map((w) => (
               <button key={w.id} className="ea-shotcard" onClick={() => openEntity("webapp", w.id)}>
-                <Shot url={w.url} title={w.title} seed={w.shot} status={w.status} />
+                <Shot url={w.url} title={w.title} seed={w.shot} status={w.status} file={w.shotFile} />
                 <div className="row small" style={{ gap: 6, marginTop: 6 }}><span className="mono ellipsis grow">{w.url.replace(/^https?:\/\//, "")}</span><GradeBadge g={w.tlsGrade} /></div>
               </button>
             ))}

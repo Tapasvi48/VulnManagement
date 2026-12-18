@@ -158,7 +158,7 @@ def _item(ref_kind, ref_id):
                  f"First seen: {r['first_seen']}  Last seen: {r['last_seen']}"]
         if r["remediation"]:
             lines.append(f"Remediation: {r['remediation']}")
-        lines.append(f"Source: Aether EASM finding #{r['id']}")
+        lines.append(f"Source: External ASM finding #{r['id']}")
         return {"title": f"[EASM {(r['severity'] or 'info').upper()}] {r['name'] or r['vuln_id']} — {where}"[:250],
                 "severity": (r["severity"] or "info").lower(), "description": "\n".join(lines), "ip": r["ip"], "port": r["port"],
                 "owner": r["owner"] or ""}
@@ -168,7 +168,7 @@ def _item(ref_kind, ref_id):
             return None
         where = f"{r['ip']}{':' + str(r['port']) if r['port'] else ''}"
         lines = [f"Alert: {r['title']}", f"Asset: {where}", f"Severity: {(r['severity'] or 'info').upper()}", f"Type: {r['kind']}",
-                 f"Raised: {r['at']}", f"Detail: {r['detail'] or '—'}", f"Source: Aether EASM alert #{r['id']}"]
+                 f"Raised: {r['at']}", f"Detail: {r['detail'] or '—'}", f"Source: External ASM alert #{r['id']}"]
         return {"title": f"[EASM {(r['severity'] or 'info').upper()}] {r['title']} — {where}"[:250],
                 "severity": (r["severity"] or "info").lower(), "description": "\n".join(lines), "ip": r["ip"], "port": r["port"], "owner": ""}
     return None
@@ -243,7 +243,7 @@ def servicenow_create(s, item, ref):
         return None, "ServiceNow URL, table, user and password are required"
     urg, imp = _SN_URGENCY.get(item["severity"], ("3", "3"))
     body = {"short_description": item["title"][:160], "description": item["description"], "urgency": urg, "impact": imp,
-            "correlation_id": f"aether-easm-{ref}", "correlation_display": "Aether EASM"}
+            "correlation_id": f"aether-easm-{ref}", "correlation_display": "External ASM"}
     st, data = _http("POST", f"{base}/api/now/table/{table}", body, **_sn_kw(s))
     res = (data or {}).get("result") if isinstance(data, dict) else None
     if st in (200, 201) and isinstance(res, dict) and res.get("sys_id"):
@@ -421,7 +421,7 @@ def _hec_send(s, events):
     url, token = _hec_url(s), s.get("splunk_hec_token")
     if not (url and token):
         return False, "Splunk HEC URL and token are required (Connectors → Splunk)"
-    body = "\n".join(json.dumps({"time": ts, "event": ev, "sourcetype": st, "source": "aether-easm",
+    body = "\n".join(json.dumps({"time": ts, "event": ev, "sourcetype": st, "source": "vuln-console-easm",
                                  "index": s.get("splunk_index") or "main"}) for st, ts, ev in events).encode()
     st, data = _http("POST", url, body, headers={"Authorization": f"Splunk {token}"}, verify=s.get("splunk_verify") == "1")
     return (200 <= st < 300), (f"HTTP {st}" if 200 <= st < 300 else _err(st, data))
@@ -431,7 +431,7 @@ def _webhook_send(s, events):
     url = s.get("siem_webhook_url")
     if not url:
         return False, "Webhook URL is required"
-    payload = json.dumps({"source": "aether-easm", "sent_at": db.iso(), "count": len(events),
+    payload = json.dumps({"source": "vuln-console-easm", "sent_at": db.iso(), "count": len(events),
                           "events": [{"type": st.split(":")[-1], "at": ts, **ev} for st, ts, ev in events]}).encode()
     headers = {}
     if s.get("siem_webhook_secret"):
@@ -493,7 +493,7 @@ def siem_push(s=None, limit=500, chunk=100):
 
 
 def siem_test(dest, s):
-    ev = [("easm:test", int(time.time()), {"kind": "test", "title": "Aether EASM SIEM export test",
+    ev = [("easm:test", int(time.time()), {"kind": "test", "title": "External ASM SIEM export test",
                                            "detail": "If you can see this, the export is wired correctly."})]
     if dest == "siem_splunk":
         return _hec_send(s, ev)
@@ -669,7 +669,7 @@ def send_report(s=None):
         return False, "No delivery channel configured — set a webhook, Teams or Splunk HEC on the Connectors page"
     hours = int(s.get("report_hours") or 168)
     rep = build_report(hours)
-    res = notify.dispatch("report", "info", "summary", None, f"Aether EASM summary — last {hours // 24 or hours} "
+    res = notify.dispatch("report", "info", "summary", None, f"External ASM summary — last {hours // 24 or hours} "
                           f"{'days' if hours >= 24 else 'hours'}", report_text(rep))
     ok = any(v[0] for v in res.values())
     return ok, "; ".join(f"{k}: {'delivered' if v[0] else v[1]}" for k, v in res.items())

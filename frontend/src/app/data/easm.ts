@@ -68,7 +68,7 @@ export interface EaPort {
 }
 export interface EaWeb {
   id: string; hostId: string; ip: string; port: number; scheme: "http" | "https"; url: string; status: number; title: string; server: string;
-  tech: string[]; headers: string[]; missingHeaders: string[]; tlsGrade?: Grade; cdn?: string; waf?: string; shot: number; firstSeen: string; lastSeen: string;
+  tech: string[]; headers: string[]; missingHeaders: string[]; tlsGrade?: Grade; cdn?: string; waf?: string; shot: number; shotFile?: string; firstSeen: string; lastSeen: string;
   pages: { url: string; title: string; status: number }[]; api?: boolean; login?: boolean;
 }
 export type Grade = "A+" | "A" | "B" | "C" | "D" | "F";

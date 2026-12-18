@@ -1,4 +1,4 @@
-"""Sign-in, roles, sessions, CSRF and the audit log for Aether EASM.
+"""Sign-in, roles, sessions, CSRF and the audit log for External ASM.
 
 Roles (lowest to highest):
   viewer   read-only: every GET, plus signing out and changing their own password

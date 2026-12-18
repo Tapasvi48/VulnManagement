@@ -1,10 +1,9 @@
 /**
  * Where every EASM page reads its data.
  *
- * - demo:    no EASM server URL and the console is in demo mode → seeded slices (data/easm.ts), with a scan simulator.
- * - remote:  an EASM server URL is set → live/easm.ts loads and maps the real /api/easm routes.
- * - connect: the console is connected to a backend but no EASM server is configured → pages show "Connect your EASM
- *            server" (the user may explore sample data for this session).
+ * - demo:    the console runs without a backend → seeded slices (data/easm.ts), with a scan simulator.
+ * - remote:  the console is connected to its backend → live/easm.ts loads and maps the real /api/easm routes, which the
+ *            console backend serves itself (no separate EASM server).
  * Collections the EASM server has no route for (cloud inventory, attack paths, history) are derived from the live data or
  * shown empty in remote mode; configuration that only the console owns (rules, views, reports) stays in local slices.
  */
@@ -17,20 +16,21 @@ import {
   scoreBreakdown, isOpen, technologies, netblocks, asns,
   type EaHost, type EaTarget, type EaFinding, type EaTakeover, type LeakedCred, type AttackPath, type CloudResource, type DailyPoint, type EaDns,
 } from "../../data/easm";
-import { easmConnSlice, easmSampleSlice, remoteSlice, loadRemote, type RemoteKey, type RemoteRow } from "../../live/easm";
+import { easmSampleSlice, remoteSlice, loadRemote, type RemoteKey, type RemoteRow } from "../../live/easm";
 import type { Slice } from "../../data/store";
 
+/** "connect" is kept in the type for older call sites; the embedded EASM never needs a separate server. */
 export type EaMode = "demo" | "remote" | "connect";
-export function useEaMode(): EaMode {
-  const base = easmConnSlice.useSelect((c) => c.baseUrl.trim());
-  const sample = easmSampleSlice.use();
+function useBase(): string {
   useSyncExternalStore(backendSlice.subscribe, () => backendSlice.get(), () => backendSlice.get());
-  if (base) return "remote";
-  return backendBase() && !sample ? "connect" : "demo";
+  return backendBase();
+}
+export function useEaMode(): EaMode {
+  const sample = easmSampleSlice.use();
+  return useBase() && !sample ? "remote" : "demo";
 }
 export function eaModeNow(): EaMode {
-  if (easmConnSlice.get().baseUrl.trim()) return "remote";
-  return backendBase() && !easmSampleSlice.get() ? "connect" : "demo";
+  return backendBase() && !easmSampleSlice.get() ? "remote" : "demo";
 }
 
 const DEMO: { [K in RemoteKey]: Slice<RemoteRow<K>[]> } = {
@@ -45,7 +45,7 @@ export interface CollState<T> { rows: T[]; remote: boolean; loading: boolean; er
 export function useColl<K extends RemoteKey>(k: K): CollState<RemoteRow<K>> {
   const mode = useEaMode();
   const demo = (DEMO[k] as Slice<RemoteRow<K>[]>).use();
-  const base = easmConnSlice.useSelect((c) => c.baseUrl.trim().replace(/\/+$/, ""));
+  const base = useBase();
   const st = remoteSlice.useSelect((s) => s[k]);
   useEffect(() => { if (mode === "remote" && (!st || st.base !== base) && !st?.loading) void loadRemote(k); }, [mode, base, k, st]);
   if (mode === "demo") return { rows: demo, remote: false, loading: false, reload: () => {} };
@@ -54,8 +54,8 @@ export function useColl<K extends RemoteKey>(k: K): CollState<RemoteRow<K>> {
 }
 /** Text for an empty table: says when the server failed or is still answering, so "nothing here" is never shown by mistake. */
 export function emptyNote(c: { loading?: boolean; error?: string }, none: string): string {
-  if (c.error) return `The EASM server did not answer (${c.error}). Use Reload at the top once it is back.`;
-  if (c.loading) return "Loading from the EASM server…";
+  if (c.error) return `External ASM did not answer (${c.error}). Use Reload at the top once it is back.`;
+  if (c.loading) return "Loading…";
   return none;
 }
 /** Local-only data (no server route): demo seed in demo mode, empty otherwise. */

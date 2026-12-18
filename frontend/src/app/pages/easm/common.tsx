@@ -1,3 +1,4 @@
+import { easmFileUrl, isRemote } from "../../live/easm";
 import { useEffect, useRef, type CSSProperties, type ReactNode } from "react";
 import { Icon } from "../../ui/icons";
 import { cx, copyText, toCsv, useToast, Select, Popover } from "../../ui/kit";
@@ -163,9 +164,22 @@ export function LogView({ logs, filter }: { logs: ScanLog[]; filter?: string }) 
   );
 }
 const SHOT_COLORS = ["var(--accent)", "var(--info)", "var(--violet)", "var(--high)", "var(--pink)", "var(--low)"];
-export function Shot({ url, title, seed, status }: { url: string; title: string; seed: number; status?: number }) {
+export function Shot({ url, title, seed, status, file }: { url: string; title: string; seed: number; status?: number; file?: string }) {
   const c = SHOT_COLORS[seed % SHOT_COLORS.length];
   const login = /log ?in|sign in|login/i.test(title);
+  const src = file ? easmFileUrl(`/shots/${encodeURIComponent(file)}`) : "";
+  if (src) return (
+    <div className="ea-shot real" title={`${title} — ${url}`}>
+      <div className="bar"><i /><i /><i /><span>{url}</span></div>
+      <img src={src} alt={`Screenshot of ${url}`} loading="lazy" />
+    </div>
+  );
+  if (isRemote()) return (
+    <div className="ea-shot" title={`${title} — ${url}`}>
+      <div className="bar"><i /><i /><i /><span>{url}</span></div>
+      <div className="body ea-shot-none"><Icon name="eye" size={18} /><span>No screenshot yet</span><div className="ttl">{status && status >= 400 ? `${status} · ` : ""}{title}</div></div>
+    </div>
+  );
   return (
     <div className="ea-shot" title={`${title} — ${url}`}>
       <div className="bar"><i /><i /><i /><span>{url}</span></div>

@@ -1,16 +1,14 @@
 /**
- * Live adapter for the EASM server (edr-automate/easm, FastAPI, every route under /api/easm).
- *
- * Auth: the server accepts `Authorization: Bearer <EASM_API_TOKEN>` or its own session cookie (`easm_session`, with the
- * CSRF double-submit header `X-CSRF-Token` = `easm_csrf` cookie on writes). The token is kept in memory for this tab only.
- * The server has no CORS middleware: the console must reach it on the same origin (reverse proxy `/api/easm`) or through a
- * proxy that adds CORS headers. A blocked request is reported with that hint.
+ * Live adapter for External ASM. The EASM server runs inside the console backend: every route is under
+ * `/api/easm` on the console's own API, behind the console's sign-in and roles (viewers read, analysts run
+ * scans and triage, admins change settings, connectors and scanners). Requests go through `backendFetch`, so they
+ * carry the console session, count in the shell's loading bar and sign the user out on 401.
  *
  * The row interfaces below are typed from server.py / db.py (column names as the server returns them). Mappers turn them
  * into the console's EASM types (data/easm.ts), so pages never see server shapes.
  */
 import { createSlice } from "../data/store";
-import { trackRequest } from "../data/platform";
+import { backendFetch, backendBase, getBackendToken } from "../data/platform";
 import {
   PHASES, CATEGORIES, SEVS, hostIdFor,
   type EaSev, type Category, type Triage, type TargetKind, type ScanProfile, type ScanMode, type Attribution, type Grade, type ChangeKind,
@@ -20,50 +18,28 @@ import {
 } from "../data/easm";
 
 /* ---------------------------------------------------------------- connection */
-export interface EasmConn { baseUrl: string; timeoutSec: number; lastCheck?: { at: string; ok: boolean; detail: string; user?: string; role?: string; version?: string }; lastSync?: string }
-export const easmConnSlice = createSlice<EasmConn>("easm3.conn", () => ({ baseUrl: "", timeoutSec: 15 }), { live: "shared" });
-/** Console live mode without an EASM server: the user may look at sample data for this session only. */
+export interface EasmStatus { lastCheck?: { at: string; ok: boolean; detail: string; user?: string; role?: string; version?: string; scanMode?: string; hidden?: string[] }; lastSync?: string }
+export const easmConnSlice = createSlice<EasmStatus>("easm4.status", () => ({}), { persist: false, live: "shared" });
+/** Console in demo mode (no backend): sample data. */
 export const easmSampleSlice = createSlice<boolean>("easm3.sample", () => false, { persist: false, live: "shared" });
-let easmToken = "";
-export function setEasmToken(t: string) { easmToken = t.trim(); }
-export const hasEasmToken = () => !!easmToken;
-export const easmBase = () => easmConnSlice.get().baseUrl.trim().replace(/\/+$/, "");
+/** The console API the EASM routes live on ("" in demo mode). */
+export const easmBase = () => backendBase();
 export const isRemote = () => !!easmBase();
-
-function cookie(name: string) {
-  try { return document.cookie.split("; ").find((c) => c.startsWith(name + "="))?.slice(name.length + 1) ?? ""; } catch { return ""; }
-}
-export interface EaResult<T = unknown> { ok: boolean; status: number; data?: T; error?: string; ms?: number }
-export async function easmFetch<T = unknown>(path: string, init: { method?: string; body?: unknown; raw?: boolean } = {}): Promise<EaResult<T>> {
+/** Address of a file the EASM API serves (screenshots), usable in <img src> / <a href>: carries the session token. */
+export function easmFileUrl(path: string) {
   const base = easmBase();
-  if (!base) return { ok: false, status: 0, error: "No EASM server is connected" };
-  if (!/^https?:\/\/[^\s/]+/i.test(base)) return { ok: false, status: 0, error: `"${base}" is not an http(s) URL` };
-  const { timeoutSec } = easmConnSlice.get();
-  const ctrl = new AbortController();
-  const started = Date.now();
-  const timer = setTimeout(() => ctrl.abort(), Math.max(1, timeoutSec) * 1000);
-  const method = init.method ?? "GET";
-  const done = trackRequest(); // the shell's loading bar
-  try {
-    const headers: Record<string, string> = { Accept: "application/json" };
-    if (init.body !== undefined) headers["Content-Type"] = "application/json";
-    if (easmToken) headers.Authorization = `Bearer ${easmToken}`;
-    else if (method !== "GET") { const csrf = cookie("easm_csrf"); if (csrf) headers["X-CSRF-Token"] = csrf; }
-    const res = await fetch(base + "/api/easm" + path, { method, headers, body: init.body !== undefined ? JSON.stringify(init.body) : undefined, signal: ctrl.signal, credentials: "include" });
-    const text = await res.text();
-    let data: unknown;
-    try { data = text ? JSON.parse(text) : undefined; } catch { data = text; }
-    const ms = Date.now() - started;
-    if (!res.ok) {
-      const d = data && typeof data === "object" && "detail" in (data as object) ? (data as { detail: unknown }).detail : data;
-      const msg = res.status === 401 ? "Not signed in: add an API token (EASM_API_TOKEN) or sign in to the EASM server in this browser" : res.status === 403 ? "Your EASM role cannot do this (admin needed)" : typeof d === "string" ? d.slice(0, 300) : JSON.stringify(d ?? res.statusText).slice(0, 300);
-      return { ok: false, status: res.status, data: data as T, ms, error: `HTTP ${res.status} from /api/easm${path}: ${msg}` };
-    }
-    return { ok: true, status: res.status, data: data as T, ms };
-  } catch (e) {
-    const aborted = e instanceof DOMException && e.name === "AbortError";
-    return { ok: false, status: 0, ms: Date.now() - started, error: aborted ? `Timed out after ${timeoutSec}s waiting for ${base}/api/easm${path}` : `${e instanceof Error ? e.message : String(e)} (${base}/api/easm${path}). Check the URL, that the server is running, and that it is reachable from this origin (same-origin proxy or CORS).` };
-  } finally { clearTimeout(timer); done(); }
+  if (!base) return "";
+  const t = getBackendToken();
+  return `${base}/api/easm${path}${t ? `${path.includes("?") ? "&" : "?"}token=${encodeURIComponent(t)}` : ""}`;
+}
+
+export interface EaResult<T = unknown> { ok: boolean; status: number; data?: T; error?: string; ms?: number }
+export async function easmFetch<T = unknown>(path: string, init: { method?: string; body?: unknown; background?: boolean; timeoutSec?: number } = {}): Promise<EaResult<T>> {
+  if (!easmBase()) return { ok: false, status: 0, error: "Demo mode: connect the console backend to use External ASM" };
+  const r = await backendFetch<T>("/api/easm" + path, { method: init.method, body: init.body, background: init.background, timeoutSec: init.timeoutSec });
+  if (r.ok) return { ok: true, status: r.status, data: r.data, ms: r.ms };
+  const error = r.status === 403 ? "Your console role can't do this in External ASM (an admin can)" : r.error;
+  return { ok: false, status: r.status, data: r.data, error, ms: r.ms };
 }
 
 /* ---------------------------------------------------------------- server rows (typed from server.py / db.py) */
@@ -146,7 +122,7 @@ export const certFromPort = (p: SrvPort, i: number): EaCert | null => {
 export const mapWeb = (w: SrvWeb, i: number): EaWeb => {
   const hdr = w.headers && typeof w.headers === "object" && !Array.isArray(w.headers) ? Object.keys(w.headers) : list(w.headers);
   return { id: `rw-${w.ip}-${w.port}-${i}`, hostId: hostIdFor(str(w.ip)), ip: str(w.ip), port: num(w.port), scheme: w.scheme === "http" ? "http" : "https", url: str(w.url), status: num(w.status), title: str(w.title), server: str(w.server),
-    tech: list(w.tech), headers: hdr, missingHeaders: list(w.missing_headers), tlsGrade: grade(w.tls_grade), cdn: w.cdn || undefined, waf: w.waf || undefined, shot: i % 6, firstSeen: iso(w.first_seen), lastSeen: iso(w.last_seen), pages: [],
+    tech: list(w.tech), headers: hdr, missingHeaders: list(w.missing_headers), tlsGrade: grade(w.tls_grade), cdn: w.cdn || undefined, waf: w.waf || undefined, shot: i % 6, shotFile: w.screenshot || undefined, firstSeen: iso(w.first_seen), lastSeen: iso(w.last_seen), pages: [],
     login: /sign in|log ?in|login/i.test(str(w.title)) };
 };
 export const mapVuln = (v: SrvVuln): EaFinding => {
@@ -254,14 +230,14 @@ export function reloadRemote(...ks: RemoteKey[]) { ks.forEach((k) => { if (remot
 export function reloadAll() { (Object.keys(REMOTE) as RemoteKey[]).forEach((k) => { if (remoteSlice.get()[k]) void loadRemote(k); }); }
 export function forgetRemote() { remoteSlice.set({}); }
 
-/** Health and identity check used by Settings → Server. */
+/** Health and identity check used by Settings → Service. */
 export async function checkEasm() {
   const h = await easmFetch<SrvHealth>("/health");
   let me: SrvMe | undefined;
   if (h.ok) { const m = await easmFetch<SrvMe>("/auth/me"); if (m.ok) me = m.data; }
   const user = me?.user?.email ?? me?.email;
   const role = me?.user?.role ?? me?.role;
-  const detail = h.ok ? `Healthy${h.data?.version ? " · v" + h.data.version : ""} (${h.ms} ms)${user ? ` · signed in as ${user}${role ? ` (${role})` : ""}` : " · not signed in (reads may be refused)"}` : h.error ?? "failed";
-  easmConnSlice.set((c) => ({ ...c, lastCheck: { at: new Date().toISOString(), ok: h.ok, detail, user, role, version: h.data?.version } }));
+  const detail = h.ok ? `Running${h.data?.version ? " · v" + h.data.version : ""} (${h.ms} ms)${role ? ` · your External ASM access: ${role === "admin" ? "full" : "read only"}` : ""}` : h.error ?? "failed";
+  easmConnSlice.set((c) => ({ ...c, lastCheck: { at: new Date().toISOString(), ok: h.ok, detail, user, role, version: h.data?.version, scanMode: me?.scan_mode, hidden: me?.hidden_modules } }));
   return h;
 }

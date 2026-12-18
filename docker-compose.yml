@@ -72,6 +72,7 @@ services:
   # its env text as data/easm-scanner.env (see docs/easm.md). Set EASM_SCAN_MODE=remote for the backend too.
   easm-scanner:
     profiles: ["easm"]
+    image: vuln-easm-scanner:latest
     build:
       context: ./backend
       dockerfile: Dockerfile.easm-scanner

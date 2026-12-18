@@ -1,17 +1,17 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useSearchParams } from "react-router-dom";
-import { PageHeader, Tabs, Toggle, Field, ConfirmDialog, DataTable, SearchInput, useToast, type Column } from "../../ui/kit";
+import { PageHeader, Tabs, Toggle, ConfirmDialog, DataTable, SearchInput, useToast, type Column } from "../../ui/kit";
 import { Icon } from "../../ui/icons";
 import { personName } from "../../data/core";
 import { rulesSlice, exposurePoliciesSlice, reportsSlice, reportRunsSlice, eaTicketsSlice, viewsSlice, integrationsSlice, vmPushSlice, cloudSlice, pathsSlice, dailySlice, SETTINGS, settingsSlice, logEa, tagLibrarySlice, auditSlice, scansSlice, failuresSlice, hostsSlice, targetsSlice, portsSlice, webSlice, certsSlice, findingsSlice, changesSlice, alertsSlice, channelsSlice, domainsSlice, subdomainsSlice, dnsSlice, takeoversSlice, candidatesSlice, identitiesSlice, leakedSlice, reconSlice, campaignsSlice, historySlice, nodesSlice, remediationSlice, baselineSlice, policiesSlice, savedQueriesSlice, refListsSlice, workflowsSlice, type SettingDef, type AuditEntry } from "../../data/easm";
-import { easmConnSlice, remoteSlice, checkEasm, setEasmToken, hasEasmToken, loadRemote, reloadAll, isRemote, easmFetch, REMOTE, type RemoteKey } from "../../live/easm";
+import { easmConnSlice, remoteSlice, checkEasm, loadRemote, reloadAll, isRemote, easmFetch, REMOTE, type RemoteKey } from "../../live/easm";
 import { EaFrame } from "./frame";
 import { ESelect, CopyMenu, agoShort, dateTime, fmtN, Brand } from "./common";
 import { saveSettings, overlaySlice } from "./actions";
 
 type Tab = "server" | "pipeline" | "engines" | "osint" | "limits" | "connectors" | "data" | "tags" | "audit";
 const TABS: { value: Tab; label: string; group?: string }[] = [
-  { value: "server", label: "EASM server" },
+  { value: "server", label: "Service" },
   { value: "pipeline", label: "Pipeline", group: "Pipeline" },
   { value: "engines", label: "Engines", group: "Engines" },
   { value: "osint", label: "Passive & OSINT", group: "Passive & OSINT" },
@@ -90,60 +90,42 @@ function GroupSettings({ groups }: { groups: string[] }) {
   );
 }
 
-/* ---------------------------------------------------------------- server connection */
+/* ---------------------------------------------------------------- service status */
 function ServerTab() {
   const toast = useToast();
   const conn = easmConnSlice.use();
   const remote = remoteSlice.use();
-  const [url, setUrl] = useState(conn.baseUrl);
-  const [timeout, setTimeoutSec] = useState(String(conn.timeoutSec));
-  const [token, setToken] = useState("");
   const [busy, setBusy] = useState(false);
-  const [disc, setDisc] = useState(false);
-  const trimmed = url.trim().replace(/\/+$/, "");
-  const urlErr = trimmed && !/^https?:\/\/[a-z0-9.-]+(:\d{1,5})?(\/[^\s]*)?$/i.test(trimmed) ? "Use a full http(s) URL, e.g. https://easm.example.net" : "";
-  const tNum = Number(timeout);
-  const tErr = !Number.isInteger(tNum) || tNum < 1 || tNum > 120 ? "Timeout must be 1–120 seconds" : "";
-  const save = async () => {
-    if (urlErr || tErr) return;
-    setBusy(true);
-    if (token.trim()) setEasmToken(token);
-    easmConnSlice.set((c) => ({ ...c, baseUrl: trimmed, timeoutSec: tNum }));
-    remoteSlice.set({});
-    logEa(trimmed ? "Connected EASM server" : "Switched to demo mode", trimmed || "demo");
-    if (trimmed) {
-      const r = await checkEasm();
-      toast(r.ok ? `Connected to ${trimmed}` : `Saved, but the health check failed: ${r.error}`, r.ok ? "check" : "alert");
-    } else toast("Demo mode: showing sample data", "check");
-    setBusy(false);
-  };
+  const live = isRemote();
   const keys = Object.keys(REMOTE) as RemoteKey[];
+  const chk = conn.lastCheck;
   return (
     <div className="ea-grid-2-1">
       <div className="col" style={{ gap: 16, minWidth: 0 }}>
-        {!conn.baseUrl.trim() && (
+        {!live && (
           <div className="callout info"><Icon name="flag" size={18} style={{ marginTop: 2 }} /><div className="small" style={{ color: "var(--ink-2)" }}>
-            <b>Demo mode.</b> No EASM server is connected, so every External ASM page shows deterministic sample data for an example operator and scans are simulated in the browser. Enter your server's URL to work on real seeds, scans and findings through its <span className="mono">/api/easm</span> routes.
+            <b>Demo mode.</b> The console is not connected to its backend, so External ASM shows sample data for an example operator and scans are simulated in the browser.
           </div></div>
         )}
-        <div className="card">
-          <div className="card-head"><h3>Connection</h3>{conn.baseUrl && <span className={`ea-pill ${conn.lastCheck?.ok ? "live" : conn.lastCheck ? "bad" : ""}`}>{conn.lastCheck ? (conn.lastCheck.ok ? "Healthy" : "Unreachable") : "Not checked"}</span>}</div>
-          <div className="card-body col" style={{ gap: 14 }}>
-            <Field label="EASM server URL" hint="Leave empty for demo mode. The browser calls this URL directly, so the server must allow this page's origin (CORS)."><input className="input" placeholder="https://easm.example.net" value={url} onChange={(e) => setUrl(e.target.value)} style={{ borderColor: urlErr ? "var(--crit)" : undefined }} />{urlErr && <span className="xs" style={{ color: "var(--crit)" }}>{urlErr}</span>}</Field>
-            <div className="grid g2">
-              <Field label="Request timeout (seconds)" hint="Each call gives up after this long and shows the error."><input className="input" type="number" min={1} max={120} value={timeout} onChange={(e) => setTimeoutSec(e.target.value)} style={{ borderColor: tErr ? "var(--crit)" : undefined }} />{tErr && <span className="xs" style={{ color: "var(--crit)" }}>{tErr}</span>}</Field>
-              <Field label="API token (optional)" hint={hasEasmToken() ? "A token is set for this browser session." : "Kept in memory for this session only; never saved."}><input className="input" type="password" autoComplete="off" placeholder={hasEasmToken() ? "•••••• (set)" : "Bearer token"} value={token} onChange={(e) => setToken(e.target.value)} /></Field>
-            </div>
-            <div className="row wrap">
-              <button className="btn primary" disabled={busy || !!urlErr || !!tErr} onClick={() => void save()}><Icon name="check" size={14} />{trimmed ? "Save and connect" : "Use demo mode"}</button>
-              <button className="btn" disabled={busy || !conn.baseUrl} onClick={async () => { setBusy(true); const r = await checkEasm(); setBusy(false); toast(r.ok ? "Server is healthy" : r.error ?? "Failed", r.ok ? "check" : "alert"); }}><Icon name="activity" size={14} />Test connection</button>
-              {conn.baseUrl && <button className="btn ghost" onClick={() => setDisc(true)}><Icon name="x" size={14} />Disconnect</button>}
-              <span className="spacer" />
-              {conn.lastCheck && <span className="small muted ellipsis" style={{ maxWidth: 360 }} title={conn.lastCheck.detail}>{conn.lastCheck.ok ? "✓" : "✕"} {conn.lastCheck.detail} · {agoShort(conn.lastCheck.at)}</span>}
+        {live && (
+          <div className="card">
+            <div className="card-head"><h3>External ASM service</h3><span className={`ea-pill ${chk?.ok ? "live" : chk ? "bad" : ""}`}>{chk ? (chk.ok ? "Running" : "Not answering") : "Not checked"}</span></div>
+            <div className="card-body col" style={{ gap: 12 }}>
+              <dl className="ea-kv">
+                <dt>Runs in</dt><dd>The console backend</dd>
+                <dt>Scans run</dt><dd>{chk?.scanMode === "remote" ? "On registered scanners" : "In the console (passive sources, plus any tools installed)"}</dd>
+                <dt>Your access</dt><dd>{chk?.role === "admin" ? "Full" : chk?.role ? "Read only" : "—"}</dd>
+                {chk?.version && <><dt>Version</dt><dd className="mono">{chk.version}</dd></>}
+              </dl>
+              <div className="row wrap">
+                <button className="btn" disabled={busy} onClick={async () => { setBusy(true); const r = await checkEasm(); setBusy(false); toast(r.ok ? "External ASM is running" : r.error ?? "Failed", r.ok ? "check" : "alert"); }}><Icon name="activity" size={14} />Check now</button>
+                <span className="spacer" />
+                {chk && <span className="small muted ellipsis" style={{ maxWidth: 420 }} title={chk.detail}>{chk.detail} · {agoShort(chk.at)}</span>}
+              </div>
             </div>
           </div>
-        </div>
-        {conn.baseUrl && (
+        )}
+        {live && (
           <div className="card">
             <div className="card-head"><h3>Data sources</h3><button className="btn sm" onClick={() => reloadAll()}><Icon name="refresh" size={13} />Reload all</button></div>
             <div className="card-body" style={{ padding: 0 }}>
@@ -160,15 +142,54 @@ function ServerTab() {
         )}
       </div>
       <div className="col" style={{ gap: 16, minWidth: 0 }}>
-        <div className="card"><div className="card-head"><h3>How it connects</h3></div><div className="card-body col small" style={{ gap: 8, color: "var(--ink-2)" }}>
-          <div>Lists read the server's <span className="mono">/api/easm</span> routes (seeds, scans, hosts, ports, web, findings, changes, alerts, nodes, takeovers, domains, sub-domains). Actions — add seed, scan, triage, baseline, alert acknowledge, channel tests — call the matching POST/PUT routes and reload the list.</div>
-          <div>A failed or slow call never shows stale sample data: the page shows the error from the server (or the timeout) and the mode strip turns red.</div>
-          <div>Switching back to demo mode keeps your sample-data edits; they live in this browser only.</div>
+        <div className="card"><div className="card-head"><h3>How it works</h3></div><div className="card-body col small" style={{ gap: 8, color: "var(--ink-2)" }}>
+          <div>External ASM is part of the console. Its data and API (<span className="mono">/api/easm</span>) sit behind the console sign-in, and your console role decides what you can do: viewers read, analysts run scans and triage, admins also change settings, connectors and scanners.</div>
+          <div>Hosts that are also in the console inventory show their line of business, owner and EDR status, and external exposures can be sent to Vulnerability Management.</div>
+          <div>For the full scanning tool chain (nmap, nuclei, httpx and others), register a scanner in Scanners and run it with the easm-scanner service.</div>
         </div></div>
       </div>
-      <ConfirmDialog open={disc} title="Disconnect the EASM server?" confirmLabel="Disconnect" onClose={() => setDisc(false)} body="The area returns to demo mode and shows sample data. Nothing on the server changes."
-        onConfirm={() => { easmConnSlice.set((c) => ({ ...c, baseUrl: "", lastCheck: undefined })); remoteSlice.set({}); setUrl(""); setEasmToken(""); toast("Disconnected — demo mode", "check"); }} />
     </div>
+  );
+}
+
+/* ---------------------------------------------------------------- audit log (server) */
+interface SrvAudit { id: number; at: string; actor: string; role?: string; action: string; target: string; ip?: string; status: number; detail?: string }
+function ServerAudit() {
+  const [q, setQ] = useState("");
+  const [res, setRes] = useState("");
+  const [page, setPage] = useState(1);
+  const [data, setData] = useState<{ rows: SrvAudit[]; total: number; error?: string; loading: boolean }>({ rows: [], total: 0, loading: true });
+  useEffect(() => {
+    let off = false;
+    setData((d) => ({ ...d, loading: true }));
+    const t = setTimeout(async () => {
+      const p = new URLSearchParams({ page: String(page), size: "100", q, status: res });
+      const r = await easmFetch<{ rows: SrvAudit[]; total: number }>(`/audit?${p}`);
+      if (!off) setData(r.ok && r.data ? { rows: r.data.rows, total: r.data.total, loading: false } : { rows: [], total: 0, loading: false, error: r.error });
+    }, 250);
+    return () => { off = true; clearTimeout(t); };
+  }, [q, res, page]);
+  const cols: Column<SrvAudit>[] = [
+    { key: "at", header: "When", render: (a) => <span className="small" title={dateTime(a.at)}>{agoShort(a.at)}</span>, width: 110 },
+    { key: "actor", header: "Who", render: (a) => <span className="ea-cell" title={a.actor}>{a.actor}{a.role ? <span className="muted xs"> · {a.role}</span> : null}</span> },
+    { key: "action", header: "Action", render: (a) => <span className="ea-cell">{a.action}</span> },
+    { key: "target", header: "Target", render: (a) => <span className="ea-cell" title={a.detail || a.target}>{a.target}</span>, width: 360 },
+    { key: "ok", header: "Result", render: (a) => <span className={`ea-pill ${a.status < 400 ? "live" : "bad"}`}>{a.status < 400 ? "ok" : a.status === 403 ? "denied" : "failed"}</span> },
+  ];
+  const pages = Math.max(1, Math.ceil(data.total / 100));
+  return (
+    <>
+      <div className="ea-filters">
+        <SearchInput value={q} onChange={(v) => { setQ(v); setPage(1); }} placeholder="Who, action, target" />
+        <ESelect value={res} onChange={(v) => { setRes(v); setPage(1); }} placeholder="Any result" options={[{ value: "ok", label: "Succeeded" }, { value: "denied", label: "Denied or failed" }]} />
+        <span className="spacer" />
+        <span className="small muted">{data.loading ? "Loading…" : `${fmtN(data.total)} entries`}</span>
+        <button className="btn sm ghost" disabled={page <= 1} onClick={() => setPage(page - 1)}>Previous</button>
+        <span className="small">{page} / {pages}</span>
+        <button className="btn sm ghost" disabled={page >= pages} onClick={() => setPage(page + 1)}>Next</button>
+      </div>
+      <DataTable rows={data.rows} columns={cols} rowKey={(a) => String(a.id)} empty={<div className="ea-empty-sm">{data.error ? `Could not load the audit log: ${data.error}` : data.loading ? "Loading…" : "No audit entries match."}</div>} />
+    </>
   );
 }
 
@@ -327,21 +348,21 @@ export function SettingsPage() {
   const tab = (TABS.some((t) => t.value === sp.get("tab")) ? sp.get("tab") : "server") as Tab;
   const def = TABS.find((t) => t.value === tab)!;
   return (
-    <EaFrame allowConnect>
+    <EaFrame>
       <PageHeader title="Settings" crumbs={[{ label: "External ASM", to: "/easm" }, { label: "Settings" }]} />
       <Tabs value={tab} onChange={(t) => setSp(t === "server" ? {} : { tab: t })} tabs={TABS.map((t) => ({ value: t.value, label: t.label }))} />
       {tab === "server" && <ServerTab />}
       {tab === "connectors" && <ConnectorsTab />}
       {tab === "data" && <DataTab />}
       {tab === "tags" && <TagsTab />}
-      {tab === "audit" && <AuditTab />}
+      {tab === "audit" && (isRemote() ? <ServerAudit /> : <AuditTab />)}
       {def.group && tab !== "data" && (
         <div className="ea-grid-2-1">
           <GroupSettings key={tab} groups={[def.group]} />
           <div className="card"><div className="card-head"><h3>Notes</h3></div><div className="card-body small col" style={{ gap: 8, color: "var(--ink-2)" }}>
             {tab === "pipeline" && <><div>The pipeline runs passive → discovery → verification → web/TLS → vulnerabilities → screenshots. A phase whose engines are all off is recorded as skipped, never simulated.</div><div>Per-scan tool choice lives in Scan policies.</div></>}
             {tab === "engines" && <div>Turning an engine off removes it from every policy at run time. Deep scans (Nessus / OpenVAS) only run when their schedule or policy says so.</div>}
-            {tab === "osint" && <div>Passive sources never send packets to your addresses. API keys are stored on the EASM server; in demo mode only a “set” marker is kept in this browser.</div>}
+            {tab === "osint" && <div>Passive sources never send packets to your addresses. API keys are stored by the console backend; in demo mode only a “set” marker is kept in this browser.</div>}
             {tab === "limits" && <div>Exclusions apply to every seed and every scanner, including remote scanners. Lower rates if upstream firewalls rate-limit SYN sweeps.</div>}
           </div></div>
         </div>

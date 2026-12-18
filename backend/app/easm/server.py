@@ -943,8 +943,8 @@ def _node_deploy(request: Request, node, token):
     The token lives only in the env file (chmod 600) — never on a command line, so it stays out of shell history and
     `ps` / `docker inspect`. A console on localhost is reached from a container as host.docker.internal."""
     base = _node_public_base(request)
-    image = os.environ.get("EASM_SCANNER_IMAGE", "aether-scanner:latest")
-    name = f"aether-scanner-{node['id']}"
+    image = os.environ.get("EASM_SCANNER_IMAGE", "vuln-easm-scanner:latest")
+    name = f"easm-scanner-{node['id']}"
     env_name = f"{name}.env"
     pu = urlparse(base)
     host = (pu.hostname or "").lower()
@@ -953,7 +953,7 @@ def _node_deploy(request: Request, node, token):
     container_base = base.replace(pu.netloc, pu.netloc.replace(pu.hostname or "", "host.docker.internal"), 1) if local else base
     env = (f"EASM_CENTRAL_URL={container_base}\nEASM_NODE_ID={node['id']}\nEASM_NODE_TOKEN={token}\n"
            f"EASM_DB_PATH=/data/agent.db\n")
-    compose = f"""# Aether ASM remote scanner #{node['id']} ({node['name']})
+    compose = f"""# External ASM remote scanner #{node['id']} ({node['name']})
 # 1) put {env_name} next to this file and run: chmod 600 {env_name}
 # 2) docker compose pull && docker compose up -d
 # 3) docker compose ps            -> STATUS shows "healthy" once the scanner reaches the console

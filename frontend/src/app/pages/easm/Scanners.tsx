@@ -18,16 +18,16 @@ export function ScannersPage() {
   const targets = useColl("targets").rows;
   const scans = useColl("scans").rows;
   const [create, setCreate] = useState(false);
-  const [shownToken, setShownToken] = useState<{ node: string; token: string; id: string } | null>(null);
+  const [shownToken, setShownToken] = useState<{ node: string; token: string; id: string; deploy?: Deploy } | null>(null);
   const [del, setDel] = useState<ScannerNode | null>(null);
   const [install, setInstall] = useState<ScannerNode | null>(null);
 
   const rotate = async (n: ScannerNode) => {
     if (isRemote()) {
-      const r = await easmFetch<{ token?: string }>(`/nodes/${encodeURIComponent(n.id)}/rotate`, { method: "POST" });
+      const r = await easmFetch<DeployResult>(`/nodes/${encodeURIComponent(n.id)}/rotate`, { method: "POST" });
       if (!r.ok) return toast(r.error ?? "Could not rotate the token", "alert");
       void loadRemote("nodes");
-      setShownToken({ node: n.name, id: n.id, token: r.data?.token ?? "" });
+      setShownToken({ node: n.name, id: n.id, token: r.data?.token ?? "", deploy: r.data });
       return;
     }
     const t = token();
@@ -93,15 +93,15 @@ export function ScannersPage() {
           );
         })}
       </div>
-      {create && <CreateNode onClose={() => setCreate(false)} onCreated={(n, t) => { setCreate(false); setShownToken({ node: n, token: t.token, id: t.id }); }} />}
+      {create && <CreateNode onClose={() => setCreate(false)} onCreated={(n, t) => { setCreate(false); setShownToken({ node: n, token: t.token, id: t.id, deploy: t.deploy }); }} />}
       <Modal open={!!shownToken} onClose={() => setShownToken(null)} title={`Token for ${shownToken?.node ?? ""}`} size="small"
         footer={<><div className="spacer" /><button className="btn primary" onClick={() => setShownToken(null)}>I've stored it</button></>}>
         <div className="callout warn"><Icon name="key" size={16} /><div className="small">Shown once. The console keeps only a hash; rotate it if it is lost. The scanner uses it to pull jobs and post results.</div></div>
         <div className="ea-token"><code className="mono">{shownToken?.token || "(the server did not return a token)"}</code><button className="btn sm" onClick={() => { void copyText(shownToken?.token ?? ""); toast("Token copied", "copy"); }}><Icon name="copy" size={13} />Copy</button></div>
-        {shownToken && <InstallCmd id={shownToken.id} token={shownToken.token} />}
+        {shownToken && (shownToken.deploy ? <ServerDeploy d={shownToken.deploy} /> : <InstallCmd id={shownToken.id} token={shownToken.token} />)}
       </Modal>
       <Modal open={!!install} onClose={() => setInstall(null)} title={`Install ${install?.name ?? ""}`} size="small" footer={<><div className="spacer" /><button className="btn" onClick={() => setInstall(null)}>Close</button></>}>
-        {install && <InstallCmd id={install.id} token="<token>" />}
+        {install && (isRemote() ? <div className="small">Rotate the token to get a fresh environment file and compose file for this scanner, or reuse the ones you saved when it was added.</div> : <InstallCmd id={install.id} token="<token>" />)}
         <div className="small muted">The token is not shown again. Use the one you stored, or rotate to issue a new one.</div>
       </Modal>
       <ConfirmDialog open={!!del} title="Remove scanner?" danger confirmLabel="Remove scanner" onClose={() => setDel(null)}
@@ -116,10 +116,37 @@ export function ScannersPage() {
   );
 }
 
+interface Deploy { central_url?: string; deploy_compose?: string; deploy_docker?: string; deploy_env?: string; env_file?: string; warning?: string }
+interface DeployResult extends Deploy { token?: string; node?: { id?: string | number } }
+
+/** The server's own deploy text for this scanner: an env file (holds the token) and a compose file. */
+function ServerDeploy({ d }: { d: Deploy }) {
+  const toast = useToast();
+  const [how, setHow] = useState<"compose" | "docker">("compose");
+  const body = how === "compose" ? d.deploy_compose : d.deploy_docker;
+  const copy = (t: string | undefined, what: string) => { void copyText(t ?? ""); toast(`${what} copied`, "copy"); };
+  return (
+    <div className="col" style={{ gap: 10 }}>
+      {d.warning && <div className="callout warn small"><Icon name="alert" size={14} /> {d.warning}</div>}
+      <Field label={`Environment file (${d.env_file ?? "scanner.env"})`} hint="Holds the token. Save it next to the compose file and run chmod 600 on it.">
+        <pre className="ea-pre">{d.deploy_env}</pre>
+        <div><button className="btn sm" onClick={() => copy(d.deploy_env, "Environment file")}><Icon name="copy" size={13} />Copy</button></div>
+      </Field>
+      <div className="row" style={{ gap: 6 }}>
+        <button className={`btn sm ${how === "compose" ? "primary" : "ghost"}`} onClick={() => setHow("compose")}>Docker Compose</button>
+        <button className={`btn sm ${how === "docker" ? "primary" : "ghost"}`} onClick={() => setHow("docker")}>docker run</button>
+      </div>
+      <pre className="ea-pre">{body}</pre>
+      <div><button className="btn sm" onClick={() => copy(body, how === "compose" ? "Compose file" : "Command")}><Icon name="copy" size={13} />Copy</button></div>
+      <div className="small muted">Build the image once on that host from this repository with <span className="mono">docker compose --profile easm build easm-scanner</span>, or push it to your registry and set EASM_SCANNER_IMAGE on the console.</div>
+    </div>
+  );
+}
+
 function InstallCmd({ id, token: tk }: { id: string; token: string }) {
   const toast = useToast();
-  const base = easmBase() || "https://easm.telecomsec.example";
-  const cmd = `docker run -d --name easm-scanner --restart unless-stopped --cap-add NET_RAW --cap-add NET_ADMIN \\\n  -e EASM_SERVER=${base} -e EASM_NODE_ID=${id} -e EASM_NODE_TOKEN=${tk} \\\n  telecomsec/easm-scanner:latest`;
+  const base = easmBase() || "https://console.example.net";
+  const cmd = `docker run -d --name easm-scanner-${id} --restart unless-stopped --cap-add NET_RAW --cap-add NET_ADMIN \\\n  -e EASM_CENTRAL_URL=${base} -e EASM_NODE_ID=${id} -e EASM_NODE_TOKEN=${tk} \\\n  vuln-easm-scanner:latest`;
   return (
     <Field label="Run on the scanner host" hint="Needs outbound HTTPS to the console and raw-socket capability for SYN discovery.">
       <pre className="ea-pre">{cmd}</pre>
@@ -128,7 +155,7 @@ function InstallCmd({ id, token: tk }: { id: string; token: string }) {
   );
 }
 
-function CreateNode({ onClose, onCreated }: { onClose: () => void; onCreated: (name: string, t: { token: string; id: string }) => void }) {
+function CreateNode({ onClose, onCreated }: { onClose: () => void; onCreated: (name: string, t: { token: string; id: string; deploy?: Deploy }) => void }) {
   const toast = useToast();
   const [name, setName] = useState("");
   const [site, setSite] = useState("");
@@ -136,10 +163,10 @@ function CreateNode({ onClose, onCreated }: { onClose: () => void; onCreated: (n
   const err = !name.trim() ? "Name the scanner" : !/^[\w .-]{2,40}$/.test(name.trim()) ? "Letters, digits, spaces, dot, dash, underscore (2–40)" : nodesSlice.get().some((n) => n.name.toLowerCase() === name.trim().toLowerCase()) ? "A scanner with that name exists" : null;
   const save = async () => {
     if (isRemote()) {
-      const r = await easmFetch<{ id?: string | number; token?: string }>("/nodes", { method: "POST", body: { name: name.trim(), note: site } });
+      const r = await easmFetch<DeployResult>("/nodes", { method: "POST", body: { name: name.trim(), note: site } });
       if (!r.ok) return toast(r.error ?? "Could not add the scanner", "alert");
       void loadRemote("nodes");
-      return onCreated(name.trim(), { token: r.data?.token ?? "", id: String(r.data?.id ?? "") });
+      return onCreated(name.trim(), { token: r.data?.token ?? "", id: String(r.data?.node?.id ?? ""), deploy: r.data });
     }
     const t = token(); const id = `sn-${uid().slice(0, 6)}`;
     nodesSlice.set((l) => [...l, { id, name: name.trim(), status: "offline", version: "", tokenHint: t.slice(-4), createdAt: new Date().toISOString(), createdBy: currentUser(), queue: 0, site, note: site, os: "", cpu: 0, maxConcurrent: slots }]);

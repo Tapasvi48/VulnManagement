@@ -329,7 +329,7 @@ function Overview({ ea, type, id, hosts, onSnapshot, run }: { ea: Ea; type: Asse
     return (
       <>
         <div className="row" style={{ gap: 14, alignItems: "flex-start" }}>
-          <div style={{ width: 240, flex: "none" }}><Shot url={w.url} title={w.title} seed={w.shot} status={w.status} /></div>
+          <div style={{ width: 240, flex: "none" }}><Shot url={w.url} title={w.title} seed={w.shot} status={w.status} file={w.shotFile} /></div>
           <KV rows={[["URL", <a key="u" className="link mono small" href={w.url} target="_blank" rel="noreferrer noopener">{w.url}</a>], ["Status", w.status], ["Title", w.title], ["Server", <Brand key="s" name={vendorOf(w.server)}>{w.server || "—"}</Brand>], ["TLS grade", <GradeBadge key="g" g={w.tlsGrade} />], ["CDN / WAF", [w.cdn, w.waf].filter(Boolean).join(" · ") || "—"], ["Login page", w.login ? "Yes" : "No"], ["API", w.api ? "Yes" : "No"]]} />
         </div>
         <Sec title="Technologies"><div className="ea-chips">{w.tech.map((t) => <span key={t} className="tag"><Brand name={vendorOf(t)}>{t}</Brand></span>)}{!w.tech.length && <span className="muted small">None fingerprinted</span>}</div></Sec>

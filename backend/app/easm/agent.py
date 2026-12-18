@@ -1,4 +1,4 @@
-"""Aether remote scanner worker.
+"""External ASM remote scanner worker.
 
 Run this on a machine (or in the bundled scan image) that can reach the targets and the central console:
 
@@ -104,7 +104,7 @@ def _config():
 def _post(base, node_id, token, path, body, timeout=90):
     req = urllib.request.Request(base + path, method="POST", data=json.dumps(body).encode("utf-8"),
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + token,
-                                          "User-Agent": f"aether-scanner/{VERSION}"})
+                                          "User-Agent": f"easm-scanner/{VERSION}"})
     ctx = None
     if base.lower().startswith("https") and os.environ.get("EASM_NODE_INSECURE") == "1":
         ctx = ssl.create_default_context()

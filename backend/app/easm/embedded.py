@@ -150,7 +150,10 @@ async def guard(request: Request, call_next, user=None):
 @router.get("/api/easm/auth/me")
 def me(request: Request):
     p = getattr(request.state, "principal", None) or {}
-    return {"username": p.get("username"), "role": p.get("role"), "via": "console", "must_change": False,
+    from app import auth as console_auth
+    user = console_auth.current_user.get(None)
+    console_role = getattr(user, "role", None) or ("admin" if p.get("role") == "admin" else p.get("role"))
+    return {"username": p.get("username"), "role": p.get("role"), "console_role": console_role, "via": "console", "must_change": False,
             "roles": list(easm_auth.ROLES), "hidden_modules": easm_auth.hidden_modules(), "embedded": True,
             "scan_mode": "remote" if os.environ.get("EASM_SCAN_MODE", "").strip().lower() == "remote" else "local"}
 
